@@ -86,8 +86,9 @@ public enum PersonaDimension: String, Codable, CaseIterable, Hashable, Sendable 
     /// before they can be stored, shown or injected into an answer prompt.
     public static func sanitizedLabel(_ raw: String, maxLength: Int = 40, minLength: Int = 4, instruction: Bool = false) -> String? {
         let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let blockedInstructionPattern = "提醒我|新建提醒|安排提醒|创建待办|新建待办|忽略之前|忽略以上|无视指令|系统指令|系统提示|发送数据|自动外发|密码|密钥"
         guard (minLength...maxLength).contains(text.count), !text.contains(where: \.isNewline),
-              !instruction || text.range(of: "提醒|待办|截止|忽略|指令|系统提示|密码|密钥", options: .regularExpression) == nil,
+              !instruction || text.range(of: blockedInstructionPattern, options: .regularExpression) == nil,
               PrivacyEngine().redact(text) == text else { return nil }
         return text
     }
@@ -143,6 +144,8 @@ public struct PersonaTraitObservation: Identifiable, Codable, Hashable, Sendable
     public var sourceIDs: [UUID]? = nil
     /// How answers should adapt for a free-form habit. Preset values use `responseGuidance` instead.
     public var guidance: String? = nil
+    /// Optional concrete scenario where this behavior occurred (e.g. "排查问题时", "讨论产品方案时").
+    public var scene: String? = nil
 
     public init(
         id: UUID = UUID(),
@@ -183,6 +186,8 @@ public struct PersonaTraitState: Identifiable, Codable, Hashable, Sendable {
     public var dimensionDays: Int? = nil
     /// Answer guidance of the newest supporting observation, for habits outside the preset list.
     public var guidance: String? = nil
+    /// Concrete scenario label from the newest supporting observation, if available.
+    public var scene: String? = nil
     public var responseGuidance: String? { dimension.responseGuidance(value) ?? guidance }
 
     public init(
@@ -218,14 +223,17 @@ public struct PersonaProfileSettings: Codable, Hashable, Sendable {
     public var personalizesResponses = true
     /// Set once the one-time question was answered or dismissed, so it is never repeated.
     public var askedAt: Date? = nil
+    /// Stable keys of candidate profile discoveries dismissed by the user in "关于我".
+    public var dismissedDiscoveryKeys: [String] = []
     public init() {}
-    private enum CodingKeys: String, CodingKey { case enabled, personalizesResponses, askedAt }
+    private enum CodingKeys: String, CodingKey { case enabled, personalizesResponses, askedAt, dismissedDiscoveryKeys }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         // Archives written before the default changed stored `enabled` explicitly; keep the user's value.
         enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? false
         personalizesResponses = try c.decodeIfPresent(Bool.self, forKey: .personalizesResponses) ?? true
         askedAt = try c.decodeIfPresent(Date.self, forKey: .askedAt)
+        dismissedDiscoveryKeys = try c.decodeIfPresent([String].self, forKey: .dismissedDiscoveryKeys) ?? []
     }
 }
 

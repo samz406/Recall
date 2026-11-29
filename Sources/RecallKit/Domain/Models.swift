@@ -265,6 +265,39 @@ public enum ChatRole: String, Codable, Sendable {
     case system
 }
 
+public struct ChatReminderAttachment: Codable, Hashable, Sendable {
+    public enum Mode: String, Codable, Hashable, Sendable {
+        case scheduledDirectly
+        case needsTimeConfirmation
+    }
+
+    public var reminderID: UUID
+    public var title: String
+    public var detail: String
+    public var dueAt: Date
+    public var recurrence: ReminderRecurrence
+    public var mode: Mode
+    public var notificationIssue: String?
+
+    public init(
+        reminderID: UUID,
+        title: String,
+        detail: String = "",
+        dueAt: Date,
+        recurrence: ReminderRecurrence = .none,
+        mode: Mode,
+        notificationIssue: String? = nil
+    ) {
+        self.reminderID = reminderID
+        self.title = title
+        self.detail = detail
+        self.dueAt = dueAt
+        self.recurrence = recurrence
+        self.mode = mode
+        self.notificationIssue = notificationIssue
+    }
+}
+
 public struct ConversationMessage: Identifiable, Codable, Hashable, Sendable {
     public var id: UUID
     public var role: ChatRole
@@ -275,6 +308,12 @@ public struct ConversationMessage: Identifiable, Codable, Hashable, Sendable {
     public var helpful: Bool? = nil
     /// Days the answer could not cover because they have records but no daily review. The UI offers to generate them.
     public var missingReviewDays: [Date]? = nil
+    /// Inline reminder created or drafted directly from 问一问.
+    public var reminderAttachment: ChatReminderAttachment? = nil
+    /// IDs of personal `MemoryClaim`s referenced while composing this answer. Resolved live against current state.
+    public var appliedMemoryClaimIDs: [UUID]? = nil
+    /// Confirmed `PersonaDimension`s referenced while organizing this answer. Resolved live against current state.
+    public var appliedPersonaDimensions: [PersonaDimension]? = nil
 
     public init(id: UUID = UUID(), role: ChatRole, content: String, createdAt: Date = .now, citations: [UUID] = []) {
         self.id = id

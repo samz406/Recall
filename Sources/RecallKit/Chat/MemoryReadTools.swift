@@ -114,6 +114,40 @@ struct MemoryReadTools: Sendable {
         }
     }
 
+    /// Preloads organized entries belonging to an active topic scope when a prompt uses generic follow-up phrasing
+    /// (such as "梳理最近的进展与当前状态" or "查找当时的关键结论与原因") that contains no topic noun.
+    func scopedEntries(limit: Int = 8) -> [InterpretedEvidence.Entry] {
+        guard scope.topicID != nil, limit > 0 else { return [] }
+        let allowed = allowedCaptures().sorted { $0.createdAt > $1.createdAt }
+        let allowedIDs = Set(allowed.map(\.id))
+        let reviews = allowedReviews().sorted { $0.day > $1.day }
+        var combined: [InterpretedEvidence.Entry] = []
+        for review in reviews {
+            for item in interpreted.entries(of: review, budget: 3_000) where Set(item.sourceIDs).isSubset(of: allowedIDs) {
+                if !combined.contains(where: { InterpretedEvidence.isDuplicate(item, of: $0) }) {
+                    combined.append(item)
+                }
+            }
+        }
+        let found = interpreted.entries(forRecords: Array(allowed.prefix(limit * 3).map(\.id)), reviews: reviews)
+        for item in found.entries where !combined.contains(where: { InterpretedEvidence.isDuplicate(item, of: $0) }) {
+            combined.append(item)
+        }
+        for claim in state.memoryKnowledge.claims
+            where claim.usable() && !claim.sourceIDs.isEmpty && Set(claim.sourceIDs).isSubset(of: allowedIDs)
+                && (claim.kind == .event || claim.kind == .action || claim.kind == .experience) {
+            let mapped = entry(claim, label: "主题")
+            if !combined.contains(where: { InterpretedEvidence.isDuplicate(mapped, of: $0) }) {
+                combined.append(mapped)
+            }
+        }
+        return Array(InterpretedEvidence.deduplicate(combined).prefix(limit)).map { item in
+            var copy = item
+            if copy.text.count > 600 { copy.text = String(copy.text.prefix(599)) + "…" }
+            return copy
+        }
+    }
+
     func call(name: String, args: [String: Any]) -> MemoryToolResult {
         switch name {
         case "get_daily_reviews", "get_overview": return overview(args)

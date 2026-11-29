@@ -20,7 +20,7 @@ struct TodayWorkspaceView: View {
     enum TodayTab: String { case overview, reviews, reminders }
 
     private var proposedReminderCount: Int {
-        model.state.reminders.filter { $0.status == .proposed }.count
+        model.proposedReminderCount
     }
 
     private var recentTopicTitles: [String] {
@@ -137,17 +137,20 @@ private struct TodayOverview: View {
 
     @State private var showsAllResume = false
     @State private var showsAllCommitments = false
-    @State private var hoveredItemID: String?
 
     var body: some View {
-        let brief = LocalBriefing.todayBrief(
-            in: model.state,
-            matters: model.matterFiles,
-            matterLimit: showsAllResume ? 40 : 5
+        let snapshot = model.todayOverviewSnapshot()
+        let fullBrief = snapshot.overviewData.brief
+        let visibleActionItems = showsAllResume ? fullBrief.actionItems : snapshot.overviewData.collapsedActionItems
+        let brief = LocalBriefing.TodayBrief(
+            actionItems: visibleActionItems,
+            totalOpenMatterCount: fullBrief.totalOpenMatterCount,
+            waitingItems: fullBrief.waitingItems,
+            missingReview: fullBrief.missingReview
         )
-        let proposed = ReminderListLocation.proposed(model.state.reminders)
-        let iOweCommitments = LocalBriefing.commitments(in: model.state).filter { $0.direction == .iOwe }
-        let latestSummary = model.state.dailySummaries.max(by: { $0.day < $1.day })
+        let proposed = snapshot.proposedReminders
+        let iOweCommitments = snapshot.overviewData.iOweCommitments
+        let latestSummary = snapshot.latestSummary
         let offlineMode = !model.state.privacy.cloudUseEnabled || !model.state.llmConfiguration.hasCredential
         let hasRightColumnContent = latestSummary != nil || !iOweCommitments.isEmpty || offlineMode
 
@@ -500,111 +503,13 @@ private struct TodayOverview: View {
     // MARK: - Compact Single-Line Queue Row
 
     private func compactQueueRow(_ item: LocalBriefing.ResumeItem) -> some View {
-        let isHovered = hoveredItemID == item.id
-        let isWarning = item.status == .blocked || (item.kind == .dueReminder && item.date < .now)
-        let displayTitle = (item.nextAction?.isEmpty == false) ? item.nextAction! : item.title
-        let topicPrefix: String? = {
-            guard let topic = item.topicTitle?.trimmingCharacters(in: .whitespacesAndNewlines),
-                  !topic.isEmpty,
-                  DailyKnowledgeEngine.topicKey(topic) != DailyKnowledgeEngine.topicKey(displayTitle) else { return nil }
-            return topic
-        }()
-
-        return HStack(alignment: .center, spacing: 10) {
-            Button {
-                openItem(item)
-            } label: {
-                HStack(alignment: .center, spacing: 8) {
-                    if let badge = statusBadgeText(for: item) {
-                        semanticStatusPill(badge, isWarning: isWarning)
-                    }
-                    if let topicPrefix {
-                        Text(topicPrefix)
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(RecallPalette.text.opacity(0.9))
-                            .lineLimit(1)
-                            .fixedSize(horizontal: true, vertical: false)
-                        Text("·")
-                            .font(.caption)
-                            .foregroundStyle(RecallPalette.secondary)
-                    }
-                    Text(item.kind == .dueReminder
-                         ? item.date.formatted(date: .omitted, time: .shortened)
-                         : TopicListPresentation.relativeTime(item.date))
-                        .font(.caption)
-                        .foregroundStyle(RecallPalette.secondary)
-                        .fixedSize()
-
-                    Text(displayTitle)
-                        .font(.system(size: 14))
-                        .foregroundStyle(RecallPalette.text)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-
-                    Spacer(minLength: 4)
-                }
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-
-            if isHovered {
-                compactHoverActions(for: item)
-            } else {
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(RecallPalette.secondary.opacity(0.6))
-            }
-        }
-        .padding(.vertical, 8)
-        .padding(.horizontal, 8)
-        .background(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill(isHovered ? RecallPalette.selected : Color.clear)
+        TodayCompactQueueRow(
+            item: item,
+            badgeText: statusBadgeText(for: item),
+            openItem: { openItem(item) },
+            openQuickProgress: openQuickProgress,
+            contextMenuBuilder: { AnyView(rowContextMenu(item)) }
         )
-        .onHover { hovering in
-            if hovering { hoveredItemID = item.id }
-            else if hoveredItemID == item.id { hoveredItemID = nil }
-        }
-        .contextMenu { rowContextMenu(item) }
-    }
-
-    @ViewBuilder
-    private func compactHoverActions(for item: LocalBriefing.ResumeItem) -> some View {
-        HStack(spacing: 6) {
-            if item.kind == .openMatter {
-                Button(t("记下进展", "Log")) {
-                    openQuickProgress(QuickProgressDraft(topicTitle: item.topicTitle ?? item.title, lockedTopic: true))
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.mini)
-            }
-            Button(t("做完了", "Done")) {
-                Task { await model.completeResumeItem(item) }
-            }
-            .buttonStyle(.bordered)
-            .controlSize(.mini)
-
-            if item.kind == .openMatter {
-                Button(t("先放下", "Pause")) {
-                    Task { await model.shelveResumeItem(item) }
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.mini)
-            } else if item.kind == .dueReminder,
-                      let id = item.reminderID,
-                      let reminder = model.state.reminders.first(where: { $0.id == id }) {
-                Menu(t("先放下", "Snooze")) {
-                    ForEach(ReminderSnoozeOption.allCases.filter { $0.isAvailable() }) { option in
-                        Button(option.title(preferredHour: model.state.reminderLearningProfile.preferredHour)) {
-                            model.snoozeReminder(reminder, until: option.date(preferredHour: model.state.reminderLearningProfile.preferredHour))
-                        }
-                    }
-                }
-                .controlSize(.mini)
-                .fixedSize()
-            }
-        }
-        .fixedSize()
     }
 
     // MARK: - Waiting on Others ("等结果") & Bottom Review Prompt ("整理")
@@ -614,61 +519,11 @@ private struct TodayOverview: View {
             labeledDivider(t("等结果（\(items.count)）", "Waiting on results (\(items.count))"))
 
             ForEach(items) { item in
-                let isHovered = hoveredItemID == item.id
-                HStack(alignment: .center, spacing: 10) {
-                    Button {
-                        openItem(item)
-                    } label: {
-                        HStack(spacing: 6) {
-                            Text(item.title)
-                                .font(.system(size: 13.5, weight: .medium))
-                                .foregroundStyle(RecallPalette.text)
-                                .lineLimit(1)
-                            Text("·")
-                                .foregroundStyle(RecallPalette.secondary)
-                            Text(item.detail)
-                                .font(.caption)
-                                .foregroundStyle(RecallPalette.secondary)
-                                .lineLimit(1)
-                            Spacer(minLength: 4)
-                        }
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-
-                    if isHovered {
-                        HStack(spacing: 6) {
-                            Button(t("我来跟进", "Follow up")) {
-                                openQuickProgress(QuickProgressDraft(topicTitle: item.topicTitle ?? item.title, lockedTopic: false, markAsNextStep: true))
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.mini)
-
-                            if !item.evidenceIDs.isEmpty {
-                                Button(t("设提醒", "Remind me")) {
-                                    model.prepareReminder(title: item.title, detail: item.detail, sourceIDs: item.evidenceIDs)
-                                }
-                                .buttonStyle(.bordered)
-                                .controlSize(.mini)
-                            }
-                        }
-                        .fixedSize()
-                    } else {
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(RecallPalette.secondary.opacity(0.6))
-                    }
-                }
-                .padding(.vertical, 5)
-                .padding(.horizontal, 6)
-                .background(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(isHovered ? RecallPalette.selected : Color.clear)
+                TodayWaitingRow(
+                    item: item,
+                    openItem: { openItem(item) },
+                    openQuickProgress: openQuickProgress
                 )
-                .onHover { hovering in
-                    if hovering { hoveredItemID = item.id }
-                    else if hoveredItemID == item.id { hoveredItemID = nil }
-                }
             }
         }
     }
@@ -994,12 +849,194 @@ private struct TodayOverview: View {
         }
     }
 
-    private func section<Content: View>(_ title: String, detail: String, @ViewBuilder content: () -> Content) -> some View {
+        private func section<Content: View>(_ title: String, detail: String, @ViewBuilder content: () -> Content) -> some View {
         VStack(alignment: .leading, spacing: 12) {
             Text(title).font(.headline)
             Text(detail).font(.caption).foregroundStyle(RecallPalette.secondary)
             content()
         }.recallSurface()
+    }
+}
+
+/// Isolated row subview with its own `@State isHovered` so moving the cursor across expanded items
+/// only updates the single hovered row instead of re-evaluating the entire `TodayOverview` page.
+private struct TodayCompactQueueRow: View {
+    @EnvironmentObject private var model: RecallAppModel
+    let item: LocalBriefing.ResumeItem
+    let badgeText: String?
+    let openItem: () -> Void
+    let openQuickProgress: (QuickProgressDraft) -> Void
+    let contextMenuBuilder: () -> AnyView
+
+    @State private var isHovered = false
+
+    var body: some View {
+        let isWarning = item.status == .blocked || (item.kind == .dueReminder && item.date < .now)
+        let displayTitle = (item.nextAction?.isEmpty == false) ? item.nextAction! : item.title
+        let topicPrefix: String? = {
+            guard let topic = item.topicTitle?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !topic.isEmpty,
+                  DailyKnowledgeEngine.topicKey(topic) != DailyKnowledgeEngine.topicKey(displayTitle) else { return nil }
+            return topic
+        }()
+
+        HStack(alignment: .center, spacing: 10) {
+            Button(action: openItem) {
+                HStack(alignment: .center, spacing: 8) {
+                    if let badgeText {
+                        Text(badgeText)
+                            .font(.system(size: 11, weight: .semibold))
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2.5)
+                            .foregroundStyle(isWarning ? RecallPalette.warning : RecallPalette.accent)
+                            .background((isWarning ? RecallPalette.warning : RecallPalette.accent).opacity(0.12), in: Capsule())
+                            .fixedSize()
+                    }
+                    if let topicPrefix {
+                        Text(topicPrefix)
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(RecallPalette.text.opacity(0.9))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                        Text("·")
+                            .font(.caption)
+                            .foregroundStyle(RecallPalette.secondary)
+                    }
+                    Text(item.kind == .dueReminder
+                         ? item.date.formatted(date: .omitted, time: .shortened)
+                         : TopicListPresentation.relativeTime(item.date))
+                        .font(.caption)
+                        .foregroundStyle(RecallPalette.secondary)
+                        .fixedSize()
+
+                    Text(displayTitle)
+                        .font(.system(size: 14))
+                        .foregroundStyle(RecallPalette.text)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+
+                    Spacer(minLength: 4)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if isHovered {
+                hoverActions
+            } else {
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(RecallPalette.secondary.opacity(0.6))
+            }
+        }
+        .padding(.vertical, 8)
+        .padding(.horizontal, 8)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(isHovered ? RecallPalette.selected : Color.clear)
+        )
+        .onHover { isHovered = $0 }
+        .contextMenu { contextMenuBuilder() }
+    }
+
+    @ViewBuilder
+    private var hoverActions: some View {
+        HStack(spacing: 6) {
+            if item.kind == .openMatter {
+                Button(t("记下进展", "Log")) {
+                    openQuickProgress(QuickProgressDraft(topicTitle: item.topicTitle ?? item.title, lockedTopic: true))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+            }
+            Button(t("做完了", "Done")) {
+                Task { await model.completeResumeItem(item) }
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.mini)
+
+            if item.kind == .openMatter {
+                Button(t("先放下", "Pause")) {
+                    Task { await model.shelveResumeItem(item) }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+            } else if item.kind == .dueReminder,
+                      let id = item.reminderID,
+                      let reminder = model.state.reminders.first(where: { $0.id == id }) {
+                Menu(t("先放下", "Snooze")) {
+                    ForEach(ReminderSnoozeOption.allCases.filter { $0.isAvailable() }) { option in
+                        Button(option.title(preferredHour: model.state.reminderLearningProfile.preferredHour)) {
+                            model.snoozeReminder(reminder, until: option.date(preferredHour: model.state.reminderLearningProfile.preferredHour))
+                        }
+                    }
+                }
+                .controlSize(.mini)
+                .fixedSize()
+            }
+        }
+        .fixedSize()
+    }
+}
+
+private struct TodayWaitingRow: View {
+    @EnvironmentObject private var model: RecallAppModel
+    let item: LocalBriefing.ResumeItem
+    let openItem: () -> Void
+    let openQuickProgress: (QuickProgressDraft) -> Void
+
+    @State private var isHovered = false
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 10) {
+            Button(action: openItem) {
+                HStack(spacing: 6) {
+                    Text(item.title)
+                        .font(.system(size: 13.5, weight: .medium))
+                        .foregroundStyle(RecallPalette.text)
+                        .lineLimit(1)
+                    Text("·")
+                        .foregroundStyle(RecallPalette.secondary)
+                    Text(item.detail)
+                        .font(.caption)
+                        .foregroundStyle(RecallPalette.secondary)
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if isHovered {
+                HStack(spacing: 6) {
+                    Button(t("我来跟进", "Follow up")) {
+                        openQuickProgress(QuickProgressDraft(topicTitle: item.topicTitle ?? item.title, lockedTopic: false, markAsNextStep: true))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+
+                    if !item.evidenceIDs.isEmpty {
+                        Button(t("设提醒", "Remind me")) {
+                            model.prepareReminder(title: item.title, detail: item.detail, sourceIDs: item.evidenceIDs)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                    }
+                }
+                .fixedSize()
+            } else {
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(RecallPalette.secondary.opacity(0.6))
+            }
+        }
+        .padding(.vertical, 5)
+        .padding(.horizontal, 6)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(isHovered ? RecallPalette.selected : Color.clear)
+        )
+        .onHover { isHovered = $0 }
     }
 }
 

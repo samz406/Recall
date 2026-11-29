@@ -17,8 +17,19 @@ public enum DailyReviewPresentation {
             key($0.title) == key(action.title) && !Set($0.sourceCaptureIDs).isDisjoint(with: action.sourceCaptureIDs + item.evidenceIDs)
         }
     }
+    public static func liveCaptureIDs(in state: RecallState) -> Set<UUID> {
+        let excluded = state.privacy.excludedBundleIdentifiers
+        var ids = Set<UUID>()
+        ids.reserveCapacity(state.captures.count)
+        for capture in state.captures where !excluded.contains(capture.sourceBundleIdentifier ?? "") {
+            ids.insert(capture.id)
+        }
+        return ids
+    }
     public static func items(in summary: DailySummary, state: RecallState) -> [DailySummaryItem] {
-        let live = Set(state.captures.filter { !state.privacy.excludedBundleIdentifiers.contains($0.sourceBundleIdentifier ?? "") }.map(\.id))
+        items(in: summary, state: state, liveCaptureIDs: liveCaptureIDs(in: state))
+    }
+    public static func items(in summary: DailySummary, state: RecallState, liveCaptureIDs live: Set<UUID>) -> [DailySummaryItem] {
         let rows = summary.modelCoverage == nil ? DailySummaryItemParser.sanitized(summary.items) : DailySummaryItemParser.modelValidated(summary.items)
         return rows.filter { item in
             guard !(key(item.title) + key(item.detail)).isEmpty, item.evidenceIDs.contains(where: live.contains) else { return false }

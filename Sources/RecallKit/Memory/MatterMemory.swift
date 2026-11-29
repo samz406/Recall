@@ -539,9 +539,9 @@ public extension RecallState {
 public enum MemoryQuestionIntent: String, Sendable {
     case overview, solution, decision, status, change, recall
     public init(question: String) {
-        if ["为什么", "为何", "决定", "选择"].contains(where: question.contains) { self = .decision }
+        if ["为什么", "为何", "决定", "选择", "结论", "原因", "依据", "理由", "取舍", "方案", "策略"].contains(where: question.contains) { self = .decision }
         else if ["怎么解决", "如何解决", "解决办法", "上次怎么", "经验"].contains(where: question.contains) { self = .solution }
-        else if ["完成了吗", "做完", "后来", "进展", "现在怎样"].contains(where: question.contains) { self = .status }
+        else if ["完成了吗", "做完", "后来", "进展", "现在怎样", "当前状态", "待办", "阻碍", "卡在", "还差"].contains(where: question.contains) { self = .status }
         else if ["变化", "相比", "不同"].contains(where: question.contains) { self = .change }
         else if ["做了哪些", "做了什么", "有哪些事情", "干了什么", "干了哪些", "回顾", "总结"].contains(where: question.contains) { self = .overview }
         else { self = .recall }
@@ -550,8 +550,8 @@ public enum MemoryQuestionIntent: String, Sendable {
         switch self {
         case .overview: "按事项列出该时段内有证据的活动，每项一句并附来源。把同一事项的多条记录合并。区分完成、推进和浏览。只看到界面、分支或资料时，放到「浏览线索」，不要描述为本人完成的工作。缺少记录时简短说明。"
         case .solution: "优先给出过去有结果支持的方法、适用条件与来源；不要把提议当成验证成功。"
-        case .decision: "寻找当时的选项、取舍与最终决定；未记录的理由不要推测。"
-        case .status: "按先后证据说明状态变化；没有后续证据就说尚未获知，不能推断已完成或停滞。"
+        case .decision: "先直接提炼记录里已明确写出的关键结论、目标方案、参数设定与原因依据并附来源；未在记录中写明的理由或后续结果简短点明边界即可，不要推测。"
+        case .status: "按先后证据说明已记录的进展、当前停留在哪一步以及明确待办或阻碍；没有后续证据时简短点明，不能推断已完成或停滞。"
         case .change: "比较不同时段的具体事实；只有单侧证据时说明无法比较。"
         case .recall: "直接回答问题，区分本人、对方与助手的话；不确定时说明证据边界。"
         }

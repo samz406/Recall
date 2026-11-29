@@ -6,19 +6,22 @@ public enum DailySummaryGenerationKind: String, Codable, Sendable {
 }
 
 public enum DailySummaryContentFormatter {
+    private static let citationMarkerRegex = try! NSRegularExpression(
+        pattern: #"[ \t]*\[(?:\d+[ \t,，、\-–—]*)+\]"#
+    )
+
     /// 每日总结的证据关联保存在 `sourceCaptureIDs`，正文不再显示干扰阅读的 `[1][2]` 编号。
     public static func removingCitationMarkers(from content: String) -> String {
-        content.replacingOccurrences(
-            of: #"[ \t]*\[(?:\d+[ \t,，、\-–—]*)+\]"#,
-            with: "",
-            options: .regularExpression
-        )
+        guard content.contains("[") else { return content }
+        let range = NSRange(location: 0, length: (content as NSString).length)
+        return citationMarkerRegex.stringByReplacingMatches(in: content, range: range, withTemplate: "")
     }
 
     /// 结构化条目最终由 SwiftUI `Text` 展示，不再经过 Markdown 渲染。
     /// 模型偶尔仍会返回 `**标题**`，因此在进入数据模型时统一移除强调标记。
     public static func removingMarkdownEmphasisMarkers(from content: String) -> String {
-        content.replacingOccurrences(of: "**", with: "")
+        guard content.contains("**") else { return content }
+        return content.replacingOccurrences(of: "**", with: "")
     }
 
     /// 兼容旧版 Markdown：把“未闭环/待办/近 14 天/下一步”统一归入行动事项，

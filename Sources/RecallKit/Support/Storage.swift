@@ -525,15 +525,22 @@ public actor FileMemoryStore {
         let previous = state
         let previousArchive = conversationArchive
         let previousID = conversationID
+        let currentSessionID = conversationArchive.ensureActiveThread().id
+        let otherLiveSessionIDs = Set(
+            conversationArchive.threads
+                .filter { $0.id != currentSessionID }
+                .map { $0.id.uuidString }
+        )
         let result = ConversationMessage(role: .system, content: "已清空当前会话，可以开始新的对话。")
         state.messages = [result]
-        for i in state.memoryKnowledge.claims.indices where state.memoryKnowledge.claims[i].scope == .conversation {
+        for i in state.memoryKnowledge.claims.indices where state.memoryKnowledge.claims[i].scope == .conversation
+            && !otherLiveSessionIDs.contains(state.memoryKnowledge.claims[i].scopeID ?? "") {
             state.memoryKnowledge.claims[i].state = .expired
             state.memoryKnowledge.claims[i].validUntil = .now
         }
         state.conversationSummary = nil
         state.conversationSummaryCoveredMessageCount = 0
-        conversationArchive.setCurrentCitations([], inScope: conversationArchive.activeScope)
+        conversationArchive.setCurrentCitations([])
         conversationID = UUID()
         // 会话清空要同时落盘 sidecar 与主存档（后者含记忆与摘要的变更）；
         // 失败时把两边都还原。
@@ -548,6 +555,41 @@ public actor FileMemoryStore {
             throw error
         }
         return result
+    }
+
+    @discardableResult
+    public func compactConversation(
+        summary: String,
+        compactedCount: Int,
+        inConversation expectedID: UUID? = nil
+    ) throws -> ConversationMessage {
+        try Task.checkCancellation()
+        if let expectedID, expectedID != conversationID { throw CancellationError() }
+        let previous = state
+        let previousArchive = conversationArchive
+        let previousID = conversationID
+        let receipt = ConversationMessage(
+            role: .system,
+            content: RecallLocalization.both(
+                "已将前 \(compactedCount) 条消息压缩为上下文摘要，后续追问将基于摘要继续。",
+                "Compacted \(compactedCount) messages into a context summary for follow-ups."
+            )
+        )
+        state.messages.append(receipt)
+        state.conversationSummary = summary
+        state.conversationSummaryCoveredMessageCount = state.messages.count
+        conversationID = UUID()
+        do {
+            try persistConversation(touchUpdatedAt: false)
+            try writeState()
+        } catch {
+            state = previous
+            conversationArchive = previousArchive
+            conversationID = previousID
+            try? persistConversation(touchUpdatedAt: false)
+            throw error
+        }
+        return receipt
     }
 
     public func saveMatterCorrection(_ correction: MatterCorrection) throws {
@@ -1713,11 +1755,33 @@ public actor FileMemoryStore {
         try ConversationStore.writeArchive(conversationArchive, to: storage.conversationURL, encoder: encoder)
     }
 
+    /// 返回当前激活 Session 的稳定身份及其持久化的检索范围。
+    public func activeConversationState() -> (sessionID: UUID, topicID: String?, recentDays: Int?) {
+        let active = conversationArchive.ensureActiveThread()
+        return (active.id, active.topicID, active.recentDays)
+    }
+
+    /// 仅更新当前 Session 的检索范围（全部记忆 / 最近 N 天 / 指定主题），不切换 Session 也不清空聊天记录。
+    public func updateConversationScope(topicID: String?, recentDays: Int? = nil) throws {
+        try Task.checkCancellation()
+        guard pendingLegacyCredential == nil else { throw CredentialError.unavailable }
+        let canonicalTopicID = topicID.map { state.topicRegistry.canonicalID($0) }
+        let previousArchive = conversationArchive
+        do {
+            conversationArchive.updateCurrentScope(topicID: canonicalTopicID, recentDays: recentDays)
+            try ConversationStore.writeArchive(conversationArchive, to: storage.conversationURL, encoder: encoder)
+        } catch {
+            conversationArchive = previousArchive
+            throw error
+        }
+    }
+
     /// 切到某个作用域的会话：全局传 nil，主题传主题 ID。消息互不相通。
     public func activateSession(topicID: String?) throws {
         let canonicalTopicID = topicID.map { state.topicRegistry.canonicalID($0) }
         let scope = canonicalTopicID.map(ConversationArchive.topicScope) ?? ConversationArchive.globalScope
-        guard scope != conversationArchive.activeScope else { return }
+        let current = conversationArchive.ensureActiveThread()
+        guard current.scopeKey != scope || conversationArchive.activeScope != scope else { return }
         let previousState = state
         let previousArchive = conversationArchive
         do {
@@ -1742,29 +1806,22 @@ public actor FileMemoryStore {
         conversationArchive.summaries()
     }
 
-    /// 保留当前非空会话到历史记录，并在指定作用域下开启一个全新的空白对话线程。
+    /// 保留当前非空会话到历史记录，并开启一个全新的空白 Session（默认回到全部记忆，除非显式指定范围）。
     @discardableResult
-    public func startNewConversation(topicID: String? = nil) throws -> UUID {
+    public func startNewConversation(topicID: String? = nil, recentDays: Int? = nil) throws -> UUID {
         try Task.checkCancellation()
         let previousState = state
         let previousArchive = conversationArchive
         let previousID = conversationID
         do {
             try persistConversation(touchUpdatedAt: false)
-            let targetTopicID = topicID ?? ConversationArchive.topicID(fromScope: conversationArchive.activeScope)
-            let fresh = conversationArchive.startNewThread(topicID: targetTopicID)
+            let canonicalTopicID = topicID.map { state.topicRegistry.canonicalID($0) }
+            let fresh = conversationArchive.startNewThread(topicID: canonicalTopicID, recentDays: recentDays)
             state.messages = fresh.messages
             state.conversationSummary = nil
             state.conversationSummaryCoveredMessageCount = 0
-            var expiredConversationClaim = false
-            for i in state.memoryKnowledge.claims.indices where state.memoryKnowledge.claims[i].scope == .conversation && state.memoryKnowledge.claims[i].state == .active {
-                state.memoryKnowledge.claims[i].state = .expired
-                state.memoryKnowledge.claims[i].validUntil = .now
-                expiredConversationClaim = true
-            }
             conversationID = UUID()
             try ConversationStore.writeArchive(conversationArchive, to: storage.conversationURL, encoder: encoder)
-            if expiredConversationClaim { try writeState() }
             return fresh.id
         } catch {
             state = previousState
@@ -1777,20 +1834,26 @@ public actor FileMemoryStore {
     /// 切换到指定的历史会话线程，并返回该线程所属的主题 ID（全局为 nil）。
     @discardableResult
     public func selectConversation(id: UUID) throws -> String? {
+        try selectConversationSession(id: id).topicID
+    }
+
+    /// 切换到指定的历史 Session，并返回该 Session 持久化的检索范围。
+    public func selectConversationSession(id: UUID) throws -> (topicID: String?, recentDays: Int?) {
         try Task.checkCancellation()
         let previousState = state
         let previousArchive = conversationArchive
         do {
             try persistConversation(touchUpdatedAt: false)
             guard let thread = conversationArchive.selectThread(id: id) else {
-                return ConversationArchive.topicID(fromScope: conversationArchive.activeScope)
+                let fallback = conversationArchive.ensureActiveThread()
+                return (fallback.topicID, fallback.recentDays)
             }
             state.messages = thread.messages
             state.conversationSummary = thread.conversationSummary
             state.conversationSummaryCoveredMessageCount = thread.coveredMessageCount
             conversationID = UUID()
             try ConversationStore.writeArchive(conversationArchive, to: storage.conversationURL, encoder: encoder)
-            return thread.topicID
+            return (thread.topicID, thread.recentDays)
         } catch {
             state = previousState
             conversationArchive = previousArchive
@@ -1798,7 +1861,7 @@ public actor FileMemoryStore {
         }
     }
 
-    /// 删除单条历史会话线程；若删除的是当前线程，自动回退到同范围最新线程或新空白线程。
+    /// 删除单条历史 Session；若删除的是当前 Session，自动回退到最新剩余 Session 或新空白 Session。
     public func deleteConversation(id: UUID) throws {
         try Task.checkCancellation()
         let previousState = state
@@ -1807,6 +1870,14 @@ public actor FileMemoryStore {
         do {
             if !wasCurrent { try persistConversation(touchUpdatedAt: false) }
             let active = conversationArchive.deleteThread(id: id)
+            var expiredConversationClaim = false
+            for i in state.memoryKnowledge.claims.indices where state.memoryKnowledge.claims[i].scope == .conversation
+                && state.memoryKnowledge.claims[i].scopeID == id.uuidString
+                && state.memoryKnowledge.claims[i].state == .active {
+                state.memoryKnowledge.claims[i].state = .expired
+                state.memoryKnowledge.claims[i].validUntil = .now
+                expiredConversationClaim = true
+            }
             if wasCurrent {
                 state.messages = active.messages
                 state.conversationSummary = active.conversationSummary
@@ -1814,6 +1885,7 @@ public actor FileMemoryStore {
                 conversationID = UUID()
             }
             try ConversationStore.writeArchive(conversationArchive, to: storage.conversationURL, encoder: encoder)
+            if expiredConversationClaim { try writeState() }
         } catch {
             state = previousState
             conversationArchive = previousArchive
@@ -1837,7 +1909,7 @@ public actor FileMemoryStore {
             state.conversationSummaryCoveredMessageCount = 0
         }
         let remainingCitations = state.messages.last(where: { $0.role == .assistant })?.citations ?? []
-        conversationArchive.setCurrentCitations(remainingCitations, inScope: conversationArchive.activeScope)
+        conversationArchive.setCurrentCitations(remainingCitations)
         conversationID = UUID()
         do {
             try persistConversation()
@@ -1849,14 +1921,76 @@ public actor FileMemoryStore {
         }
     }
 
-    /// 删除某个作用域的会话（删除主题时联动）。
-    public func deleteSession(topicID: String) throws {
+    /// 编辑某条用户提问并重发前：原地移除从该条提问起的后续轮次，准备在同一 Session 内重新提问。
+    public func prepareEditResend(fromUserMessageID id: UUID) throws -> Bool {
+        try Task.checkCancellation()
+        guard let userIndex = state.messages.firstIndex(where: { $0.id == id && $0.role == .user }) else {
+            return false
+        }
         let previousState = state
         let previousArchive = conversationArchive
-        let wasActive = conversationArchive.activeScope == ConversationArchive.topicScope(topicID)
-        guard conversationArchive.deleteThreads(forTopicID: topicID) else { return }
-        if wasActive {
-            let active = conversationArchive.ensureActiveThread(for: ConversationArchive.globalScope)
+        state.messages.removeSubrange(userIndex...)
+        if (state.conversationSummaryCoveredMessageCount ?? 0) > state.messages.count {
+            state.conversationSummary = nil
+            state.conversationSummaryCoveredMessageCount = 0
+        }
+        let remainingCitations = state.messages.last(where: { $0.role == .assistant })?.citations ?? []
+        conversationArchive.setCurrentCitations(remainingCitations)
+        conversationID = UUID()
+        do {
+            try persistConversation()
+            return true
+        } catch {
+            state = previousState
+            conversationArchive = previousArchive
+            throw error
+        }
+    }
+
+    /// 中断在途生成：旋转会话运行时身份阻断迟到写入，并在已有流式正文时将其落盘保留。
+    @discardableResult
+    public func cancelCurrentGeneration(
+        preservingReply reply: ConversationMessage? = nil,
+        fallbackUserMessage: ConversationMessage? = nil
+    ) throws -> Bool {
+        conversationID = UUID()
+        guard let reply, reply.role == .assistant,
+              !reply.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return false
+        }
+        let previousState = state
+        let previousArchive = conversationArchive
+        if state.messages.last(where: { $0.role != .system })?.role != .user {
+            if let fallbackUserMessage, fallbackUserMessage.role == .user,
+               !state.messages.contains(where: { $0.id == fallbackUserMessage.id }) {
+                state.messages.append(fallbackUserMessage)
+            } else {
+                return false
+            }
+        }
+        guard !state.messages.contains(where: { $0.id == reply.id }) else { return false }
+        state.messages.append(reply)
+        do {
+            try persistConversation()
+            return true
+        } catch {
+            state = previousState
+            conversationArchive = previousArchive
+            throw error
+        }
+    }
+
+    /// 删除某个作用域的会话（删除主题时联动）。
+    public func deleteSession(topicID: String) throws {
+        let canonical = state.topicRegistry.canonicalID(topicID)
+        let previousState = state
+        let previousArchive = conversationArchive
+        let previousActiveID = conversationArchive.currentThreadID
+        let removedCanonical = conversationArchive.deleteThreads(forTopicID: canonical)
+        let removedRaw = canonical != topicID ? conversationArchive.deleteThreads(forTopicID: topicID) : false
+        guard removedCanonical || removedRaw else { return }
+        let active = conversationArchive.ensureActiveThread()
+        if active.id != previousActiveID {
             state.messages = active.messages
             state.conversationSummary = active.conversationSummary
             state.conversationSummaryCoveredMessageCount = active.coveredMessageCount
@@ -1877,10 +2011,9 @@ public actor FileMemoryStore {
     }
 
     /// 只写回答案所属的会话：发起后被切走或清空的答案不再改任何会话。
-    public func recordAnswerCitations(_ ids: [UUID], inConversation expectedID: UUID, topicID: String?) {
-        let scope = topicID.map(ConversationArchive.topicScope) ?? ConversationArchive.globalScope
-        guard expectedID == conversationID, scope == conversationArchive.activeScope else { return }
-        conversationArchive.setCurrentCitations(ids, inScope: scope)
+    public func recordAnswerCitations(_ ids: [UUID], inConversation expectedID: UUID, topicID: String? = nil) {
+        guard expectedID == conversationID else { return }
+        conversationArchive.setCurrentCitations(ids)
     }
 
     func addAnswer(_ message: ConversationMessage, inConversation expectedID: UUID, topicID: String?) throws {

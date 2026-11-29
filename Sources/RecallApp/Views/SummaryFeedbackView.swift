@@ -3,17 +3,40 @@ import RecallKit
 
 struct SummaryFeedbackFooter: View {
     @EnvironmentObject private var model: RecallAppModel
-    let target: SummaryFeedbackTarget
+    let reportID: UUID
+    let makeTarget: () -> SummaryFeedbackTarget
     var showsFeedbackButton = true
     var showsHistoryButton = true
-    private var latest: SummaryFeedback? { model.state.summaryFeedback.last { $0.target.reportID == target.reportID && $0.state != .withdrawn } }
+
+    init(
+        reportID: UUID,
+        showsFeedbackButton: Bool = true,
+        showsHistoryButton: Bool = true,
+        target: @escaping () -> SummaryFeedbackTarget
+    ) {
+        self.reportID = reportID
+        self.showsFeedbackButton = showsFeedbackButton
+        self.showsHistoryButton = showsHistoryButton
+        self.makeTarget = target
+    }
+
+    init(target: SummaryFeedbackTarget, showsFeedbackButton: Bool = true, showsHistoryButton: Bool = true) {
+        self.init(
+            reportID: target.reportID,
+            showsFeedbackButton: showsFeedbackButton,
+            showsHistoryButton: showsHistoryButton,
+            target: { target }
+        )
+    }
+
+    private var latest: SummaryFeedback? { model.state.summaryFeedback.last { $0.target.reportID == reportID && $0.state != .withdrawn } }
     var body: some View {
         if showsFeedbackButton || showsHistoryButton || latest != nil {
             VStack(alignment: .leading, spacing: 10) {
                 if showsFeedbackButton || showsHistoryButton {
                     HStack(spacing: 16) {
                         if showsFeedbackButton {
-                            Button { model.summaryFeedbackTarget = target } label: { Label(RecallLocalization.text("反馈"), systemImage: "bubble.left") }
+                            Button { model.summaryFeedbackTarget = makeTarget() } label: { Label(RecallLocalization.text("反馈"), systemImage: "bubble.left") }
                                 .buttonStyle(.borderless)
                         }
                         if showsHistoryButton {

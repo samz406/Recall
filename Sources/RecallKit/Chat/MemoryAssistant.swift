@@ -33,7 +33,10 @@ public final class MemoryAssistant: Sendable {
         model: (any LLMResponding)? = nil,
         onPartial: (@MainActor @Sendable (String) -> Void)? = nil,
         onStep: (@MainActor @Sendable (String, Int) -> Void)? = nil,
-        limits: AskLimits = .standard
+        scheduleReminder: (@Sendable (ReminderCandidate) async throws -> String?)? = nil,
+        cancelScheduledReminder: (@Sendable (ReminderCandidate) async -> Void)? = nil,
+        limits: AskLimits = .standard,
+        skipPersonalContext: Bool = false
     ) async throws -> ConversationMessage {
         try Task.checkCancellation()
         if ChatCommand.parse(question) == .clear {
@@ -41,12 +44,22 @@ public final class MemoryAssistant: Sendable {
             await onUserMessageSaved?()
             return result
         }
+        if let compactFocus = ChatCommand.compactFocus(question) {
+            let result = try await compactSession(
+                focus: compactFocus,
+                model: model,
+                onStatus: onStatus
+            )
+            await onUserMessageSaved?()
+            return result
+        }
         let conversation = await store.conversationSnapshotWithRevision()
+        let sessionID = await store.activeConversationState().sessionID
         try Task.checkCancellation()
         let originalState = conversation.state
         let originalCaptureRevision = conversation.captureRevision
-        if ChatCommand.isCommandInput(question) {
-            let result = ConversationMessage(role: .system, content: "未识别的命令或参数。输入 / 查看可用命令；清空会话请发送 /clear。")
+        if ChatCommand.isCommandInput(question), !ChatReminderParser.isSlashRemindCommand(question) {
+            let result = ConversationMessage(role: .system, content: "未识别的命令或参数。输入 / 查看可用命令；清空会话请发送 /clear，压缩上下文请发送 /compact，创建提醒可使用 /remind。")
             try await store.addMessage(result, inConversation: conversation.id)
             await onUserMessageSaved?()
             return result
@@ -55,13 +68,29 @@ public final class MemoryAssistant: Sendable {
         try await store.addMessage(userMessage, inConversation: conversation.id)
         await onUserMessageSaved?()
         try Task.checkCancellation()
+        let recentCitedSources = await store.lastCitedSourceIDs()
+        if let reminderIntent = ChatReminderParser.parse(
+            question,
+            in: originalState,
+            scope: scope,
+            previousSourceIDs: recentCitedSources
+        ) {
+            let answer = try await handleReminderIntent(
+                reminderIntent,
+                conversationID: conversation.id,
+                topicID: scope.topicID,
+                scheduleReminder: scheduleReminder,
+                cancelScheduledReminder: cancelScheduledReminder
+            )
+            return answer
+        }
         if let command = MemoryManagementCommand.parse(question) {
             let result = try await store.applyMemoryCommand(command)
             let answer = ConversationMessage(role: .assistant, content: result)
             try await store.addMessage(answer, inConversation: conversation.id)
             return answer
         }
-        if var directive = MemoryDirective.parse(question, conversationID: conversation.id) {
+        if var directive = MemoryDirective.parse(question, conversationID: sessionID) {
             if directive.scope == .global, directive.scopeExplicitlySet != true, let topicID = scope.topicID {
                 directive.scope = .project; directive.scopeID = topicID
             }
@@ -109,14 +138,42 @@ public final class MemoryAssistant: Sendable {
         await onStep?("analysis", Self.milliseconds(from: analysisStarted, clock: clock))
         var state = scope.applying(to: fullState, questionRange: questionRange)
         state.messages.removeAll { $0.id == userMessage.id }
+        if scope.topicID != nil, questionRange != nil {
+            let rangedParticipating = EvidenceAccess.records(state).filter { record in
+                state.rules.first { $0.template == record.eventTemplate }?.participatesInChat ?? true
+            }
+            if rangedParticipating.isEmpty {
+                let topicState = scope.applying(to: fullState)
+                let topicParticipating = EvidenceAccess.records(topicState).filter { record in
+                    topicState.rules.first { $0.template == record.eventTemplate }?.participatesInChat ?? true
+                }
+                if let latest = topicParticipating.max(by: { $0.createdAt < $1.createdAt }) {
+                    let formatter = DateFormatter()
+                    formatter.dateFormat = RecallLocalization.both("M月d日", "MMM d")
+                    let latestDay = formatter.string(from: latest.createdAt)
+                    let note = RecallLocalization.both(
+                        "该时段内没有找到这个主题的记录（此主题最近一条相关记录在 \(latestDay)，可去掉具体日期直接追问当前进展）。",
+                        "No records for this topic were found in that period (the latest record on this topic is from \(latestDay); ask without a date filter to review progress)."
+                    )
+                    let answer = ConversationMessage(role: .assistant, content: note, citations: [])
+                    try await store.addAnswer(answer, inConversation: conversation.id, topicID: scope.topicID)
+                    return answer
+                }
+            }
+        }
         if let answer = try await cloudAgentAnswer(
-            question: question, conversationID: conversation.id, scope: scope,
+            question: question, conversationID: conversation.id, sessionID: sessionID, userMessageID: userMessage.id, scope: scope,
             fullState: fullState, state: state, originalState: activeOriginalState, originalCaptureRevision: activeCaptureRevision, textIndex: textIndex,
-            model: model, limits: limits, onPartial: onPartial, onStatus: onStatus, onStep: onStep, onRetrievalWarning: onRetrievalWarning, onEvidenceReady: onEvidenceReady
+            model: model, limits: limits, skipPersonalContext: skipPersonalContext, onPartial: onPartial, onStatus: onStatus, onStep: onStep, onRetrievalWarning: onRetrievalWarning, onEvidenceReady: onEvidenceReady
         ) { return answer }
         let retrievalStarted = clock.now
 
-        let resolvedQuestion = retrievalText(for: question, history: state.messages)
+        let scopedSessionHistory = Self.scopedDialogueHistory(
+            from: fullState.messages.filter { $0.id != userMessage.id },
+            scope: scope,
+            allowedCaptureIDs: Set(state.captures.map(\.id))
+        )
+        let resolvedQuestion = retrievalText(for: question, history: scopedSessionHistory.messages)
         let retrievalText: String
         if let days = scope.recentDays, timeRangeResolver.resolve(resolvedQuestion) == nil {
             retrievalText = "最近\(max(1, days))天，" + resolvedQuestion
@@ -127,7 +184,7 @@ public final class MemoryAssistant: Sendable {
         let retrievalState = state
         let work: @Sendable () async -> RetrieveOutcome = { [self] in
             await retrieve(question: question, retrievalText: retrievalText, timeRange: timeRange, intent: intent,
-                           state: retrievalState, originalState: originalState, conversationID: conversation.id, textIndex: textIndex)
+                           state: retrievalState, originalState: originalState, conversationID: sessionID, textIndex: textIndex)
         }
         let retrievalOutcome = await Task.detached(priority: .userInitiated, operation: work).value
         await onStep?("retrieval", Self.milliseconds(from: retrievalStarted, clock: clock))
@@ -142,33 +199,53 @@ public final class MemoryAssistant: Sendable {
                 let ids = try await MemorySemanticLookup().topics(for: retrievalText, in: state, responder: responder, knowledge: state.memoryKnowledge, alreadyCorrected: true)
                 if !ids.isEmpty {
                     retrieval = MemoryRetrievalEngine().plan(question: retrievalText, state: state, fallback: annotated,
-                        conversationID: conversation.id, limit: contextManager.maxEvidenceRecords, resolvedEntityIDs: ids, trustLedger: true, alreadyCorrected: true, textMatchIDs: textMatchIDs)
+                        conversationID: sessionID, limit: contextManager.maxEvidenceRecords, resolvedEntityIDs: ids, trustLedger: true, alreadyCorrected: true, textMatchIDs: textMatchIDs)
                     await onEvidenceReady?(retrieval.evidence.count)
                 }
             } catch is CancellationError { throw CancellationError() }
             catch { await onRetrievalWarning?() }
         }
         let selectedEvidence = retrieval.evidence
+        let existingSummary = scopedSessionHistory.droppedAny ? nil : fullState.conversationSummary
+        let existingCovered = scopedSessionHistory.droppedAny ? 0 : (fullState.conversationSummaryCoveredMessageCount ?? 0)
         let plan = contextManager.plan(
-            history: state.messages,
-            existingSummary: state.conversationSummary,
-            coveredMessageCount: state.conversationSummaryCoveredMessageCount ?? 0,
+            history: scopedSessionHistory.messages,
+            existingSummary: existingSummary,
+            coveredMessageCount: existingCovered,
             retrievedEvidence: selectedEvidence, question: retrievalText
         )
-        if plan.rollingSummary != state.conversationSummary || plan.coveredMessageCount != (state.conversationSummaryCoveredMessageCount ?? 0) {
-            try await store.updateConversationSummary(plan.rollingSummary, coveredMessageCount: plan.coveredMessageCount + originalState.messages.count - state.messages.count, inConversation: conversation.id)
+        if !scopedSessionHistory.droppedAny,
+           (plan.rollingSummary != fullState.conversationSummary || plan.coveredMessageCount != (fullState.conversationSummaryCoveredMessageCount ?? 0)) {
+            let delta = max(0, originalState.messages.count - scopedSessionHistory.messages.count)
+            try await store.updateConversationSummary(plan.rollingSummary, coveredMessageCount: plan.coveredMessageCount + delta, inConversation: conversation.id)
         }
         try Task.checkCancellation()
         guard await store.conversationSnapshot().id == conversation.id else { throw CancellationError() }
 
         // 对时间范围概览问题，当前检索到的时间线是唯一事实来源。
         // 不带入先前助手的结论，避免旧的“没有记忆”回答被模型机械复述。
+        let fallbackPersonal = skipPersonalContext
+            ? PersonalMemorySelection(text: "", claimIDs: [], personaDimensions: [], sourceIDs: [])
+            : PersonalMemoryContext.resolve(
+                in: state,
+                question: retrievalText,
+                topicIDs: Set([scope.topicID].compactMap { $0 }),
+                conversationID: sessionID,
+                includesObservations: state.privacy.cloudUseEnabled && state.llmConfiguration.provider != .localOnly
+            )
+        let effectivePreferences: String? = if skipPersonalContext {
+            nil
+        } else if let prefs = retrieval.preferences {
+            prefs
+        } else {
+            fallbackPersonal.text.isEmpty ? nil : fallbackPersonal.text
+        }
         let requiresFreshEvidenceTurn = timeRange != nil
         let request = LLMRequest(
             question: question,
             context: plan.evidence,
             conversationSummary: requiresFreshEvidenceTurn ? nil : plan.rollingSummary,
-            supplementaryContext: retrieval.preferences,
+            supplementaryContext: effectivePreferences,
             recentMessages: requiresFreshEvidenceTurn ? [] : plan.recentMessages
         )
         let response: LLMAnswer
@@ -239,7 +316,8 @@ public final class MemoryAssistant: Sendable {
               Set(state.captures.map(\.id)).isSubset(of: Set(latestState.captures.map(\.id))) else {
             throw LLMError.serviceError("记忆已更正或删除，请重新提问以使用最新内容。")
         }
-        let usedSourceIDs = Set(plan.evidence.flatMap { retrieval.sourceIDs[$0.id] ?? [$0.id] } + retrieval.preferenceSourceIDs)
+        let activePreferenceSources = skipPersonalContext ? [] : retrieval.preferenceSourceIDs
+        let usedSourceIDs = Set(plan.evidence.flatMap { retrieval.sourceIDs[$0.id] ?? [$0.id] } + activePreferenceSources)
         let legacyIDs = Set(state.dailySummaries.filter { $0.sourceCaptureIDs.isEmpty }.map(\.id)).intersection(usedSourceIDs)
         guard legacyIDs.isSubset(of: Set(latestState.dailySummaries.map(\.id))) else { throw LLMError.serviceError("历史回顾已更新，请重新提问。") }
         let currentSources = latestState.analysisCaptures(for: usedSourceIDs)
@@ -254,12 +332,16 @@ public final class MemoryAssistant: Sendable {
         guard !changedSource, state.memoryKnowledgeSettings == latestState.memoryKnowledgeSettings,
               Set(personalBefore.map(\.id)) == Set(personalAfter.map(\.id)),
               state.memoryKnowledge.suppressedKeys == latestState.memoryKnowledge.suppressedKeys,
-              MemoryKnowledgeEngine().sourcesUsable(Set(retrieval.preferenceSourceIDs), in: latestState, knowledge: latestState.memoryKnowledge) else {
+              MemoryKnowledgeEngine().sourcesUsable(Set(activePreferenceSources), in: latestState, knowledge: latestState.memoryKnowledge) else {
             throw LLMError.serviceError("记忆或约定已更新，请重新提问以使用最新内容。")
         }
         let formattedContent = ChatResponseFormatter().format(response.content)
         let citations = response.citedCaptureIDs.flatMap { id in retrieval.sourceIDs[id] ?? [id] }.memoryUnique()
-        let assistantMessage = ConversationMessage(role: .assistant, content: formattedContent, citations: citations)
+        var assistantMessage = ConversationMessage(role: .assistant, content: formattedContent, citations: citations)
+        if !skipPersonalContext, response.content != AnswerGrounding.noEvidence, !citations.isEmpty {
+            if !fallbackPersonal.claimIDs.isEmpty { assistantMessage.appliedMemoryClaimIDs = fallbackPersonal.claimIDs }
+            if !fallbackPersonal.personaDimensions.isEmpty { assistantMessage.appliedPersonaDimensions = fallbackPersonal.personaDimensions }
+        }
         try Task.checkCancellation()
         try await store.addAnswer(assistantMessage, inConversation: conversation.id, topicID: scope.topicID)
         return assistantMessage
@@ -268,6 +350,8 @@ public final class MemoryAssistant: Sendable {
     private func cloudAgentAnswer(
         question: String,
         conversationID: UUID,
+        sessionID: UUID,
+        userMessageID: UUID,
         scope: MemoryQueryScope,
         fullState: RecallState,
         state: RecallState,
@@ -276,6 +360,7 @@ public final class MemoryAssistant: Sendable {
         textIndex: CaptureTextIndex?,
         model: (any LLMResponding)?,
         limits: AskLimits,
+        skipPersonalContext: Bool,
         onPartial: (@MainActor @Sendable (String) -> Void)?,
         onStatus: (@MainActor @Sendable (String) -> Void)?,
         onStep: (@MainActor @Sendable (String, Int) -> Void)?,
@@ -294,14 +379,36 @@ public final class MemoryAssistant: Sendable {
             throw LLMError.serviceError("记忆或隐私设置已更新，请重新提问。")
         }
         guard live.llmConfiguration == originalState.llmConfiguration else { throw CredentialError.unavailable }
+        let rawHistory = fullState.messages.filter { $0.id != userMessageID }
+        let scopedHistory = Self.scopedDialogueHistory(
+            from: rawHistory,
+            scope: scope,
+            allowedCaptureIDs: Set(state.captures.map(\.id))
+        )
+        var effectiveSummary = scopedHistory.droppedAny ? nil : fullState.conversationSummary
+        var effectiveCovered = scopedHistory.droppedAny ? 0 : min(max(fullState.conversationSummaryCoveredMessageCount ?? 0, 0), scopedHistory.messages.count)
+        if !scopedHistory.droppedAny, scopedHistory.messages.count - effectiveCovered > contextManager.maxRecentMessages {
+            let rolled = contextManager.plan(
+                history: scopedHistory.messages,
+                existingSummary: effectiveSummary,
+                coveredMessageCount: effectiveCovered,
+                retrievedEvidence: [],
+                question: question
+            )
+            effectiveSummary = rolled.rollingSummary
+            effectiveCovered = rolled.coveredMessageCount
+            let delta = max(0, originalState.messages.count - scopedHistory.messages.count)
+            try? await store.updateConversationSummary(rolled.rollingSummary, coveredMessageCount: rolled.coveredMessageCount + delta, inConversation: conversationID)
+        }
         let previousSources = await store.lastCitedSourceIDs()
         let outcome: AskTranscript
         do {
             let base = if let model { model } else { try await store.modelResponder() }
             let responder = LiveMemoryResponder(base: base, store: store, original: originalState, originalCaptureRevision: originalCaptureRevision)
             outcome = try await AskAgent.answer(
-                question: question, conversationID: conversationID, scoped: state, scope: scope, textIndex: textIndex, responder: responder,
-                history: state.messages, previousSourceIDs: previousSources, limits: limits,
+                question: question, conversationID: sessionID, scoped: state, scope: scope, textIndex: textIndex, responder: responder,
+                history: scopedHistory.messages, conversationSummary: effectiveSummary, coveredMessageCount: effectiveCovered,
+                previousSourceIDs: previousSources, limits: limits, skipPersonalContext: skipPersonalContext,
                 onPartial: onPartial, onStatus: onStatus, onStep: onStep
             )
         } catch is CancellationError {
@@ -340,9 +447,245 @@ public final class MemoryAssistant: Sendable {
         guard await store.conversationSnapshot().id == conversationID else { throw CancellationError() }
         var message = ConversationMessage(role: .assistant, content: ChatResponseFormatter().format(outcome.content), citations: outcome.citations.memoryUnique())
         if !outcome.missingReviewDays.isEmpty { message.missingReviewDays = outcome.missingReviewDays.sorted() }
+        if !outcome.appliedClaimIDs.isEmpty { message.appliedMemoryClaimIDs = outcome.appliedClaimIDs }
+        if !outcome.appliedPersonaDimensions.isEmpty { message.appliedPersonaDimensions = outcome.appliedPersonaDimensions }
         try Task.checkCancellation()
         try await store.addAnswer(message, inConversation: conversationID, topicID: scope.topicID)
         return message
+    }
+
+    /// 过滤当前 Session 中超出显式检索范围的助手结论，同时完整保留用户提问与同范围内的助手回复（解决选最近 N 天导致多轮上下文全丢的问题）。
+    private static func scopedDialogueHistory(
+        from messages: [ConversationMessage],
+        scope: MemoryQueryScope,
+        allowedCaptureIDs: Set<UUID>
+    ) -> (messages: [ConversationMessage], droppedAny: Bool) {
+        guard scope.isRestricted else { return (messages, false) }
+        let hasDateBound = scope.start != nil || scope.end != nil || scope.recentDays != nil
+        var dropped = false
+        let kept = messages.filter { message in
+            switch message.role {
+            case .user, .system:
+                return true
+            case .assistant:
+                if message.citations.isEmpty {
+                    if hasDateBound {
+                        dropped = true
+                        return false
+                    }
+                    return true
+                }
+                let inScope = Set(message.citations).isSubset(of: allowedCaptureIDs)
+                if !inScope { dropped = true }
+                return inScope
+            }
+        }
+        return (kept, dropped)
+    }
+
+    private func compactSession(
+        focus: String,
+        model: (any LLMResponding)?,
+        onStatus: (@MainActor @Sendable (String) -> Void)?
+    ) async throws -> ConversationMessage {
+        let snapshot = await store.conversationSnapshotWithRevision()
+        let state = snapshot.state
+        let existingSummary = state.conversationSummary?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasExistingSummary = !(existingSummary?.isEmpty ?? true)
+        let allDialogue = state.messages.filter { $0.role == .user || $0.role == .assistant }
+
+        guard !allDialogue.isEmpty else {
+            let notice = ConversationMessage(
+                role: .system,
+                content: RecallLocalization.both("当前会话还没有可压缩的对话内容。", "There are no messages to compact in this session yet.")
+            )
+            try await store.addMessage(notice, inConversation: snapshot.id)
+            return notice
+        }
+
+        let covered = hasExistingSummary
+            ? min(max(state.conversationSummaryCoveredMessageCount ?? 0, 0), state.messages.count)
+            : 0
+        let rawUncompacted = Array(state.messages[covered...].filter { $0.role == .user || $0.role == .assistant })
+        let recompactWithFocus = rawUncompacted.isEmpty && !focus.isEmpty
+        let uncompacted = recompactWithFocus ? allDialogue : rawUncompacted
+        let baseSummary = recompactWithFocus ? nil : existingSummary
+
+        guard !uncompacted.isEmpty else {
+            let notice = ConversationMessage(
+                role: .system,
+                content: RecallLocalization.both("当前会话上下文已是最新压缩状态，无需重复压缩。", "Conversation context is already compacted.")
+            )
+            try await store.addMessage(notice, inConversation: snapshot.id)
+            try await store.updateConversationSummary(existingSummary, coveredMessageCount: state.messages.count + 1)
+            return notice
+        }
+
+        let fallbackSummary = contextManager.buildCompactSummary(
+            existingSummary: baseSummary,
+            messages: uncompacted,
+            focus: focus
+        )
+
+        var chosenSummary = fallbackSummary
+        if state.privacy.cloudUseEnabled,
+           state.llmConfiguration.provider != .localOnly,
+           (model != nil || state.llmConfiguration.hasCredential) {
+            await onStatus?(RecallLocalization.both("正在压缩当前对话上下文…", "Compacting conversation context…"))
+            do {
+                let base = if let model { model } else { try await store.modelResponder() }
+                let responder = LiveMemoryResponder(
+                    base: base,
+                    store: store,
+                    original: state,
+                    originalCaptureRevision: snapshot.captureRevision
+                )
+                let redactedTurns = uncompacted.map { msg -> String in
+                    let prefix = msg.role == .user ? "用户" : "助手"
+                    return "\(prefix)：\(privacyEngine.redact(msg.content.bounded(to: 600)))"
+                }.joined(separator: "\n")
+                let priorBlock = baseSummary.map { "已有摘要：\n\(privacyEngine.redact($0.bounded(to: 1_000)))\n\n" } ?? ""
+                let focusRule = focus.isEmpty ? "" : "\n重点保留方向：\(privacyEngine.redact(focus.bounded(to: 120)))。"
+                let prompt = """
+                请将以下当前会话的历史对话压缩成一份紧凑的上下文摘要（不超过 350 字，使用简明要点列表）。
+                要求：保留用户的核心问题意图、已确认的事实结论（含关键时间/事项名）以及尚未解决的追问焦点；只做客观归纳，不编造对话以外的内容，不输出额外寒暄。\(focusRule)
+
+                \(priorBlock)新增对话：
+                \(redactedTurns)
+                """
+                let response = try await responder.answerCancellably(
+                    to: LLMRequest(
+                        question: prompt,
+                        context: [],
+                        purpose: .chat,
+                        outputTokenLimit: 600,
+                        reducesReasoning: true
+                    )
+                )
+                let cleaned = privacyEngine.redact(AnswerGrounding.stripThinking(response.content))
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if !cleaned.isEmpty {
+                    chosenSummary = cleaned.bounded(to: 1_800)
+                }
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                // 自动回退到本地确定性压缩摘要，保证 /compact 始终可用。
+                chosenSummary = fallbackSummary
+            }
+        }
+
+        return try await store.compactConversation(
+            summary: chosenSummary,
+            compactedCount: uncompacted.count,
+            inConversation: snapshot.id
+        )
+    }
+
+    private func handleReminderIntent(
+        _ intent: ChatReminderIntent,
+        conversationID: UUID,
+        topicID: String?,
+        scheduleReminder: (@Sendable (ReminderCandidate) async throws -> String?)?,
+        cancelScheduledReminder: (@Sendable (ReminderCandidate) async -> Void)?
+    ) async throws -> ConversationMessage {
+        let semanticKey = String(
+            intent.title
+                .folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
+                .filter { $0.isLetter || $0.isNumber }
+        )
+        var candidate = ReminderCandidate(
+            title: intent.title,
+            detail: intent.detail,
+            dueAt: intent.dueAt,
+            sourceCaptureIDs: intent.sourceCaptureIDs,
+            confidence: 1,
+            status: .proposed,
+            origin: .manual,
+            recurrence: intent.recurrence,
+            semanticKey: semanticKey
+        )
+        // Persist durable proposed record first so notification permission denial or failure never loses user input.
+        try await store.updateReminder(candidate)
+
+        let formattedDue = intent.dueAt.formatted(date: .abbreviated, time: .shortened)
+        let recurrenceSuffix = intent.recurrence == .none ? "" : RecallLocalization.both("（\(intent.recurrence.title)）", " (\(intent.recurrence.title))")
+
+        if intent.hasExplicitTime {
+            var notificationIssue: String?
+            if let scheduleReminder {
+                let scheduledCandidate = ReminderTimeline.rescheduling(candidate, dueAt: intent.dueAt, recurrence: intent.recurrence)
+                do {
+                    notificationIssue = try await scheduleReminder(scheduledCandidate)
+                } catch {
+                    notificationIssue = error.localizedDescription
+                }
+                if notificationIssue == nil {
+                    candidate = scheduledCandidate
+                    var profile = await store.snapshot().reminderLearningProfile
+                    profile.record(.confirmed(hour: Calendar.current.component(.hour, from: intent.dueAt)), semanticKey: semanticKey)
+                    do {
+                        try await store.updateReminder(candidate, learningProfile: profile)
+                    } catch {
+                        await cancelScheduledReminder?(scheduledCandidate)
+                        throw error
+                    }
+                }
+            } else {
+                notificationIssue = RecallLocalization.both("系统通知尚未安排，已保存在‘待确认’。", "Notifications are not scheduled yet; saved under To confirm.")
+            }
+
+            let content: String
+            if let issue = notificationIssue {
+                content = RecallLocalization.both(
+                    "已将提醒「\(intent.title)」保存到**待确认**（预设时间：\(formattedDue)\(recurrenceSuffix)）。\(issue)",
+                    "Saved reminder “\(intent.title)” to **To confirm** (\(formattedDue)\(recurrenceSuffix)). \(issue)"
+                )
+            } else {
+                content = RecallLocalization.both(
+                    "已为你安排定时提醒：**\(intent.title)**，将在 **\(formattedDue)**\(recurrenceSuffix) 通知你。你可以直接点击下方按钮改时间或撤销。",
+                    "Scheduled reminder **\(intent.title)** for **\(formattedDue)**\(recurrenceSuffix). Use the controls below to reschedule or undo."
+                )
+            }
+
+            var message = ConversationMessage(
+                role: .assistant,
+                content: content,
+                citations: intent.sourceCaptureIDs
+            )
+            message.reminderAttachment = ChatReminderAttachment(
+                reminderID: candidate.id,
+                title: candidate.title,
+                detail: candidate.detail,
+                dueAt: intent.dueAt,
+                recurrence: intent.recurrence,
+                mode: .scheduledDirectly,
+                notificationIssue: notificationIssue
+            )
+            try await store.addAnswer(message, inConversation: conversationID, topicID: topicID)
+            return message
+        } else {
+            let content = RecallLocalization.both(
+                "已为你准备好提醒草稿：**\(intent.title)**。未识别到具体时间点，已先预填 **\(formattedDue)**\(recurrenceSuffix)，点击下方确认即可生效，也可直接调整时间。",
+                "Prepared reminder draft **\(intent.title)**. Pick or confirm a time below (prefilled **\(formattedDue)**\(recurrenceSuffix)) to schedule it."
+            )
+            var message = ConversationMessage(
+                role: .assistant,
+                content: content,
+                citations: intent.sourceCaptureIDs
+            )
+            message.reminderAttachment = ChatReminderAttachment(
+                reminderID: candidate.id,
+                title: candidate.title,
+                detail: candidate.detail,
+                dueAt: intent.dueAt,
+                recurrence: intent.recurrence,
+                mode: .needsTimeConfirmation,
+                notificationIssue: nil
+            )
+            try await store.addAnswer(message, inConversation: conversationID, topicID: topicID)
+            return message
+        }
     }
 
     private static func milliseconds(from start: ContinuousClock.Instant, clock: ContinuousClock) -> Int {

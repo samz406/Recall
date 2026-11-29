@@ -1,21 +1,26 @@
 import Foundation
 
 public enum PersonaPersonalization {
-    /// Tentative presentation hints only: never evidence of an accomplishment, a task or a diagnosis.
-    /// Injects how to adapt, not who the user is, and yields to anything the user stated explicitly.
-    public static func text(in state: RecallState, now: Date = .now) -> String {
+    /// Confirmed behavioral traits eligible to adapt conversational answers right now.
+    public static func selectedTraits(in state: RecallState, now: Date = .now) -> [PersonaTraitState] {
         guard state.personaProfileSettings.enabled, state.personaProfileSettings.personalizesResponses,
-              state.memoryKnowledgeSettings.referencesEnabled else { return "" }
+              state.memoryKnowledgeSettings.referencesEnabled else { return [] }
         let explicit = state.memoryKnowledge.claims.filter {
             $0.kind.isPersonal && $0.usable(at: now) && state.memoryKnowledgeSettings.references($0)
         }.map(\.content)
         let slots = Set(explicit.compactMap(MemoryPersonalization.preferenceSlot))
-        let lines = state.confirmedPersonaTraits(now: now).filter { trait in
-            guard slots.isDisjoint(with: trait.dimension.preferenceSlots) else { return false }
+        return Array(state.confirmedPersonaTraits(now: now).filter { trait in
+            guard trait.responseGuidance != nil, slots.isDisjoint(with: trait.dimension.preferenceSlots) else { return false }
             // A kept observation is already an explicit preference; do not repeat or contradict it.
             let guidance = trait.dimension.allowedValues.compactMap { trait.dimension.responseGuidance($0) } + [trait.responseGuidance].compactMap { $0 }
             return !explicit.contains { content in guidance.contains(where: content.contains) }
-        }.prefix(3).compactMap(\.responseGuidance)
+        }.prefix(3))
+    }
+
+    /// Tentative presentation hints only: never evidence of an accomplishment, a task or a diagnosis.
+    /// Injects how to adapt, not who the user is, and yields to anything the user stated explicitly.
+    public static func text(in state: RecallState, now: Date = .now) -> String {
+        let lines = selectedTraits(in: state, now: now).compactMap(\.responseGuidance)
         guard !lines.isEmpty else { return "" }
         return """
         回答组织方式参考（来自近期行为观察，暂定、低优先级，仅在相关时采用）：

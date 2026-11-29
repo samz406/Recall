@@ -12,6 +12,7 @@ enum ReviewPerformanceVerification {
     static func run() async throws {
         try largeRangeIndex()
         try categoryAndDateParity()
+        try periodGapsAndDigestPerformance()
         try await cacheLifecycle()
     }
 
@@ -144,5 +145,86 @@ enum ReviewPerformanceVerification {
         let excluded = try await cache.prepare(in: hidden)
         try expect(excluded.revision != restored.revision && excluded.review.coverage(in: .make(.recentSeven)).totalRecords == 0,
             "应用排除设置未使范围统计失效")
+    }
+
+    private static func periodGapsAndDigestPerformance() throws {
+        let calendar = Calendar.current
+        let now = Date(timeIntervalSince1970: 1_780_000_000)
+        let today = calendar.startOfDay(for: now)
+        var captures: [CaptureRecord] = []
+        captures.reserveCapacity(3_000)
+        for dayOffset in 0..<60 {
+            let base = calendar.date(byAdding: .day, value: -dayOffset, to: today) ?? today
+            for idx in 0..<50 {
+                captures.append(CaptureRecord(
+                    eventTemplate: .workCheckpoint,
+                    createdAt: base.addingTimeInterval(Double(idx) * 300 + 3_600),
+                    sourceBundleIdentifier: idx == 49 ? "excluded.synthetic.app" : "included.synthetic.app",
+                    contentHash: "gaps-perf-\(dayOffset)-\(idx)",
+                    ocrText: "合成记录 \(dayOffset)-\(idx) 用于验证周期缺口扫描与摘要去重线性复杂度。"
+                ))
+            }
+        }
+        var summaries: [DailySummary] = []
+        for dayOffset in 1..<60 where dayOffset != 3 {
+            let day = calendar.date(byAdding: .day, value: -dayOffset, to: today) ?? today
+            let source = captures[dayOffset * 50]
+            let item = DailySummaryItem(
+                section: .progress,
+                title: "合成事项第 \(dayOffset) 天核对完成",
+                detail: "验证了周期回顾缺口计算只读取区间内日期且遵守更正与排除规则。",
+                evidenceIDs: [source.id],
+                knowledge: DailyItemKnowledge(topic: "合成事项", kind: .matter, status: "inProgress", ownedByUser: true, quotes: [source.ocrText], category: "work")
+            )
+            var summary = DailySummary(day: day, content: "合成回顾", sourceCaptureIDs: [source.id], todos: [], generationKind: .cloud, items: [item])
+            summary.items = [item]
+            summaries.append(summary)
+        }
+        var state = RecallState(captures: captures, dailySummaries: summaries)
+        state.privacy.excludedBundleIdentifiers = ["excluded.synthetic.app"]
+        // DayOffset 2's sole evidence is marked inaccurate, so that day must become missing too.
+        let invalidatedCapture = captures[2 * 50]
+        state.matterCorrections = [MatterCorrection(evidenceIDs: [invalidatedCapture.id], kind: .inaccurate)]
+
+        let period = ReviewPeriod.make(.recentSeven, at: now)
+        let clock = ContinuousClock()
+        let gStart = clock.now
+        var gaps = PeriodReviewFromDaily.gaps(in: state, period: period, now: now)
+        for _ in 0..<20 {
+            gaps = PeriodReviewFromDaily.gaps(in: state, period: period, now: now)
+        }
+        let gapsElapsed = gStart.duration(to: clock.now)
+        try expect(gaps.missingRecordedDays.count == 2 && gaps.todayMissing,
+            "缺口统计未正确识别缺失日或已失效来源日：missing=\(gaps.missingRecordedDays.count), todayMissing=\(gaps.todayMissing)")
+        try expect(gapsElapsed < .milliseconds(500), "21 次周期缺口扫描耗时过长：\(gapsElapsed)")
+
+        let items = (0..<24).map { i -> ReviewItem in
+            let c = captures[i]
+            let ex = ReviewExcerpt(id: UUID(), date: c.createdAt, text: c.ocrText, status: .progressed, sourceIDs: [c.id])
+            return ReviewItem(
+                id: "topic:perf-\(i)",
+                title: "合成周报条目 \(i + 1) 阶段交付",
+                category: .work,
+                section: i % 3 == 0 ? .notes : .progress,
+                previous: nil,
+                excerpts: [ex],
+                featuredIDs: [ex.id],
+                nextAction: nil,
+                nextActionSourceIDs: [],
+                narrative: ReviewNarrative(title: "合成周报条目 \(i + 1) 阶段交付", summary: "完成了第 \(i + 1) 项边界校验并保留全部原始证据。", evidenceIDs: [ex.id])
+            )
+        }
+        let dStart = clock.now
+        for _ in 0..<50 {
+            let rows = ReviewDigest.rows(items: items, selectedIDs: nil, period: period, length: .standard, complete: true)
+            let hasBody = ReviewDigest.hasReadableRow(items: items, selectedIDs: nil, period: period, length: .standard, complete: true, separatesSupplementaryRecords: true)
+            try expect(rows.count == 24 && hasBody, "摘要行去重或正文快速判定结果不一致")
+        }
+        let notesOnly = items.filter { $0.section == .notes }
+        try expect(!ReviewDigest.hasReadableRow(items: notesOnly, selectedIDs: nil, period: period, length: .standard, complete: true, separatesSupplementaryRecords: true),
+            "仅含补充记录的工作周报不应判定为有正文")
+        let digestElapsed = dStart.duration(to: clock.now)
+        try expect(digestElapsed < .milliseconds(500), "50 次周期摘要整理耗时过长：\(digestElapsed)")
+        print("PERF: 21 period-gap checks \(gapsElapsed); 50 digest passes \(digestElapsed)")
     }
 }

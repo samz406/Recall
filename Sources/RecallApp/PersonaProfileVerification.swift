@@ -62,6 +62,13 @@ extension RecallLayoutPreviews {
         let evidence = model.state.personaTraitObservations.first!
         _ = await model.updatePersonaProfile(.reject([evidence.id]))
         guard !model.state.personaTraitObservations.contains(where: { $0.id == evidence.id }) else { throw Failure.failed("撤回证据未生效") }
+        let portrait = AboutMePortraitEngine.build(in: model.state, files: model.matterFiles)
+        if let candidate = portrait.candidates.first {
+            _ = await model.updatePersonaProfile(.confirmCandidate(candidate, nil))
+            guard model.state.memoryKnowledge.claims.contains(where: { $0.explicit && $0.usable() }) else {
+                throw Failure.failed("关于我发现候选一键记住未生效")
+            }
+        }
         _ = await model.updatePersonaProfile(.clear)
         let reopened = try FileMemoryStore(storage: model.storage, deferMaintenance: true, credentials: InMemoryCredentialStore())
         let after = await reopened.snapshot()

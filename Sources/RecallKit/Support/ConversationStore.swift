@@ -4,14 +4,24 @@ public struct ConversationSessionSummary: Identifiable, Hashable, Sendable {
     public var id: UUID
     public var title: String
     public var topicID: String?
+    public var recentDays: Int?
     public var messageCount: Int
     public var updatedAt: Date
     public var isActive: Bool
 
-    public init(id: UUID, title: String, topicID: String?, messageCount: Int, updatedAt: Date, isActive: Bool) {
+    public init(
+        id: UUID,
+        title: String,
+        topicID: String?,
+        recentDays: Int? = nil,
+        messageCount: Int,
+        updatedAt: Date,
+        isActive: Bool
+    ) {
         self.id = id
         self.title = title
         self.topicID = topicID
+        self.recentDays = recentDays
         self.messageCount = messageCount
         self.updatedAt = updatedAt
         self.isActive = isActive
@@ -44,7 +54,7 @@ enum ConversationStore {
     }
 }
 
-/// 会话存档：支持多会话线程（全局与各主题独立归属），兼容旧版按作用域单会话及裸消息数组。
+/// 会话存档：以独立用户 Session（Thread）为一等公民，兼容旧版按作用域分桶存档及裸消息数组。
 struct ConversationArchive: Codable, Sendable {
     struct Scope: Codable, Sendable {
         var messages: [ConversationMessage] = []
@@ -57,6 +67,7 @@ struct ConversationArchive: Codable, Sendable {
         var id: UUID = UUID()
         var title: String = ""
         var topicID: String? = nil
+        var recentDays: Int? = nil
         var messages: [ConversationMessage] = []
         var lastCitedSourceIDs: [UUID] = []
         var conversationSummary: String? = nil
@@ -85,6 +96,7 @@ struct ConversationArchive: Codable, Sendable {
         }
     }
 
+    var activeThreadID: UUID? = nil
     var activeScope: String = ConversationArchive.globalScope
     var scopes: [String: Scope] = [:]
     var threads: [Thread] = []
@@ -102,10 +114,12 @@ struct ConversationArchive: Codable, Sendable {
         let thread = Self.sanitize(Thread(
             title: Thread.deriveTitle(from: messages),
             topicID: nil,
+            recentDays: nil,
             messages: messages,
             conversationSummary: summary,
             coveredMessageCount: coveredCount
         ))
+        activeThreadID = thread.id
         activeScope = Self.globalScope
         threads = [thread]
         activeThreadByScope = [Self.globalScope: thread.id]
@@ -114,24 +128,57 @@ struct ConversationArchive: Codable, Sendable {
 
     @discardableResult
     mutating func ensureActiveThread(for scope: String? = nil) -> Thread {
-        let targetScope = scope ?? activeScope
-        if let activeID = activeThreadByScope[targetScope],
-           let existing = threads.first(where: { $0.id == activeID && $0.scopeKey == targetScope }) {
+        if let scope {
+            if let activeID = activeThreadByScope[scope],
+               let existing = threads.first(where: { $0.id == activeID && $0.scopeKey == scope }) {
+                activeThreadID = existing.id
+                activeScope = scope
+                return existing
+            }
+            if let newest = threads.filter({ $0.scopeKey == scope }).max(by: { $0.updatedAt < $1.updatedAt }) {
+                activeThreadID = newest.id
+                activeScope = scope
+                activeThreadByScope[scope] = newest.id
+                return newest
+            }
+            let created = Thread(topicID: Self.topicID(fromScope: scope))
+            threads.append(created)
+            activeThreadID = created.id
+            activeScope = scope
+            activeThreadByScope[scope] = created.id
+            syncLegacyScopes()
+            return created
+        }
+
+        if let activeID = activeThreadID,
+           let existing = threads.first(where: { $0.id == activeID }) {
+            activeScope = existing.scopeKey
+            activeThreadByScope[existing.scopeKey] = existing.id
             return existing
         }
-        if let newest = threads.filter({ $0.scopeKey == targetScope }).max(by: { $0.updatedAt < $1.updatedAt }) {
-            activeThreadByScope[targetScope] = newest.id
+        if let legacyID = activeThreadByScope[activeScope],
+           let existing = threads.first(where: { $0.id == legacyID }) {
+            activeThreadID = existing.id
+            activeScope = existing.scopeKey
+            return existing
+        }
+        if let newest = threads.max(by: { $0.updatedAt < $1.updatedAt }) {
+            activeThreadID = newest.id
+            activeScope = newest.scopeKey
+            activeThreadByScope[newest.scopeKey] = newest.id
             return newest
         }
-        let created = Thread(topicID: Self.topicID(fromScope: targetScope))
+        let created = Thread(topicID: Self.topicID(fromScope: activeScope))
         threads.append(created)
-        activeThreadByScope[targetScope] = created.id
+        activeThreadID = created.id
+        activeScope = created.scopeKey
+        activeThreadByScope[created.scopeKey] = created.id
         syncLegacyScopes()
         return created
     }
 
     var currentThreadID: UUID? {
-        activeThreadByScope[activeScope]
+        activeThreadID ?? activeThreadByScope[activeScope]
     }
 
     mutating func updateCurrentThread(
@@ -140,7 +187,7 @@ struct ConversationArchive: Codable, Sendable {
         coveredCount: Int,
         touchUpdatedAt: Bool = true
     ) {
-        let current = ensureActiveThread(for: activeScope)
+        let current = ensureActiveThread()
         guard let index = threads.firstIndex(where: { $0.id == current.id }) else { return }
         threads[index].messages = messages
         threads[index].conversationSummary = summary
@@ -157,9 +204,21 @@ struct ConversationArchive: Codable, Sendable {
         syncLegacyScopes()
     }
 
-    mutating func setCurrentCitations(_ ids: [UUID], inScope scope: String) {
-        guard scope == activeScope else { return }
-        let current = ensureActiveThread(for: scope)
+    /// 在当前 Session 内更新检索范围（不切换 Session，不清空当前聊天记录）。
+    mutating func updateCurrentScope(topicID: String?, recentDays: Int?) {
+        let current = ensureActiveThread()
+        guard let index = threads.firstIndex(where: { $0.id == current.id }) else { return }
+        let normalizedDays = topicID == nil ? recentDays : nil
+        guard threads[index].topicID != topicID || threads[index].recentDays != normalizedDays else { return }
+        threads[index].topicID = topicID
+        threads[index].recentDays = normalizedDays
+        activeScope = threads[index].scopeKey
+        activeThreadByScope[activeScope] = threads[index].id
+        syncLegacyScopes()
+    }
+
+    mutating func setCurrentCitations(_ ids: [UUID], inScope scope: String? = nil) {
+        let current = ensureActiveThread()
         guard let index = threads.firstIndex(where: { $0.id == current.id }) else { return }
         threads[index].lastCitedSourceIDs = ids
         syncLegacyScopes()
@@ -191,7 +250,7 @@ struct ConversationArchive: Codable, Sendable {
     }
 
     func currentCitations() -> [UUID] {
-        guard let id = activeThreadByScope[activeScope],
+        guard let id = currentThreadID,
               let thread = threads.first(where: { $0.id == id }) else {
             return scopes[activeScope]?.lastCitedSourceIDs ?? []
         }
@@ -199,29 +258,26 @@ struct ConversationArchive: Codable, Sendable {
     }
 
     @discardableResult
-    mutating func startNewThread(topicID: String?) -> Thread {
-        let scope = topicID.map(Self.topicScope) ?? Self.globalScope
-        activeScope = scope
-        let current = ensureActiveThread(for: scope)
-        if current.nonSystemMessages.isEmpty, let index = threads.firstIndex(where: { $0.id == current.id }) {
-            threads[index].messages = []
-            threads[index].lastCitedSourceIDs = []
-            threads[index].conversationSummary = nil
-            threads[index].coveredMessageCount = 0
-            threads[index].title = ""
-            threads[index].updatedAt = .now
-            syncLegacyScopes()
-            return threads[index]
+    mutating func startNewThread(topicID: String?, recentDays: Int? = nil) -> Thread {
+        let current = ensureActiveThread()
+        threads.removeAll { $0.id != current.id && $0.nonSystemMessages.isEmpty }
+        let normalizedDays = topicID == nil ? recentDays : nil
+        if current.nonSystemMessages.isEmpty {
+            threads.removeAll { $0.id == current.id }
         }
-        let fresh = Thread(topicID: topicID)
+        let fresh = Thread(topicID: topicID, recentDays: normalizedDays)
         threads.append(fresh)
-        activeThreadByScope[scope] = fresh.id
+        activeThreadID = fresh.id
+        activeScope = fresh.scopeKey
+        activeThreadByScope[fresh.scopeKey] = fresh.id
         syncLegacyScopes()
         return fresh
     }
 
     mutating func selectThread(id: UUID) -> Thread? {
         guard let thread = threads.first(where: { $0.id == id }) else { return nil }
+        threads.removeAll { $0.id != id && $0.nonSystemMessages.isEmpty }
+        activeThreadID = thread.id
         let scope = thread.scopeKey
         activeScope = scope
         activeThreadByScope[scope] = thread.id
@@ -235,7 +291,10 @@ struct ConversationArchive: Codable, Sendable {
         if let removedScope, activeThreadByScope[removedScope] == id {
             activeThreadByScope.removeValue(forKey: removedScope)
         }
-        let active = ensureActiveThread(for: activeScope)
+        if activeThreadID == id {
+            activeThreadID = nil
+        }
+        let active = ensureActiveThread()
         syncLegacyScopes()
         return active
     }
@@ -245,19 +304,23 @@ struct ConversationArchive: Codable, Sendable {
         let scope = Self.topicScope(topicID)
         let beforeCount = threads.count
         let hadLegacy = scopes.removeValue(forKey: scope) != nil
+        let removedIDs = Set(threads.filter { $0.scopeKey == scope }.map(\.id))
         threads.removeAll { $0.scopeKey == scope }
         activeThreadByScope.removeValue(forKey: scope)
         guard threads.count != beforeCount || hadLegacy else { return false }
+        if let activeID = activeThreadID, removedIDs.contains(activeID) {
+            activeThreadID = nil
+        }
         if activeScope == scope {
             activeScope = Self.globalScope
-            _ = ensureActiveThread(for: Self.globalScope)
         }
+        _ = ensureActiveThread()
         syncLegacyScopes()
         return true
     }
 
     func summaries() -> [ConversationSessionSummary] {
-        let activeID = activeThreadByScope[activeScope]
+        let activeID = currentThreadID
         return threads
             .filter { !$0.nonSystemMessages.isEmpty }
             .sorted { lhs, rhs in
@@ -270,6 +333,7 @@ struct ConversationArchive: Codable, Sendable {
                     id: thread.id,
                     title: rawTitle.isEmpty ? fallback : rawTitle,
                     topicID: thread.topicID,
+                    recentDays: thread.recentDays,
                     messageCount: thread.nonSystemMessages.count,
                     updatedAt: thread.updatedAt,
                     isActive: thread.id == activeID
@@ -339,7 +403,8 @@ struct ConversationArchive: Codable, Sendable {
         } else {
             return nil
         }
-        _ = archive.ensureActiveThread(for: archive.activeScope)
+        _ = archive.ensureActiveThread()
+        archive.threads.removeAll { $0.id != archive.activeThreadID && $0.nonSystemMessages.isEmpty }
         archive.syncLegacyScopes()
         return archive
     }

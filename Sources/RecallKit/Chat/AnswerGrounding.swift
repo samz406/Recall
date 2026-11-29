@@ -44,24 +44,58 @@ public struct AnswerGrounding: Sendable {
         }
     }
 
-    /// Split on sentence ends, keeping each citation with the sentence before it.
+    /// Split on sentence ends outside paired quotes/brackets, keeping each citation with the sentence before it.
     static func sentences(_ line: String) -> [String] {
         var result: [String] = [], current = ""
         let characters = Array(line)
+        let pairs: [Character: Character] = [
+            "《": "》", "「": "」", "『": "』", "“": "”", "（": "）", "(": ")"
+        ]
+        let closers = Set(pairs.values)
+        var expectedClosers: [Character] = []
         var index = 0
         while index < characters.count {
-            current.append(characters[index])
-            if "。！？!?".contains(characters[index]) {
-                // "…结束。 [2]" keeps its citation.
-                var next = index + 1
-                while next < characters.count, characters[next] == " " { next += 1 }
-                while next < characters.count, characters[next] == "[",
-                      let close = characters[next...].firstIndex(of: "]"), characters[(next + 1)..<close].allSatisfy(\.isNumber), close > next + 1 {
-                    current += String(characters[(index + 1)...close]); index = close
-                    next = close + 1
+            let ch = characters[index]
+            current.append(ch)
+            if let closer = pairs[ch], (index + 1) < characters.count, characters[(index + 1)...].contains(closer) {
+                expectedClosers.append(closer)
+                index += 1
+                continue
+            }
+            if closers.contains(ch), let matchIndex = expectedClosers.lastIndex(of: ch) {
+                expectedClosers.removeSubrange(matchIndex...)
+                index += 1
+                continue
+            }
+            if "。！？!?".contains(ch) {
+                var canSplit = expectedClosers.isEmpty
+                if !canSplit,
+                   let topCloser = expectedClosers.last,
+                   (index + 1) < characters.count,
+                   characters[index + 1] == topCloser {
+                    let afterCloser = index + 2
+                    let endsClauseAfterQuote = afterCloser >= characters.count
+                        || characters[afterCloser].isWhitespace
+                        || characters[afterCloser] == "["
+                    if endsClauseAfterQuote {
+                        current.append(topCloser)
+                        expectedClosers.removeLast()
+                        index += 1
+                        canSplit = true
+                    }
                 }
-                if !current.trimmingCharacters(in: .whitespaces).isEmpty { result.append(current) }
-                current = ""
+                if canSplit {
+                    // "…结束。 [2]" keeps its citation.
+                    var next = index + 1
+                    while next < characters.count, characters[next] == " " { next += 1 }
+                    while next < characters.count, characters[next] == "[",
+                          let close = characters[next...].firstIndex(of: "]"), characters[(next + 1)..<close].allSatisfy(\.isNumber), close > next + 1 {
+                        current += String(characters[(index + 1)...close]); index = close
+                        next = close + 1
+                    }
+                    if !current.trimmingCharacters(in: .whitespaces).isEmpty { result.append(current) }
+                    current = ""
+                }
             }
             index += 1
         }
@@ -84,11 +118,12 @@ public struct AnswerGrounding: Sendable {
         let corpus = support.map(\.text).joined(separator: "\n") + " " + support.map { recordedDateText($0.day) }.joined(separator: " ")
         let claim = stripStructuralPrefix(unit.text.replacingOccurrences(of: #"\[\d+\]"#, with: "", options: .regularExpression))
         let claimWithoutSummaryCount = claim.replacingOccurrences(
-            of: #"(?:共|共有|分为|分|以下|包括|主要有)\s*[1-9]\s*(?:项|条|点|件事|个方面|处)"#,
+            of: #"(?:共|共有|分为|分|以下|包括|主要有|上述|以上|这)\s*[1-9]\s*(?:项|条|点|件事|个方面|处|个阶段|个步骤)"#,
             with: "",
             options: .regularExpression
         )
-        guard numbers(claimWithoutSummaryCount).isSubset(of: numbers(corpus)), dateTerms(claim).isSubset(of: dateTerms(corpus)) else { return false }
+        guard isClaimNumbersSupported(claimWithoutSummaryCount, in: corpus),
+              dateTerms(claim).isSubset(of: supportedDateTerms(in: corpus)) else { return false }
         for outcome in outcomes where claim.range(of: outcome.claim, options: [.regularExpression, .caseInsensitive]) != nil {
             guard support.contains(where: { supportsOutcome(outcome, claim: claim, in: $0.text) }) else { return false }
         }
@@ -174,17 +209,32 @@ public struct AnswerGrounding: Sendable {
             return fallback(entries: entries, removed: removed.count, reason: reason ?? "no-supported-sentence")
         }
         var lines = trimmed.components(separatedBy: "\n")
+        var originallyPopulatedLines: Set<Int> = []
+        for (idx, rawLine) in lines.enumerated() where !rawLine.trimmingCharacters(in: .whitespaces).isEmpty {
+            originallyPopulatedLines.insert(idx)
+        }
         for line in Set(all.map(\.line)) {
             let pieces = all.indices.filter { all[$0].line == line }
             guard pieces.contains(where: removed.contains) else { continue }
             let text = pieces.filter { !removed.contains($0) }.map { all[$0].text }.joined()
             lines[line] = text.trimmingCharacters(in: .whitespaces).isEmpty ? "\u{0}" : leadingMarker(lines[line]) + text.trimmingCharacters(in: .whitespaces)
         }
+        if !removed.isEmpty {
+            pruneOrphanedHeadings(&lines, originallyPopulatedLines: originallyPopulatedLines)
+        }
+        let survivingKept = kept.filter { lines[all[$0].line] != "\u{0}" }
+        guard !survivingKept.isEmpty else {
+            return fallback(entries: entries, removed: removed.count, reason: reason ?? "no-supported-sentence")
+        }
         let body = lines.filter { $0 != "\u{0}" }.joined(separator: "\n")
             .replacingOccurrences(of: #"\n{3,}"#, with: "\n\n", options: .regularExpression)
-        guard kept.contains(where: { !all[$0].citations.isEmpty }) else {
-            let keptHasUnverifiedRisk = auditUnavailable && kept.contains(where: { isRisky(all[$0]) })
-            if !keptHasUnverifiedRisk, !body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        guard survivingKept.contains(where: { !all[$0].citations.isEmpty }) else {
+            let keptHasUnverifiedRisk = auditUnavailable && survivingKept.contains(where: { isRisky(all[$0]) })
+            let onlyHeadingsRemain = lines.indices.allSatisfy { idx in
+                let raw = lines[idx]
+                return raw == "\u{0}" || raw.trimmingCharacters(in: .whitespaces).isEmpty || isSectionHeadingLine(raw)
+            }
+            if !keptHasUnverifiedRisk, !onlyHeadingsRemain, !body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 return Result(
                     content: body.trimmingCharacters(in: .whitespacesAndNewlines),
                     sourceIDs: entries.prefix(8).flatMap(\.sourceIDs).memoryUnique(),
@@ -271,10 +321,148 @@ public struct AnswerGrounding: Sendable {
     static func recordedDateText(_ date: Date) -> String {
         let c = Calendar.current.dateComponents([.year, .month, .day], from: date)
         guard let y = c.year, let m = c.month, let d = c.day else { return "" }
+        let cnVariants = chineseMonthDayTokens(month: m, day: d).joined(separator: " ")
+        return "\(y) \(m) \(d) \(m)月\(d)日 \(m)月\(d)号 \(cnVariants)"
+    }
+
+    private static func chineseMonthDayTokens(month m: Int, day d: Int) -> [String] {
+        guard (1...12).contains(m), (1...31).contains(d) else { return [] }
         let cn = ["零", "一", "二", "三", "四", "五", "六", "七", "八", "九", "十", "十一", "十二"]
         let day = d <= 10 ? cn[d] : d < 20 ? "十" + cn[d - 10] : d == 20 ? "二十" : d < 30 ? "二十" + cn[d - 20] : d == 30 ? "三十" : "三十一"
-        return "\(y) \(m) \(d) \(m)月\(d)日 \(m)月\(d)号 \(cn[m])月\(day)日 \(cn[m])月\(day)号 \(cn[m])月"
+        return ["\(cn[m])月\(day)日", "\(cn[m])月\(day)号", "\(cn[m])月"]
     }
+
+    private static func isSectionHeadingLine(_ line: String) -> Bool {
+        let trimmed = line.trimmingCharacters(in: .whitespaces)
+        guard !trimmed.isEmpty, trimmed != "\u{0}" else { return false }
+        if trimmed.range(of: #"^#{1,6}\s+\S"#, options: .regularExpression) != nil { return true }
+        if trimmed.range(of: #"^\*\*[^*]{1,28}\*\*[:：]?$"#, options: .regularExpression) != nil { return true }
+        // Short standalone label without list marker, citation, or sentence punctuation (e.g. "当前方案", "当前状态").
+        if trimmed.count <= 16,
+           citationNumbers(trimmed).isEmpty,
+           trimmed.range(of: #"^(?:[-*•]|\d+[.、)）]|[（(]\d+[)）])"#, options: .regularExpression) == nil,
+           trimmed.range(of: #"[。！？!?；;.]"#, options: .regularExpression) == nil {
+            return true
+        }
+        return false
+    }
+
+    private static func pruneOrphanedHeadings(_ lines: inout [String], originallyPopulatedLines: Set<Int>) {
+        var idx = 0
+        while idx < lines.count {
+            guard isSectionHeadingLine(lines[idx]) else { idx += 1; continue }
+            var cursor = idx + 1
+            var sawRemovedBodyLine = false
+            var sawSurvivingBodyLine = false
+            while cursor < lines.count {
+                let candidate = lines[cursor]
+                if candidate == "\u{0}" {
+                    if originallyPopulatedLines.contains(cursor) { sawRemovedBodyLine = true }
+                    cursor += 1
+                    continue
+                }
+                if candidate.trimmingCharacters(in: .whitespaces).isEmpty {
+                    cursor += 1
+                    continue
+                }
+                if isSectionHeadingLine(candidate) {
+                    break
+                }
+                sawSurvivingBodyLine = true
+                break
+            }
+            if sawRemovedBodyLine && !sawSurvivingBodyLine {
+                lines[idx] = "\u{0}"
+            }
+            idx += 1
+        }
+    }
+
+    private static func supportedDateTerms(in corpus: String) -> Set<String> {
+        var result = dateTerms(corpus)
+        let patterns = [
+            #"(?<!\d)(?:\d{4}[-/.年])?(\d{1,2})\s*月\s*(\d{1,2})\s*[日号]?"#,
+            #"(?<!\d)(?:\d{4}[-/.])?(\d{1,2})[/-](\d{1,2})(?![\d/])"#
+        ]
+        let ns = corpus as NSString
+        for pattern in patterns {
+            guard let regex = try? NSRegularExpression(pattern: pattern) else { continue }
+            for match in regex.matches(in: corpus, range: NSRange(location: 0, length: ns.length)) where match.numberOfRanges >= 3 {
+                guard let m = Int(ns.substring(with: match.range(at: 1))),
+                      let d = Int(ns.substring(with: match.range(at: 2))),
+                      (1...12).contains(m), (1...31).contains(d) else { continue }
+                for variant in chineseMonthDayTokens(month: m, day: d) {
+                    result.insert(variant.lowercased())
+                }
+            }
+        }
+        return result
+    }
+
+    private static func normalizePaceTokens(_ text: String) -> String {
+        text.replacingOccurrences(
+            of: #"(\d{1,2})\s*['′]\s*(\d{1,2})\s*(?:["″])?"#,
+            with: "$1:$2",
+            options: .regularExpression
+        )
+    }
+
+    private static func stripLeadingZeros(_ token: String) -> String {
+        guard !token.contains("."), token.allSatisfy(\.isNumber) else { return token }
+        let trimmed = token.drop { $0 == "0" }
+        return trimmed.isEmpty ? "0" : String(trimmed)
+    }
+
+    private static func supportedNumberTokens(in corpus: String) -> Set<String> {
+        let normalized = normalizePaceTokens(corpus)
+        var allowed: Set<String> = []
+        func insert(_ raw: String) {
+            guard !raw.isEmpty else { return }
+            allowed.insert(raw)
+            allowed.insert(stripLeadingZeros(raw))
+        }
+        for token in numbers(normalized) {
+            insert(token)
+            let parts = token.split(whereSeparator: { ":/-–—~".contains($0) }).map(String.init)
+            for part in parts {
+                insert(part)
+                // Multi-dot dates like 2026.11.08 split into components, whereas single-dot decimals like 21.1 stay atomic.
+                let dotParts = part.split(separator: ".", omittingEmptySubsequences: false)
+                if dotParts.count >= 3 {
+                    for sub in dotParts where !sub.isEmpty { insert(String(sub)) }
+                }
+            }
+        }
+        // Support pace/minute-second equivalence: "5分30秒" <-> "5:30" <-> "5'30\"".
+        if let paceRegex = try? NSRegularExpression(pattern: #"(\d{1,2})\s*(?:['′]|分)\s*(\d{1,2})\s*(?:["″]|秒)?"#) {
+            let ns = corpus as NSString
+            for match in paceRegex.matches(in: corpus, range: NSRange(location: 0, length: ns.length)) where match.numberOfRanges >= 3 {
+                if let m = Int(ns.substring(with: match.range(at: 1))),
+                   let s = Int(ns.substring(with: match.range(at: 2))) {
+                    insert("\(m):\(s)")
+                    insert(String(format: "%d:%02d", m, s))
+                    insert("\(m)")
+                    insert("\(s)")
+                }
+            }
+        }
+        return allowed
+    }
+
+    private static func isClaimNumbersSupported(_ claim: String, in corpus: String) -> Bool {
+        let claimTokens = numbers(normalizePaceTokens(claim))
+        guard !claimTokens.isEmpty else { return true }
+        let supported = supportedNumberTokens(in: corpus)
+        return claimTokens.allSatisfy { token in
+            if supported.contains(token) || supported.contains(stripLeadingZeros(token)) {
+                return true
+            }
+            let parts = token.split(whereSeparator: { ":/-–—~".contains($0) }).map(String.init)
+            guard parts.count > 1 else { return false }
+            return parts.allSatisfy { supported.contains($0) || supported.contains(stripLeadingZeros($0)) }
+        }
+    }
+
     private static func dateTerms(_ text: String) -> Set<String> {
         let pattern = #"(?:(?:周|星期|礼拜)[一二三四五六日天]|[一二三四五六七八九十]+月(?:[一二三四五六七八九十]+[日号])?|\b(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b)"#
         let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive])
@@ -282,7 +470,7 @@ public struct AnswerGrounding: Sendable {
         return Set(regex?.matches(in: text, range: NSRange(location: 0, length: ns.length)).map { ns.substring(with: $0.range).lowercased() } ?? [])
     }
     private static func numbers(_ text: String) -> Set<String> {
-        let regex = try? NSRegularExpression(pattern: #"\d+(?:[.:/-]\d+)*"#)
+        let regex = try? NSRegularExpression(pattern: #"\d+(?:[.:/\-–—~]\d+)*"#)
         let ns = text as NSString
         return Set(regex?.matches(in: text, range: NSRange(location: 0, length: ns.length)).map { ns.substring(with: $0.range) } ?? [])
     }

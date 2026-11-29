@@ -5,44 +5,120 @@ struct ChatAnswerSources: View {
     @EnvironmentObject private var model: RecallAppModel
     @ObservedObject var workspace: ChatSourcesWorkspace
     let citations: [UUID]
+    var appliedClaimIDs: [UUID] = []
+    var appliedPersonaDimensions: [PersonaDimension] = []
+    var onRegenerateNeutral: (() -> Void)? = nil
     @State private var showsSources = false
+    @State private var showsPersonalContext = false
+
+    private var liveAppliedClaims: [MemoryClaim] {
+        guard model.state.memoryKnowledgeSettings.referencesEnabled else { return [] }
+        let explicitIDs = Set(appliedClaimIDs)
+        let citationSet = Set(workspace.availableIDs(citations))
+        return model.state.memoryKnowledge.claims.filter { claim in
+            guard claim.kind.isPersonal, claim.usable(), model.state.memoryKnowledgeSettings.references(claim) else { return false }
+            return explicitIDs.contains(claim.id) || (!citationSet.isEmpty && claim.sourceIDs.contains(where: citationSet.contains))
+        }
+    }
+
+    private var liveAppliedTraits: [PersonaTraitState] {
+        guard model.state.memoryKnowledgeSettings.referencesEnabled,
+              model.state.personaProfileSettings.enabled,
+              model.state.personaProfileSettings.personalizesResponses,
+              !appliedPersonaDimensions.isEmpty else { return [] }
+        let wanted = Set(appliedPersonaDimensions)
+        return model.state.confirmedPersonaTraits.filter { wanted.contains($0.dimension) }
+    }
 
     var body: some View {
         let ids = workspace.availableIDs(citations)
-        HStack(spacing: 8) {
-            let memories = model.state.memoryKnowledge.claims.filter { $0.kind.isPersonal && $0.usable() && !Set($0.sourceIDs).isDisjoint(with: ids) }
-            if !memories.isEmpty {
-                Menu(RecallLocalization.both("参考的记忆（\(memories.count)）", "Memories (\(memories.count))")) {
-                    ForEach(memories) { claim in Button(claim.content) { model.knowledgeToOpen = claim.id; model.destination = .knowledge(claim.id) } }
-                }.font(.caption).fixedSize()
-            }
-            if ids.count == 1, let id = ids.first, workspace.record(id: id)?.memoryDirective != nil,
-               model.state.messages.last?.role == .assistant, model.state.messages.last?.content.hasPrefix("已记住：") == true,
-               model.state.messages.last?.citations == citations,
-               model.state.memoryKnowledge.claims.contains(where: { $0.usable() && $0.sourceIDs.contains(id) }) {
-                Button(RecallLocalization.both("撤销记住", "Undo remember")) { model.undoRemembering(id) }.font(.caption)
-            }
-            ForEach(Array(ids.prefix(2)), id: \.self) { id in
-                if let record = workspace.record(id: id) {
-                    Button { open(id) } label: {
-                        Label((record.sourceAppName ?? RecallLocalization.text("时间线")) + " · "
-                            + record.createdAt.formatted(.dateTime.month().day().hour().minute()), systemImage: "paperclip")
-                            .font(.caption).lineLimit(1).padding(.horizontal, 8).padding(.vertical, 4)
-                            .background(RecallPalette.border.opacity(0.25), in: Capsule())
-                    }.buttonStyle(.plain).foregroundStyle(RecallPalette.secondary)
+        let appliedClaims = liveAppliedClaims
+        let appliedTraits = liveAppliedTraits
+        let personalTotal = appliedClaims.count + appliedTraits.count
+
+        VStack(alignment: .leading, spacing: 8) {
+            if personalTotal > 0 {
+                Button { showsPersonalContext.toggle() } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "sparkles")
+                            .font(.system(size: 11, weight: .semibold))
+                        Text(RecallLocalization.both(
+                            "已结合「关于我」的 \(personalTotal) 项背景与原则",
+                            "Personalized with \(personalTotal) About Me item\(personalTotal == 1 ? "" : "s")"
+                        ))
+                        .font(.caption.weight(.medium))
+                        let badges = Self.uniqueBadges(appliedClaims.map(AboutMeCategoryFilter.badge) + appliedTraits.map { _ in RecallLocalization.both("近期习惯", "Recent habit") })
+                        if !badges.isEmpty {
+                            Text("· " + badges.joined(separator: " / "))
+                                .font(.caption)
+                                .foregroundStyle(RecallPalette.secondary)
+                                .lineLimit(1)
+                        }
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 9, weight: .semibold))
+                    }
+                    .foregroundStyle(RecallPalette.accent)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(RecallPalette.selected, in: Capsule())
+                    .overlay(Capsule().strokeBorder(RecallPalette.accent.opacity(0.22), lineWidth: 1))
+                }
+                .buttonStyle(.plain)
+                .fixedSize(horizontal: false, vertical: true)
+                .popover(isPresented: $showsPersonalContext, arrowEdge: .bottom) {
+                    ChatPersonalContextPopover(
+                        claims: appliedClaims,
+                        traits: appliedTraits,
+                        onOpenClaim: { claim in
+                            showsPersonalContext = false
+                            model.knowledgeToOpen = claim.id
+                            model.destination = .knowledge(claim.id)
+                        },
+                        onPauseClaim: { claim in
+                            model.setMemoryReference(claim, enabled: false)
+                        },
+                        onDismissTrait: { dim in
+                            model.dismissPersonaTrait(dim)
+                        },
+                        onOpenAboutMe: {
+                            showsPersonalContext = false
+                            model.destination = .knowledge(appliedClaims.first?.id ?? UUID())
+                        },
+                        onRegenerateNeutral: onRegenerateNeutral.map { action in
+                            {
+                                showsPersonalContext = false
+                                action()
+                            }
+                        }
+                    )
+                    .environmentObject(model)
                 }
             }
-            if ids.count > 2 {
-                Button { showsSources = true } label: {
-                    HStack(spacing: 5) {
-                        Text(RecallLocalization.both("另有 \(ids.count - 2) 条来源", "\(ids.count - 2) more sources"))
-                        Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold))
-                    }.font(.caption).padding(.horizontal, 9).padding(.vertical, 5)
-                        .background(RecallPalette.border.opacity(0.25), in: RoundedRectangle(cornerRadius: 7))
-                }.buttonStyle(.plain).fixedSize()
-                    .popover(isPresented: $showsSources, arrowEdge: .bottom) {
-                        ChatSourcesPopover(workspace: workspace, citations: Array(ids.dropFirst(2)), onOpen: open)
+
+            HStack(spacing: 8) {
+                if ids.count == 1, let id = ids.first, workspace.record(id: id)?.memoryDirective != nil,
+                   model.state.messages.last?.role == .assistant, model.state.messages.last?.content.hasPrefix("已记住：") == true,
+                   model.state.messages.last?.citations == citations,
+                   model.state.memoryKnowledge.claims.contains(where: { $0.usable() && $0.sourceIDs.contains(id) }) {
+                    Button(RecallLocalization.both("撤销记住", "Undo remember")) { model.undoRemembering(id) }.font(.caption)
+                }
+                ForEach(Array(ids.prefix(2)), id: \.self) { id in
+                    if let record = workspace.record(id: id) {
+                        ChatSourceCapsuleButton(record: record) { open(id) }
                     }
+                }
+                if ids.count > 2 {
+                    Button { showsSources = true } label: {
+                        HStack(spacing: 5) {
+                            Text(RecallLocalization.both("另有 \(ids.count - 2) 条来源", "\(ids.count - 2) more sources"))
+                            Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold))
+                        }.font(.caption).padding(.horizontal, 9).padding(.vertical, 5)
+                            .background(RecallPalette.border.opacity(0.25), in: RoundedRectangle(cornerRadius: 7))
+                    }.buttonStyle(.plain).fixedSize()
+                        .popover(isPresented: $showsSources, arrowEdge: .bottom) {
+                            ChatSourcesPopover(workspace: workspace, citations: Array(ids.dropFirst(2)), onOpen: open)
+                        }
+                }
             }
         }
     }
@@ -51,6 +127,196 @@ struct ChatAnswerSources: View {
         // Resolve on click, not from the record snapshot captured when a row was constructed.
         guard let current = workspace.record(id: id) else { return }
         model.sourceToOpen = current
+    }
+    private static func uniqueBadges(_ raw: [String]) -> [String] {
+        var seen: Set<String> = []
+        return Array(raw.filter { seen.insert($0).inserted }.prefix(2))
+    }
+}
+
+private struct ChatSourceCapsuleButton: View {
+    let record: CaptureRecord
+    let onOpen: () -> Void
+    @State private var isHovered = false
+
+    private var row: ChatSourceRow {
+        ChatSourceRow(record)
+    }
+
+    private var appLabel: String {
+        let trimmed = row.app.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? RecallLocalization.text("时间线") : trimmed
+    }
+
+    private var timeLabel: String {
+        record.createdAt.formatted(.dateTime.month().day().hour().minute())
+    }
+
+    private var compactTitle: String {
+        let raw = row.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty else { return "" }
+        return raw.count > 26 ? String(raw.prefix(26)) + "…" : raw
+    }
+
+    private var hoverSummary: String {
+        let titleLine = row.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let metaLine = "\(appLabel) · \(timeLabel)"
+        if titleLine.isEmpty {
+            return metaLine
+        }
+        return "\(titleLine)\n\(metaLine)"
+    }
+
+    var body: some View {
+        Button(action: onOpen) {
+            HStack(spacing: 5) {
+                Image(systemName: "doc.text")
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(isHovered ? RecallPalette.accent : RecallPalette.secondary)
+                if compactTitle.isEmpty {
+                    Text("\(appLabel) · \(timeLabel)")
+                        .font(.caption)
+                        .foregroundStyle(RecallPalette.secondary)
+                        .lineLimit(1)
+                } else {
+                    Text(compactTitle)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(RecallPalette.text.opacity(0.88))
+                        .lineLimit(1)
+                    Text("· \(appLabel)")
+                        .font(.caption)
+                        .foregroundStyle(RecallPalette.secondary)
+                        .lineLimit(1)
+                }
+            }
+            .padding(.horizontal, 9)
+            .padding(.vertical, 4.5)
+            .background(
+                isHovered ? RecallPalette.selected.opacity(0.85) : RecallPalette.border.opacity(0.24),
+                in: Capsule()
+            )
+            .overlay(
+                Capsule().strokeBorder(
+                    isHovered ? RecallPalette.accent.opacity(0.35) : Color.clear,
+                    lineWidth: 1
+                )
+            )
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovered = $0 }
+        .help(hoverSummary)
+    }
+}
+
+private struct ChatPersonalContextPopover: View {
+    @EnvironmentObject private var model: RecallAppModel
+    let claims: [MemoryClaim]
+    let traits: [PersonaTraitState]
+    let onOpenClaim: (MemoryClaim) -> Void
+    let onPauseClaim: (MemoryClaim) -> Void
+    let onDismissTrait: (PersonaDimension) -> Void
+    let onOpenAboutMe: () -> Void
+    let onRegenerateNeutral: (() -> Void)?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text(RecallLocalization.both("本次回答结合的「关于我」", "About Me context used here"))
+                    .font(.headline)
+                Spacer()
+                Button(RecallLocalization.both("管理关于我", "Manage")) { onOpenAboutMe() }
+                    .buttonStyle(.plain)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(RecallPalette.accent)
+            }
+            Text(RecallLocalization.both(
+                "仅用于理解你的背景、原则与表达偏好，绝不替代客观事实来源；如不适用可随时暂停或无偏好重答。",
+                "Shapes background understanding and preferences only — never substitutes for factual evidence."
+            ))
+            .font(.caption)
+            .foregroundStyle(RecallPalette.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+
+            Divider()
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 10) {
+                    ForEach(claims) { claim in
+                        VStack(alignment: .leading, spacing: 5) {
+                            HStack(spacing: 6) {
+                                Text(AboutMeCategoryFilter.badge(for: claim))
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(RecallPalette.accent)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(RecallPalette.selected, in: RoundedRectangle(cornerRadius: 4))
+                                Text(RecallLocalization.text(claim.scope.title))
+                                    .font(.caption2)
+                                    .foregroundStyle(RecallPalette.secondary)
+                                Spacer()
+                                Button(RecallLocalization.both("修改", "Edit")) { onOpenClaim(claim) }
+                                    .buttonStyle(.plain)
+                                    .font(.caption)
+                                    .foregroundStyle(RecallPalette.accent)
+                                Button(RecallLocalization.both("暂停", "Pause")) { onPauseClaim(claim) }
+                                    .buttonStyle(.plain)
+                                    .font(.caption)
+                                    .foregroundStyle(RecallPalette.secondary)
+                            }
+                            Text(claim.content)
+                                .font(.callout)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .padding(10)
+                        .background(RecallPalette.background, in: RoundedRectangle(cornerRadius: 8))
+                    }
+
+                    ForEach(traits) { trait in
+                        VStack(alignment: .leading, spacing: 5) {
+                            HStack(spacing: 6) {
+                                Text(RecallLocalization.both("观察到的习惯", "Observed habit"))
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(RecallPalette.secondary)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(RecallPalette.border.opacity(0.35), in: RoundedRectangle(cornerRadius: 4))
+                                Spacer()
+                                Button(RecallLocalization.both("不准确", "Not right")) { onDismissTrait(trait.dimension) }
+                                    .buttonStyle(.plain)
+                                    .font(.caption)
+                                    .foregroundStyle(RecallPalette.secondary)
+                            }
+                            Text(RecallLocalization.text(trait.dimension.valueTitle(trait.value)))
+                                .font(.callout.weight(.medium))
+                            if let guidance = trait.responseGuidance {
+                                Text(RecallLocalization.both("配合方式：\(guidance)", "Adapts by: \(guidance)"))
+                                    .font(.caption)
+                                    .foregroundStyle(RecallPalette.secondary)
+                            }
+                        }
+                        .padding(10)
+                        .background(RecallPalette.background, in: RoundedRectangle(cornerRadius: 8))
+                    }
+                }
+            }
+            .frame(maxHeight: 240)
+
+            if let onRegenerateNeutral {
+                Divider()
+                HStack {
+                    Spacer()
+                    Button(RecallLocalization.both("本次不带个人偏好重新回答", "Regenerate without personal preferences")) {
+                        onRegenerateNeutral()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(model.isThinking)
+                }
+            }
+        }
+        .padding(16)
+        .frame(width: 400)
+        .background(RecallPalette.surface)
     }
 }
 

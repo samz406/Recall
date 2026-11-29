@@ -45,24 +45,35 @@ public struct PeriodReviewFromDaily: Sendable {
             guard let next = calendar.date(byAdding: .day, value: 1, to: day) else { break }
             day = next
         }
-        let structuredEntries = DailyKnowledgeEngine().entries(in: state, includingHighlights: true)
-        let reviewed = Set(structuredEntries.map { calendar.startOfDay(for: $0.summary.day) })
+        let spanSet = Set(span)
         let invalid = Set(state.matterCorrections.filter { $0.kind == .notMine || $0.kind == .inaccurate }.flatMap(\.evidenceIDs))
+        let excludedBundles = state.privacy.excludedBundleIdentifiers
         var correctedDates: [UUID: Date] = [:]
         for correction in state.matterCorrections where !correction.isTopicCompletion && correction.kind == .eventDate {
             if let date = correction.eventAt { for id in correction.evidenceIDs { correctedDates[id] = date } }
         }
+        var liveCaptureIDs = Set<UUID>()
+        liveCaptureIDs.reserveCapacity(state.captures.count)
         var recorded = Set<Date>()
         var todayCaptureIDs = Set<UUID>()
         for source in state.captures {
+            let isLive = !invalid.contains(source.id) && !excludedBundles.contains(source.sourceBundleIdentifier ?? "")
+            if isLive { liveCaptureIDs.insert(source.id) }
             let date = correctedDates[source.id] ?? source.createdAt
-            guard period.contains(date), !invalid.contains(source.id), source.eventTemplate != .dailyReview,
+            guard isLive, period.contains(date), source.eventTemplate != .dailyReview,
                   source.memoryDirective == nil, source.isMemoryEvidenceArchive != true,
-                  !source.searchableText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-                  !state.privacy.excludedBundleIdentifiers.contains(source.sourceBundleIdentifier ?? "") else { continue }
+                  hasNonWhitespaceSearchableText(source) else { continue }
             let bucket = calendar.startOfDay(for: date)
             recorded.insert(bucket)
             if bucket == today { todayCaptureIDs.insert(source.id) }
+        }
+        var reviewed = Set<Date>()
+        for summary in state.dailySummaries {
+            let summaryDay = calendar.startOfDay(for: summary.day)
+            guard spanSet.contains(summaryDay), !reviewed.contains(summaryDay) else { continue }
+            let hasValidEntry = summary.ledger.contains { $0.evidenceIDs.contains(where: liveCaptureIDs.contains) }
+                || summary.items.contains { $0.evidenceIDs.contains(where: liveCaptureIDs.contains) }
+            if hasValidEntry { reviewed.insert(summaryDay) }
         }
         let reviewedCount = span.filter { reviewed.contains($0) }.count
         let missingAll = span.filter { recorded.contains($0) && !reviewed.contains($0) }
@@ -70,7 +81,7 @@ public struct PeriodReviewFromDaily: Sendable {
         let missing = missingAll.filter { $0 != today }
         var todayStale = false
         var todayUncoveredCount = todayMissing ? todayCaptureIDs.count : 0
-        if span.contains(today), !todayMissing, !todayCaptureIDs.isEmpty,
+        if spanSet.contains(today), !todayMissing, !todayCaptureIDs.isEmpty,
            let todaySummary = state.dailyReview(on: today, calendar: calendar) {
             let uncovered = todayCaptureIDs.subtracting(Set(todaySummary.sourceCaptureIDs))
             if !uncovered.isEmpty {
@@ -78,14 +89,11 @@ public struct PeriodReviewFromDaily: Sendable {
                 todayUncoveredCount = uncovered.count
             }
         }
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "zh_CN")
-        formatter.timeZone = calendar.timeZone
-        formatter.dateFormat = "M/d"
         let label = span.count == 7 ? "本周" : "本期"
         var headline = "\(label) \(reviewedCount)/\(max(span.count, 1)) 天有回顾"
         if !missing.isEmpty {
-            headline += "；" + missing.map { formatter.string(from: $0) }.joined(separator: "、") + "未生成"
+            let labels = ReviewPeriodFormattingCache.shared.shortMonthDayStrings(for: missing, timeZone: calendar.timeZone)
+            headline += "；" + labels.joined(separator: "、") + "未生成"
         }
         if todayMissing {
             headline += "；今天的记录还在进行中"
@@ -103,6 +111,18 @@ public struct PeriodReviewFromDaily: Sendable {
         )
         result.todayStart = (todayMissing || todayStale) ? today : nil
         return result
+    }
+
+    private static func hasNonWhitespaceSearchableText(_ source: CaptureRecord) -> Bool {
+        let body = source.correctedText ?? source.ocrText
+        if body.unicodeScalars.contains(where: { !CharacterSet.whitespacesAndNewlines.contains($0) }) {
+            return true
+        }
+        if let note = source.userNote,
+           note.unicodeScalars.contains(where: { !CharacterSet.whitespacesAndNewlines.contains($0) }) {
+            return true
+        }
+        return false
     }
 
     /// The same period ending at the start of today, when today has no daily review yet.

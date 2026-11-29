@@ -69,6 +69,12 @@ enum RecallLayoutPreviews {
     }
     static func run() async throws {
         let args = CommandLine.arguments
+        if let onlyIndex = args.firstIndex(of: "--only"), args.count > onlyIndex + 1, args[onlyIndex + 1] == "review-switch" {
+            NSApp.setActivationPolicy(.regular)
+            NSApp.activate(ignoringOtherApps: true)
+            try await verifyReviewSwitchPerformance()
+            return
+        }
         let index = args.firstIndex(of: "--layout-previews")!
         let directory = URL(fileURLWithPath: args.count > index + 1 ? args[index + 1] : "/tmp/recall-layout-previews")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -92,12 +98,13 @@ enum RecallLayoutPreviews {
         try await verifyPersonaProfileActions()
         try await verifyPeriodReviewGeneration()
         try await verifyMemoryReliabilityEntries()
+        try await verifyReviewSwitchPerformance()
         let model = try RecallAppModel(previewState: try await fixture())
         defer { try? FileManager.default.removeItem(at: model.storage.rootURL) }
         while model.isBuildingMatters { try await Task.sleep(for: .milliseconds(10)) }
         let defaults = UserDefaults(suiteName: "im.recall.synthetic-layout")!
         defer { defaults.removePersistentDomain(forName: "im.recall.synthetic-layout") }
-        let names = ["global-search", "global-search-results", "global-search-dates", "global-search-calendar", "archive-recovery", "archive-safety", "record-retention", "preferences", "first-moment", "sample", "daily", "daily-long", "daily-calendar", "daily-calendar-missing", "daily-calendar-empty", "topics", "topic-detail", "period", "period-stale", "period-work", "period-work-sources", "period-work-empty", "review-schedule", "review-schedule-saving", "knowledge", "knowledge-empty", "knowledge-many", "knowledge-persona", "knowledge-persona-kept", "knowledge-persona-paused", "knowledge-persona-failed", "persona-evidence", "rules", "reminders", "reminder-new", "reminder-source-manual", "reminder-source-manual-long", "reminder-source-missing", "reminder-source-single", "reminder-source-multiple", "reminder-calendar", "reminder-history", "reminder-history-hover", "reminder-history-empty", "timeline", "settings", "appearance", "appearance-compact", "model-editor", "model-editor-new", "model-editor-success", "model-editor-failure", "chat", "chat-empty", "chat-busy", "chat-sources", "navigation", "navigation-timeline-detail", "today", "today-offline", "settings-sensitive", "last-time"]
+        let names = ["global-search", "global-search-results", "global-search-dates", "global-search-calendar", "archive-recovery", "archive-safety", "record-retention", "preferences", "first-moment", "sample", "daily", "daily-long", "daily-calendar", "daily-calendar-missing", "daily-calendar-empty", "topics", "topic-detail", "period", "period-stale", "period-work", "period-work-sources", "period-work-empty", "review-schedule", "review-schedule-saving", "knowledge", "knowledge-empty", "knowledge-many", "knowledge-persona", "knowledge-persona-kept", "knowledge-persona-paused", "knowledge-persona-failed", "persona-evidence", "rules", "reminders", "reminder-new", "reminder-source-manual", "reminder-source-manual-long", "reminder-source-missing", "reminder-source-single", "reminder-source-multiple", "reminder-calendar", "reminder-history", "reminder-history-hover", "reminder-history-empty", "timeline", "settings", "appearance", "appearance-compact", "model-editor", "model-editor-new", "model-editor-success", "model-editor-failure", "chat", "chat-empty", "chat-busy", "chat-sources", "chat-commands", "navigation", "navigation-timeline-detail", "today", "today-offline", "settings-sensitive", "last-time"]
         for mode in ["wide", "narrow", "dark", "english"] {
             UserDefaults.standard.set(mode == "english" ? "en" : "zh-Hans", forKey: RecallLocalization.languageKey)
             let width: CGFloat = mode == "narrow" ? 780 : 1050

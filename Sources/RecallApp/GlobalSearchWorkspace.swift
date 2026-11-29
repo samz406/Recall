@@ -51,6 +51,7 @@ final class GlobalSearchWorkspace: ObservableObject {
     private var query = GlobalMemorySearchQuery()
     private var cache: [Cached] = []
     private var active = false
+    private var metadataNeedsRefresh = false
     private var revision = UUID()
     private var requestID = UUID()
     private var buildTask: Task<Void, Never>?
@@ -65,7 +66,21 @@ final class GlobalSearchWorkspace: ObservableObject {
         buildTask?.cancel(); resultTask?.cancel(); expiryTask?.cancel()
         buildTask = nil; index = nil; cache.removeAll()
         // Withdraw old results synchronously on deletion, correction or privacy changes.
-        hits = []; isLoading = false; message = nil
+        hits = []; sources = []; topics = []; isLoading = false; message = nil
+        metadataNeedsRefresh = true
+        if active {
+            refreshMetadataIfNeeded()
+            setQuery(query, debounce: false)
+        }
+    }
+    func activate(_ query: GlobalMemorySearchQuery = GlobalMemorySearchQuery()) {
+        active = true
+        refreshMetadataIfNeeded()
+        setQuery(query, debounce: false)
+    }
+    private func refreshMetadataIfNeeded() {
+        guard metadataNeedsRefresh else { return }
+        metadataNeedsRefresh = false
         sources = Array(Set(state.captures.filter {
             !state.privacy.excludedBundleIdentifiers.contains($0.sourceBundleIdentifier ?? "")
                 && $0.isMemoryEvidenceArchive != true && $0.eventTemplate != .dailyReview && $0.memoryDirective == nil
@@ -76,10 +91,6 @@ final class GlobalSearchWorkspace: ObservableObject {
             let ids = Set(file.events.filter { !$0.evidenceIDs.isEmpty && Set($0.evidenceIDs).isSubset(of: allowed) }.flatMap(\.evidenceIDs))
             return ids.isEmpty ? nil : GlobalSearchTopic(id: file.id, title: file.title, sourceIDs: ids)
         }
-        if active { setQuery(query, debounce: false) }
-    }
-    func activate(_ query: GlobalMemorySearchQuery = GlobalMemorySearchQuery()) {
-        active = true; setQuery(query, debounce: false)
     }
     func deactivate() {
         active = false; requestID = UUID()

@@ -1774,10 +1774,13 @@ struct RecallVerifier {
 
     @MainActor
     private static func verifyChatCommands() async throws {
-        try expect(ChatCommand.suggestions(for: "/") == [.clear], "输入斜杠应提示可用命令")
-        try expect(ChatCommand.suggestions(for: "/cl") == [.clear], "命令列表应按前缀筛选")
+        try expect(ChatCommand.suggestions(for: "/") == [.clear, .compact, .remind], "输入斜杠应提示可用命令")
+        try expect(ChatCommand.suggestions(for: "/cl") == [.clear], "命令列表应按前缀筛选 /cl")
+        try expect(ChatCommand.suggestions(for: "/co") == [.compact], "命令列表应按前缀筛选 /co")
+        try expect(ChatCommand.suggestions(for: "/re") == [.remind], "命令列表应按前缀筛选 /re")
         try expect(ChatCommand.suggestions(for: "正文 /clear").isEmpty && ChatCommand.suggestions(for: "/clear\n正文").isEmpty, "正文与多行输入不应误开命令菜单")
         try expect(ChatCommand.parse("  /clear  ") == .clear && ChatCommand.parse("/clear more") == nil, "清空必须匹配完整命令，不能接受参数")
+        try expect(ChatCommand.compactFocus("  /compact ") == "" && ChatCommand.compactFocus("/compact 保留预算") == "保留预算" && ChatCommand.compactFocus("/compactextra") == nil, "/compact 应支持无参或空格侧重点，拒绝拼写粘连")
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("Recall-Commands-" + UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let storage = try RecallStorage(rootURL: root)
@@ -1794,6 +1797,10 @@ struct RecallVerifier {
         try await store.updatePrivacy(PrivacySettings(cloudUseEnabled: true))
         try await store.updateLLMConfiguration(LLMConfiguration(provider: .openAICompatible, apiKey: ""))
         let assistant = MemoryAssistant(store: store)
+        let compactResult = try await assistant.ask("/compact")
+        let afterCompact = await store.snapshot()
+        try expect(compactResult.role == .system && compactResult.content.contains("压缩") && !(afterCompact.conversationSummary ?? "").isEmpty,
+                   "/compact 在无模型密钥或云端不可用时应自动回退到本地压缩")
         let result = try await assistant.ask("/clear")
         let cleared = await store.snapshot()
         try expect(result.role == .system && result.content.contains("已清空"), "命令应本地返回实际执行结果，无模型密钥也能工作")

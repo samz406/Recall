@@ -187,6 +187,51 @@ public enum LocalBriefing {
         }
     }
 
+    public struct TodayOverviewData: Sendable, Equatable {
+        public var brief: TodayBrief
+        public var collapsedActionItems: [ResumeItem]
+        public var iOweCommitments: [Commitment]
+
+        public init(brief: TodayBrief, collapsedActionItems: [ResumeItem], iOweCommitments: [Commitment]) {
+            self.brief = brief
+            self.collapsedActionItems = collapsedActionItems
+            self.iOweCommitments = iOweCommitments
+        }
+    }
+
+    /// Single-pass computation for Today → Overview: builds both collapsed (top 5 open matters) and expanded
+    /// action lists plus `.iOwe` / `.owedToMe` commitments together so expanding the queue and rendering the
+    /// right column never re-scan captures or re-verify understandings.
+    public static func todayOverviewData(
+        in state: RecallState,
+        matters: [MatterFile],
+        now: Date = .now,
+        calendar: Calendar = .current,
+        collapsedMatterLimit: Int = 5,
+        expandedMatterLimit: Int = 40
+    ) -> TodayOverviewData {
+        let usableRecords = usable(state)
+        let allCommitments = commitments(in: state, usableRecords: usableRecords, now: now, limit: 30)
+        let brief = buildTodayBrief(
+            in: state,
+            matters: matters,
+            usableRecords: usableRecords,
+            precomputedCommitments: allCommitments,
+            now: now,
+            calendar: calendar,
+            matterLimit: expandedMatterLimit
+        )
+        var openSeen = 0
+        let collapsed = brief.actionItems.filter { item in
+            guard item.kind == .openMatter else { return true }
+            guard openSeen < max(0, collapsedMatterLimit) else { return false }
+            openSeen += 1
+            return true
+        }
+        let iOwe = allCommitments.filter { $0.direction == .iOwe }
+        return TodayOverviewData(brief: brief, collapsedActionItems: collapsed, iOweCommitments: iOwe)
+    }
+
     /// Structured projection for "Today · Pick up where you stopped":
     /// 1. Strict action priority ordering: user's explicit next step > overdue/due today reminders > blocked > pending > in progress.
     /// 2. Separates "waiting on others / external result" into `waitingItems`.
@@ -198,14 +243,36 @@ public enum LocalBriefing {
         calendar: Calendar = .current,
         matterLimit: Int = 5
     ) -> TodayBrief {
-        let today = calendar.startOfDay(for: now)
         let usableRecords = usable(state)
-        let usableByID = Dictionary(uniqueKeysWithValues: usableRecords.map { ($0.id, $0) })
+        let allCommitments = commitments(in: state, usableRecords: usableRecords, now: now, limit: 30)
+        return buildTodayBrief(
+            in: state,
+            matters: matters,
+            usableRecords: usableRecords,
+            precomputedCommitments: allCommitments,
+            now: now,
+            calendar: calendar,
+            matterLimit: matterLimit
+        )
+    }
+
+    private static func buildTodayBrief(
+        in state: RecallState,
+        matters: [MatterFile],
+        usableRecords: [CaptureRecord],
+        precomputedCommitments: [Commitment],
+        now: Date,
+        calendar: Calendar,
+        matterLimit: Int
+    ) -> TodayBrief {
+        let today = calendar.startOfDay(for: now)
+        let usableByID = Dictionary(usableRecords.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
 
         var dueReminders: [ResumeItem] = []
+        let tomorrowStart = calendar.date(byAdding: .day, value: 1, to: today) ?? now
         for reminder in state.reminders where reminder.status.isAction {
             guard let due = ReminderTimeline.effectiveDueAt(reminder) ?? reminder.plannedForDay?.date,
-                  due < (calendar.date(byAdding: .day, value: 1, to: today) ?? now) else { continue }
+                  due < tomorrowStart else { continue }
             let isOverdue = due < now
             let dueLabel = isOverdue ? RecallLocalization.both("已到期", "Overdue") : due.formatted(date: .omitted, time: .shortened)
             let trimmedDetail = reminder.detail.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -253,7 +320,7 @@ public enum LocalBriefing {
 
         var waitingItems = computed.waiting
         var seenWaitingTitles = Set(waitingItems.map { DailyKnowledgeEngine.topicKey($0.title) })
-        for owed in commitments(in: state, now: now).filter({ $0.direction == .owedToMe }).prefix(4) {
+        for owed in precomputedCommitments.filter({ $0.direction == .owedToMe }).prefix(4) {
             guard seenWaitingTitles.insert(DailyKnowledgeEngine.topicKey(owed.title)).inserted else { continue }
             let confirmedText = lastConfirmedDayLabel(owed.date, today: today, calendar: calendar)
             let text = RecallLocalization.both("\(confirmedText)最后确认：等待 ", "Last confirmed \(confirmedText): waiting on ") + owed.counterpart
@@ -274,7 +341,7 @@ public enum LocalBriefing {
             ))
         }
 
-        let missingPrompt: MissingReviewPrompt? = missingReviewDay(in: state, today: today, calendar: calendar).map { missing in
+        let missingPrompt: MissingReviewPrompt? = missingReviewDay(in: state, usableRecords: usableRecords, today: today, calendar: calendar).map { missing in
             let count = usableRecords.filter { calendar.isDate($0.createdAt, inSameDayAs: missing) }.count
             let label = dayLabel(missing, today: today, calendar: calendar)
             let title = count > 0
@@ -464,11 +531,16 @@ public enum LocalBriefing {
         // needing a model-generated Daily Review first, while raw unreviewed screen OCR stays excluded.
         // Notes already cited by a saved DailySummary are represented by that review to avoid duplicate topic keys.
         let reviewedCaptureIDs = Set(state.dailySummaries.flatMap(\.sourceCaptureIDs))
-        let nonTopicCorrections = state.matterCorrections.filter { !$0.isTopicCompletion }
+        var nonTopicCorrectionsByCaptureID: [UUID: [MatterCorrection]] = [:]
+        for correction in state.matterCorrections where !correction.isTopicCompletion {
+            for evidenceID in correction.evidenceIDs {
+                nonTopicCorrectionsByCaptureID[evidenceID, default: []].append(correction)
+            }
+        }
         for record in usableRecords where record.textOrigin == .userInput {
             guard let note = record.manualMatter, note.isValid else { continue }
             if reviewedCaptureIDs.contains(record.id), note.resolvedNextAction == nil { continue }
-            let recordCorrections = nonTopicCorrections.filter { $0.evidenceIDs.contains(record.id) }
+            let recordCorrections = nonTopicCorrectionsByCaptureID[record.id] ?? []
             let eventDate = recordCorrections.last(where: { $0.kind == .eventDate })?.eventAt ?? note.eventAt
             let eventDay = calendar.startOfDay(for: eventDate)
             guard eventDay >= horizon && eventDay <= today else { continue }
@@ -598,22 +670,24 @@ public enum LocalBriefing {
         }
 
         var seenOpenTitles = Set<String>()
-        let openItems: [ResumeItem] = latest.values
-            .filter { mention in
-                guard mention.open, mention.owned else { return false }
-                return !isClosed(mention, matched: resolveMatter(mention))
+        let openCandidates: [(mention: Mention, matched: MatterFile?, rank: Int)] = latest.values
+            .compactMap { mention in
+                guard mention.open, mention.owned else { return nil }
+                let matched = resolveMatter(mention)
+                guard !isClosed(mention, matched: matched) else { return nil }
+                return (mention, matched, urgencyRank(for: mention, matched: matched))
             }
             .sorted { lhs, rhs in
-                let leftRank = urgencyRank(for: lhs, matched: resolveMatter(lhs))
-                let rightRank = urgencyRank(for: rhs, matched: resolveMatter(rhs))
-                if leftRank != rightRank { return leftRank < rightRank }
-                if lhs.day != rhs.day { return lhs.day > rhs.day }
-                return lhs.recordedAt > rhs.recordedAt
+                if lhs.rank != rhs.rank { return lhs.rank < rhs.rank }
+                if lhs.mention.day != rhs.mention.day { return lhs.mention.day > rhs.mention.day }
+                return lhs.mention.recordedAt > rhs.mention.recordedAt
             }
-            .compactMap { mention in
+        let openItems: [ResumeItem] = openCandidates.compactMap { entry in
+                let mention = entry.mention
+                let matched = entry.matched
+                let rank = entry.rank
                 let normalizedTitle = DailyKnowledgeEngine.topicKey(mention.title)
                 guard seenOpenTitles.insert(normalizedTitle).inserted else { return nil }
-                let matched = resolveMatter(mention)
                 let status = statusLabel(mention.status)
                 let episodeStatus: WorkEpisodeStatus = switch mention.status {
                 case "blocked": .blocked
@@ -627,7 +701,6 @@ public enum LocalBriefing {
                 let userNext = mention.userLeftNextStep || hasOpenUserNextStep(in: matched, usableByID: usableByID)
                 let resolvedNextAction = mention.explicitNextAction
                     ?? (matched?.latest.status.isOpenMatter == true ? matched?.resumeNextAction?.trimmingCharacters(in: .whitespacesAndNewlines) : nil)
-                let rank = urgencyRank(for: mention, matched: matched)
                 let destination: MemorySearchDestination = if let matched {
                     .topic(matched.id)
                 } else if let reviewID = mention.review {
@@ -725,14 +798,18 @@ public enum LocalBriefing {
         return nil
     }
 
+    private static let referenceTokenRegexes: [NSRegularExpression] = [
+        #"(?:PR|MR|Issue)\s*#\d+"#,
+        #"[A-Z][A-Z0-9]{1,9}-\d{1,6}"#,
+        #"#\d{2,6}"#
+    ].compactMap { try? NSRegularExpression(pattern: $0) }
+
     static func extractReferenceToken(from text: String) -> String? {
-        let patterns = [
-            #"(?:PR|MR|Issue)\s*#\d+"#,
-            #"[A-Z][A-Z0-9]{1,9}-\d{1,6}"#,
-            #"#\d{2,6}"#
-        ]
-        for pattern in patterns {
-            if let range = text.range(of: pattern, options: .regularExpression) {
+        guard !text.isEmpty else { return nil }
+        let nsRange = NSRange(location: 0, length: (text as NSString).length)
+        for regex in referenceTokenRegexes {
+            if let match = regex.firstMatch(in: text, range: nsRange),
+               let range = Range(match.range, in: text) {
                 return String(text[range])
             }
         }
@@ -749,7 +826,11 @@ public enum LocalBriefing {
 
     /// The most recent day before today with records, when it has no review. Only the last 3 days count.
     static func missingReviewDay(in state: RecallState, today: Date, calendar: Calendar) -> Date? {
-        guard let last = usable(state).filter({ $0.createdAt < today }).max(by: { $0.createdAt < $1.createdAt }) else { return nil }
+        missingReviewDay(in: state, usableRecords: usable(state), today: today, calendar: calendar)
+    }
+
+    private static func missingReviewDay(in state: RecallState, usableRecords: [CaptureRecord], today: Date, calendar: Calendar) -> Date? {
+        guard let last = usableRecords.filter({ $0.createdAt < today }).max(by: { $0.createdAt < $1.createdAt }) else { return nil }
         let day = calendar.startOfDay(for: last.createdAt)
         guard day >= (calendar.date(byAdding: .day, value: -3, to: today) ?? today), state.dailyReview(on: day, calendar: calendar) == nil else { return nil }
         return day
@@ -803,11 +884,31 @@ public enum LocalBriefing {
     /// Pending commitments from understood records only. Speaker and actor come from the model's checked
     /// understanding; plain OCR is never guessed. The counterpart is the conversation window, not a person.
     public static func commitments(in state: RecallState, now: Date = .now, limit: Int = 30) -> [Commitment] {
+        commitments(in: state, usableRecords: usable(state), now: now, limit: limit)
+    }
+
+    private static func commitments(
+        in state: RecallState,
+        usableRecords: [CaptureRecord],
+        now: Date = .now,
+        limit: Int = 30
+    ) -> [Commitment] {
+        guard limit > 0 else { return [] }
+        let understoodRecords = usableRecords.filter { $0.understanding != nil }.sorted { $0.createdAt > $1.createdAt }
+        guard !understoodRecords.isEmpty else { return [] }
+
+        var closedSubjects = Set<String>()
+        for capture in state.captures {
+            guard let facts = capture.understanding?.facts else { continue }
+            for fact in facts where fact.status == .completed || fact.status == .cancelled {
+                closedSubjects.insert(fact.subject.lowercased())
+            }
+        }
+
+        var validator = CaptureUnderstandingEngine.Validator(state: state)
         var result: [Commitment] = [], seen = Set<String>()
-        let closedSubjects = Set(state.captures.flatMap { $0.understanding?.facts ?? [] }
-            .filter { [.completed, .cancelled].contains($0.status) }.map { $0.subject.lowercased() })
-        for record in usable(state).sorted(by: { $0.createdAt > $1.createdAt }) {
-            guard let understanding = record.understanding, CaptureUnderstandingEngine.isCurrent(understanding, in: state) else { continue }
+        for record in understoodRecords {
+            guard let understanding = record.understanding, validator.isCurrent(understanding) else { continue }
             for fact in understanding.facts where fact.status == .pending && (fact.condition?.isEmpty ?? true) && fact.kind != .reference {
                 let direction: Commitment.Direction
                 if fact.kind == .commitment && fact.actor == .user { direction = .iOwe }

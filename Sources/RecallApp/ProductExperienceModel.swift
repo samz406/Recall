@@ -133,15 +133,15 @@ extension RecallAppModel {
     }
 
     func resolveMatterFile(for item: LocalBriefing.ResumeItem) -> MatterFile? {
+        let lookup = matterFileLookupTable()
         if let topicID = item.topicID {
-            let canonical = state.canonicalTopicID(topicID)
-            if let hit = matterFiles.first(where: { state.canonicalTopicID($0.id) == canonical || $0.id == topicID }) {
+            if let hit = lookup[topicID] ?? lookup[state.canonicalTopicID(topicID)] {
                 return hit
             }
         }
         if let title = item.topicTitle, !title.isEmpty {
-            let key = DailyKnowledgeEngine.topicKey(title)
-            if let hit = matterFiles.first(where: { DailyKnowledgeEngine.topicKey($0.title) == key }) {
+            let key = "title:" + DailyKnowledgeEngine.topicKey(title)
+            if let hit = lookup[key] {
                 return hit
             }
         }

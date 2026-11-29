@@ -34,7 +34,9 @@ enum AskAgentVerification {
         try await plannerFormattingAndGroundingResilience()
         try await middaySummaryRefreshesTodayAutomatically()
         try await scopedMultiTurnMetaFollowUpAndDeduplication()
-        print("PASS: 24 ask-agent scenarios (stream, direct answer, tools, refusal, budget, fallback, deletion, cancellation, greeting, reply, status, synthesis, topic scope, grounding, midday refresh, multi-turn meta follow-up)")
+        try await chatInlineRemindersAndFallbacks()
+        try await groundingCompositeNumbersQuotesAndOrphanHeadings()
+        print("PASS: 26 ask-agent scenarios (stream, direct answer, tools, refusal, budget, fallback, deletion, cancellation, greeting, reply, status, synthesis, topic scope, grounding, midday refresh, multi-turn meta follow-up, inline reminders, composite-number/quote/heading grounding)")
     }
 
     private static func streamLines() throws {
@@ -625,6 +627,210 @@ enum AskAgentVerification {
         try expect(!turn2.content.contains("<think>") && !turn2.content.contains("没能整理成完整回答") && turn2.content.contains("尚未部署"),
                    "追问澄清回复未剥离 <think> 或因无显式 [1] 标记跌入兜底：\(turn2.content)")
         try expect(turn2.citations == [cap.id], "追问澄清回复丢失了上一轮继承的可追溯来源：\(turn2.citations)")
+    }
+
+    private static func chatInlineRemindersAndFallbacks() async throws {
+        let (storage, store, placeholder) = try await fixture("placeholder")
+        defer { try? FileManager.default.removeItem(at: storage.rootURL) }
+        _ = try await store.deleteCapture(id: placeholder.id)
+
+        let cal = Calendar.current
+        let todayStart = cal.startOfDay(for: .now)
+        let d3 = cal.date(byAdding: .day, value: -3, to: todayStart)!.addingTimeInterval(3_600)
+        let draftCap = CaptureRecord(
+            eventTemplate: .enterKeyTrigger,
+            createdAt: d3,
+            sourceAppName: "合成写作端",
+            sourceBundleIdentifier: "example.writer",
+            contentHash: "writer-draft-cap",
+            ocrText: "RAWOCR-WRITER 《当一个人开始用 AI 写公众号文章。》草稿编辑",
+            textOrigin: .screenOCR
+        )
+        try await store.addCapture(draftCap)
+        let review = DailySummary(day: d3, content: "", sourceCaptureIDs: [draftCap.id], todos: [], generationKind: .cloud, items: [
+            DailySummaryItem(
+                section: .progress,
+                title: "文章写作草稿仍停留在编辑状态",
+                detail: "草稿标题《当一个人开始用 AI 写公众号文章。》尚未发布。",
+                evidenceIDs: [draftCap.id],
+                knowledge: DailyItemKnowledge(topic: "合成文章写作", kind: .matter, status: "inProgress", ownedByUser: true, quotes: ["草稿编辑"])
+            )
+        ])
+        try await store.upsertDailySummary(review)
+        _ = try await store.organizeMemoryInBackground(force: true)
+
+        let topicID = "topic:合成文章写作"
+        try await store.activateSession(topicID: topicID)
+        let scope = MemoryQueryScope(topicID: topicID, topicEvidenceIDs: [draftCap.id])
+
+        let noCallModel = ScriptedAskModel { _ in
+            throw Failure(message: "窄时段无记录提示与定时提醒直创不应调用远端大模型")
+        }
+
+        // 1. Narrow date query inside topic scope explains when the latest topic record was recorded without calling LLM.
+        let narrowReply = try await MemoryAssistant(store: store).ask("昨天有什么进展", scope: scope, model: noCallModel)
+        try expect(narrowReply.content.contains("最近一条相关记录在") && !narrowReply.content.contains("RAWOCR"),
+                   "主题会话下窄日期无记录未给出最近记录日期提示：\(narrowReply.content)")
+
+        // 2. Inquiry questions about reminders must not be hijacked as creation intents.
+        let snapBefore = await store.snapshot()
+        try expect(ChatReminderParser.parse("我有哪些提醒？", in: snapBefore, scope: scope) == nil, "查询提醒列表被误判为创建提醒")
+        try expect(ChatReminderParser.parse("提醒弹框为什么没弹出？", in: snapBefore, scope: scope) == nil, "提醒排障提问被误判为创建提醒")
+
+        // 3. Explicit clock time creates & schedules reminder immediately and links topic context + source IDs.
+        actor ScheduleRecorder {
+            var scheduled: [ReminderCandidate] = []
+            func append(_ item: ReminderCandidate) { scheduled.append(item) }
+            func items() -> [ReminderCandidate] { scheduled }
+        }
+        let recorder = ScheduleRecorder()
+        let directMsg = try await MemoryAssistant(store: store).ask(
+            "那你给我设置一个定时提醒，明天上午 9 点提醒我完成任务",
+            scope: scope,
+            model: noCallModel,
+            scheduleReminder: { candidate in
+                await recorder.append(candidate)
+                return nil
+            }
+        )
+        let recordedCalls = await noCallModel.recorded()
+        try expect(recordedCalls.isEmpty, "明确时间的问一问提醒触发了多余模型调用")
+        try expect(directMsg.reminderAttachment?.mode == .scheduledDirectly && directMsg.reminderAttachment?.notificationIssue == nil,
+                   "明确时间的问一问提醒未返回直接安排附件：\(String(describing: directMsg.reminderAttachment))")
+        let scheduledItems = await recorder.items()
+        try expect(scheduledItems.count == 1, "明确时间的问一问提醒未调用通知调度器")
+        let savedDirect = await store.snapshot().reminders.first { $0.id == directMsg.reminderAttachment?.reminderID }
+        try expect(savedDirect?.status == .scheduled && savedDirect?.origin == .manual,
+                   "明确时间的问一问提醒未保存为已安排手动提醒：\(String(describing: savedDirect))")
+        try expect(savedDirect?.title == "合成文章写作：完成任务" && savedDirect?.sourceCaptureIDs == [draftCap.id],
+                   "主题泛指提醒未自动补全主题名或关联来源记录：\(String(describing: savedDirect))")
+        try expect(savedDirect?.dueAt.map { cal.component(.hour, from: $0) } == 9,
+                   "明天上午 9 点未解析为 09:00：\(String(describing: savedDirect?.dueAt))")
+
+        // 4. Notification permission denial falls back cleanly to durable `.proposed` under 待确认.
+        let fallbackMsg = try await MemoryAssistant(store: store).ask(
+            "/remind 2小时后 检查文章终稿",
+            scope: scope,
+            model: noCallModel,
+            scheduleReminder: { _ in "系统通知未授权，尚未安排提醒。" }
+        )
+        let savedFallback = await store.snapshot().reminders.first { $0.id == fallbackMsg.reminderAttachment?.reminderID }
+        try expect(fallbackMsg.reminderAttachment?.notificationIssue != nil && savedFallback?.status == .proposed,
+                   "通知权限拒绝时提醒未安全回退至待确认：\(String(describing: savedFallback))")
+        try expect(savedFallback?.title == "检查文章终稿", "/remind 命令未能提取动作标题：\(String(describing: savedFallback?.title))")
+
+        // 5. Unspecified clock time saves `.proposed` draft with `.needsTimeConfirmation` without scheduling notification.
+        let draftMsg = try await MemoryAssistant(store: store).ask(
+            "帮我设个定时提醒跟进这件事",
+            scope: scope,
+            model: noCallModel,
+            scheduleReminder: { _ in
+                throw Failure(message: "未指定具体时间点的提醒草稿不应直接安排系统通知")
+            }
+        )
+        let savedDraft = await store.snapshot().reminders.first { $0.id == draftMsg.reminderAttachment?.reminderID }
+        try expect(draftMsg.reminderAttachment?.mode == .needsTimeConfirmation && savedDraft?.status == .proposed,
+                   "未说清具体时间的提醒未进入待确认草稿模式：\(String(describing: draftMsg.reminderAttachment))")
+    }
+
+    private static func groundingCompositeNumbersQuotesAndOrphanHeadings() async throws {
+        let sourceID = UUID()
+        let silent = ScriptedAskModel { _ in LLMAnswer(content: #"{"unsupported":[]}"#, citedCaptureIDs: []) }
+
+        // 1. Composite dates, paces, durations, and numeric ranges in notes (Image #4 regression).
+        let marathonEntry = AnswerGrounding.testEntry(
+            text: "备赛合成半程马拉松（11/8，目标配速 5'30\"，完赛时间 1:53:20）；10/26-10/28 跑休，赛前单次最远 18-21.1km",
+            sourceIDs: [sourceID]
+        )
+        let marathonDraft = """
+        目前已制定合成半程马拉松备赛计划，目标在 11月8日（十一月八日）以 5:30 配速（每公里 5分30秒）、1小时53分20秒完赛。[1]
+
+        - 10月26日至10月28日安排跑休恢复，赛前拉练单次最远控制在 18 至 21.1 公里 [1]
+        """
+        let verifiedMarathon = try await AnswerGrounding.verify(
+            draft: marathonDraft,
+            question: "半程马拉松备赛计划",
+            entries: [marathonEntry],
+            responder: silent
+        )
+        try expect(verifiedMarathon.removedCount == 0 && !verifiedMarathon.content.contains("没能整理成完整回答"),
+                   "含斜杠日期、配速、时长与区间的同义改写被核验误杀：\(verifiedMarathon.content) reason=\(String(describing: verifiedMarathon.reason))")
+        try expect(verifiedMarathon.content.contains("11月8日") && verifiedMarathon.content.contains("5分30秒") && verifiedMarathon.content.contains("21.1 公里"),
+                   "核验误删了合法的数字或配速句子：\(verifiedMarathon.content)")
+
+        // Single-dot decimal 21.1 must stay atomic and NOT support hallucinated integer 21 or 4:45.
+        let decimalCheck = try await AnswerGrounding.verify(
+            draft: "目标在 11月8日完赛。[1]\n单次距离改为 21 公里，配速 4:45。[1]",
+            question: "半程马拉松",
+            entries: [marathonEntry],
+            responder: silent
+        )
+        try expect(decimalCheck.removedCount == 1 && !decimalCheck.content.contains("4:45") && !decimalCheck.content.contains("21 公里"),
+                   "小数 21.1 被错误拆解放行了未出现的数字：\(decimalCheck.content)")
+
+        // 2. Sentence splitting must not cut inside paired book-title quotes 《…》 containing a period (Image #3 regression).
+        let bookEntry = AnswerGrounding.testEntry(
+            text: "草稿仍停留在《当一个人开始用 AI 写公众号文章。》的编辑工作",
+            sourceIDs: [sourceID]
+        )
+        let bookDraft = "我无法直接执行该外部操作。[99] 当前记录停留在《当一个人开始用 AI 写公众号文章。》的编辑工作。[1]"
+        let verifiedBook = try await AnswerGrounding.verify(
+            draft: bookDraft,
+            question: "草稿状态",
+            entries: [bookEntry],
+            responder: silent
+        )
+        try expect(verifiedBook.removedCount == 1
+                    && verifiedBook.content.contains("当前记录停留在《当一个人开始用 AI 写公众号文章。》的编辑工作")
+                    && !verifiedBook.content.hasPrefix("》"),
+                   "书名号内句号导致句子被拦腰截断拼接：\(verifiedBook.content)")
+
+        // 3. Orphaned section headings are pruned when all body sentences beneath them were removed (Image #5 regression).
+        let headingDraft = """
+        总体备赛目标已记录。[1]
+
+        当前方案
+        计划在 2099 年调整周期。[99]
+
+        ### 当前状态
+        已完成全部 99 次训练。[99]
+        """
+        let verifiedHeadings = try await AnswerGrounding.verify(
+            draft: headingDraft,
+            question: "梳理进展",
+            entries: [marathonEntry],
+            responder: silent
+        )
+        try expect(!verifiedHeadings.content.contains("当前方案") && !verifiedHeadings.content.contains("当前状态")
+                    && verifiedHeadings.content.contains("总体备赛目标已记录"),
+                   "正文被核验移除后仍残留孤立空标题：\(verifiedHeadings.content)")
+
+        // 4. Topic-scoped generic follow-up prompt ("查找当时的关键结论与原因") preloads topic entries and uses .decision intent.
+        try expect(MemoryQuestionIntent(question: "查找当时的关键结论与原因") == .decision, "结论与原因提问未归入 decision 意图")
+        try expect(MemoryQuestionIntent(question: "这件事还有哪些待办或阻碍？") == .status, "待办或阻碍提问未归入 status 意图")
+
+        let (storage, store, placeholder) = try await fixture("placeholder")
+        defer { try? FileManager.default.removeItem(at: storage.rootURL) }
+        _ = try await store.deleteCapture(id: placeholder.id)
+        let cap = CaptureRecord(
+            eventTemplate: .manualMoment,
+            createdAt: .now.addingTimeInterval(-7_200),
+            sourceAppName: "合成笔记",
+            contentHash: "marathon-topic-cap",
+            ocrText: "合成半马备赛结论：目标配速 5'30\"，赛前减量跑休",
+            textOrigin: .userInput
+        )
+        try await store.addCapture(cap)
+        let scope = MemoryQueryScope(topicID: "topic:marathon-plan", topicEvidenceIDs: [cap.id])
+        let scopedModel = ScriptedAskModel { request in
+            LLMAnswer(content: #"{"answer":"当时的关键结论是将目标配速定为 5:30，并在赛前安排减量跑休。[1]"}"#, citedCaptureIDs: [])
+        }
+        let scopedAnswer = try await MemoryAssistant(store: store).ask("查找当时的关键结论与原因", scope: scope, model: scopedModel)
+        let firstPlanningContext = await scopedModel.recorded().first?.context ?? []
+        try expect(!firstPlanningContext.isEmpty && firstPlanningContext.first?.ocrText.contains("5'30\"") == true,
+                   "限定主题下点击无主题词的快捷追问时，第一轮规划未预载该主题证据")
+        try expect(scopedAnswer.citations == [cap.id] && scopedAnswer.content.contains("5:30"),
+                   "限定主题下关键结论追问未能直接产出带来源回答：\(scopedAnswer.content)")
     }
 
     static func fixture(_ text: String) async throws -> (RecallStorage, FileMemoryStore, CaptureRecord) {

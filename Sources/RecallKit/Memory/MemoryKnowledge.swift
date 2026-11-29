@@ -64,7 +64,33 @@ public struct MemoryDirective: Codable, Hashable, Sendable {
         self.validUntil = validUntil
     }
     public static func fromUserInput(_ text: String) -> MemoryDirective? {
-        parse(text) ?? parse("记住：" + text)
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard (2...800).contains(trimmed.count) else { return nil }
+        if let parsed = parse(trimmed) { return parsed }
+        if let parsedWithPrefix = parse("记住：" + trimmed) {
+            return enrichExplicitKind(parsedWithPrefix, raw: trimmed)
+        }
+        var fallback = MemoryDirective(content: trimmed, key: "explicit:" + normalized(trimmed), kind: .constraint, scope: MemoryPersonalization.inferredScope(trimmed))
+        fallback = enrichExplicitKind(fallback, raw: trimmed)
+        return fallback
+    }
+    private static func enrichExplicitKind(_ directive: MemoryDirective, raw: String) -> MemoryDirective {
+        var copy = directive
+        let content = copy.content
+        if ["指的是", "简称", "代号", "在我的记录里", "常说的"].contains(where: content.contains) {
+            copy.kind = .preference
+            copy.key = "lexicon:" + normalized(content)
+        } else if ["正在开发", "正在做", "正在推进", "核心的角色", "主线项目", "重点推进", "负责", "我是", "我的角色"].contains(where: content.contains) {
+            copy.kind = .goal
+            copy.key = "goal:" + normalized(content)
+        } else if ["原则", "红线", "底线", "雷区", "千万不要", "禁止", "反感", "讨厌", "绝不"].contains(where: content.contains) {
+            copy.kind = .constraint
+            copy.key = "principle:" + normalized(content)
+        } else if copy.kind == .constraint && ["我习惯", "我通常", "每次", "排查", "讨论"].contains(where: raw.contains) {
+            copy.kind = .habit
+            copy.key = "habit:" + normalized(content)
+        }
+        return copy
     }
     /// Only explicitly requested memory operations are parsed here. Observed page text never calls this path.
     public static func parse(_ text: String, conversationID: UUID? = nil) -> MemoryDirective? {

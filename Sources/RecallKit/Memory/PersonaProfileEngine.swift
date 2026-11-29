@@ -30,9 +30,11 @@ public enum PersonaProfileEngine {
                 let strength = age(last) > 14 ? 0 : 1 - weighted.reduce(1) { $0 * (1 - $1) }
                 var state = PersonaTraitState(dimension: dimension, value: value, strength: strength,
                     observationDays: proofs.count, evidenceIDs: proofs.sorted { $0.day > $1.day }.map(\.id), updatedAt: last)
+                let newestProofs = proofs.sorted { $0.day > $1.day }
                 state.dominance = total > 0 ? weighted.reduce(0, +) / total : 0
                 state.dimensionDays = independent.count
-                state.guidance = proofs.sorted { $0.day > $1.day }.compactMap(\.guidance).first
+                state.guidance = newestProofs.compactMap(\.guidance).first
+                state.scene = newestProofs.compactMap(\.scene).first
                 return state
             }
             return candidates.sorted {

@@ -90,6 +90,7 @@ extension FileMemoryStore {
         state.personaTraitObservations = []; state.personaTraits = []
         state.personaRefreshJobs = []; state.pendingPersonaRefresh = []
         state.rejectedPersonaEvidence = []; state.dismissedPersonaDimensions = []
+        state.personaProfileSettings.dismissedDiscoveryKeys = []
         state.conversationSummary = nil
         state.pendingRecoveryCleanup = true
         try persist()
@@ -130,5 +131,53 @@ extension FileMemoryStore {
         var directive = MemoryDirective(content: "以后回答时" + guidance + "。", key: "persona:" + dimension.rawValue)
         directive.scopeExplicitlySet = true
         return try remember(directive, now: now)
+    }
+
+    /// Promotes any observed contextual pattern (even before 3 identical days) into an explicit user-confirmed memory.
+    @discardableResult
+    public func keepContextualPattern(_ pattern: ContextualPersonaPattern, now: Date = .now) throws -> CaptureRecord? {
+        let text: String
+        if let guidance = pattern.responseGuidance {
+            text = "以后回答时" + guidance + "。"
+        } else {
+            text = pattern.habitTitle
+        }
+        var directive = MemoryDirective(content: text, key: "persona-pattern:" + CaptureUnderstandingEngine.digest(pattern.id), kind: .preference)
+        directive.scopeExplicitlySet = true
+        return try remember(directive, now: now)
+    }
+
+    /// Confirms a discovery card from "关于我" as an explicit, user-owned `MemoryClaim`.
+    @discardableResult
+    public func confirmAboutMeCandidate(_ candidate: AboutMeCandidate, customContent: String? = nil, now: Date = .now) throws -> CaptureRecord {
+        let content = (customContent ?? candidate.directiveContent).trimmingCharacters(in: .whitespacesAndNewlines)
+        var directive = MemoryDirective.fromUserInput(content)
+            ?? MemoryDirective(content: content, key: "discovery:" + CaptureUnderstandingEngine.digest(candidate.key), kind: candidate.kind, scope: candidate.scope, scopeID: candidate.scopeID)
+        directive.kind = candidate.kind
+        directive.scope = candidate.scope
+        directive.scopeID = candidate.scopeID
+        directive.scopeExplicitlySet = true
+        return try remember(directive, now: now)
+    }
+
+    /// Dismisses a candidate card from "关于我" so it won't keep reappearing unless reset.
+    public func dismissAboutMeCandidate(_ candidate: AboutMeCandidate) throws {
+        if !candidate.observationIDs.isEmpty {
+            let ids = Set(candidate.observationIDs)
+            let keys = state.personaTraitObservations.filter { ids.contains($0.id) }.map(PersonaProfileEngine.evidenceKey)
+            state.rejectedPersonaEvidence = Array(Set(state.rejectedPersonaEvidence + keys)).sorted()
+            state.personaTraitObservations.removeAll { ids.contains($0.id) }
+        }
+        if !state.personaProfileSettings.dismissedDiscoveryKeys.contains(candidate.key) {
+            state.personaProfileSettings.dismissedDiscoveryKeys.append(candidate.key)
+        }
+        state.personaProfileRevision = UUID()
+        try persistReviewState()
+    }
+
+    public func restoreDismissedAboutMeCandidates() throws {
+        state.personaProfileSettings.dismissedDiscoveryKeys = []
+        state.personaProfileRevision = UUID()
+        try persistReviewState()
     }
 }

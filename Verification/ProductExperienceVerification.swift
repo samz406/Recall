@@ -13,6 +13,7 @@ enum ProductExperienceVerification {
         try await dailyVersionsAndActions()
         try legacyDecoding()
         try await realPhases()
+        try todayOverviewAndCardSummaryPerformance()
     }
     static func note(_ title: String, date: Date = .now, category: ReviewCategory = .work) throws -> CaptureRecord {
         try ManualMatterNote(title: title, detail: title + "已完成具体方案并保存可核验的结果。", status: .completed,
@@ -162,5 +163,118 @@ enum ProductExperienceVerification {
             onPhase: { await phases.add($0) })
         let values = await phases.values
         try expect(values == ["整理主题变化", "核验来源"], "本地生成伪装为已经调用模型")
+    }
+    static func todayOverviewAndCardSummaryPerformance() throws {
+        let now = Date.now
+        let calendar = Calendar.current
+        let today = calendar.startOfDay(for: now)
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+
+        var captures: [CaptureRecord] = []
+        captures.reserveCapacity(2_000)
+        for i in 0..<2_000 {
+            let offsetSeconds = Double((i % 5) * 86_400 + i)
+            let createdAt = today.addingTimeInterval(-offsetSeconds)
+            let bundle = i == 0 ? "synthetic.revocable" : "synthetic.app"
+            let prNumber = 100 + (i % 50)
+            let record = CaptureRecord(
+                eventTemplate: .manualMoment,
+                createdAt: createdAt,
+                sourceAppName: "Synthetic App",
+                sourceBundleIdentifier: bundle,
+                windowTitle: "Synthetic Window \(i % 20)",
+                contentHash: "perf-hash-\(i)",
+                ocrText: "[聊天·自己] 合成背景记录 \(i) PR #\(prNumber)，用于验证批量摘要与理解校验性能。",
+                textOrigin: .screenOCR
+            )
+            captures.append(record)
+        }
+
+        let isoFormatter = ISO8601DateFormatter()
+        var state = RecallState(captures: captures)
+        for idx in 0..<30 {
+            let id = captures[idx].id
+            let sig = CaptureUnderstandingEngine.sourceVersion(captures[idx], in: state)
+            let isIOwe = idx.isMultiple(of: 2)
+            let payload: [String: Any] = [
+                "processorVersion": CaptureUnderstandingEngine.version,
+                "sourceVersions": [id.uuidString, sig],
+                "createdAt": isoFormatter.string(from: captures[idx].createdAt),
+                "coveredBlockCount": 1,
+                "uncertainBlockCount": 0,
+                "facts": [[
+                    "id": "fact-\(idx)",
+                    "subject": "合成承诺事项 \(idx)",
+                    "detail": "验证批量当前性校验",
+                    "kind": "commitment",
+                    "speaker": isIOwe ? "user" : "other",
+                    "actor": isIOwe ? "user" : "other",
+                    "status": "pending",
+                    "evidence": [["blockID": "\(id.uuidString):0:0", "quote": "合成背景记录"]]
+                ]]
+            ]
+            let data = try JSONSerialization.data(withJSONObject: payload)
+            captures[idx].understanding = try decoder.decode(CaptureUnderstanding.self, from: data)
+        }
+        state.captures = captures
+
+        let openItems: [DailySummaryItem] = (0..<16).map { idx in
+            DailySummaryItem(
+                section: .progress,
+                title: "合成推进事项 \(idx) 提交 PR #\(200 + idx)",
+                detail: "合成推进事项 \(idx)：已完成第 \(idx) 阶段联调，尚待线上验证。",
+                evidenceIDs: [captures[idx].id],
+                knowledge: DailyItemKnowledge(
+                    topic: "合成主题\(idx)",
+                    kind: .matter,
+                    status: idx < 2 ? "blocked" : (idx < 6 ? "pending" : "inProgress"),
+                    ownedByUser: true,
+                    quotes: ["合成背景记录"]
+                )
+            )
+        }
+        state.dailySummaries = [
+            DailySummary(
+                day: today.addingTimeInterval(-86_400),
+                content: "",
+                sourceCaptureIDs: Array(captures.prefix(16).map(\.id)),
+                todos: [],
+                generationKind: .cloud,
+                items: openItems
+            )
+        ]
+        let matters = DailyKnowledgeEngine().matterFiles(in: state)
+        state.topicRegistry = TopicRegistry.migrated(from: state, now: now)
+
+        let start = ContinuousClock().now
+        let overview = LocalBriefing.todayOverviewData(in: state, matters: matters, now: now, calendar: calendar)
+        let elapsedMs = start.duration(to: ContinuousClock().now).components.attoseconds / 1_000_000_000_000_000
+            + start.duration(to: ContinuousClock().now).components.seconds * 1_000
+
+        let collapsedExpected = LocalBriefing.todayBrief(in: state, matters: matters, now: now, calendar: calendar, matterLimit: 5)
+        let expandedExpected = LocalBriefing.todayBrief(in: state, matters: matters, now: now, calendar: calendar, matterLimit: 40)
+        let iOweExpected = LocalBriefing.commitments(in: state, now: now).filter { $0.direction == .iOwe }
+
+        try expect(overview.collapsedActionItems == collapsedExpected.actionItems, "折叠队列必须与 matterLimit=5 结果完全一致")
+        try expect(overview.brief == expandedExpected, "展开队列与等待事项必须与完整 TodayBrief 一致")
+        try expect(overview.iOweCommitments == iOweExpected && !overview.iOweCommitments.isEmpty, "单遍承诺提取必须与独立 commitments 一致")
+        try expect(overview.collapsedActionItems.count == 5 && overview.brief.actionItems.count == 16, "展开前后待续事项数量应分别为 5 与 16")
+        try expect(elapsedMs < 1_000, "2000 条记录与 30 条理解校验下 Today 概览计算耗时异常：\(elapsedMs) ms")
+
+        for file in matters {
+            let full = TopicReading(file: file, review: nil)
+            let fast = TopicReading.cardSummary(for: file, review: nil)
+            try expect(fast.headline == full.headline && fast.timelineCount == full.timelineEntries.count, "轻量主题卡片摘要必须与完整 TopicReading 一致")
+        }
+        let sections = TopicListPresentation.sections(matters, now: now, calendar: calendar, registry: state.topicRegistry)
+        try expect(sections.active.count == matters.count, "批量主题生命周期分组数量不一致")
+
+        // Deleting or excluding a source immediately withdraws both its open matter and its understood commitment.
+        state.privacy.excludedBundleIdentifiers = ["synthetic.revocable"]
+        let afterExclude = LocalBriefing.todayOverviewData(in: state, matters: matters, now: now, calendar: calendar)
+        try expect(!afterExclude.brief.actionItems.contains { $0.evidenceIDs.contains(captures[0].id) }, "排除来源应用后待续事项未立即撤回")
+        try expect(!afterExclude.iOweCommitments.contains { $0.sourceID == captures[0].id }, "排除来源应用后承诺事项未立即撤回")
+        print("PASS: today-overview single-pass projection, 5->16 instant expand slice, card summaries and source exclusion (\(elapsedMs) ms over 2000 synthetic captures)")
     }
 }

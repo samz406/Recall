@@ -177,8 +177,9 @@ public struct MemoryRetrievalEngine: Sendable {
             evidence.append(selectedRecord); sources[record.id] = ids
         }
         if time != nil && intent == .overview { evidence = temporalCoverage(evidence, limit: limit) }
-        let preferences = preferenceContext(question: question, claims: active, conversationID: conversationID, entities: entityIDs, now: now)
-        let preferenceSources = active.filter { claim in preferences?.contains(claim.content) == true && claim.kind.isPersonal }.flatMap(\.sourceIDs).memoryUnique()
+        let selectedPreferences = selectedPersonalClaims(question: question, claims: active, conversationID: conversationID, entities: entityIDs, now: now)
+        let preferences = formatPreferenceContext(selectedPreferences)
+        let preferenceSources = selectedPreferences.flatMap(\.sourceIDs).memoryUnique()
         return MemoryRetrievalPlan(evidence: evidence, preferences: preferences, sourceIDs: sources,
             preferenceSourceIDs: preferenceSources,
             needsSemanticLookup: selected.isEmpty && intent != .overview,
@@ -206,10 +207,13 @@ public struct MemoryRetrievalEngine: Sendable {
         return result
     }
 
-    public func preferenceContext(question: String, claims: [MemoryClaim], conversationID: UUID?, entities: Set<String> = [], now: Date = .now) -> String? {
+    public func selectedPersonalClaims(question: String, claims: [MemoryClaim], conversationID: UUID?, entities: Set<String> = [], now: Date = .now) -> [MemoryClaim] {
+        let terms = QuestionTerms.topicTerms(question)
         let relevant = claims.filter { claim in
-            if [.person, .goal, .habit].contains(claim.kind) {
-                let terms = QuestionTerms.topicTerms(question)
+            if claim.kind == .person {
+                guard terms.contains(where: { $0.count >= 2 && claim.content.localizedCaseInsensitiveContains($0) }) else { return false }
+            } else if [.goal, .habit].contains(claim.kind) && !claim.explicit {
+                // Unconfirmed/observed goals or habits require topical overlap; user-explicit role/focus & habits apply across their scope.
                 guard terms.contains(where: { $0.count >= 2 && claim.content.localizedCaseInsensitiveContains($0) }) else { return false }
             }
             return [.preference, .constraint, .workflow, .goal, .habit, .person].contains(claim.kind) && claim.usable(at: now)
@@ -219,17 +223,31 @@ public struct MemoryRetrievalEngine: Sendable {
                 switch item.scope { case .conversation: 4; case .project: 3; case .global: 1; default: 2 }
             }
             let x = priority(a), y = priority(b)
-            return x == y ? a.updatedAt > b.updatedAt : x > y
+            if x != y { return x > y }
+            if a.explicit != b.explicit { return a.explicit && !b.explicit }
+            return a.updatedAt > b.updatedAt
         }
-        guard !relevant.isEmpty else { return nil }
+        guard !relevant.isEmpty else { return [] }
         var budget = 0
-        var lines: [String] = [], slots: Set<String> = []
-        for item in relevant where lines.count < 8 && budget + item.content.count <= 2400 {
+        var chosen: [MemoryClaim] = [], slots: Set<String> = []
+        for item in relevant where chosen.count < 10 && budget + item.content.count <= 2600 {
             if let slot = MemoryPersonalization.preferenceSlot(item.content), !slots.insert(slot).inserted { continue }
-            lines.append("- \(item.scope.title) · \(item.explicit ? "本人明确约定" : "本人陈述")：\(item.content)")
+            chosen.append(item)
             budget += item.content.count
         }
-        guard !lines.isEmpty else { return nil }
-        return "当前任务适用的用户背景与约定（仅在相关时使用背景和目标；只调整表达和组织；本次会话约定优先。不扩大采集、联网、通知、发送或执行权限；这些背景和偏好不代表本期发生的事实或成果）：\n" + lines.joined(separator: "\n")
+        return chosen
+    }
+
+    public func preferenceContext(question: String, claims: [MemoryClaim], conversationID: UUID?, entities: Set<String> = [], now: Date = .now) -> String? {
+        formatPreferenceContext(selectedPersonalClaims(question: question, claims: claims, conversationID: conversationID, entities: entities, now: now))
+    }
+
+    private func formatPreferenceContext(_ chosen: [MemoryClaim]) -> String? {
+        guard !chosen.isEmpty else { return nil }
+        let lines = chosen.map { item in
+            let tag = AboutMeCategoryFilter.badge(for: item)
+            return "- [\(tag) · \(item.scope.title) · \(item.explicit ? "本人明确约定" : "本人陈述")] \(item.content)"
+        }
+        return "当前任务适用的用户背景与约定（在分析方案、权衡取舍与组织回答时主动结合用户的角色主线、原则边界与术语语境；本次会话约定优先。不扩大采集、联网、通知、发送或执行权限；这些背景和偏好不代表本期新发生的事实或成果）：\n" + lines.joined(separator: "\n")
     }
 }

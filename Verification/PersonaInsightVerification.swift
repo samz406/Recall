@@ -18,7 +18,8 @@ enum PersonaInsightVerification {
         try await cancellationAndCoalescing()
         try await deletionCorrectionsAndWriteFailure()
         try await modelPriority()
-        print("PASS: persona independent dates, aging/weak evidence, ownership/quote validation, bounded input, dominance/mixed evidence, strength ordering, guidance-only Ask injection, explicit override, keep-as-preference, unrelated-edit stability, feedback/personalization, retries/restart, regeneration, deletion/privacy/reset races, cancellation/coalescing, write rollback and foreground priority")
+        try await portraitDiscoveryAndAskAttribution()
+        print("PASS: persona independent dates, aging/weak evidence, ownership/quote validation, bounded input, dominance/mixed evidence, strength ordering, guidance-only Ask injection, explicit override, keep-as-preference, unrelated-edit stability, feedback/personalization, retries/restart, regeneration, deletion/privacy/reset races, cancellation/coalescing, write rollback, foreground priority, portrait discovery inbox and Ask personal-context attribution")
     }
     static func independentDatesAndDecay() throws {
         let today = Calendar.current.startOfDay(for: .now)
@@ -327,6 +328,125 @@ enum PersonaInsightVerification {
         let answer = try await client.answer(to: LLMRequest(question: "synthetic foreground", context: [], purpose: .chat))
         try expect(answer.content == "synthetic response", "主动请求等待后台分析")
         do { _ = try await background.value; throw Failure(errorDescription: "主动请求未抢占后台调用") } catch is CancellationError { }
+    }
+
+    @MainActor
+    static func portraitDiscoveryAndAskAttribution() async throws {
+        let now = Date.now
+        let calendar = Calendar.current
+        let today = calendar.startOfDay(for: now)
+        let storage = try RecallStorage(rootURL: FileManager.default.temporaryDirectory.appendingPathComponent("about-me-portrait-" + UUID().uuidString))
+        defer { try? FileManager.default.removeItem(at: storage.rootURL) }
+
+        // 1. Multi-day active arena + stalled topic + reference isolation + punctuation-variant quote & scene
+        let d1 = today.addingTimeInterval(-86_400 * 2)
+        let d2 = today.addingTimeInterval(-86_400 * 1)
+        let stalledDate = today.addingTimeInterval(-86_400 * 12)
+        let arenaCap1 = CaptureRecord(eventTemplate: .manualMoment, createdAt: d1, sourceAppName: "Synthetic IDE", sourceBundleIdentifier: "synthetic.ide", contentHash: "arena-1", ocrText: "我习惯先核对索引版本，再更新界面状态。", textOrigin: .userInput)
+        let arenaCap2 = CaptureRecord(eventTemplate: .manualMoment, createdAt: d2, sourceAppName: "Synthetic IDE", sourceBundleIdentifier: "synthetic.ide", contentHash: "arena-2", ocrText: "完成核心归并校验，补充了离线回归测试。", textOrigin: .userInput)
+        let stalledCap = CaptureRecord(eventTemplate: .manualMoment, createdAt: stalledDate, sourceAppName: "Synthetic Notes", sourceBundleIdentifier: "synthetic.notes", contentHash: "stalled-1", ocrText: "图标边距调整待确认。", textOrigin: .userInput)
+        let refCap = CaptureRecord(eventTemplate: .manualMoment, createdAt: d2, sourceAppName: "Synthetic Reader", sourceBundleIdentifier: "synthetic.reader", contentHash: "ref-1", ocrText: "外部文章观点：每天扫描全部浏览历史。", textOrigin: .screenOCR)
+
+        var sum1 = DailySummary(day: d1, createdAt: d1.addingTimeInterval(3_600), content: "合成回顾1", sourceCaptureIDs: [arenaCap1.id], todos: [], generationKind: .cloud)
+        sum1.ledger = [DailyMatterLedgerEntry(topic: "合成记忆引擎升级", kind: .matter, status: "inProgress", section: "progress", title: "核对索引版本", detail: arenaCap1.ocrText, ownedByUser: true, quotes: [DailyLedgerQuote(text: arenaCap1.ocrText, sourceIDs: [arenaCap1.id], speaker: "user")], evidenceIDs: [arenaCap1.id], occurredAt: d1)]
+
+        var sum2 = DailySummary(day: d2, createdAt: d2.addingTimeInterval(3_600), content: "合成回顾2", sourceCaptureIDs: [arenaCap2.id, refCap.id], todos: [], generationKind: .cloud)
+        sum2.ledger = [
+            DailyMatterLedgerEntry(topic: "合成记忆引擎升级", kind: .matter, status: "inProgress", section: "progress", title: "补充离线回归测试", detail: arenaCap2.ocrText, ownedByUser: true, quotes: [DailyLedgerQuote(text: arenaCap2.ocrText, sourceIDs: [arenaCap2.id], speaker: "user")], evidenceIDs: [arenaCap2.id], occurredAt: d2),
+            DailyMatterLedgerEntry(topic: "外部浏览器历史文章", kind: .reference, status: "explored", section: "notes", title: "外部观点", detail: refCap.ocrText, ownedByUser: false, quotes: [DailyLedgerQuote(text: refCap.ocrText, sourceIDs: [refCap.id], speaker: "other")], evidenceIDs: [refCap.id], occurredAt: d2)
+        ]
+
+        var sumStalled = DailySummary(day: stalledDate, createdAt: stalledDate.addingTimeInterval(3_600), content: "合成旧回顾", sourceCaptureIDs: [stalledCap.id], todos: [], generationKind: .cloud)
+        sumStalled.ledger = [DailyMatterLedgerEntry(topic: "合成图标收尾", kind: .matter, status: "pending", section: "actions", title: "图标边距待确认", detail: stalledCap.ocrText, ownedByUser: true, quotes: [DailyLedgerQuote(text: stalledCap.ocrText, sourceIDs: [stalledCap.id], speaker: "user")], evidenceIDs: [stalledCap.id], occurredAt: stalledDate)]
+
+        // Punctuation tolerance + scene parsing in PersonaInsightEngine
+        let insightEngine = PersonaInsightEngine()
+        let ev1 = insightEngine.evidence(for: sum1)
+        let parsedWithScene = try insightEngine.observations(
+            from: #"{"traits":[{"dimension":"decisionStyle","scene":"排查状态问题时","habit":"你习惯先核对索引版本再改界面","guidance":"给建议时先说明底层状态边界，不省略截止条件","evidenceID":"\#(ev1[0].id)","evidence":"我习惯先核对索引版本, 再更新界面状态","confidence":0.85}]}"#,
+            evidence: ev1,
+            day: d1,
+            dailySummaryID: sum1.id,
+            sourceVersion: "v-scene"
+        )
+        try expect(parsedWithScene.count == 1 && parsedWithScene[0].scene == "排查状态问题时", "场景标签或全半角标点容错核对未生效")
+
+        var initialState = RecallState(captures: [arenaCap1, arenaCap2, stalledCap, refCap], dailySummaries: [sum1, sum2, sumStalled])
+        initialState.privacy.cloudUseEnabled = true
+        initialState.personaProfileSettings.enabled = true
+        initialState.llmConfiguration = LLMConfiguration(provider: .openAICompatible, baseURLString: "https://synthetic.invalid/v1", model: "synthetic")
+        initialState.llmConfiguration.credentialReference = UUID().uuidString
+        initialState.memoryKnowledge = MemoryKnowledgeEngine().reconcile(initialState, force: true, now: now)
+        initialState.reconcilePersonaProfile(now: now)
+
+        // Add mixed-dimension observations across different scenes to verify contextual patterns still surface instead of a dead-end
+        var obsA = parsedWithScene[0]
+        obsA.sourceVersion = initialState.personaSourceVersion(sum1)
+        var obsB = PersonaTraitObservation(dimension: .decisionStyle, value: "decisive_fast", evidenceQuote: "完成核心归并校验", confidence: 0.82, day: d2, sourceDailySummaryID: sum2.id)
+        obsB.scene = "处理明确回归项时"
+        obsB.guidance = "直接给出可执行的验证步骤"
+        obsB.sourceVersion = initialState.personaSourceVersion(sum2)
+        obsB.evidenceID = insightEngine.evidence(for: sum2).first?.id
+        initialState.personaTraitObservations = [obsA, obsB]
+
+        let encoder = JSONEncoder(); encoder.dateEncodingStrategy = .iso8601
+        try encoder.encode(initialState).write(to: storage.stateURL)
+        let store = try FileMemoryStore(storage: storage, deferMaintenance: true, credentials: InMemoryCredentialStore())
+
+        var snap = await store.snapshot()
+        let portrait = AboutMePortraitEngine.build(in: snap, now: now, calendar: calendar)
+        try expect(portrait.arenas.contains { $0.title == "合成记忆引擎升级" && $0.activeDays == 2 }, "未聚合多日活跃主线")
+        try expect(!portrait.arenas.contains { $0.title.contains("外部") }, "阅读资料泄漏进个人主线")
+        try expect(portrait.stalledTopics.contains { $0.title == "合成图标收尾" && $0.daysIdle >= 10 }, "未识别搁置超期的卡点主题")
+        try expect(portrait.contextualPatterns.count == 2, "不同场景的观察被吞没而未按场景保留")
+        try expect(portrait.candidates.contains { $0.kind == .goal && $0.title.contains("合成记忆引擎升级") }, "零明确记忆时未生成主线发现候选")
+
+        // Confirming a candidate turns it into an active explicit memory; dismissing hides & can be restored
+        let focusCandidate = portrait.candidates.first { $0.kind == .goal }!
+        _ = try await store.confirmAboutMeCandidate(focusCandidate, now: now)
+        let styleCandidate = portrait.candidates.first { $0.key != focusCandidate.key }!
+        try await store.dismissAboutMeCandidate(styleCandidate)
+        snap = await store.snapshot()
+        let afterConfirm = AboutMePortraitEngine.build(in: snap, now: now, calendar: calendar)
+        try expect(snap.memoryKnowledge.claims.contains { $0.explicit && $0.kind == .goal && $0.usable(at: now) }, "确认候选未保存为长期明确记忆")
+        try expect(!afterConfirm.candidates.contains { $0.key == styleCandidate.key }, "已忽略的发现候选仍重复出现")
+        try await store.restoreDismissedAboutMeCandidates()
+        snap = await store.snapshot()
+        try expect(snap.personaProfileSettings.dismissedDiscoveryKeys.isEmpty, "恢复忽略候选未清空记录")
+
+        // 2. Explicit role/focus memory applies in Ask even without repeating the project name, and populates appliedMemoryClaimIDs
+        let roleDirective = MemoryDirective.fromUserInput("我目前最核心的角色和主线项目是：负责 Atlas 本地存储改造")!
+        try expect(roleDirective.kind == .goal, "引导式角色主线输入未归类为 goal")
+        _ = try await store.remember(roleDirective, now: now)
+        snap = await store.snapshot()
+        let resolvedForGenericQuestion = PersonalMemoryContext.resolve(in: snap, question: "下一步方案设计要注意什么", now: now)
+        try expect(resolvedForGenericQuestion.text.contains("Atlas 本地存储改造") && !resolvedForGenericQuestion.claimIDs.isEmpty, "明确的角色主线记忆在未点名提问中被遗漏")
+
+        let askModel = AskPersonalProbe(citeID: arenaCap2.id)
+        let assistant = MemoryAssistant(store: store)
+        let personalizedReply = try await assistant.ask("合成记忆引擎升级有什么进展", model: askModel)
+        try expect(!(personalizedReply.appliedMemoryClaimIDs ?? []).isEmpty, "问一问回答未记录实际引用的关于我条目 ID")
+        let firstPromptSupplement = await askModel.lastSupplement()
+        try expect(firstPromptSupplement.contains("Atlas 本地存储改造"), "问一问请求未注入用户的明确角色主线")
+
+        let neutralReply = try await assistant.ask("合成记忆引擎升级有什么进展", model: askModel, skipPersonalContext: true)
+        try expect((neutralReply.appliedMemoryClaimIDs ?? []).isEmpty, "无个人偏好重答仍记录了个人记忆引用")
+        let neutralSupplement = await askModel.lastSupplement()
+        try expect(!neutralSupplement.contains("Atlas 本地存储改造"), "无个人偏好重答仍注入了关于我上下文")
+    }
+
+    private actor AskPersonalProbe: LLMResponding {
+        let citeID: UUID
+        private var supplements: [String] = []
+        init(citeID: UUID) { self.citeID = citeID }
+        func answer(to request: LLMRequest) async throws -> LLMAnswer {
+            if request.purpose == .chatPlanning || request.purpose == .chat {
+                supplements.append(request.supplementaryContext ?? "")
+            }
+            let body = #"{"answer":"已完成核心归并校验并补充离线回归测试 [1]","citations":[""# + citeID.uuidString + #""]}"#
+            return LLMAnswer(content: body, citedCaptureIDs: [citeID])
+        }
+        func lastSupplement() -> String { supplements.last ?? "" }
     }
 }
 

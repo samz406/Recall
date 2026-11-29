@@ -39,40 +39,34 @@ struct MatterWorkspaceView: View {
         return haystack.localizedCaseInsensitiveContains(search)
     }
 
-    private var searchedFiles: [MatterFile] {
-        model.matterFiles.filter(matchesSearch)
+    private struct TopicsProjection {
+        let split: (active: [MatterFile], dormant: [MatterFile], done: [MatterFile])
+        let filtered: [MatterFile]
+        let effectiveSelectedID: String?
     }
 
-    private var lifecycleSections: (active: [MatterFile], dormant: [MatterFile], done: [MatterFile]) {
-        TopicListPresentation.sections(searchedFiles, registry: model.state.topicRegistry)
-    }
-
-    private var filteredFiles: [MatterFile] {
-        let split = lifecycleSections
-        switch filter {
-        case .all:
-            return split.active + split.dormant + split.done
-        case .active:
-            return split.active
-        case .dormant:
-            return split.dormant
-        case .completed:
-            return split.done
+    private func computeTopicsProjection() -> TopicsProjection {
+        let searched = search.isEmpty ? model.matterFiles : model.matterFiles.filter(matchesSearch)
+        let split = TopicListPresentation.sections(searched, registry: model.state.topicRegistry)
+        let filtered: [MatterFile] = switch filter {
+        case .all: split.active + split.dormant + split.done
+        case .active: split.active
+        case .dormant: split.dormant
+        case .completed: split.done
         }
-    }
-
-    private var effectiveSelectedID: String? {
-        if let selectedTopicID, filteredFiles.contains(where: { $0.id == selectedTopicID }) {
-            return selectedTopicID
+        let resolvedID: String?
+        if let selectedTopicID, filtered.contains(where: { $0.id == selectedTopicID }) {
+            resolvedID = selectedTopicID
+        } else if let selectedTopicID, model.matterFiles.contains(where: { $0.id == selectedTopicID }) {
+            resolvedID = selectedTopicID
+        } else {
+            resolvedID = split.active.first?.id ?? filtered.first?.id
         }
-        if let selectedTopicID, model.matterFiles.contains(where: { $0.id == selectedTopicID }) {
-            return selectedTopicID
-        }
-        return lifecycleSections.active.first?.id ?? filteredFiles.first?.id
+        return TopicsProjection(split: split, filtered: filtered, effectiveSelectedID: resolvedID)
     }
 
     private var recentTopicTitles: [String] {
-        Array(lifecycleSections.active.map(\.title).prefix(4))
+        Array(TopicListPresentation.sections(model.matterFiles, registry: model.state.topicRegistry).active.map(\.title).prefix(4))
     }
 
     var body: some View {
@@ -216,18 +210,19 @@ struct MatterWorkspaceView: View {
     // MARK: - Topics Split / Adaptive Workspace
 
     private var topicsWorkspace: some View {
-        GeometryReader { viewport in
+        let projection = computeTopicsProjection()
+        return GeometryReader { viewport in
             let splitMode = viewport.size.width >= 840 && !model.matterFiles.isEmpty
             if splitMode {
                 let masterWidth = min(400, max(330, floor(viewport.size.width * 0.36)))
                 HStack(spacing: 0) {
-                    topicsMasterPane(splitMode: true)
+                    topicsMasterPane(splitMode: true, projection: projection)
                         .frame(width: masterWidth, height: viewport.size.height, alignment: .topLeading)
                     Rectangle()
                         .fill(RecallPalette.border)
                         .frame(width: 1, height: viewport.size.height)
                     Group {
-                        if let activeID = effectiveSelectedID {
+                        if let activeID = projection.effectiveSelectedID {
                             TopicDetailContentView(
                                 topicID: activeID,
                                 embedded: true,
@@ -256,7 +251,7 @@ struct MatterWorkspaceView: View {
                 }
             } else {
                 ScrollView {
-                    topicsListBody(splitMode: false)
+                    topicsListBody(splitMode: false, projection: projection)
                         .padding(24)
                         .frame(maxWidth: 960)
                         .frame(maxWidth: .infinity)
@@ -266,12 +261,12 @@ struct MatterWorkspaceView: View {
         }
     }
 
-    private func topicsMasterPane(splitMode: Bool) -> some View {
+    private func topicsMasterPane(splitMode: Bool, projection: TopicsProjection) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             VStack(alignment: .leading, spacing: 10) {
                 TextField(t("搜索主题、进展或曾用名", "Search topics, progress or aliases"), text: $search)
                     .textFieldStyle(.roundedBorder)
-                filterChipsRow
+                filterChipsRow(split: projection.split)
             }
             .padding(.horizontal, 16)
             .padding(.top, 16)
@@ -285,7 +280,7 @@ struct MatterWorkspaceView: View {
             }
 
             ScrollView {
-                topicsListBody(splitMode: splitMode)
+                topicsListBody(splitMode: splitMode, projection: projection)
                     .padding(.horizontal, 14)
                     .padding(.bottom, 20)
             }
@@ -294,9 +289,8 @@ struct MatterWorkspaceView: View {
         .background(RecallPalette.background)
     }
 
-    private var filterChipsRow: some View {
-        let split = lifecycleSections
-        return ScrollView(.horizontal, showsIndicators: false) {
+    private func filterChipsRow(split: (active: [MatterFile], dormant: [MatterFile], done: [MatterFile])) -> some View {
+        ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 6) {
                 filterChip(t("全部", "All"), value: .all)
                 filterChip(t("推进中 \(split.active.count)", "In progress \(split.active.count)"), value: .active)
@@ -322,11 +316,14 @@ struct MatterWorkspaceView: View {
     }
 
     @ViewBuilder
-    private func topicsListBody(splitMode: Bool) -> some View {
+    private func topicsListBody(splitMode: Bool, projection: TopicsProjection) -> some View {
+        let split = projection.split
+        let filteredFiles = projection.filtered
+        let selectedIDForList = projection.effectiveSelectedID
         LazyVStack(alignment: .leading, spacing: 10) {
             if !splitMode && !model.matterFiles.isEmpty {
                 HStack(spacing: 10) {
-                    filterChipsRow
+                    filterChipsRow(split: split)
                     Spacer(minLength: 8)
                     TextField(t("搜索主题或内容", "Search topics"), text: $search)
                         .textFieldStyle(.roundedBorder)
@@ -365,9 +362,8 @@ struct MatterWorkspaceView: View {
                 }
                 .recallSurface()
             } else if filter == .all && search.isEmpty {
-                let split = lifecycleSections
                 if !split.active.isEmpty {
-                    groupedActiveList(Array(split.active.prefix(limit)), splitMode: splitMode)
+                    groupedActiveList(Array(split.active.prefix(limit)), splitMode: splitMode, activeID: selectedIDForList, lifecycleOverride: .active)
                 } else {
                     Text(t("当前没有推进中的主题。", "No active topics right now."))
                         .font(.caption)
@@ -379,7 +375,7 @@ struct MatterWorkspaceView: View {
                     DisclosureGroup(isExpanded: $showDormant) {
                         LazyVStack(alignment: .leading, spacing: 8) {
                             ForEach(Array(split.dormant.prefix(limit))) { file in
-                                card(file, splitMode: splitMode)
+                                card(file, splitMode: splitMode, activeID: selectedIDForList, lifecycleOverride: .dormant)
                             }
                         }
                         .padding(.top, 8)
@@ -395,7 +391,7 @@ struct MatterWorkspaceView: View {
                     DisclosureGroup(isExpanded: $showDone) {
                         LazyVStack(alignment: .leading, spacing: 8) {
                             ForEach(Array(split.done.prefix(limit))) { file in
-                                card(file, splitMode: splitMode)
+                                card(file, splitMode: splitMode, activeID: selectedIDForList, lifecycleOverride: .done)
                             }
                         }
                         .padding(.top, 8)
@@ -407,7 +403,13 @@ struct MatterWorkspaceView: View {
                     .padding(.top, 4)
                 }
             } else {
-                groupedActiveList(Array(filteredFiles.prefix(limit)), splitMode: splitMode)
+                let knownLifecycle: Topic.Lifecycle? = switch filter {
+                case .all: nil
+                case .active: .active
+                case .dormant: .dormant
+                case .completed: .done
+                }
+                groupedActiveList(Array(filteredFiles.prefix(limit)), splitMode: splitMode, activeID: selectedIDForList, lifecycleOverride: knownLifecycle)
             }
 
             if filteredFiles.count > limit {
@@ -447,12 +449,12 @@ struct MatterWorkspaceView: View {
     }
 
     @ViewBuilder
-    private func groupedActiveList(_ items: [MatterFile], splitMode: Bool) -> some View {
+    private func groupedActiveList(_ items: [MatterFile], splitMode: Bool, activeID: String?, lifecycleOverride: Topic.Lifecycle? = nil) -> some View {
         let hasProjects = model.state.topicRegistry.topics.contains(where: \.isProject)
         let groups = TopicListPresentation.groupedByProject(items, registry: model.state.topicRegistry)
         if !hasProjects || (groups.count == 1 && groups[0].project == nil) {
             ForEach(items) { file in
-                card(file, splitMode: splitMode)
+                card(file, splitMode: splitMode, activeID: activeID, lifecycleOverride: lifecycleOverride)
             }
         } else {
             ForEach(Array(groups.enumerated()), id: \.offset) { _, group in
@@ -499,7 +501,7 @@ struct MatterWorkspaceView: View {
 
                         if !isCollapsed {
                             ForEach(group.files) { file in
-                                card(file, splitMode: splitMode)
+                                card(file, splitMode: splitMode, activeID: activeID, lifecycleOverride: lifecycleOverride)
                             }
                         }
                     }
@@ -512,7 +514,7 @@ struct MatterWorkspaceView: View {
                             .padding(.top, 6)
                     }
                     ForEach(group.files) { file in
-                        card(file, splitMode: splitMode)
+                        card(file, splitMode: splitMode, activeID: activeID, lifecycleOverride: lifecycleOverride)
                     }
                 }
             }
@@ -549,10 +551,10 @@ struct MatterWorkspaceView: View {
         .accessibilityAddTraits(tab == value ? .isSelected : [])
     }
 
-    private func card(_ file: MatterFile, splitMode: Bool) -> some View {
-        let reading = TopicReading(file: file, review: model.state.topicReviews.first { $0.id == file.id })
-        let lifecycle = TopicListPresentation.lifecycle(for: file, registry: model.state.topicRegistry)
-        let isSelected = splitMode && effectiveSelectedID == file.id
+    private func card(_ file: MatterFile, splitMode: Bool, activeID: String?, lifecycleOverride: Topic.Lifecycle? = nil) -> some View {
+        let summary = model.topicCardSummary(for: file)
+        let lifecycle = lifecycleOverride ?? TopicListPresentation.lifecycle(for: file, registry: model.state.topicRegistry)
+        let isSelected = splitMode && activeID == file.id
         let isBlocked = lifecycle == .active && file.latest.status == .blocked
         let isPending = lifecycle == .active && file.latest.status == .pending
 
@@ -590,8 +592,8 @@ struct MatterWorkspaceView: View {
                         Text(t("保存中…", "Saving…"))
                             .font(.caption2)
                             .foregroundStyle(RecallPalette.secondary)
-                    } else if reading.timelineEntries.count > 1 {
-                        Text("\(reading.timelineEntries.count)")
+                    } else if summary.timelineCount > 1 {
+                        Text("\(summary.timelineCount)")
                             .font(.caption2.monospacedDigit())
                             .foregroundStyle(RecallPalette.secondary)
                             .padding(.horizontal, 5)
@@ -602,7 +604,7 @@ struct MatterWorkspaceView: View {
                         .font(.caption)
                         .foregroundStyle(RecallPalette.secondary)
                 }
-                Text(reading.headline)
+                Text(summary.headline)
                     .font(.system(size: 13))
                     .foregroundStyle(RecallPalette.secondary)
                     .lineLimit(2)
@@ -725,7 +727,8 @@ struct MatterWorkspaceView: View {
             selectedTopicID = requestedID
             model.selectedWorkspaceTopicID = nil
         } else if selectedTopicID == nil {
-            selectedTopicID = lifecycleSections.active.first?.id ?? model.matterFiles.first?.id
+            let split = TopicListPresentation.sections(model.matterFiles, registry: model.state.topicRegistry)
+            selectedTopicID = split.active.first?.id ?? model.matterFiles.first?.id
         }
         if case .knowledge = model.destination { tab = .knowledge; model.destination = nil }
         if case .record = model.destination { tab = .timeline }
@@ -825,8 +828,8 @@ private struct TopicDetailContentView: View {
     @State private var quickQuestion = ""
 
     private var file: MatterFile? {
-        let canonical = model.state.canonicalTopicID(topicID)
-        return model.matterFiles.first { $0.id == topicID || model.state.canonicalTopicID($0.id) == canonical }
+        let lookup = model.matterFileLookupTable()
+        return lookup[topicID] ?? lookup[model.state.canonicalTopicID(topicID)]
     }
 
     private func topicAgreements(for file: MatterFile) -> [MemoryClaim] {
@@ -1245,7 +1248,7 @@ private struct TopicDetailContentView: View {
         let isBlocked = entry.status == .blocked
         let dotColor = isBlocked ? RecallPalette.warning : (entry.status == .explored ? RecallPalette.secondary : RecallPalette.accent)
         let sources = entry.evidenceIDs.compactMap { id in
-            model.memoryWorkspace?.sources[id] ?? model.state.captures.first { $0.id == id }
+            model.captureRecord(id: id)
         }
 
         return HStack(alignment: .top, spacing: 14) {

@@ -147,6 +147,59 @@ public enum CaptureUnderstandingError: LocalizedError {
 
 public enum CaptureUnderstandingEngine {
     public static let version = 1
+
+    /// Pre-indexed source lookup and memoized SHA-256 version check for batch reads (such as Today commitments).
+    /// Avoids rebuilding `[UUID: CaptureRecord]` and re-hashing unchanged captures `O(N²)` times in a single pass.
+    public struct Validator {
+        private let state: RecallState
+        private let sources: [UUID: CaptureRecord]
+        private let excludedBundles: Set<String>
+        private let invalidIDs: Set<UUID>
+        private let nonTopicCorrections: [MatterCorrection]
+        private var versionCache: [UUID: String?] = [:]
+
+        public init(state: RecallState) {
+            self.state = state
+            self.sources = Dictionary(state.captures.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+            self.excludedBundles = state.privacy.excludedBundleIdentifiers
+            self.invalidIDs = Set(
+                state.matterCorrections
+                    .filter { $0.kind == .notMine || $0.kind == .inaccurate }
+                    .flatMap(\.evidenceIDs)
+            )
+            self.nonTopicCorrections = state.matterCorrections.filter { !$0.isTopicCompletion }
+        }
+
+        private func isEligible(_ source: CaptureRecord) -> Bool {
+            !source.searchableText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                && source.memoryDirective == nil && source.manualMatter == nil && source.isMemoryEvidenceArchive != true
+                && source.eventTemplate != .dailyReview
+                && !excludedBundles.contains(source.sourceBundleIdentifier ?? "")
+                && !invalidIDs.contains(source.id)
+        }
+
+        public mutating func currentSourceVersion(for id: UUID) -> String? {
+            if let cached = versionCache[id] { return cached }
+            guard let source = sources[id], isEligible(source) else {
+                versionCache[id] = .some(nil)
+                return nil
+            }
+            var copy = SummaryFeedbackLearning.adjusted(source, in: state)
+            copy.understanding = nil
+            let computed = MemoryKnowledgeEngine.version(of: copy, corrections: nonTopicCorrections)
+            versionCache[id] = .some(computed)
+            return computed
+        }
+
+        public mutating func isCurrent(_ result: CaptureUnderstanding) -> Bool {
+            guard result.processorVersion == CaptureUnderstandingEngine.version, !result.sourceVersions.isEmpty else { return false }
+            for (id, signature) in result.sourceVersions {
+                guard currentSourceVersion(for: id) == signature else { return false }
+            }
+            return true
+        }
+    }
+
     public static func sourceVersion(_ source: CaptureRecord, in state: RecallState) -> String {
         var copy = SummaryFeedbackLearning.adjusted(source, in: state)
         copy.understanding = nil
@@ -161,9 +214,20 @@ public enum CaptureUnderstandingEngine {
     }
     public static func isCurrent(_ result: CaptureUnderstanding, in state: RecallState) -> Bool {
         guard result.processorVersion == version, !result.sourceVersions.isEmpty else { return false }
-        let sources = Dictionary(uniqueKeysWithValues: state.captures.map { ($0.id, $0) })
+        let wanted = Set(result.sourceVersions.keys)
+        var matched: [UUID: CaptureRecord] = [:]
+        matched.reserveCapacity(wanted.count)
+        for capture in state.captures where wanted.contains(capture.id) {
+            matched[capture.id] = capture
+            if matched.count == wanted.count { break }
+        }
+        guard matched.count == wanted.count else { return false }
+        let nonTopicCorrections = state.matterCorrections.filter { !$0.isTopicCompletion }
         return result.sourceVersions.allSatisfy { id, signature in
-            sources[id].map { eligible($0, in: state) && sourceVersion($0, in: state) == signature } ?? false
+            guard let source = matched[id], eligible(source, in: state) else { return false }
+            var copy = SummaryFeedbackLearning.adjusted(source, in: state)
+            copy.understanding = nil
+            return MemoryKnowledgeEngine.version(of: copy, corrections: nonTopicCorrections) == signature
         }
     }
 

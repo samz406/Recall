@@ -15,9 +15,20 @@ public enum TopicListPresentation {
     /// 细分三态：进行中、已搁置（手动放一放或超 14 天无动静）、已完成/归档。
     public static func sections(_ files: [MatterFile], now: Date = .now, calendar: Calendar = .current,
                                 registry: TopicRegistry = TopicRegistry()) -> (active: [MatterFile], dormant: [MatterFile], done: [MatterFile]) {
+        guard !files.isEmpty else { return ([], [], []) }
+        let lookup = TopicLookup(registry: registry)
         var active: [MatterFile] = [], dormant: [MatterFile] = [], done: [MatterFile] = []
+        active.reserveCapacity(files.count)
         for file in files {
-            switch lifecycle(for: file, now: now, calendar: calendar, registry: registry) {
+            let resolvedLifecycle: Topic.Lifecycle
+            if registry.topics.isEmpty {
+                if file.latest.status == .completed { resolvedLifecycle = .done }
+                else if file.latest.status.isOpenMatter && !file.needsStatusUpdate(at: now, calendar: calendar) { resolvedLifecycle = .active }
+                else { resolvedLifecycle = file.latest.status.isOpenMatter ? .dormant : .done }
+            } else {
+                resolvedLifecycle = TopicRegistry.lifecycle(for: file, topic: lookup.resolve(file), now: now, calendar: calendar)
+            }
+            switch resolvedLifecycle {
             case .active: active.append(file)
             case .dormant: dormant.append(file)
             case .done, .archived: done.append(file)
@@ -36,12 +47,13 @@ public enum TopicListPresentation {
 
     /// 按项目分组：项目 → 主题。没有父项目或项目已不存在的主题归入 `project == nil` 组，排在最后。
     public static func groupedByProject(_ files: [MatterFile], registry: TopicRegistry) -> [(project: Topic?, files: [MatterFile])] {
-        guard !registry.topics.isEmpty else { return [(nil, files)] }
+        guard !registry.topics.isEmpty, !files.isEmpty else { return [(nil, files)] }
+        let lookup = TopicLookup(registry: registry)
         var buckets: [UUID: [MatterFile]] = [:]
         var loose: [MatterFile] = []
         for file in files {
-            let topic = registry.resolvedTopic(for: file)
-            if let parent = topic?.parentID, let project = registry.topic(id: parent), project.isProject {
+            let topic = lookup.resolve(file)
+            if let parent = topic?.parentID, let project = lookup.project(id: parent) {
                 buckets[project.id, default: []].append(file)
             } else {
                 loose.append(file)
@@ -52,6 +64,55 @@ public enum TopicListPresentation {
             .sorted { ($0.lastEventAt ?? .distantPast) > ($1.lastEventAt ?? .distantPast) }
             .map { (project: Optional($0), files: buckets[$0.id] ?? []) }
         return projects + (loose.isEmpty ? [] : [(project: nil, files: loose)])
+    }
+
+    private struct TopicLookup {
+        private let registry: TopicRegistry
+        private let byUUID: [UUID: Topic]
+        private let byNameKey: [String: Topic]
+
+        init(registry: TopicRegistry) {
+            self.registry = registry
+            var uuidMap: [UUID: Topic] = [:]
+            uuidMap.reserveCapacity(registry.topics.count)
+            var nameMap: [String: Topic] = [:]
+            nameMap.reserveCapacity(registry.topics.count * 2)
+            for topic in registry.topics {
+                uuidMap[topic.id] = topic
+                let titleKey = DailyKnowledgeEngine.topicKey(topic.title)
+                if !titleKey.isEmpty, nameMap[titleKey] == nil {
+                    nameMap[titleKey] = topic
+                }
+                for alias in topic.aliases {
+                    let aliasKey = DailyKnowledgeEngine.topicKey(alias)
+                    if !aliasKey.isEmpty, nameMap[aliasKey] == nil {
+                        nameMap[aliasKey] = topic
+                    }
+                }
+            }
+            self.byUUID = uuidMap
+            self.byNameKey = nameMap
+        }
+
+        func project(id: UUID) -> Topic? {
+            guard let topic = byUUID[id], topic.isProject else { return nil }
+            return topic
+        }
+
+        func resolve(_ file: MatterFile) -> Topic? {
+            let canonical = registry.canonicalID(file.id)
+            if canonical.hasPrefix("topic:"),
+               let uuid = UUID(uuidString: String(canonical.dropFirst("topic:".count))),
+               let found = byUUID[uuid] {
+                return found
+            }
+            if let uuid = UUID(uuidString: canonical), let found = byUUID[uuid] {
+                return found
+            }
+            let trimmed = file.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return nil }
+            return byNameKey[DailyKnowledgeEngine.topicKey(trimmed)]
+        }
     }
 
     public static func relativeTime(_ date: Date, now: Date = .now, calendar: Calendar = .current) -> String {

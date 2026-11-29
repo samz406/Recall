@@ -400,15 +400,52 @@ public struct ConversationContextManager: Sendable {
             sections.append(existingSummary)
         }
         if !messages.isEmpty {
-            let lines = messages.map { message in
+            let lines = messages.compactMap { message -> String? in
+                guard message.role == .user || message.role == .assistant else { return nil }
                 let prefix = message.role == .user ? "用户" : "Recall"
                 let text = message.content.replacingOccurrences(of: "\n", with: " ").bounded(to: 360)
                 return "- \(prefix)：\(text)"
             }
-            sections.append("已压缩的历史对话：\n" + lines.joined(separator: "\n"))
+            if !lines.isEmpty {
+                sections.append("已压缩的历史对话：\n" + lines.joined(separator: "\n"))
+            }
         }
         let combined = sections.joined(separator: "\n\n")
-        return combined.boundedKeepingTail(to: maxSummaryCharacters)
+        return combined.isEmpty ? nil : combined.boundedKeepingTail(to: maxSummaryCharacters)
+    }
+
+    /// 确定性本地上下文压缩（用于本地模式或云端压缩回退，自动做敏感信息脱敏）。
+    public func buildCompactSummary(
+        existingSummary: String?,
+        messages: [ConversationMessage],
+        focus: String? = nil,
+        limit: Int = 1_800
+    ) -> String {
+        let privacy = PrivacyEngine()
+        var sections: [String] = []
+        if let existingSummary = existingSummary?.trimmingCharacters(in: .whitespacesAndNewlines), !existingSummary.isEmpty {
+            sections.append(privacy.redact(existingSummary))
+        }
+        let usable = messages.filter { $0.role == .user || $0.role == .assistant }
+        if !usable.isEmpty {
+            let trimmedFocus = focus?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let lines = usable.map { message -> String in
+                let roleLabel = message.role == .user ? "提问" : "结论"
+                let singleLine = message.content
+                    .components(separatedBy: .newlines)
+                    .map { $0.trimmingCharacters(in: .whitespaces) }
+                    .filter { !$0.isEmpty }
+                    .joined(separator: " ")
+                let charBudget = message.role == .user ? 180 : 280
+                return "- \(roleLabel)：\(privacy.redact(singleLine.bounded(to: charBudget)))"
+            }
+            var header = "会话要点摘要"
+            if !trimmedFocus.isEmpty {
+                header += "（保留重点：\(privacy.redact(trimmedFocus.bounded(to: 80)))）"
+            }
+            sections.append(header + "：\n" + lines.joined(separator: "\n"))
+        }
+        return sections.joined(separator: "\n\n").boundedKeepingTail(to: limit)
     }
 }
 
@@ -802,7 +839,9 @@ private extension String {
         let trimmed = trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? nil : trimmed
     }
+}
 
+extension String {
     func bounded(to limit: Int) -> String {
         guard count > limit else { return self }
         return String(prefix(limit)) + "…"

@@ -52,6 +52,73 @@ extension RecallLayoutPreviews {
         guard host.bitmapImageRepForCachingDisplay(in: host.bounds) != nil else { throw ChatSourceFailure.failed("来源弹层未能显示") }
         model.isThinking = true; model.stopChat()
         guard !model.isThinking else { throw ChatSourceFailure.failed("取消回答仍保留忙碌状态") }
-        print("PASS: native chat-source cache reuse, same-ID correction, deletion/privacy invalidation, waveform and 452-source popover; first synthetic frame \(firstFrame) ms")
+        model.state.messages = [ConversationMessage(role: .user, content: "测试流式中断保留")]
+        model.isThinking = true
+        model.typingMessageContent = "已生成的前半段内容"
+        model.stopChat()
+        guard !model.isThinking,
+              model.typingMessageContent.isEmpty,
+              model.state.messages.last?.role == .assistant,
+              model.state.messages.last?.content.contains("已生成的前半段内容") == true else {
+            throw ChatSourceFailure.failed("停止流式回答未保留已输出正文")
+        }
+        model.state.messages = []
+        try await verifyChatCommandMenuBounds(model: model)
+        print("PASS: native chat-source cache reuse, same-ID correction, deletion/privacy invalidation, waveform, slash-command menu bounds and 452-source popover; first synthetic frame \(firstFrame) ms")
+    }
+
+    @MainActor private static func verifyChatCommandMenuBounds(model: RecallAppModel) async throws {
+        final class Box { var frames: [ChatCommand: CGRect] = [:] }
+        let box = Box()
+        let viewport = NSSize(width: 760, height: 680)
+        let host = NSHostingView(
+            rootView: RecallRootView.previewPage("chat-commands")
+                .onPreferenceChange(ChatCommandFramesKey.self) { frames in
+                    Task { @MainActor in box.frames = frames }
+                }
+                .environmentObject(model)
+                .recallColors()
+                .frame(width: viewport.width, height: viewport.height)
+        )
+        let window = NSWindow(
+            contentRect: NSRect(origin: .zero, size: viewport),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        defer { window.orderOut(nil) }
+        window.contentView = host
+        window.makeKeyAndOrderFront(nil)
+        try await Task.sleep(for: .milliseconds(120))
+        host.layoutSubtreeIfNeeded()
+        host.displayIfNeeded()
+
+        func findTextView(_ view: NSView) -> NSTextView? {
+            if let textView = view as? NSTextView { return textView }
+            for subview in view.subviews {
+                if let found = findTextView(subview) { return found }
+            }
+            return nil
+        }
+        guard let textView = findTextView(host) else {
+            throw ChatSourceFailure.failed("未找到提问输入框视图")
+        }
+        let tvInHost = textView.convert(textView.bounds, to: host)
+        let editorTopY = host.isFlipped ? tvInHost.minY : viewport.height - tvInHost.maxY
+
+        var previousMaxY: CGFloat = 0
+        for command in ChatCommand.allCases {
+            guard let rect = box.frames[command] else {
+                throw ChatSourceFailure.failed("命令浮层缺少 \(command.rawValue) 按钮")
+            }
+            guard rect.height >= 40,
+                  rect.minY >= 0,
+                  rect.maxY <= editorTopY,
+                  rect.maxY <= viewport.height,
+                  rect.minY >= previousMaxY - 1 else {
+                throw ChatSourceFailure.failed("命令 \(command.rawValue) 位置异常或被截断：rect=\(rect) editorTopY=\(editorTopY) viewport=\(viewport)")
+            }
+            previousMaxY = rect.maxY
+        }
     }
 }

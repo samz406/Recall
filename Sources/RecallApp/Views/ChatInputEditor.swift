@@ -6,10 +6,12 @@ struct RecallChatInput: NSViewRepresentable {
     @Binding var text: String
     @Binding var height: CGFloat
     var placeholder: String = ""
+    var focusRequest: Int = 0
     let onFocus: (Bool) -> Void
     let onSubmit: () -> Void
     let onTab: () -> Bool
     let onEscape: () -> Void
+    var onMoveVertical: (Int) -> Bool = { _ in false }
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
     func makeNSView(context: Context) -> NSScrollView { makeScroll(coordinator: context.coordinator) }
@@ -45,9 +47,17 @@ struct RecallChatInput: NSViewRepresentable {
         editor.needsDisplay = true
         editor.setFrameSize(NSSize(width: max(1, scroll.contentSize.width), height: max(44, editor.frame.height)))
         coordinator.measure(editor)
+        if coordinator.lastFocusRequest != focusRequest {
+            coordinator.lastFocusRequest = focusRequest
+            DispatchQueue.main.async { [weak editor] in
+                guard let editor, let window = editor.window, window.firstResponder !== editor else { return }
+                window.makeFirstResponder(editor)
+            }
+        }
     }
     @MainActor final class Coordinator: NSObject, NSTextViewDelegate {
         var parent: RecallChatInput
+        var lastFocusRequest: Int = 0
         init(_ parent: RecallChatInput) { self.parent = parent }
         func textDidBeginEditing(_ notification: Notification) { parent.onFocus(true) }
         func textDidEndEditing(_ notification: Notification) { parent.onFocus(false) }
@@ -72,6 +82,8 @@ struct RecallChatInput: NSViewRepresentable {
                 if !parent.onTab() { textView.window?.selectNextKeyView(nil) }
                 return true
             }
+            if commandSelector == #selector(NSResponder.moveUp(_:)) { return parent.onMoveVertical(-1) }
+            if commandSelector == #selector(NSResponder.moveDown(_:)) { return parent.onMoveVertical(1) }
             if commandSelector == #selector(NSResponder.cancelOperation(_:)) { parent.onEscape(); return true }
             return false
         }
@@ -105,9 +117,24 @@ private final class RecallInputTextView: NSTextView {
 
 extension RecallChatInput {
     @MainActor static func verifyKeyboardBehavior() async throws {
-        final class Probe { var text = "首行"; var height: CGFloat = 44; var sends = 0; var escapes = 0 }
+        final class Probe {
+            var text = "首行"; var height: CGFloat = 44; var sends = 0; var escapes = 0
+            var interceptVertical = false; var verticalSteps: [Int] = []
+        }
         let probe = Probe()
-        let input = RecallChatInput(text: Binding(get: { probe.text }, set: { probe.text = $0 }), height: Binding(get: { probe.height }, set: { probe.height = $0 }), onFocus: { _ in }, onSubmit: { probe.sends += 1 }, onTab: { false }, onEscape: { probe.escapes += 1 })
+        let input = RecallChatInput(
+            text: Binding(get: { probe.text }, set: { probe.text = $0 }),
+            height: Binding(get: { probe.height }, set: { probe.height = $0 }),
+            onFocus: { _ in },
+            onSubmit: { probe.sends += 1 },
+            onTab: { false },
+            onEscape: { probe.escapes += 1 },
+            onMoveVertical: { step in
+                guard probe.interceptVertical else { return false }
+                probe.verticalSteps.append(step)
+                return true
+            }
+        )
         let coordinator = input.makeCoordinator()
         let scroll = input.makeScroll(coordinator: coordinator)
         let editor = scroll.documentView as! RecallInputTextView
@@ -124,11 +151,22 @@ extension RecallChatInput {
         }
         enter(shift: true)
         guard probe.text.contains("\n"), probe.sends == 0 else { throw KeyboardFailure.contract }
+        guard !coordinator.textView(editor, doCommandBy: #selector(NSResponder.moveUp(_:))),
+              !coordinator.textView(editor, doCommandBy: #selector(NSResponder.moveDown(_:))),
+              probe.verticalSteps.isEmpty else { throw KeyboardFailure.contract }
+        probe.interceptVertical = true
+        guard coordinator.textView(editor, doCommandBy: #selector(NSResponder.moveDown(_:))),
+              coordinator.textView(editor, doCommandBy: #selector(NSResponder.moveUp(_:))),
+              probe.verticalSteps == [1, -1] else { throw KeyboardFailure.contract }
+        probe.interceptVertical = false
         enter(shift: false)
         guard probe.sends == 1 else { throw KeyboardFailure.contract }
         editor.setMarkedText("中文组词", selectedRange: NSRange(location: 0, length: 2), replacementRange: NSRange(location: NSNotFound, length: 0))
+        probe.interceptVertical = true
         guard !coordinator.textView(editor, doCommandBy: #selector(NSResponder.insertNewline(_:))), probe.sends == 1 else { throw KeyboardFailure.contract }
+        guard !coordinator.textView(editor, doCommandBy: #selector(NSResponder.moveDown(_:))), probe.verticalSteps == [1, -1] else { throw KeyboardFailure.contract }
         guard !coordinator.textView(editor, doCommandBy: #selector(NSResponder.cancelOperation(_:))), probe.escapes == 0 else { throw KeyboardFailure.contract }
+        probe.interceptVertical = false
         editor.unmarkText()
         guard coordinator.textView(editor, doCommandBy: #selector(NSResponder.cancelOperation(_:))), probe.escapes == 1 else { throw KeyboardFailure.contract }
         editor.string = ""; probe.text = ""

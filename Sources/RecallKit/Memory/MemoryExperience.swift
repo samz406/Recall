@@ -71,6 +71,36 @@ public struct TopicTimelineEntry: Identifiable, Equatable, Sendable {
 
 /// Reading a topic never requires a model call. Only saved, evidence-backed text is used here.
 public struct TopicReading: Sendable {
+    public struct TopicCardSummary: Sendable, Equatable {
+        public let headline: String
+        public let timelineCount: Int
+
+        public init(headline: String, timelineCount: Int) {
+            self.headline = headline
+            self.timelineCount = timelineCount
+        }
+    }
+
+    /// Fast card summary for topic lists: counts deduplicated non-empty events and derives the 1-line headline
+    /// without parsing older timeline entries or formatting milestone dates.
+    public static func cardSummary(for file: MatterFile, review: TopicModelReview? = nil) -> TopicCardSummary {
+        var seen = Set<String>()
+        seen.reserveCapacity(file.events.count)
+        for event in file.events.reversed() {
+            let text = event.detail.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !text.isEmpty { seen.insert(text) }
+        }
+        let usable = review.flatMap { $0.id == file.id ? $0 : nil }
+        let current = usable.map {
+            Set(file.evidenceIDs).isSubset(of: Set($0.sourceVersions.keys)) && $0.inputFingerprint == Self.fingerprint(file)
+        } ?? false
+        let summarySentence = (current ? usable?.overview : nil)?
+            .split(whereSeparator: { "。！？!?\n".contains($0) }).first.map(String.init)
+        let eventHeadline = file.latest.headline?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+        let resolvedHeadline = String((summarySentence ?? eventHeadline ?? TopicTimelineEntry(event: file.latest).headline.nilIfEmpty ?? file.latest.detail).prefix(60))
+        return TopicCardSummary(headline: resolvedHeadline, timelineCount: seen.count)
+    }
+
     public enum NextActionOrigin: String, Sendable, Equatable {
         case userNote
         case record
@@ -189,7 +219,7 @@ public struct TopicReading: Sendable {
         if timelineEntries.count >= 2 {
             prompts.append(RecallLocalization.both("按时间梳理这件事的关键决定与变化", "Trace key decisions and changes over time"))
         } else {
-            prompts.append(RecallLocalization.both("当时的原始记录里还有哪些细节？", "What other details are in the original records?"))
+            prompts.append(RecallLocalization.both("围绕这件事记录了哪些具体细节与安排？", "What specific details and plans were recorded for this?"))
         }
         if openNextAction != nil || file.latest.status.isOpenMatter {
             prompts.append(RecallLocalization.both("围绕接下来要做的事，之前有哪些相关依据？", "What prior context relates to the next step?"))
@@ -257,6 +287,13 @@ public struct MemoryManagementCommand: Sendable {
     }
 }
 
+public struct PersonalMemorySelection: Sendable {
+    public var text: String
+    public var claimIDs: [UUID]
+    public var personaDimensions: [PersonaDimension]
+    public var sourceIDs: [UUID]
+}
+
 public enum PersonalMemoryContext {
     /// Includes explicit memory records, which are intentionally excluded from raw factual search.
     public static func sourceRecords(in state: RecallState) -> [CaptureRecord] {
@@ -266,15 +303,28 @@ public enum PersonalMemoryContext {
                 && ($0.isMemoryEvidenceArchive != true || $0.memoryDirective != nil) && $0.eventTemplate != .dailyReview
         }
     }
-    /// Inferred observations shape conversational answers only; generated reviews stay free of them.
-    public static func text(in state: RecallState, question: String, topicIDs: Set<String> = [], conversationID: UUID? = nil, includesObservations: Bool = false) -> String {
+    /// Resolves both the prompt block and the exact IDs/dimensions used so the UI can surface transparent attribution.
+    public static func resolve(in state: RecallState, question: String, topicIDs: Set<String> = [], conversationID: UUID? = nil, includesObservations: Bool = false, now: Date = .now) -> PersonalMemorySelection {
         let allowed = Set(sourceRecords(in: state).filter { source in state.rules.first { $0.template == source.eventTemplate }?.participatesInChat ?? true }.map(\.id))
-        let claims = state.memoryKnowledge.claims.filter {
-            $0.kind.isPersonal && $0.usable() && state.memoryKnowledgeSettings.references($0)
+        let eligibleClaims = state.memoryKnowledge.claims.filter {
+            $0.kind.isPersonal && $0.usable(at: now) && state.memoryKnowledgeSettings.references($0)
                 && !$0.sourceIDs.isEmpty && Set($0.sourceIDs).isSubset(of: allowed)
         }
-        let explicit = MemoryRetrievalEngine().preferenceContext(question: question, claims: claims, conversationID: conversationID, entities: topicIDs) ?? ""
-        let inferred = includesObservations ? PersonaPersonalization.text(in: state) : ""
-        return [explicit, inferred].filter { !$0.isEmpty }.joined(separator: "\n\n")
+        let engine = MemoryRetrievalEngine()
+        let selectedClaims = engine.selectedPersonalClaims(question: question, claims: eligibleClaims, conversationID: conversationID, entities: topicIDs, now: now)
+        let explicit = engine.preferenceContext(question: question, claims: eligibleClaims, conversationID: conversationID, entities: topicIDs, now: now) ?? ""
+        let selectedTraits = includesObservations ? PersonaPersonalization.selectedTraits(in: state, now: now) : []
+        let inferred = includesObservations ? PersonaPersonalization.text(in: state, now: now) : ""
+        let text = [explicit, inferred].filter { !$0.isEmpty }.joined(separator: "\n\n")
+        return PersonalMemorySelection(
+            text: text,
+            claimIDs: selectedClaims.map(\.id),
+            personaDimensions: selectedTraits.map(\.dimension),
+            sourceIDs: selectedClaims.flatMap(\.sourceIDs).memoryUnique()
+        )
+    }
+    /// Inferred observations shape conversational answers only; generated reviews stay free of them.
+    public static func text(in state: RecallState, question: String, topicIDs: Set<String> = [], conversationID: UUID? = nil, includesObservations: Bool = false) -> String {
+        resolve(in: state, question: question, topicIDs: topicIDs, conversationID: conversationID, includesObservations: includesObservations).text
     }
 }

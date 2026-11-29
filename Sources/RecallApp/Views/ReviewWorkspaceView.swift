@@ -1,40 +1,325 @@
-import SwiftUI
+import AppKit
 import RecallKit
+import SwiftUI
+
+@MainActor
+final class ReviewWorkspaceBridge: ObservableObject {
+    @Published var composing = false
+    @Published var dailySelectedID: UUID?
+    @Published var dailySelectedDate: Date = Calendar.current.date(byAdding: .day, value: -1, to: .now) ?? .now
+    @Published var dailyHasInitializedSelection = false
+    @Published var dailyConfirmingRegeneration = false
+    @Published var weeklyActivationRevision: UInt64 = 0
+}
 
 /// One place for time-based reading, with saved content before generation controls.
 struct ReviewWorkspaceView: View {
     @EnvironmentObject private var model: RecallAppModel
-    @State private var period = false
-    @State private var composing = false
+    @Environment(\.colorScheme) private var colorScheme
+    @StateObject private var bridge = ReviewWorkspaceBridge()
+    @State private var period: Bool
+    @State private var hasMountedDaily: Bool
+    @State private var hasMountedWeekly: Bool
+
     var initialPeriod = false
     var showsHeader = true
+
+    init(initialPeriod: Bool = false, showsHeader: Bool = true) {
+        self.initialPeriod = initialPeriod
+        self.showsHeader = showsHeader
+        _period = State(initialValue: initialPeriod)
+        _hasMountedDaily = State(initialValue: !initialPeriod)
+        _hasMountedWeekly = State(initialValue: initialPeriod)
+    }
+
     var body: some View {
+        let mountDaily = hasMountedDaily || !period
+        let mountWeekly = hasMountedWeekly || period
+
         VStack(alignment: .leading, spacing: 0) {
             if showsHeader {
                 RecallPageHeader(title: "回顾", subtitle: "回看一天、一周或一个月里值得记住的变化") { EmptyView() }
             }
-            if period {
-                // Daily mode renders this picker inside its own action row so the
-                // two controls share one line instead of stacking.
-                HStack(spacing: 16) {
-                    ReviewPeriodPicker(isPeriod: $period)
-                    Spacer()
-                    Button(RecallLocalization.both("写一份回顾", "Create a review")) { composing = true }.buttonStyle(.bordered)
-                }.padding(.horizontal, 24).padding(.vertical, 10)
-                Divider()
-                WeeklyReviewView(showsComposer: $composing).environmentObject(model).padding(24)
-            } else {
-                DailySummariesView(embedded: true, periodBinding: $period).environmentObject(model)
+            ReviewWorkspaceToolbar(period: $period, bridge: bridge)
+
+            DualReviewPaneHost(
+                showWeekly: period,
+                mountDaily: mountDaily,
+                mountWeekly: mountWeekly,
+                dataRevision: model.todayInputsRevision,
+                colorScheme: colorScheme,
+                model: model,
+                bridge: bridge
+            )
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .onAppear {
+            let shouldOpenWeekly = initialPeriod || model.weeklyReportToOpen != nil || model.reviewTopicToOpen != nil
+            if period != shouldOpenWeekly {
+                period = shouldOpenWeekly
+            }
+            if shouldOpenWeekly && !hasMountedWeekly {
+                hasMountedWeekly = true
+            } else if !shouldOpenWeekly && !hasMountedDaily {
+                hasMountedDaily = true
             }
         }
-        .onAppear { period = initialPeriod || model.weeklyReportToOpen != nil || model.reviewTopicToOpen != nil }
-        .onChange(of: model.weeklyReportToOpen) { _, id in if id != nil { period = true } }
-        .onChange(of: model.reviewTopicToOpen) { _, id in if id != nil { period = true } }
-        .onChange(of: model.navigationRevision) { _, _ in
-            if case .daily = model.destination { period = false }
-            if case .review = model.destination { period = true }
+        .task {
+            // Pre-warm the sibling review pane on an idle main-runloop turn so even the very first
+            // click between 按天 and 按周 only flips NSView.isHidden without cold-mounting views.
+            try? await Task.sleep(for: .milliseconds(15))
+            guard !Task.isCancelled else { return }
+            if !hasMountedDaily { hasMountedDaily = true }
+            if !hasMountedWeekly { hasMountedWeekly = true }
         }
-        .onChange(of: model.dailyToOpen) { _, id in if id != nil { period = false } }
+        .onChange(of: period) { _, isWeekly in
+            if isWeekly {
+                if !hasMountedWeekly { hasMountedWeekly = true }
+                if model.reviewTopicToOpen != nil || bridge.composing {
+                    bridge.weeklyActivationRevision &+= 1
+                }
+            } else if !hasMountedDaily {
+                hasMountedDaily = true
+            }
+        }
+        .onChange(of: model.weeklyReportToOpen) { _, id in
+            if id != nil {
+                if !hasMountedWeekly { hasMountedWeekly = true }
+                if !period { period = true }
+            }
+        }
+        .onChange(of: model.reviewTopicToOpen) { _, id in
+            if id != nil {
+                if !hasMountedWeekly { hasMountedWeekly = true }
+                if !period { period = true }
+                bridge.weeklyActivationRevision &+= 1
+            }
+        }
+        .onChange(of: model.navigationRevision) { _, _ in
+            if case .daily = model.destination {
+                if !hasMountedDaily { hasMountedDaily = true }
+                if period { period = false }
+            }
+            if case .review = model.destination {
+                if !hasMountedWeekly { hasMountedWeekly = true }
+                if !period { period = true }
+            }
+        }
+        .onChange(of: model.dailyToOpen) { _, id in
+            if id != nil {
+                if !hasMountedDaily { hasMountedDaily = true }
+                if period { period = false }
+            }
+        }
+    }
+}
+
+private struct ReviewWorkspaceToolbar: View {
+    @Binding var period: Bool
+    @ObservedObject var bridge: ReviewWorkspaceBridge
+
+    var body: some View {
+        HStack(spacing: 16) {
+            ReviewPeriodPicker(isPeriod: $period)
+            Spacer()
+            if period {
+                Button(RecallLocalization.both("写一份回顾", "Create a review")) { bridge.composing = true }
+                    .buttonStyle(.bordered)
+            } else {
+                DailySummariesActionBar(
+                    selectedID: $bridge.dailySelectedID,
+                    selectedDate: $bridge.dailySelectedDate,
+                    hasInitializedSelection: $bridge.dailyHasInitializedSelection,
+                    isConfirmingRegeneration: $bridge.dailyConfirmingRegeneration
+                )
+            }
+        }
+        .padding(.horizontal, 24)
+        .padding(.vertical, 10)
+    }
+}
+
+/// Hosts Daily and Weekly panes in dedicated AppKit NSHostingViews so toggling `showWeekly`
+/// flips `NSView.isHidden` in O(1) without invalidating SwiftUI subtrees, destroying NSScrollViews,
+/// or broadcasting `@Environment(\.isEnabled)` across dozens of controls.
+private struct DualReviewPaneHost: NSViewRepresentable {
+    let showWeekly: Bool
+    let mountDaily: Bool
+    let mountWeekly: Bool
+    let dataRevision: UInt64
+    let colorScheme: ColorScheme
+    let model: RecallAppModel
+    let bridge: ReviewWorkspaceBridge
+
+    func makeNSView(context: Context) -> DualReviewContainerNSView {
+        let container = DualReviewContainerNSView()
+        container.sync(
+            showWeekly: showWeekly,
+            mountDaily: mountDaily,
+            mountWeekly: mountWeekly,
+            dataRevision: dataRevision,
+            colorScheme: colorScheme,
+            model: model,
+            bridge: bridge
+        )
+        return container
+    }
+
+    func updateNSView(_ container: DualReviewContainerNSView, context: Context) {
+        container.sync(
+            showWeekly: showWeekly,
+            mountDaily: mountDaily,
+            mountWeekly: mountWeekly,
+            dataRevision: dataRevision,
+            colorScheme: colorScheme,
+            model: model,
+            bridge: bridge
+        )
+    }
+}
+
+@MainActor
+private final class DualReviewContainerNSView: NSView {
+    private var dailyHost: NSHostingView<DailyHostedRoot>?
+    private var weeklyHost: NSHostingView<WeeklyHostedRoot>?
+    private var lastDataRevision: UInt64?
+    private var dailyDirtyWhileHidden = false
+    private var weeklyDirtyWhileHidden = false
+    private var appliedColorScheme: ColorScheme?
+    private weak var appliedModel: RecallAppModel?
+
+    override func layout() {
+        super.layout()
+        if let dailyHost, dailyHost.frame != bounds {
+            dailyHost.frame = bounds
+        }
+        if let weeklyHost, weeklyHost.frame != bounds {
+            weeklyHost.frame = bounds
+        }
+    }
+
+    func sync(
+        showWeekly: Bool,
+        mountDaily: Bool,
+        mountWeekly: Bool,
+        dataRevision: UInt64,
+        colorScheme: ColorScheme,
+        model: RecallAppModel,
+        bridge: ReviewWorkspaceBridge
+    ) {
+        let envChanged = appliedColorScheme != colorScheme || appliedModel !== model
+        if envChanged {
+            appliedColorScheme = colorScheme
+            appliedModel = model
+        }
+
+        if lastDataRevision != dataRevision {
+            if lastDataRevision != nil {
+                if dailyHost?.isHidden == true { dailyDirtyWhileHidden = true }
+                if weeklyHost?.isHidden == true { weeklyDirtyWhileHidden = true }
+            }
+            lastDataRevision = dataRevision
+        }
+
+        if mountDaily && dailyHost == nil {
+            let host = NSHostingView(rootView: makeDailyRoot(revision: dataRevision, colorScheme: colorScheme, model: model, bridge: bridge))
+            host.frame = bounds
+            host.autoresizingMask = [.width, .height]
+            host.isHidden = showWeekly
+            addSubview(host)
+            dailyHost = host
+            dailyDirtyWhileHidden = false
+        }
+
+        if mountWeekly && weeklyHost == nil {
+            let host = NSHostingView(rootView: makeWeeklyRoot(revision: dataRevision, colorScheme: colorScheme, model: model, bridge: bridge))
+            host.frame = bounds
+            host.autoresizingMask = [.width, .height]
+            host.isHidden = !showWeekly
+            addSubview(host)
+            weeklyHost = host
+            weeklyDirtyWhileHidden = false
+        }
+
+        let hideDaily = showWeekly
+        if dailyHost?.isHidden != hideDaily {
+            dailyHost?.isHidden = hideDaily
+        }
+        let hideWeekly = !showWeekly
+        if weeklyHost?.isHidden != hideWeekly {
+            weeklyHost?.isHidden = hideWeekly
+        }
+
+        if !showWeekly, let existing = dailyHost, (envChanged || dailyDirtyWhileHidden) {
+            existing.rootView = makeDailyRoot(revision: dataRevision, colorScheme: colorScheme, model: model, bridge: bridge)
+            existing.layoutSubtreeIfNeeded()
+            dailyDirtyWhileHidden = false
+        }
+        if showWeekly, let existing = weeklyHost, (envChanged || weeklyDirtyWhileHidden) {
+            existing.rootView = makeWeeklyRoot(revision: dataRevision, colorScheme: colorScheme, model: model, bridge: bridge)
+            existing.layoutSubtreeIfNeeded()
+            weeklyDirtyWhileHidden = false
+        }
+    }
+
+    private func makeDailyRoot(revision: UInt64, colorScheme: ColorScheme, model: RecallAppModel, bridge: ReviewWorkspaceBridge) -> DailyHostedRoot {
+        DailyHostedRoot(bridge: bridge, model: model, colorScheme: colorScheme, revision: revision)
+    }
+
+    private func makeWeeklyRoot(revision: UInt64, colorScheme: ColorScheme, model: RecallAppModel, bridge: ReviewWorkspaceBridge) -> WeeklyHostedRoot {
+        WeeklyHostedRoot(bridge: bridge, model: model, colorScheme: colorScheme, revision: revision)
+    }
+}
+
+private struct DailyHostedRoot: View {
+    @ObservedObject var bridge: ReviewWorkspaceBridge
+    let model: RecallAppModel
+    let colorScheme: ColorScheme
+    let revision: UInt64
+    var body: some View {
+        let _ = revision
+        DailySummariesView(
+            embedded: true,
+            showsEmbeddedToolbar: false,
+            dataRevision: revision,
+            externalSelectedID: $bridge.dailySelectedID,
+            externalSelectedDate: $bridge.dailySelectedDate,
+            externalHasInitialized: $bridge.dailyHasInitializedSelection,
+            externalConfirmingRegeneration: $bridge.dailyConfirmingRegeneration
+        )
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .environmentObject(model)
+        .tint(RecallPalette.accent)
+        .accentColor(RecallPalette.accent)
+        .foregroundStyle(RecallPalette.text)
+        .background(RecallPalette.background)
+        .environment(\.colorScheme, colorScheme)
+    }
+}
+
+private struct WeeklyHostedRoot: View {
+    @ObservedObject var bridge: ReviewWorkspaceBridge
+    let model: RecallAppModel
+    let colorScheme: ColorScheme
+    let revision: UInt64
+    var body: some View {
+        let _ = revision
+        VStack(alignment: .leading, spacing: 0) {
+            Divider()
+            WeeklyReviewView(
+                showsComposer: $bridge.composing,
+                activationRevision: bridge.weeklyActivationRevision,
+                dataRevision: revision
+            )
+            .padding(24)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .environmentObject(model)
+        .tint(RecallPalette.accent)
+        .accentColor(RecallPalette.accent)
+        .foregroundStyle(RecallPalette.text)
+        .background(RecallPalette.background)
+        .environment(\.colorScheme, colorScheme)
     }
 }
 

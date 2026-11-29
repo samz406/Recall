@@ -70,13 +70,52 @@ public enum ReviewDigest {
         if let selectedIDs { selected = selectedIDs.compactMap { byID[$0] } }
         else { selected = candidates(items, period: period, limit: items.count) }
         var rows: [ReviewDigestRow] = [], remaining = length.bodyLimit
+        var seenIDs = Set<String>()
+        var seenKeys = Set<String>()
         for item in selected {
             if !complete && rows.count == length.itemLimit { break }
-            guard !rows.contains(where: { duplicate($0.item, item) }),
+            guard !seenIDs.contains(item.id) else { continue }
+            let key = duplicateKey(item)
+            guard !seenKeys.contains(key),
                   let row = row(item, length: length), complete || row.characterCount <= remaining else { continue }
+            seenIDs.insert(item.id)
+            seenKeys.insert(key)
             rows.append(row); remaining -= row.characterCount
         }
         return rows
+    }
+
+    public static func hasReadableRow(
+        items: [ReviewItem],
+        selectedIDs: [String]?,
+        period: ReviewPeriod,
+        length: ReviewLength,
+        complete: Bool,
+        separatesSupplementaryRecords: Bool
+    ) -> Bool {
+        guard !items.isEmpty else { return false }
+        let byID = Dictionary(items.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let selected: [ReviewItem]
+        if let selectedIDs { selected = selectedIDs.compactMap { byID[$0] } }
+        else { selected = candidates(items, period: period, limit: items.count) }
+        var count = 0, remaining = length.bodyLimit
+        var seenIDs = Set<String>()
+        var seenKeys = Set<String>()
+        for item in selected {
+            if !complete && count == length.itemLimit { break }
+            guard !seenIDs.contains(item.id) else { continue }
+            let key = duplicateKey(item)
+            guard !seenKeys.contains(key),
+                  let built = row(item, length: length), complete || built.characterCount <= remaining else { continue }
+            if !separatesSupplementaryRecords || built.item.section != .notes {
+                return true
+            }
+            seenIDs.insert(item.id)
+            seenKeys.insert(key)
+            count += 1
+            remaining -= built.characterCount
+        }
+        return false
     }
 
     public static func row(_ item: ReviewItem, length: ReviewLength) -> ReviewDigestRow? {
@@ -114,19 +153,29 @@ public enum ReviewDigest {
             action: sourceOnly ? nil : action, isExtractive: extractive)
     }
 
+    private static let disallowedTitlePrefixRegex = try! NSRegularExpression(
+        pattern: #"^(?:保存的内容|本地记录|记录主题|未分类|这里|这个|那个|然后|还有|都空|的一|3\.|\d+[、.)])"#
+    )
+    private static let disallowedTitleSyntaxRegex = try! NSRegularExpression(
+        pattern: #"^(?:发布日期|提交记录|申请时间|import |public |private |func |const |let )|https?://|[{}]|(?:\.mp4|\.png|\.swift|\.java)$"#
+    )
+    private static let unreadableNoiseRegex = try! NSRegularExpression(
+        pattern: #"[×|]{2}|(?:通讯录|工作台|微盘|智能助理).*(?:通讯录|工作台|微盘|智能助理)|网络异常.*再试"#
+    )
+
     public static func meaningfulTitle(_ raw: String) -> Bool {
         let text = clean(raw)
-        guard (3...70).contains(text.count), !text.contains("\n"), readable(text),
-              text.range(of: #"^(?:保存的内容|本地记录|记录主题|未分类|这里|这个|那个|然后|还有|都空|的一|3\.|\d+[、.)])"#, options: .regularExpression) == nil,
-              text.range(of: #"^(?:发布日期|提交记录|申请时间|import |public |private |func |const |let )|https?://|[{}]|(?:\.mp4|\.png|\.swift|\.java)$"#, options: .regularExpression) == nil else { return false }
-        return true
+        guard (3...70).contains(text.count), !text.contains("\n"), readable(text) else { return false }
+        let full = NSRange(location: 0, length: (text as NSString).length)
+        return disallowedTitlePrefixRegex.firstMatch(in: text, range: full) == nil
+            && disallowedTitleSyntaxRegex.firstMatch(in: text, range: full) == nil
     }
 
     static func readable(_ raw: String) -> Bool {
         let text = clean(raw)
         return text.count >= 3 && !text.contains("�") && !text.contains("```")
             && !text.hasSuffix("…") && !text.hasSuffix("...")
-            && text.range(of: #"[×|]{2}|(?:通讯录|工作台|微盘|智能助理).*(?:通讯录|工作台|微盘|智能助理)|网络异常.*再试"#, options: .regularExpression) == nil
+            && unreadableNoiseRegex.firstMatch(in: text, range: NSRange(location: 0, length: (text as NSString).length)) == nil
     }
     static func clean(_ text: String) -> String {
         DailySummaryContentFormatter.removingMarkdownEmphasisMarkers(from: DailySummaryContentFormatter.removingCitationMarkers(from: text))
@@ -155,6 +204,18 @@ public extension WeeklyReport {
     /// source viewer; an explicitly customized notes heading keeps the user's chosen layout.
     var separatesSupplementaryRecords: Bool {
         template.kind.requiresWorkScope && template.headings[ReviewSection.notes.rawValue] == nil
+    }
+    var hasReadableBody: Bool {
+        guard isReadable else { return false }
+        if editedMarkdown != nil { return true }
+        return ReviewDigest.hasReadableRow(
+            items: items,
+            selectedIDs: digestTopicIDs,
+            period: period,
+            length: template.length,
+            complete: dailySynthesisVersion != nil,
+            separatesSupplementaryRecords: separatesSupplementaryRecords
+        )
     }
     var readingRows: [ReviewDigestRow] {
         digestRows.filter { !separatesSupplementaryRecords || $0.item.section != .notes }

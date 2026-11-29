@@ -5,28 +5,15 @@ import RecallKit
 struct DailyReviewContentView: View {
     @EnvironmentObject private var model: RecallAppModel
     let summary: DailySummary
+    var snapshot: ReviewPresentationCache.DailyDetailSnapshot? = nil
     @State private var pendingCorrection: (item: DailySummaryItem, kind: MatterCorrectionKind)?
     /// Long sections show the first few items; the rest stay one click away, never removed.
     @State private var expandedSections: Set<DailySummarySection> = []
     static let visiblePerSection = 3
-    private var items: [DailySummaryItem] {
-        DailyReviewPresentation.items(in: summary, state: model.state)
-    }
-    private var completedActions: [DailySummaryItem] {
-        let live = Set(model.state.captures.filter { !model.state.privacy.excludedBundleIdentifiers.contains($0.sourceBundleIdentifier ?? "") }.map(\.id))
-        return summary.items.filter { item in
-            guard item.section == .actions, item.evidenceIDs.contains(where: live.contains) else { return false }
-            if item.knowledge?.status == "completed" { return true }
-            if let action = DailyReviewPresentation.action(for: item, in: summary) {
-                if action.status == .completed { return true }
-                if let reminder = DailyReviewPresentation.reminder(for: action, item: item, in: model.state), reminder.status == .completed { return true }
-            }
-            return false
-        }
-    }
+
     var body: some View {
-        let rows = items
-        let completed = completedActions
+        let prepared = snapshot ?? model.dailySummaryDetailSnapshot(for: summary)
+        let completed = prepared.completedActions
         VStack(alignment: .leading, spacing: 30) {
             if let message = model.dailyReviewActionMessages[summary.id] {
                 Label(message, systemImage: "info.circle").font(.callout).foregroundStyle(RecallPalette.secondary)
@@ -38,10 +25,9 @@ struct DailyReviewContentView: View {
                 Text(RecallLocalization.text("这份回顾使用较早的整理规则，可以重新生成；原版本会保留。"))
                     .font(.caption).foregroundStyle(RecallPalette.secondary)
             }
-            if rows.isEmpty && completed.isEmpty { Text(RecallLocalization.text("这一天暂无可以可靠整理的内容，原始记录仍可在时间线查看。")) }
+            if !prepared.hasRows && completed.isEmpty { Text(RecallLocalization.text("这一天暂无可以可靠整理的内容，原始记录仍可在时间线查看。")) }
             ForEach(DailySummarySection.displaySections) { section in
-                let sectionRows = rows.filter { $0.section == section }
-                if !sectionRows.isEmpty {
+                if let sectionRows = prepared.rowsBySection[section], !sectionRows.isEmpty {
                     VStack(alignment: .leading, spacing: 18) {
                         sectionHeading(section)
                         let expanded = expandedSections.contains(section)
@@ -51,7 +37,7 @@ struct DailyReviewContentView: View {
                             // spacing alone made long items run together.
                             ForEach(Array(visible.enumerated()), id: \.element.id) { index, item in
                                 if index > 0 { Divider().opacity(0.55) }
-                                itemRow(item)
+                                itemRow(item, highlighted: prepared.highlightedDetails[item.id])
                             }
                             if sectionRows.count > Self.visiblePerSection {
                                 Button(expanded ? RecallLocalization.both("收起", "Show less")
@@ -74,7 +60,8 @@ struct DailyReviewContentView: View {
                                     RecallStatusBadge(title: RecallLocalization.text("已完成"), warning: false).fixedSize()
                                 }
                                 if !item.detail.isEmpty {
-                                    Text(ReviewTextHighlight.attributed(item.detail)).font(RecallTypography.body).lineSpacing(5)
+                                    Text(prepared.highlightedDetails[item.id] ?? ReviewTextHighlight.attributed(item.detail))
+                                        .font(RecallTypography.body).lineSpacing(5)
                                         .foregroundStyle(RecallPalette.secondary)
                                         .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
                                 }
@@ -119,17 +106,19 @@ struct DailyReviewContentView: View {
     private func statusLabel(_ status: String) -> String? {
         switch status { case "completed": "已完成"; case "inProgress": "进行中"; case "blocked": "受阻"; case "pending": "待处理"; default: nil }
     }
-    private func itemRow(_ item: DailySummaryItem) -> some View {
+    private func itemRow(_ item: DailySummaryItem, highlighted: AttributedString?) -> some View {
         let action = DailyReviewPresentation.action(for: item, in: summary)
         return VStack(alignment: .leading, spacing: 8) {
             // The status chip is pinned to the trailing edge so a long title wraps
             // underneath it instead of pushing it onto its own broken line.
-            ViewThatFits(in: .horizontal) {
-                HStack(alignment: .firstTextBaseline, spacing: 10) { itemTitle(item.title); Spacer(minLength: 8); itemStatus(item); correctionMenu(item) }
-                VStack(alignment: .leading, spacing: 6) { HStack { itemTitle(item.title); Spacer(minLength: 8); correctionMenu(item) }; itemStatus(item) }
+            HStack(alignment: .firstTextBaseline, spacing: 10) {
+                itemTitle(item.title)
+                Spacer(minLength: 8)
+                itemStatus(item)
+                correctionMenu(item)
             }
             if !item.detail.isEmpty {
-                Text(ReviewTextHighlight.attributed(item.detail)).font(RecallTypography.body).lineSpacing(5)
+                Text(highlighted ?? ReviewTextHighlight.attributed(item.detail)).font(RecallTypography.body).lineSpacing(5)
                     .foregroundStyle(RecallPalette.text.opacity(0.85))
                     .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
             }

@@ -42,7 +42,7 @@ public enum MemoryPersonalization {
               let range = Range(match.range(at: 1), in: text) else { return nil }
         var name = String(text[range])
         for prefix in ["我希望", "我要求", "我喜欢", "我偏好", "我在", "以后", "今后", "针对", "关于", "对于", "在"] where name.hasPrefix(prefix) { name.removeFirst(prefix.count) }
-        guard name.count >= 2, !["这个", "当前", "所有", "全部", "任何", "每个", "一个"].contains(name) else { return nil }
+        guard name.count >= 2, !["这个", "当前", "所有", "全部", "任何", "每个", "一个", "主线", "核心", "重点", "目前", "主要", "长期", "个人"].contains(where: { name == $0 || name.hasSuffix($0) }) else { return nil }
         let digest = SHA256.hash(data: Data(MemoryDirective.normalized(name).utf8)).map { String(format: "%02x", $0) }.joined()
         return ("context:" + digest, name)
     }

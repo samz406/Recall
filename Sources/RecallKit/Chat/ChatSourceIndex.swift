@@ -7,7 +7,7 @@ public struct ChatSourceRow: Identifiable, Sendable, Equatable {
     public let title: String
     public let app: String
     public let createdAt: Date
-    init(_ record: CaptureRecord) {
+    public init(_ record: CaptureRecord) {
         id = record.id; createdAt = record.createdAt
         app = Self.bounded(record.sourceAppName ?? "", limit: 64)
         let choices = [record.correctedText, record.understanding?.facts.first?.subject, record.summary, record.windowTitle]

@@ -19,12 +19,45 @@ extension Notification.Name {
 
 @MainActor
 final class RecallAppModel: ObservableObject {
+    struct TodayOverviewSnapshot {
+        let overviewData: LocalBriefing.TodayOverviewData
+        let proposedReminders: [ReminderCandidate]
+        let latestSummary: DailySummary?
+    }
+
+    private struct TodayOverviewCacheKey: Equatable {
+        let inputsRevision: UInt64
+        let minuteBucket: Int
+        let language: String
+    }
+
+    private struct ExperienceHintCacheKey: Equatable {
+        let mattersRevision: UInt64
+        let enabled: Bool
+        let dismissed: [String]
+        let dismissing: Set<String>
+    }
+
     @Published var state = RecallState() {
         didSet {
             timelineWorkspace.update(captures: state.captures)
             chatSources.update(state)
             globalSearch.update(state, matters: matterFiles)
+            todayInputsRevision &+= 1
+            cachedCapturesByID = nil
+            if oldValue.topicReviews != state.topicReviews || oldValue.topicRegistry != state.topicRegistry {
+                mattersRevision &+= 1
+                cachedTopicCardSummaries.removeAll()
+                cachedTopicReviewsByID = nil
+                cachedMatterLookup = nil
+            }
+            if let source = sourceToOpen, !state.captures.contains(where: { $0.id == source.id }) {
+                sourceToOpen = nil
+            }
             if oldValue.reminders != state.reminders {
+                proposedReminderCount = state.reminders.reduce(into: 0) { count, item in
+                    if item.status == .proposed { count += 1 }
+                }
                 let active = Set(state.reminders.lazy.filter(\.status.needsNotification).map(\.id))
                 for old in oldValue.reminders where old.status.needsNotification && !active.contains(old.id) {
                     notificationScheduler.cancel(old)
@@ -32,6 +65,17 @@ final class RecallAppModel: ObservableObject {
             }
         }
     }
+    private(set) var todayInputsRevision: UInt64 = 0
+    private(set) var mattersRevision: UInt64 = 0
+    @Published private(set) var proposedReminderCount = 0
+    private var cachedTodayOverview: (key: TodayOverviewCacheKey, snapshot: TodayOverviewSnapshot)?
+    let reviewPresentationCache = ReviewPresentationCache()
+    private var cachedExperienceHint: (key: ExperienceHintCacheKey, hint: ExperienceHint?)?
+    private var cachedTopicCardSummaries: [String: TopicReading.TopicCardSummary] = [:]
+    private var cachedTopicReviewsByID: [String: TopicModelReview]?
+    private var cachedMatterLookup: [String: MatterFile]?
+    private var cachedCapturesByID: [UUID: CaptureRecord]?
+    private var lastActiveRefreshAt: Date?
     let isPreview: Bool
     let globalShortcuts = GlobalShortcutService()
     let captureFeedback = CaptureFeedbackPresenter()
@@ -43,6 +87,7 @@ final class RecallAppModel: ObservableObject {
     @Published var credentialMaintenanceWarning: String?
     @Published var shortcutsReady = false
     @Published var openAskRequested = false
+    @Published var pendingChatDraft: String?
     @Published var reviewsRequested = false
     @Published var pendingEvidenceURL: URL?
     @Published var showsOnboarding = false
@@ -91,7 +136,13 @@ final class RecallAppModel: ObservableObject {
     @Published var topicToOpen: String?
     @Published var knowledgeToOpen: UUID?
     @Published private(set) var matterFiles: [MatterFile] = [] {
-        didSet { globalSearch.update(state, matters: matterFiles) }
+        didSet {
+            todayInputsRevision &+= 1
+            mattersRevision &+= 1
+            cachedTopicCardSummaries.removeAll()
+            cachedMatterLookup = nil
+            globalSearch.update(state, matters: matterFiles)
+        }
     }
     @Published private(set) var memoryWorkspace: MemoryWorkspaceProjection?
     var reviewIndex: ReviewWorkspaceIndex { memoryWorkspace?.review ?? ReviewWorkspaceIndex() }
@@ -125,9 +176,8 @@ final class RecallAppModel: ObservableObject {
     @Published private(set) var chatStatusMessage: String?
     @Published var chatScope = MemoryQueryScope.all
     @Published private(set) var chatSessions: [ConversationSessionSummary] = []
-    private var activeSessionTopicID: String? = nil
     @Published private(set) var chatEvidenceCount: Int?
-    @Published private(set) var typingMessageContent = ""
+    @Published var typingMessageContent = ""
     private var chatTask: Task<Void, Never>?
     private var chatRequestID = UUID()
     @Published var noticeMessage: String?
@@ -245,9 +295,17 @@ final class RecallAppModel: ObservableObject {
                 queue: .main
             ) { [weak self] _ in
                 Task { @MainActor [weak self] in
-                    guard self?.isLoadingSavedState == false else { return }
-                    await self?.cleanupExpiredRecentlyDeleted()
-                    await self?.refresh()
+                    guard let self, !self.isLoadingSavedState else { return }
+                    let now = Date.now
+                    let hasExpiredDeleted = self.state.recentlyDeletedMemories.contains { $0.expiresAt <= now }
+                    if !hasExpiredDeleted,
+                       let last = self.lastActiveRefreshAt,
+                       now.timeIntervalSince(last) < 20 {
+                        return
+                    }
+                    self.lastActiveRefreshAt = now
+                    await self.cleanupExpiredRecentlyDeleted()
+                    await self.refresh()
                 }
             }
             weeklyWakeObserver = NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
@@ -256,6 +314,8 @@ final class RecallAppModel: ObservableObject {
             Task {
                 state = await store.snapshot()
                 chatSessions = await store.conversationSessions()
+                let activeChat = await store.activeConversationState()
+                applyRestoredChatScope(topicID: activeChat.topicID, recentDays: activeChat.recentDays)
                 credentialMaintenanceWarning = await store.credentialMaintenanceWarning
                 isLoadingSavedState = false
                 configureShortcuts()
@@ -299,6 +359,10 @@ final class RecallAppModel: ObservableObject {
         guard !isFinishingStartup else { return }
         automaticTopicSummaryBudget = 3
         rebuildMatterFiles()
+        if let topicID = chatScope.topicID, chatScope.topicEvidenceIDs == nil,
+           let matched = matterFiles.first(where: { $0.id == topicID }) {
+            chatScope = MemoryQueryScope(topicID: topicID, topicEvidenceIDs: Set(matched.evidenceIDs))
+        }
         configureShortcuts()
         updateEnterKeyRecorder()
         await refreshReminderDeliveryStates(repair: true)
@@ -831,13 +895,95 @@ final class RecallAppModel: ObservableObject {
         }
     }
 
+    func todayOverviewSnapshot(now: Date = .now) -> TodayOverviewSnapshot {
+        let key = TodayOverviewCacheKey(
+            inputsRevision: todayInputsRevision,
+            minuteBucket: Int(now.timeIntervalSince1970 / 60),
+            language: UserDefaults.standard.string(forKey: RecallLocalization.languageKey) ?? "system"
+        )
+        if let cached = cachedTodayOverview, cached.key == key {
+            return cached.snapshot
+        }
+        let overviewData = LocalBriefing.todayOverviewData(in: state, matters: matterFiles, now: now)
+        let proposed = ReminderListLocation.proposed(state.reminders)
+        let latestSummary = state.dailySummaries.max(by: { $0.day < $1.day })
+        let snapshot = TodayOverviewSnapshot(
+            overviewData: overviewData,
+            proposedReminders: proposed,
+            latestSummary: latestSummary
+        )
+        cachedTodayOverview = (key, snapshot)
+        return snapshot
+    }
+
+    func topicCardSummary(for file: MatterFile) -> TopicReading.TopicCardSummary {
+        if let cached = cachedTopicCardSummaries[file.id] {
+            return cached
+        }
+        let reviewsByID: [String: TopicModelReview]
+        if let existing = cachedTopicReviewsByID {
+            reviewsByID = existing
+        } else {
+            let built = Dictionary(state.topicReviews.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+            cachedTopicReviewsByID = built
+            reviewsByID = built
+        }
+        let summary = TopicReading.cardSummary(for: file, review: reviewsByID[file.id])
+        cachedTopicCardSummaries[file.id] = summary
+        return summary
+    }
+
+    func captureRecord(id: UUID) -> CaptureRecord? {
+        if let hit = memoryWorkspace?.sources[id] {
+            return hit
+        }
+        if let lookup = cachedCapturesByID {
+            return lookup[id]
+        }
+        let built = Dictionary(state.captures.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        cachedCapturesByID = built
+        return built[id]
+    }
+
+    func matterFileLookupTable() -> [String: MatterFile] {
+        if let existing = cachedMatterLookup {
+            return existing
+        }
+        var table: [String: MatterFile] = [:]
+        table.reserveCapacity(matterFiles.count * 3)
+        for file in matterFiles {
+            table[file.id] = table[file.id] ?? file
+            let canonical = state.canonicalTopicID(file.id)
+            table[canonical] = table[canonical] ?? file
+            let titleKey = "title:" + DailyKnowledgeEngine.topicKey(file.title)
+            table[titleKey] = table[titleKey] ?? file
+        }
+        cachedMatterLookup = table
+        return table
+    }
+
     var experienceHint: ExperienceHint? {
         guard state.experienceHintsEnabled else { return nil }
+        let key = ExperienceHintCacheKey(
+            mattersRevision: mattersRevision,
+            enabled: state.experienceHintsEnabled,
+            dismissed: state.dismissedExperienceIDs,
+            dismissing: dismissingExperienceIDs
+        )
+        if let cached = cachedExperienceHint, cached.key == key {
+            return cached.hint
+        }
+        var resolved: ExperienceHint?
+        let dismissedAll = state.dismissedExperienceIDs + Array(dismissingExperienceIDs)
         for file in matterFiles.filter({ $0.latest.status.isOpenMatter && !$0.needsStatusUpdate() }).prefix(3) {
             if let hint = MatterMemoryEngine().experiences(for: file, in: matterFiles)
-                .first(where: { !$0.isDismissed(using: state.dismissedExperienceIDs + Array(dismissingExperienceIDs)) }) { return hint }
+                .first(where: { !$0.isDismissed(using: dismissedAll) }) {
+                resolved = hint
+                break
+            }
         }
-        return nil
+        cachedExperienceHint = (key, resolved)
+        return resolved
     }
 
     /// 新建项目并可同时把当前主题移入。
@@ -1340,29 +1486,39 @@ final class RecallAppModel: ObservableObject {
         }
     }
 
+    private func applyRestoredChatScope(topicID: String?, recentDays: Int?) {
+        if let topicID {
+            let evidenceIDs = matterFiles.first(where: { $0.id == topicID }).map { Set($0.evidenceIDs) }
+            chatScope = MemoryQueryScope(topicID: topicID, topicEvidenceIDs: evidenceIDs)
+        } else if let recentDays {
+            chatScope = MemoryQueryScope(recentDays: recentDays)
+        } else {
+            chatScope = .all
+        }
+    }
+
     func startTopicConversation(_ topicID: String) {
         guard let file = matterFiles.first(where: { $0.id == topicID }) else { return }
         chatScope = MemoryQueryScope(topicID: topicID, topicEvidenceIDs: Set(file.evidenceIDs))
         openAskRequested = true
-        ask(RecallLocalization.both(
-            "梳理一下“\(file.title)”最近的进展和当前状态。",
-            "Summarize the recent progress and current status of “\(file.title)”."
-        ))
+        ask(
+            RecallLocalization.both(
+                "梳理一下“\(file.title)”最近的进展和当前状态。",
+                "Summarize the recent progress and current status of “\(file.title)”."
+            ),
+            startingNewSession: true
+        )
     }
 
     func setChatScope(_ scope: MemoryQueryScope) {
         guard !isThinking else { return }
         chatScope = scope
-        guard activeSessionTopicID != scope.topicID else { return }
-        let targetTopicID = scope.topicID
         Task {
             do {
-                try await store.activateSession(topicID: targetTopicID)
-                activeSessionTopicID = targetTopicID
-                state = await store.snapshot()
+                try await store.updateConversationScope(topicID: scope.topicID, recentDays: scope.recentDays)
                 chatSessions = await store.conversationSessions()
             } catch {
-                recordError(error, source: "Chat", message: "切换对话范围失败")
+                recordError(error, source: "Chat", message: "更新检索范围失败")
             }
         }
     }
@@ -1375,11 +1531,13 @@ final class RecallAppModel: ObservableObject {
         chatStatusMessage = nil
         typingMessageContent = ""
         chatEvidenceCount = nil
-        let targetTopicID = chatScope.topicID
+        chatScope = .all
+        state.messages = []
+        state.conversationSummary = nil
+        state.conversationSummaryCoveredMessageCount = 0
         Task {
             do {
-                _ = try await store.startNewConversation(topicID: targetTopicID)
-                activeSessionTopicID = targetTopicID
+                _ = try await store.startNewConversation(topicID: nil, recentDays: nil)
                 state = await store.snapshot()
                 chatSessions = await store.conversationSessions()
             } catch {
@@ -1392,14 +1550,8 @@ final class RecallAppModel: ObservableObject {
         guard !isThinking else { return }
         Task {
             do {
-                let topicID = try await store.selectConversation(id: session.id)
-                activeSessionTopicID = topicID
-                if let topicID {
-                    let evidenceIDs = matterFiles.first(where: { $0.id == topicID }).map { Set($0.evidenceIDs) }
-                    chatScope = MemoryQueryScope(topicID: topicID, topicEvidenceIDs: evidenceIDs)
-                } else if chatScope.topicID != nil {
-                    chatScope = .all
-                }
+                let restored = try await store.selectConversationSession(id: session.id)
+                applyRestoredChatScope(topicID: restored.topicID, recentDays: restored.recentDays)
                 state = await store.snapshot()
                 chatSessions = await store.conversationSessions()
             } catch {
@@ -1413,6 +1565,8 @@ final class RecallAppModel: ObservableObject {
         Task {
             do {
                 try await store.deleteConversation(id: session.id)
+                let active = await store.activeConversationState()
+                applyRestoredChatScope(topicID: active.topicID, recentDays: active.recentDays)
                 state = await store.snapshot()
                 chatSessions = await store.conversationSessions()
             } catch {
@@ -1421,38 +1575,67 @@ final class RecallAppModel: ObservableObject {
         }
     }
 
-    func regenerateChatAnswer(_ message: ConversationMessage) {
+    func openAskWithPrompt(_ prompt: String, topicID: String? = nil) {
+        if let topicID {
+            startTopicConversation(topicID)
+        }
+        pendingChatDraft = prompt
+        openAskRequested = true
+    }
+
+    func regenerateChatAnswer(_ message: ConversationMessage, skipPersonalContext: Bool = false) {
         guard !isThinking else { return }
         Task {
             do {
                 guard let question = try await store.prepareRegeneration(removingAssistantMessageID: message.id) else { return }
                 state = await store.snapshot()
                 chatSessions = await store.conversationSessions()
-                ask(question)
+                ask(question, skipPersonalContext: skipPersonalContext)
             } catch {
                 recordError(error, source: "Chat", message: "准备重新回答失败")
             }
         }
     }
 
-    func ask(_ question: String) {
+    func editAndResendChatQuestion(_ message: ConversationMessage, newQuestion: String) {
+        let trimmed = newQuestion.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !isThinking else { return }
+        Task {
+            do {
+                guard try await store.prepareEditResend(fromUserMessageID: message.id) else { return }
+                state = await store.snapshot()
+                chatSessions = await store.conversationSessions()
+                ask(trimmed)
+            } catch {
+                recordError(error, source: "Chat", message: "编辑并重发失败")
+            }
+        }
+    }
+
+    func ask(_ question: String, startingNewSession: Bool = false, skipPersonalContext: Bool = false) {
         let question = question.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !question.isEmpty else { return }
         let isClear = ChatCommand.parse(question) == .clear
+        let isCompact = ChatCommand.compactFocus(question) != nil
         guard isClear || !isThinking else { return }
         chatTask?.cancel()
         let requestID = UUID()
         chatRequestID = requestID
         typingMessageContent = ""
         chatEvidenceCount = nil
-        chatStatusMessage = RecallLocalization.both("正在理解这个问题…", "Reading the question…")
+        chatStatusMessage = isCompact
+            ? RecallLocalization.both("正在压缩当前对话上下文…", "Compacting conversation context…")
+            : RecallLocalization.both("正在理解这个问题…", "Reading the question…")
         let userMessage = ConversationMessage(role: .user, content: question)
         let isCommand = ChatCommand.isCommandInput(question)
+        let isSystemCommand = isCommand && !ChatReminderParser.isSlashRemindCommand(question)
         let requestScope = chatScope
         if isClear { state.messages = [] }
-        if !isCommand {
-            if activeSessionTopicID != requestScope.topicID {
+        if !isSystemCommand {
+            if startingNewSession {
                 state.messages = [userMessage]
+                state.conversationSummary = nil
+                state.conversationSummaryCoveredMessageCount = 0
             } else {
                 state.messages.append(userMessage)
             }
@@ -1460,31 +1643,51 @@ final class RecallAppModel: ObservableObject {
         isThinking = true
         chatTask = Task {
             do {
-                // 每个作用域一套会话：切换后消息互不相通，在途回答也不会写错会话。
-                try? await store.activateSession(topicID: requestScope.topicID)
-                activeSessionTopicID = requestScope.topicID
-                _ = try await assistant.ask(question, userMessage: userMessage, scope: requestScope) { [weak self] in
-                    guard let self else { return }
-                    let snapshot = await self.store.snapshot()
-                    let sessions = await self.store.conversationSessions()
-                    guard !Task.isCancelled, self.chatRequestID == requestID else { return }
-                    self.state = snapshot
-                    self.chatSessions = sessions
-                } onRetrievalWarning: { [weak self] in
-                    self?.recordDiagnostic(.warning, source: "Memory", message: "语义补查未完成，已使用本地检索结果")
-                } onEvidenceReady: { [weak self] count in
-                    guard let self, self.chatRequestID == requestID else { return }
-                    self.chatEvidenceCount = count
-                } onStatus: { [weak self] text in
-                    guard let self, self.chatRequestID == requestID else { return }
-                    self.chatStatusMessage = text
-                } onPartial: { [weak self] text in
-                    guard let self, self.chatRequestID == requestID else { return }
-                    self.typingMessageContent = text
-                } onStep: { [weak self] name, ms in
-                    let isReason = name.hasPrefix("grounding:") || name.hasPrefix("agent-fallback:")
-                    self?.recordDiagnostic(isReason ? .warning : .info, source: "Chat", message: isReason ? "问一问回退原因" : "问一问耗时", metadata: ["step": name, "ms": "\(ms)"])
+                if startingNewSession {
+                    _ = try? await store.startNewConversation(topicID: requestScope.topicID, recentDays: requestScope.recentDays)
+                } else {
+                    try? await store.updateConversationScope(topicID: requestScope.topicID, recentDays: requestScope.recentDays)
                 }
+                _ = try await assistant.ask(
+                    question,
+                    userMessage: userMessage,
+                    scope: requestScope,
+                    onUserMessageSaved: { [weak self] in
+                        guard let self else { return }
+                        let snapshot = await self.store.snapshot()
+                        let sessions = await self.store.conversationSessions()
+                        guard !Task.isCancelled, self.chatRequestID == requestID else { return }
+                        self.state = snapshot
+                        self.chatSessions = sessions
+                    },
+                    onRetrievalWarning: { [weak self] in
+                        self?.recordDiagnostic(.warning, source: "Memory", message: "语义补查未完成，已使用本地检索结果")
+                    },
+                    onEvidenceReady: { [weak self] count in
+                        guard let self, self.chatRequestID == requestID else { return }
+                        self.chatEvidenceCount = count
+                    },
+                    onStatus: { [weak self] text in
+                        guard let self, self.chatRequestID == requestID else { return }
+                        self.chatStatusMessage = text
+                    },
+                    onPartial: { [weak self] text in
+                        guard let self, self.chatRequestID == requestID else { return }
+                        self.typingMessageContent = text
+                    },
+                    onStep: { [weak self] name, ms in
+                        let isReason = name.hasPrefix("grounding:") || name.hasPrefix("agent-fallback:")
+                        self?.recordDiagnostic(isReason ? .warning : .info, source: "Chat", message: isReason ? "问一问回退原因" : "问一问耗时", metadata: ["step": name, "ms": "\(ms)"])
+                    },
+                    scheduleReminder: { [weak self] candidate in
+                        guard let self else { return ReminderCreationError.scheduleSaveFailed.localizedDescription }
+                        return await self.scheduleReminderFromChat(candidate)
+                    },
+                    cancelScheduledReminder: { [weak self] candidate in
+                        await self?.cancelChatReminderSchedule(candidate)
+                    },
+                    skipPersonalContext: skipPersonalContext
+                )
                 let snapshot = await store.snapshot()
                 let sessions = await store.conversationSessions()
                 guard !Task.isCancelled, chatRequestID == requestID else { return }
@@ -1507,18 +1710,145 @@ final class RecallAppModel: ObservableObject {
                 chatTask = nil
                 recordDiagnostic(.error, source: "Chat", message: "问一问请求失败", metadata: ["error": recallSafeErrorCode(error)])
                 noticeMessage = "未能完成回答，请检查模型连接或重试。"
-                if isCommand {
+                if isSystemCommand {
                     state.messages.append(ConversationMessage(role: .system, content: "命令执行失败，请重试。"))
                 }
             }
         }
     }
 
+    func scheduleReminderFromChat(_ reminder: ReminderCandidate) async -> String? {
+        do {
+            let granted = try await reminderCreationScheduler.requestAuthorization()
+            reminderNotificationsAllowed = granted
+            guard granted else {
+                return ReminderNotificationError.authorizationRequired.errorDescription
+                    ?? RecallLocalization.both("系统通知未授权，尚未安排提醒。", "System notifications are not authorized.")
+            }
+            try await reminderCreationScheduler.schedule(reminder)
+            return nil
+        } catch {
+            recordError(error, source: "Reminders", message: "问一问安排提醒通知失败")
+            return (error as? ReminderNotificationError)?.errorDescription
+                ?? (error as? ReminderCreationError)?.errorDescription
+                ?? ReminderCreationError.scheduleSaveFailed.localizedDescription
+        }
+    }
+
+    func cancelChatReminderSchedule(_ reminder: ReminderCandidate) {
+        reminderCreationScheduler.cancel(reminder)
+        notificationScheduler.cancel(reminder)
+    }
+
+    func undoChatReminder(id: UUID) {
+        Task {
+            do {
+                if let existing = state.reminders.first(where: { $0.id == id }) {
+                    reminderCreationScheduler.cancel(existing)
+                    notificationScheduler.cancel(existing)
+                }
+                try await store.removeReminders(ids: Set([id]))
+                await refresh()
+                noticeMessage = RecallLocalization.both("已撤销定时提醒。", "Reminder undone.")
+            } catch {
+                recordError(error, source: "Reminders", message: "撤销问一问提醒失败")
+            }
+        }
+    }
+
+    func confirmChatReminderDraft(
+        _ attachment: ChatReminderAttachment,
+        sourceCaptureIDs: [UUID],
+        dueAt: Date? = nil,
+        recurrence: ReminderRecurrence? = nil
+    ) {
+        let targetDue = dueAt ?? attachment.dueAt
+        let targetRecurrence = recurrence ?? attachment.recurrence
+        if let existing = state.reminders.first(where: { $0.id == attachment.reminderID }) {
+            guard targetDue > Date.now else {
+                reminderDraft = existing
+                noticeMessage = RecallLocalization.both("预设时间已过，请选择新的提醒时间。", "The prefilled time has passed; choose a new time.")
+                return
+            }
+            approveReminder(existing, dueAt: targetDue, recurrence: targetRecurrence)
+        } else {
+            let fallbackDue = targetDue > Date.now
+                ? targetDue
+                : ReminderSnoozeOption.tomorrow.date(preferredHour: state.reminderLearningProfile.preferredHour)
+            let rebuilt = rebuiltChatReminderCandidate(from: attachment, dueAt: fallbackDue, recurrence: targetRecurrence, sourceCaptureIDs: sourceCaptureIDs)
+            if targetDue > Date.now {
+                approveReminder(rebuilt, dueAt: targetDue, recurrence: targetRecurrence)
+            } else {
+                reminderDraft = rebuilt
+            }
+        }
+    }
+
+    func editChatReminder(_ attachment: ChatReminderAttachment, sourceCaptureIDs: [UUID]) {
+        if let existing = state.reminders.first(where: { $0.id == attachment.reminderID }) {
+            reminderDraft = existing
+        } else {
+            let fallbackDue = attachment.dueAt > Date.now
+                ? attachment.dueAt
+                : ReminderSnoozeOption.tomorrow.date(preferredHour: state.reminderLearningProfile.preferredHour)
+            reminderDraft = rebuiltChatReminderCandidate(
+                from: attachment,
+                dueAt: fallbackDue,
+                recurrence: attachment.recurrence,
+                sourceCaptureIDs: sourceCaptureIDs
+            )
+        }
+    }
+
+    private func rebuiltChatReminderCandidate(
+        from attachment: ChatReminderAttachment,
+        dueAt: Date,
+        recurrence: ReminderRecurrence,
+        sourceCaptureIDs: [UUID]
+    ) -> ReminderCandidate {
+        let semanticKey = String(
+            attachment.title
+                .folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
+                .filter { $0.isLetter || $0.isNumber }
+        )
+        return ReminderCandidate(
+            id: attachment.reminderID,
+            title: attachment.title,
+            detail: attachment.detail,
+            dueAt: dueAt,
+            sourceCaptureIDs: sourceCaptureIDs,
+            confidence: 1,
+            status: .proposed,
+            origin: .manual,
+            recurrence: recurrence,
+            semanticKey: semanticKey
+        )
+    }
+
     func stopChat() {
+        let partial = typingMessageContent.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lastUser = state.messages.last(where: { $0.role == .user })
         chatRequestID = UUID()
         chatTask?.cancel(); chatTask = nil
         isThinking = false; chatStatusMessage = nil; typingMessageContent = ""
-        noticeMessage = "已停止回答"
+        if !partial.isEmpty {
+            let suffix = RecallLocalization.both("\n\n*（已停止生成）*", "\n\n*(Stopped generating)*")
+            let preserved = ConversationMessage(role: .assistant, content: partial + suffix)
+            if state.messages.last(where: { $0.role != .system })?.role == .user {
+                state.messages.append(preserved)
+            }
+            noticeMessage = RecallLocalization.both("已停止生成，保留了已输出内容", "Stopped generating; partial answer kept")
+            Task {
+                _ = try? await store.cancelCurrentGeneration(preservingReply: preserved, fallbackUserMessage: lastUser)
+                state = await store.snapshot()
+                chatSessions = await store.conversationSessions()
+            }
+        } else {
+            noticeMessage = RecallLocalization.both("已停止回答", "Stopped answering")
+            Task {
+                _ = try? await store.cancelCurrentGeneration()
+            }
+        }
     }
 
     func rateChatMessage(_ message: ConversationMessage, helpful: Bool) {
@@ -2359,6 +2689,10 @@ final class RecallAppModel: ObservableObject {
 
     enum PersonaProfileAction {
         case enabled(Bool), personalizes(Bool), retry, rebuild, clear, reject(Set<UUID>), keep(PersonaDimension)
+        case keepPattern(ContextualPersonaPattern)
+        case confirmCandidate(AboutMeCandidate, String?)
+        case dismissCandidate(AboutMeCandidate)
+        case restoreCandidates
     }
     @discardableResult
     func updatePersonaProfile(_ action: PersonaProfileAction) async -> Bool {
@@ -2376,11 +2710,26 @@ final class RecallAppModel: ObservableObject {
             case .reject(let ids): try await store.rejectPersonaEvidence(ids)
             case .keep(let dimension):
                 guard try await store.keepPersonaTraitAsPreference(dimension) != nil else { return false }
+            case .keepPattern(let pattern):
+                guard try await store.keepContextualPattern(pattern) != nil else { return false }
+            case .confirmCandidate(let candidate, let custom):
+                _ = try await store.confirmAboutMeCandidate(candidate, customContent: custom)
+            case .dismissCandidate(let candidate):
+                try await store.dismissAboutMeCandidate(candidate)
+            case .restoreCandidates:
+                try await store.restoreDismissedAboutMeCandidates()
             }
             state = await store.snapshot()
-            if case .keep = action {
+            switch action {
+            case .keep, .keepPattern, .confirmCandidate:
                 rebuildMatterFiles()
-                noticeMessage = RecallLocalization.both("已记为你的明确偏好，可在下方记忆中修改或停用。", "Saved as an explicit preference. Edit or retire it below.")
+                noticeMessage = RecallLocalization.both("已记入「关于我」，后续相关提问和回顾会主动结合。", "Saved to About Me for relevant future answers and reviews.")
+            case .dismissCandidate:
+                noticeMessage = RecallLocalization.both("已忽略这条发现，可在右上角菜单恢复。", "Dismissed. You can restore dismissed discoveries from the menu.")
+            case .restoreCandidates:
+                noticeMessage = RecallLocalization.both("已恢复之前忽略的发现候选。", "Restored previously dismissed discoveries.")
+            default:
+                break
             }
             return true
         } catch {

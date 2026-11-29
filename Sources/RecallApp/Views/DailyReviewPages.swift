@@ -4,122 +4,228 @@ import SwiftUI
 import AppKit
 import UniformTypeIdentifiers
 
+struct DailySummariesActionBar: View {
+    @EnvironmentObject private var model: RecallAppModel
+    @Binding var selectedID: UUID?
+    @Binding var selectedDate: Date
+    @Binding var hasInitializedSelection: Bool
+    @Binding var isConfirmingRegeneration: Bool
+    @State private var showsCalendar = false
+
+    var body: some View {
+        let snapshot = model.dailyReviewsListSnapshot()
+        let resolvedID: UUID? = if hasInitializedSelection {
+            selectedID.flatMap { snapshot.byID[$0] != nil ? $0 : nil }
+        } else if let openID = model.dailyToOpen, snapshot.byID[openID] != nil {
+            openID
+        } else {
+            snapshot.summaries.first?.id
+        }
+        let selected = resolvedID.flatMap { snapshot.byID[$0] }
+        let displayDate = (!hasInitializedSelection ? selected?.day : nil) ?? selectedDate
+
+        HStack(spacing: 10) {
+            Button { showsCalendar = true } label: {
+                Label(displayDate.formatted(.dateTime.month().day()), systemImage: "calendar")
+            }
+            .popover(isPresented: $showsCalendar) {
+                TimelineCalendarPopover(
+                    selectedDay: displayDate,
+                    reviewDays: model.isLoadingSavedState ? nil : snapshot.reviewDays
+                ) { day in
+                    hasInitializedSelection = true
+                    selectedDate = day
+                    let matchedID = snapshot.summaries.first { Calendar.current.isDate($0.day, inSameDayAs: day) }?.id
+                    selectedID = matchedID
+                    if let matchedID, model.dailyToOpen != matchedID {
+                        model.dailyToOpen = matchedID
+                    }
+                    showsCalendar = false
+                }
+            }
+            // Regenerating replaces what the page currently shows, so it is a
+            // secondary action that asks first. Generating from scratch is not.
+            if selected == nil {
+                Button(RecallLocalization.text("生成回顾")) { model.generateDailyReview(on: displayDate) }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(model.isLoadingSavedState || model.isGeneratingDailySummary)
+            } else {
+                Button(RecallLocalization.text("重新生成")) { isConfirmingRegeneration = true }
+                    .buttonStyle(.bordered)
+                    .disabled(model.isLoadingSavedState || model.isGeneratingDailySummary)
+            }
+        }
+    }
+}
+
 struct DailySummariesView: View {
     var embedded = false
     /// Set by the review workspace so the daily/weekly switch shares this row.
     var periodBinding: Binding<Bool>? = nil
+    var showsEmbeddedToolbar = true
+    var dataRevision: UInt64 = 0
+    var externalSelectedID: Binding<UUID?>? = nil
+    var externalSelectedDate: Binding<Date>? = nil
+    var externalHasInitialized: Binding<Bool>? = nil
+    var externalConfirmingRegeneration: Binding<Bool>? = nil
+
     @EnvironmentObject private var model: RecallAppModel
-    @State private var selectedID: UUID?
-    @State private var selectedDate = Calendar.current.date(byAdding: .day, value: -1, to: .now) ?? .now
-    @State private var showsCalendar = false
+    @State private var internalSelectedID: UUID?
+    @State private var internalSelectedDate = Calendar.current.date(byAdding: .day, value: -1, to: .now) ?? .now
+    @State private var internalHasInitialized = false
     @State private var managing: DailySummary?
-    @State private var isConfirmingRegeneration = false
+    @State private var internalConfirmingRegeneration = false
     @State private var visibleCount = 30
-    private var summaries: [DailySummary] { model.state.dailySummaries.sorted { $0.day > $1.day } }
-    private var selected: DailySummary? { summaries.first { $0.id == selectedID } }
+
+    private var selectedIDBinding: Binding<UUID?> { externalSelectedID ?? $internalSelectedID }
+    private var selectedDateBinding: Binding<Date> { externalSelectedDate ?? $internalSelectedDate }
+    private var hasInitializedBinding: Binding<Bool> { externalHasInitialized ?? $internalHasInitialized }
+    private var confirmingRegenerationBinding: Binding<Bool> { externalConfirmingRegeneration ?? $internalConfirmingRegeneration }
+
+    private func resolvedSelection(in snapshot: ReviewPresentationCache.DailyListSnapshot) -> (id: UUID?, summary: DailySummary?, date: Date) {
+        if hasInitializedBinding.wrappedValue {
+            if let id = selectedIDBinding.wrappedValue, let found = snapshot.byID[id] {
+                return (id, found, found.day)
+            }
+            return (nil, nil, selectedDateBinding.wrappedValue)
+        }
+        if let openID = model.dailyToOpen, let found = snapshot.byID[openID] {
+            return (openID, found, found.day)
+        }
+        if let first = snapshot.summaries.first {
+            return (first.id, first, first.day)
+        }
+        return (nil, nil, selectedDateBinding.wrappedValue)
+    }
 
     var body: some View {
+        let _ = dataRevision
+        let snapshot = model.dailyReviewsListSnapshot()
+        let resolved = resolvedSelection(in: snapshot)
+        let selected = resolved.summary
+        let activeDate = resolved.date
+
         VStack(spacing: 0) {
             if embedded {
-                HStack(spacing: 16) {
-                    if let periodBinding { ReviewPeriodPicker(isPeriod: periodBinding) }
-                    Spacer()
-                    dailyActions
-                }.padding(.horizontal, 24).padding(.vertical, 10)
+                if showsEmbeddedToolbar {
+                    HStack(spacing: 16) {
+                        if let periodBinding { ReviewPeriodPicker(isPeriod: periodBinding) }
+                        Spacer()
+                        DailySummariesActionBar(
+                            selectedID: selectedIDBinding,
+                            selectedDate: selectedDateBinding,
+                            hasInitializedSelection: hasInitializedBinding,
+                            isConfirmingRegeneration: confirmingRegenerationBinding
+                        )
+                    }.padding(.horizontal, 24).padding(.vertical, 10)
+                }
+            } else {
+                RecallPageHeader(title: "每日回顾", subtitle: "回看一天里值得记住的事") {
+                    DailySummariesActionBar(
+                        selectedID: selectedIDBinding,
+                        selectedDate: selectedDateBinding,
+                        hasInitializedSelection: hasInitializedBinding,
+                        isConfirmingRegeneration: confirmingRegenerationBinding
+                    )
+                }
             }
-            else { RecallPageHeader(title: "每日回顾", subtitle: "回看一天里值得记住的事") { dailyActions } }
 
             if model.isLoadingSavedState {
                 ProgressView("正在读取已保存的回顾…").frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 HStack(alignment: .top, spacing: 18) {
-                    dateList.frame(width: 214)
+                    dateList(snapshot: snapshot, selectedID: resolved.id).frame(width: 214)
                     ScrollView {
                         VStack(alignment: .leading, spacing: 16) {
-                            if let task = model.dailyReviewTask(on: selectedDate), task.isRunning || task.state == .failed {
+                            if let task = model.dailyReviewTask(on: activeDate), task.isRunning || task.state == .failed {
                                 RecallTaskStatusView(task: task, cancel: model.cancelDailyReview)
                             }
                             if let selected {
-                                DailySummaryCard(summary: selected, isExpanded: true, onToggle: {}, onManage: { managing = selected }, onReviewInsight: { model.reviewInsight($0, rating: $1) }, onUpdateRoutine: { model.updateLearnedRoutine($0, status: $1) })
+                                DailySummaryCard(
+                                    summary: selected,
+                                    isExpanded: true,
+                                    onToggle: {},
+                                    onManage: { managing = selected },
+                                    onReviewInsight: { model.reviewInsight($0, rating: $1) },
+                                    onUpdateRoutine: { model.updateLearnedRoutine($0, status: $1) }
+                                )
                             } else {
                                 VStack(spacing: 14) {
                                     Image(systemName: "calendar").font(.system(size: 34, weight: .light)).foregroundStyle(RecallPalette.accent)
-                                    Text(summaries.isEmpty ? "还没有每日回顾" : "这一天还没有回顾").font(.headline)
+                                    Text(snapshot.summaries.isEmpty ? "还没有每日回顾" : "这一天还没有回顾").font(.headline)
                                     Text(RecallLocalization.text("选择日期，生成这一天值得记住的事。")).foregroundStyle(RecallPalette.secondary)
-                                    Button(RecallLocalization.text("生成回顾")) { model.generateDailyReview(on: selectedDate) }.buttonStyle(.borderedProminent).disabled(model.isGeneratingDailySummary)
+                                    Button(RecallLocalization.text("生成回顾")) { model.generateDailyReview(on: activeDate) }.buttonStyle(.borderedProminent).disabled(model.isGeneratingDailySummary)
                                 }.frame(maxWidth: .infinity, minHeight: 360).recallSurface()
                             }
                         }.frame(maxWidth: 720, alignment: .leading)
                             .frame(maxWidth: .infinity, alignment: .leading).padding(.bottom, 24)
-                    }.clipped().id(selectedID)
+                    }.clipped().id(resolved.id)
                 }.padding(.horizontal, 24).padding(.bottom, 16)
             }
-        }.onAppear { openSelection() }
-            .onChange(of: model.dailyToOpen) { _, id in if let id { select(id) } }
-            .onChange(of: model.state.dailySummaries.map(\.id)) { _, ids in
-                if selectedID == nil || !ids.contains(selectedID!) { openSelection() }
+        }
+        .onAppear { openSelection(in: snapshot) }
+        .onChange(of: model.dailyToOpen) { _, id in
+            if let id { select(id, in: model.dailyReviewsListSnapshot()) }
+        }
+        .onChange(of: model.state.dailySummaries.map(\.id)) { _, _ in
+            let current = model.dailyReviewsListSnapshot()
+            if let id = selectedIDBinding.wrappedValue, current.byID[id] != nil { return }
+            openSelection(in: current)
+        }
+        .onChange(of: model.navigationRevision) { _, _ in
+            if case .daily(let id) = model.destination {
+                select(id, in: model.dailyReviewsListSnapshot())
             }
-            .onChange(of: model.navigationRevision) { _, _ in if case .daily(let id) = model.destination { select(id) } }
-            .confirmationDialog(RecallLocalization.both("重新生成这一天的回顾？", "Regenerate this day's review?"), isPresented: $isConfirmingRegeneration, titleVisibility: .visible) {
-                Button(RecallLocalization.text("重新生成")) { model.generateDailyReview(on: selectedDate) }
-                Button(RecallLocalization.text("取消"), role: .cancel) {}
-            } message: {
-                Text(RecallLocalization.both("当前版本会保留在这份回顾的「历史版本」中，之后仍可查看。", "The current version stays under Version history, so you can still read it later."))
-            }
-            .sheet(item: $managing) { DailySummaryManagementSheet(summary: $0).environmentObject(model) }
+        }
+        .confirmationDialog(RecallLocalization.both("重新生成这一天的回顾？", "Regenerate this day's review?"), isPresented: confirmingRegenerationBinding, titleVisibility: .visible) {
+            Button(RecallLocalization.text("重新生成")) { model.generateDailyReview(on: activeDate) }
+            Button(RecallLocalization.text("取消"), role: .cancel) {}
+        } message: {
+            Text(RecallLocalization.both("当前版本会保留在这份回顾的「历史版本」中，之后仍可查看。", "The current version stays under Version history, so you can still read it later."))
+        }
+        .sheet(item: $managing) { DailySummaryManagementSheet(summary: $0).environmentObject(model) }
     }
-    private var dailyActions: some View {
-                HStack(spacing: 10) {
-                    Button { showsCalendar = true } label: {
-                        Label(selectedDate.formatted(.dateTime.month().day()), systemImage: "calendar")
-                    }.popover(isPresented: $showsCalendar) {
-                        TimelineCalendarPopover(selectedDay: selectedDate,
-                            reviewDays: model.isLoadingSavedState ? nil : Set(model.state.dailySummaries.map(\.day))) { day in
-                            selectedDate = day
-                            selectedID = summaries.first { Calendar.current.isDate($0.day, inSameDayAs: day) }?.id
-                            showsCalendar = false
-                        }
-                    }
-                    // Regenerating replaces what the page currently shows, so it is a
-                    // secondary action that asks first. Generating from scratch is not.
-                    if selected == nil {
-                        Button(RecallLocalization.text("生成回顾")) { model.generateDailyReview(on: selectedDate) }
-                            .buttonStyle(.borderedProminent).disabled(model.isLoadingSavedState || model.isGeneratingDailySummary)
-                    } else {
-                        Button(RecallLocalization.text("重新生成")) { isConfirmingRegeneration = true }
-                            .buttonStyle(.bordered).disabled(model.isLoadingSavedState || model.isGeneratingDailySummary)
-                    }
-                }
-    }
-    private var dateList: some View {
-        ScrollView {
+
+    private func dateList(snapshot: ReviewPresentationCache.DailyListSnapshot, selectedID: UUID?) -> some View {
+        let summaries = snapshot.summaries
+        return ScrollView {
             LazyVStack(alignment: .leading, spacing: 8) {
                 Text(RecallLocalization.both("已保存 \(summaries.count) 天", "\(summaries.count) days saved"))
                     .font(RecallTypography.annotation)
                     .foregroundStyle(RecallPalette.secondary.opacity(0.85))
                     .padding(.bottom, 4)
-                ForEach(Array(summaries.prefix(visibleCount))) { summary in
-                    RecallListChoice(title: summary.day.formatted(.dateTime.month().day().weekday()), detail: keywords(summary), selected: selectedID == summary.id, plain: true) { select(summary.id) }
+                ForEach(summaries.prefix(visibleCount)) { summary in
+                    let meta = snapshot.rowMeta[summary.id]
+                    RecallListChoice(
+                        title: meta?.title ?? summary.day.formatted(.dateTime.month().day().weekday()),
+                        detail: meta?.keywords ?? "查看当天回顾",
+                        selected: selectedID == summary.id,
+                        plain: true
+                    ) { select(summary.id, in: snapshot) }
                 }
                 if summaries.count > visibleCount { Button(RecallLocalization.text("更早的回顾")) { visibleCount += 30 }.padding(.vertical, 8) }
             }
         }.clipped()
     }
-    private func keywords(_ summary: DailySummary) -> String {
-        let topics = summary.items.filter { $0.section.canonical == .progress }.map { $0.knowledge?.topic ?? $0.title }
-        var seen = Set<String>()
-        let words = topics.filter { !$0.isEmpty && seen.insert($0).inserted }.prefix(2)
-        return words.isEmpty ? "查看当天回顾" : words.joined(separator: " · ")
+
+    private func select(_ id: UUID, in snapshot: ReviewPresentationCache.DailyListSnapshot) {
+        guard let index = snapshot.indexByID[id], let item = snapshot.byID[id] else { return }
+        if !hasInitializedBinding.wrappedValue { hasInitializedBinding.wrappedValue = true }
+        if selectedIDBinding.wrappedValue != id { selectedIDBinding.wrappedValue = id }
+        if selectedDateBinding.wrappedValue != item.day { selectedDateBinding.wrappedValue = item.day }
+        if model.dailyToOpen != id { model.dailyToOpen = id }
+        if visibleCount < index + 1 { visibleCount = index + 1 }
     }
-    private func select(_ id: UUID) {
-        guard let item = summaries.first(where: { $0.id == id }) else { return }
-        selectedID = id; selectedDate = item.day; model.dailyToOpen = id
-        visibleCount = max(visibleCount, (summaries.firstIndex { $0.id == id } ?? 0) + 1)
-    }
-    private func openSelection() {
-        if let id = model.dailyToOpen, summaries.contains(where: { $0.id == id }) { select(id) }
-        else if let id = summaries.first?.id { select(id) }
-        else { selectedID = nil }
+
+    private func openSelection(in snapshot: ReviewPresentationCache.DailyListSnapshot) {
+        if let id = model.dailyToOpen, snapshot.byID[id] != nil {
+            select(id, in: snapshot)
+        } else if let id = snapshot.summaries.first?.id {
+            select(id, in: snapshot)
+        } else {
+            if !hasInitializedBinding.wrappedValue { hasInitializedBinding.wrappedValue = true }
+            if selectedIDBinding.wrappedValue != nil { selectedIDBinding.wrappedValue = nil }
+        }
     }
 }
 
@@ -177,11 +283,12 @@ private struct DailySummaryCard: View {
     }
 
     var body: some View {
+        let detail = isExpanded ? model.dailySummaryDetailSnapshot(for: summary) : nil
         VStack(alignment: .leading, spacing: isExpanded ? 15 : 9) {
             HStack(alignment: .top, spacing: 12) {
                 VStack(alignment: .leading, spacing: 5) {
-                    Text(summary.day.formatted(.dateTime.month().day().weekday())).font(.system(size: 20, weight: .semibold))
-                    Text(RecallLocalization.text("更新于 ") + summary.createdAt.formatted(date: .omitted, time: .shortened) + " · " + RecallLocalization.text("已保存"))
+                    Text(detail?.dayTitle ?? summary.day.formatted(.dateTime.month().day().weekday())).font(.system(size: 20, weight: .semibold))
+                    Text(detail?.updatedStamp ?? (RecallLocalization.text("更新于 ") + summary.createdAt.formatted(date: .omitted, time: .shortened) + " · " + RecallLocalization.text("已保存")))
                         .font(.caption).foregroundStyle(RecallPalette.secondary)
                 }
                 Spacer(minLength: 8)
@@ -196,18 +303,18 @@ private struct DailySummaryCard: View {
             }
             if isExpanded {
                 Divider()
-                if let overview = summary.modelOverview, !overview.isEmpty {
+                if let overview = detail?.cleanedOverview {
                     VStack(alignment: .leading, spacing: 10) {
                         Text(RecallLocalization.text("当天概览")).font(.caption).foregroundStyle(RecallPalette.secondary)
                         // This is body copy under a section label. At 17pt medium it
                         // outranked the section headings below it.
-                        Text(DailySummaryContentFormatter.removingMarkdownEmphasisMarkers(from: DailySummaryContentFormatter.removingCitationMarkers(from: overview)))
+                        Text(overview)
                             .font(RecallTypography.body).lineSpacing(7)
                             .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
                     }.padding(.vertical, 8).padding(.bottom, 8)
                 }
                 if !summary.items.isEmpty {
-                    DailyReviewContentView(summary: summary)
+                    DailyReviewContentView(summary: summary, snapshot: detail)
                 } else if summary.generationKind == .cloud {
                     MarkdownDocumentView(markdown: displayContent)
                         .textSelection(.enabled)
@@ -223,7 +330,9 @@ private struct DailySummaryCard: View {
                     MarkdownDocumentView(markdown: displayContent)
                         .textSelection(.enabled)
                 }
-                SummaryFeedbackFooter(target: .daily(summary), showsFeedbackButton: false, showsHistoryButton: false)
+                SummaryFeedbackFooter(reportID: summary.id, showsFeedbackButton: false, showsHistoryButton: false) {
+                    .daily(summary)
+                }
             } else {
                 Text(preview)
                     .font(.system(size: 15))

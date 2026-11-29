@@ -134,13 +134,10 @@ public struct ReviewPeriod: Codable, Equatable, Sendable {
     }
     public func contains(_ date: Date) -> Bool { date >= start && date < end }
     public var calendar: Calendar {
-        var value = Calendar(identifier: .gregorian); value.firstWeekday = 2; value.minimumDaysInFirstWeek = 4
-        value.timeZone = TimeZone(identifier: timeZoneIdentifier) ?? .current; return value
+        ReviewPeriodFormattingCache.shared.calendar(for: timeZoneIdentifier)
     }
     public var label: String {
-        let formatter = DateFormatter(); formatter.locale = Locale(identifier: "zh_CN")
-        formatter.timeZone = calendar.timeZone; formatter.dateFormat = "yyyy.MM.dd HH:mm"
-        return formatter.string(from: start) + " — " + formatter.string(from: end)
+        ReviewPeriodFormattingCache.shared.label(start: start, end: end, timeZoneIdentifier: timeZoneIdentifier)
     }
     public static func make(_ kind: ReviewPeriodKind, at now: Date = .now, calendar input: Calendar = .current) -> ReviewPeriod {
         var calendar = input; calendar.firstWeekday = 2; calendar.minimumDaysInFirstWeek = 4
@@ -654,5 +651,68 @@ public struct ReviewVersionGroup: Identifiable, Sendable {
             members[key, default: []].append(report)
         }
         return order.map { ReviewVersionGroup(versions: members[$0]!) }
+    }
+}
+
+final class ReviewPeriodFormattingCache: @unchecked Sendable {
+    static let shared = ReviewPeriodFormattingCache()
+    private let lock = NSLock()
+    private var calendars: [String: Calendar] = [:]
+    private var labelFormatters: [String: DateFormatter] = [:]
+    private var shortDayFormatters: [String: DateFormatter] = [:]
+
+    private func makeCalendar(for timeZoneIdentifier: String) -> Calendar {
+        var value = Calendar(identifier: .gregorian)
+        value.firstWeekday = 2
+        value.minimumDaysInFirstWeek = 4
+        value.timeZone = TimeZone(identifier: timeZoneIdentifier) ?? .current
+        return value
+    }
+
+    func calendar(for timeZoneIdentifier: String) -> Calendar {
+        let key = TimeZone(identifier: timeZoneIdentifier)?.identifier ?? TimeZone.current.identifier
+        lock.lock()
+        defer { lock.unlock() }
+        if let existing = calendars[key] { return existing }
+        let created = makeCalendar(for: key)
+        calendars[key] = created
+        return created
+    }
+
+    func label(start: Date, end: Date, timeZoneIdentifier: String) -> String {
+        let key = TimeZone(identifier: timeZoneIdentifier)?.identifier ?? TimeZone.current.identifier
+        lock.lock()
+        defer { lock.unlock() }
+        let formatter: DateFormatter
+        if let existing = labelFormatters[key] {
+            formatter = existing
+        } else {
+            let created = DateFormatter()
+            created.locale = Locale(identifier: "zh_CN")
+            created.timeZone = TimeZone(identifier: key) ?? .current
+            created.dateFormat = "yyyy.MM.dd HH:mm"
+            labelFormatters[key] = created
+            formatter = created
+        }
+        return formatter.string(from: start) + " — " + formatter.string(from: end)
+    }
+
+    func shortMonthDayStrings(for days: [Date], timeZone: TimeZone) -> [String] {
+        guard !days.isEmpty else { return [] }
+        let key = timeZone.identifier
+        lock.lock()
+        defer { lock.unlock() }
+        let formatter: DateFormatter
+        if let existing = shortDayFormatters[key] {
+            formatter = existing
+        } else {
+            let created = DateFormatter()
+            created.locale = Locale(identifier: "zh_CN")
+            created.timeZone = timeZone
+            created.dateFormat = "M/d"
+            shortDayFormatters[key] = created
+            formatter = created
+        }
+        return days.map { formatter.string(from: $0) }
     }
 }

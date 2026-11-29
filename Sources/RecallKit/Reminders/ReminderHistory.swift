@@ -168,10 +168,15 @@ public struct ReminderHistoryIndex: Sendable {
     public static func days(for rows: [ReminderHistoryRow]) -> [ReminderHistoryDay] {
         Dictionary(grouping: rows, by: \.day).map { ReminderHistoryDay(day: $0.key, rows: $0.value) }.sorted { $0.day > $1.day }
     }
+    private static let leadingBulletRegex = try? NSRegularExpression(pattern: #"^\s*(?:[-*•]\s+|\d+[.)、]\s*)"#)
+
     public static func displayTitle(_ title: String) -> String {
-        let clean = title.replacingOccurrences(of: "**", with: "")
-            .replacingOccurrences(of: #"^\s*(?:[-*•]\s+|\d+[.)、]\s*)"#, with: "", options: .regularExpression)
-            .split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        var clean = title.replacingOccurrences(of: "**", with: "")
+        if let regex = leadingBulletRegex {
+            let range = NSRange(location: 0, length: (clean as NSString).length)
+            clean = regex.stringByReplacingMatches(in: clean, range: range, withTemplate: "")
+        }
+        clean = clean.split(whereSeparator: \.isWhitespace).joined(separator: " ")
         return clean.isEmpty ? "未命名提醒" : clean
     }
 }
