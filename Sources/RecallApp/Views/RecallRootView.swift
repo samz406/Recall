@@ -124,15 +124,16 @@ struct RecallRootView: View {
                 section = .matters
             }
         }
-        .sheet(isPresented: Binding(get: { model.topicToOpen != nil }, set: { if !$0 { model.topicToOpen = nil } })) {
-            if let id = model.topicToOpen {
-                TopicDetailView(topicID: id, continueChat: { value in
-                    returnSection = section
-                    model.topicToOpen = nil
-                    model.startTopicConversation(value)
-                    section = .chat
-                }).environmentObject(model)
+        .overlay {
+            ZStack {
+                if let id = model.topicToOpen {
+                    TopicDetailOverlay(topicID: id)
+                        .environmentObject(model)
+                        .transition(.opacity)
+                }
             }
+            .allowsHitTesting(model.topicToOpen != nil)
+            .animation(.easeOut(duration: 0.16), value: model.topicToOpen)
         }
         .sheet(item: $model.summaryFeedbackTarget) { SummaryFeedbackSheet(target: $0).environmentObject(model) }
         .sheet(isPresented: $model.showsSummaryFeedbackHistory) { SummaryFeedbackHistoryView().environmentObject(model) }

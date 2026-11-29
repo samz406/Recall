@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 import RecallKit
 
@@ -755,7 +756,10 @@ struct TopicDetailView: View {
         TopicDetailContentView(
             topicID: topicID,
             embedded: false,
-            onDismiss: { dismiss() },
+            onDismiss: {
+                model.topicToOpen = nil
+                dismiss()
+            },
             requestNewProject: { file in
                 newProjectName = ""
                 pendingProjectFor = file
@@ -764,6 +768,7 @@ struct TopicDetailView: View {
                 pendingDelete = file
             },
             onAsk: { id, question in
+                model.topicToOpen = nil
                 dismiss()
                 if let question {
                     model.openTopicConversation(id, question: question)
@@ -772,7 +777,7 @@ struct TopicDetailView: View {
                 }
             }
         )
-        .frame(minWidth: 620, idealWidth: 780, minHeight: 400, idealHeight: preferredHeight)
+        .frame(minWidth: 620, idealWidth: 760, minHeight: 400, idealHeight: preferredHeight)
         .background(RecallPalette.background)
         .alert(t("新建项目分组", "New project"),
                isPresented: Binding(get: { pendingProjectFor != nil }, set: { if !$0 { pendingProjectFor = nil } })) {
@@ -792,6 +797,7 @@ struct TopicDetailView: View {
                 pendingDelete = nil
                 Task {
                     await model.deleteTopic(file)
+                    model.topicToOpen = nil
                     dismiss()
                 }
             }
@@ -826,6 +832,9 @@ private struct TopicDetailContentView: View {
     @State private var source: CaptureRecord?
     @State private var correcting: MatterEvent?
     @State private var quickQuestion = ""
+    @FocusState private var askFieldFocused: Bool
+    @State private var expandedTimelineIDs: Set<UUID> = []
+    @State private var hoveredSourceID: UUID?
 
     private var file: MatterFile? {
         let lookup = model.matterFileLookupTable()
@@ -849,15 +858,20 @@ private struct TopicDetailContentView: View {
                 let parentProject = registered?.parentID.flatMap { model.state.topicRegistry.topic(id: $0) }
 
                 dossierHeader(file: file, reading: reading, lifecycle: lifecycle, registered: registered, parentProject: parentProject)
-                Divider()
 
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 20) {
+                    VStack(alignment: .leading, spacing: 24) {
                         if showsInlineComposer {
                             inlineProgressComposer(for: file)
                         }
 
-                        nowSection(file: file, reading: reading, lifecycle: lifecycle)
+                        if model.generatingTopicID == file.id {
+                            summaryProgressRow
+                        }
+
+                        if lifecycle == .active, let next = reading.openNextAction {
+                            nextStepSection(file: file, reading: reading, next: next)
+                        }
 
                         let agreements = topicAgreements(for: file)
                         if !agreements.isEmpty {
@@ -866,9 +880,12 @@ private struct TopicDetailContentView: View {
 
                         storyTimelineSection(file: file, reading: reading)
                     }
-                    .padding(24)
+                    .padding(.horizontal, 24)
+                    .padding(.top, 24)
+                    .padding(.bottom, 24)
                     .frame(maxWidth: 880, alignment: .leading)
                     .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(TopicDetailScrollerConfigurator())
                 }
                 .clipped()
 
@@ -921,8 +938,10 @@ private struct TopicDetailContentView: View {
     ) -> some View {
         let allAliases = Array(Set((registered?.aliases ?? []) + (model.state.memoryKnowledge.entities.first { $0.id == file.id }?.aliases ?? []))).sorted()
 
-        return VStack(alignment: .leading, spacing: 10) {
-            HStack(alignment: .top, spacing: 12) {
+        let dotColor = lifecycleDotColor(file: file, lifecycle: lifecycle)
+
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .center, spacing: 10) {
                 if isRenaming {
                     HStack(spacing: 8) {
                         TextField(t("输入新的主题名称", "New topic name"), text: $renameDraft)
@@ -937,58 +956,44 @@ private struct TopicDetailContentView: View {
                             .controlSize(.small)
                     }
                 } else {
-                    HStack(alignment: .firstTextBaseline, spacing: 8) {
-                        Text(file.title)
-                            .font(.title2.bold())
-                            .textSelection(.enabled)
-                        Button {
-                            renameDraft = file.title
-                            isRenaming = true
-                        } label: {
-                            Image(systemName: "pencil")
-                                .font(.caption)
-                                .foregroundStyle(RecallPalette.secondary)
-                        }
-                        .buttonStyle(.plain)
-                        .help(t("重命名主题（旧名自动存为其他叫法）", "Rename topic (old name kept as alias)"))
-                    }
+                    Circle()
+                        .fill(dotColor)
+                        .frame(width: 8, height: 8)
+                    Text(file.title)
+                        .font(.title2.bold())
+                        .textSelection(.enabled)
+                        .lineLimit(2)
                 }
 
                 Spacer(minLength: 8)
 
-                if !embedded {
-                    Button {
-                        model.openTopicInWorkspace(file.id)
-                    } label: {
-                        Label(t("在记忆中查看", "Open in Memory"), systemImage: "sidebar.left")
-                            .font(.caption.weight(.medium))
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
+                headerOverflowMenu(file: file, parentProject: parentProject)
 
-                    if let onDismiss {
-                        Button(action: onDismiss) {
-                            Image(systemName: "xmark")
-                                .font(.system(size: 13, weight: .semibold))
-                                .foregroundStyle(RecallPalette.secondary)
-                                .frame(width: 26, height: 26)
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel(t("关闭", "Close"))
+                if !embedded, let onDismiss {
+                    Button(action: onDismiss) {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(RecallPalette.secondary)
+                            .frame(width: 28, height: 28)
+                            .contentShape(Rectangle())
                     }
+                    .buttonStyle(.plain)
+                    .keyboardShortcut(.cancelAction)
+                    .accessibilityLabel(t("关闭", "Close"))
                 }
             }
 
-            HStack(spacing: 8) {
+            HStack(spacing: 6) {
                 lifecyclePillMenu(file: file, lifecycle: lifecycle)
-                Text("·").foregroundStyle(RecallPalette.secondary)
-                projectPillMenu(file: file, parentProject: parentProject)
-                Text("·").foregroundStyle(RecallPalette.secondary)
-                Text(headerLastConfirmedLabel(reading.lastConfirmedDate))
-                    .font(.caption)
-                    .foregroundStyle(RecallPalette.secondary)
+                Text("·")
+                Text(parentProject?.title ?? t("未归入项目", "No project"))
+                    .lineLimit(1)
+                Text("·")
+                Text(headerConfirmedMeta(reading.lastConfirmedDate))
                 Spacer(minLength: 0)
             }
+            .font(.caption)
+            .foregroundStyle(RecallPalette.secondary)
 
             if !allAliases.isEmpty {
                 Text(t("其他叫法：", "Also called: ") + allAliases.joined(separator: "、"))
@@ -998,16 +1003,75 @@ private struct TopicDetailContentView: View {
             }
         }
         .padding(.horizontal, 24)
-        .padding(.vertical, 16)
+        .padding(.top, 20)
+        .padding(.bottom, 4)
     }
 
-    private func headerLastConfirmedLabel(_ date: Date) -> String {
-        let monthDay = date.formatted(.dateTime.month().day())
-        let relative = TopicListPresentation.relativeTime(date)
-        if relative == monthDay {
-            return t("最后确认于 \(monthDay)", "Last confirmed \(monthDay)")
+    private func headerOverflowMenu(file: MatterFile, parentProject: Topic?) -> some View {
+        let projects = model.state.topicRegistry.topics.filter(\.isProject)
+        return Menu {
+            if !embedded {
+                Button {
+                    model.openTopicInWorkspace(file.id)
+                } label: {
+                    Label(t("在记忆中查看", "Open in Memory"), systemImage: "sidebar.left")
+                }
+            }
+            Menu(t("归入项目", "Project")) {
+                ForEach(projects) { project in
+                    Button {
+                        Task { await model.assignProject("topic:" + project.id.uuidString, to: file) }
+                    } label: {
+                        if parentProject?.id == project.id {
+                            Label(project.title, systemImage: "checkmark")
+                        } else {
+                            Text(project.title)
+                        }
+                    }
+                }
+                if parentProject != nil {
+                    Divider()
+                    Button(t("移出项目", "Remove from project")) {
+                        Task { await model.assignProject(nil, to: file) }
+                    }
+                }
+                if !projects.isEmpty { Divider() }
+                Button(t("新建项目分组…", "New project…")) {
+                    requestNewProject(file)
+                }
+            }
+            Divider()
+            Button(t("重命名…", "Rename…")) {
+                renameDraft = file.title
+                isRenaming = true
+            }
+        } label: {
+            Image(systemName: "ellipsis")
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(RecallPalette.secondary)
+                .frame(width: 28, height: 28)
+                .contentShape(Rectangle())
         }
-        return t("最后确认于 \(monthDay)（\(relative)）", "Last confirmed \(monthDay) (\(relative))")
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .help(t("更多", "More"))
+        .accessibilityLabel(t("更多", "More"))
+    }
+
+    private func headerConfirmedMeta(_ date: Date) -> String {
+        let calendar = Calendar.current
+        let days = calendar.dateComponents([.day], from: calendar.startOfDay(for: date), to: calendar.startOfDay(for: .now)).day ?? 0
+        if days <= 0 { return t("今天确认", "Confirmed today") }
+        if days == 1 { return t("昨天确认", "Confirmed yesterday") }
+        let monthDay = date.formatted(.dateTime.month().day())
+        return t("\(monthDay) 确认", "Confirmed \(monthDay)")
+    }
+
+    private func lifecycleDotColor(file: MatterFile, lifecycle: Topic.Lifecycle) -> Color {
+        if lifecycle == .active && file.latest.status == .blocked { return RecallPalette.warning }
+        if lifecycle == .dormant || lifecycle == .done || lifecycle == .archived { return RecallPalette.secondary }
+        return RecallPalette.accent
     }
 
     private func commitRename(_ file: MatterFile) {
@@ -1044,146 +1108,51 @@ private struct TopicDetailContentView: View {
                 }
             }
         } label: {
-            HStack(spacing: 5) {
-                Circle()
-                    .fill(isBlocked ? RecallPalette.warning : (lifecycle == .dormant ? RecallPalette.secondary : RecallPalette.accent))
-                    .frame(width: 6, height: 6)
+            HStack(spacing: 3) {
                 Text(labelText)
-                    .font(.caption.weight(.semibold))
                 Image(systemName: "chevron.down")
                     .font(.system(size: 8, weight: .bold))
             }
-            .foregroundStyle(isBlocked ? RecallPalette.warning : (lifecycle == .dormant ? RecallPalette.secondary : RecallPalette.accent))
+            .font(.caption)
+            .foregroundStyle(isBlocked ? RecallPalette.warning : RecallPalette.secondary)
         }
         .menuStyle(.borderlessButton)
         .menuIndicator(.hidden)
         .fixedSize()
-        .padding(.horizontal, 9)
-        .padding(.vertical, 4)
-        .background((isBlocked ? RecallPalette.warning : RecallPalette.accent).opacity(lifecycle == .dormant ? 0.08 : 0.12), in: Capsule())
     }
 
-    private func projectPillMenu(file: MatterFile, parentProject: Topic?) -> some View {
-        let projects = model.state.topicRegistry.topics.filter(\.isProject)
-        return Menu {
-            ForEach(projects) { project in
-                Button {
-                    Task { await model.assignProject("topic:" + project.id.uuidString, to: file) }
-                } label: {
-                    if parentProject?.id == project.id {
-                        Label(project.title, systemImage: "checkmark")
-                    } else {
-                        Text(project.title)
-                    }
-                }
-            }
-            if parentProject != nil {
-                Divider()
-                Button(t("移出项目", "Remove from project")) {
-                    Task { await model.assignProject(nil, to: file) }
-                }
-            }
-            if !projects.isEmpty { Divider() }
-            Button(t("新建项目分组…", "New project…")) {
-                requestNewProject(file)
-            }
-        } label: {
-            HStack(spacing: 4) {
-                Image(systemName: parentProject == nil ? "folder.badge.plus" : "folder")
-                Text(parentProject.map { t("归入项目：\($0.title)", "Project: \($0.title)") } ?? t("归入项目", "Project"))
-                Image(systemName: "chevron.down")
-                    .font(.system(size: 8, weight: .bold))
-            }
-            .font(.caption.weight(.medium))
-            .foregroundStyle(RecallPalette.secondary)
+    // MARK: - Layer 1: 「下一步」 only when a saved note or record already states one
+
+    private var summaryProgressRow: some View {
+        HStack(spacing: 8) {
+            ProgressView().controlSize(.mini)
+            Text(t("正在整理跨日小结，下方记录仍可随时阅读…", "Updating cross-day summary; records remain readable…"))
+                .font(.caption)
+                .foregroundStyle(RecallPalette.secondary)
+            Spacer()
+            Button(RecallLocalization.text("停止生成")) { model.cancelTopicReview() }
+                .controlSize(.mini)
         }
-        .menuStyle(.borderlessButton)
-        .menuIndicator(.hidden)
-        .fixedSize()
-        .padding(.horizontal, 9)
-        .padding(.vertical, 4)
-        .background(RecallPalette.border.opacity(0.38), in: Capsule())
     }
 
-    // MARK: - Layer 1: 「现在」 (Date-Anchored Status & Evidence-Backed Next Step)
-
-    private func nowSection(file: MatterFile, reading: TopicReading, lifecycle: Topic.Lifecycle) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(alignment: .firstTextBaseline) {
-                HStack(spacing: 6) {
-                    Text(t("现在", "Now"))
-                        .font(.headline)
-                    if reading.hasUpdatedSummary {
-                        Text(t("跨日小结", "Synthesized"))
-                            .font(.caption2.weight(.medium))
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .foregroundStyle(RecallPalette.accent)
-                            .background(RecallPalette.selected, in: Capsule())
-                    }
-                }
-                Spacer()
-                Button {
-                    showsAllSources = true
-                } label: {
-                    Text(t("查看来源 (\(file.evidenceIDs.count))", "View sources (\(file.evidenceIDs.count))"))
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(RecallPalette.accent)
-                }
-                .buttonStyle(.plain)
-            }
-
-            if model.generatingTopicID == file.id {
-                HStack(spacing: 8) {
-                    ProgressView().controlSize(.mini)
-                    Text(t("正在整理跨日小结，下方记录仍可随时阅读…", "Updating cross-day summary; records remain readable…"))
-                        .font(.caption)
-                        .foregroundStyle(RecallPalette.secondary)
-                    Spacer()
-                    Button(RecallLocalization.text("停止生成")) { model.cancelTopicReview() }
-                        .controlSize(.mini)
-                }
-            }
-
-            Text(
-                AttributedString(reading.lastConfirmedAnchor())
-                + ReviewTextHighlight.attributed(reading.currentStatusSummary)
-            )
-            .font(.system(size: 15))
-            .lineSpacing(4.5)
-            .foregroundStyle(RecallPalette.text)
-            .fixedSize(horizontal: false, vertical: true)
-            .textSelection(.enabled)
-
-            if lifecycle == .active, let next = reading.openNextAction {
-                let provenance = reading.nextActionOrigin == .userNote
-                    ? t("来自你的留话", "from your note")
-                    : t("来自当日记录", "from saved record")
-                HStack(alignment: .top, spacing: 8) {
-                    Image(systemName: "arrow.right.circle.fill")
-                        .foregroundStyle(RecallPalette.accent)
-                        .padding(.top, 2)
-                    Text(t("下一步：\(next)（\(provenance)）", "Next step: \(next) (\(provenance))"))
-                        .font(.system(size: 14, weight: .medium))
-                        .foregroundStyle(RecallPalette.text)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .textSelection(.enabled)
-                    Spacer(minLength: 8)
-                    Button(t("设为提醒", "Remind me")) {
-                        model.prepareReminder(
-                            title: file.title + "：" + String(next.prefix(40)),
-                            detail: reading.currentStatusSummary,
-                            sourceIDs: file.latest.evidenceIDs
-                        )
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.mini)
-                }
-                .padding(12)
-                .background(RecallPalette.accent.opacity(0.075), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-            }
+    private func nextStepSection(file: MatterFile, reading: TopicReading, next: String) -> some View {
+        let provenance = reading.nextActionOrigin == .userNote
+            ? t("来自你的留话", "From your note")
+            : t("来自当日记录", "From a saved record")
+        return VStack(alignment: .leading, spacing: 8) {
+            Text(t("下一步", "Next"))
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(RecallPalette.secondary)
+            Text(next)
+                .font(.system(size: 16, weight: .medium))
+                .lineSpacing(4)
+                .foregroundStyle(RecallPalette.text)
+                .fixedSize(horizontal: false, vertical: true)
+                .textSelection(.enabled)
+            Text(provenance)
+                .font(.caption)
+                .foregroundStyle(RecallPalette.secondary)
         }
-        .recallSurface(padding: 18)
     }
 
     // MARK: - Layer 2: 「经过」 (De-duplicated Reverse Timeline with Adaptive Folding)
@@ -1195,12 +1164,14 @@ private struct TopicDetailContentView: View {
 
         return VStack(alignment: .leading, spacing: 12) {
             Text(t("经过", "Timeline"))
-                .font(.headline)
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(RecallPalette.secondary)
 
             VStack(alignment: .leading, spacing: 0) {
                 ForEach(Array(visibleEntries.enumerated()), id: \.element.id) { index, entry in
                     timelineNodeRow(
                         entry: entry,
+                        topicTitle: file.title,
                         isLast: index == visibleEntries.count - 1 && (!shouldFoldOlder || olderEntries.isEmpty)
                     )
                 }
@@ -1218,11 +1189,8 @@ private struct TopicDetailContentView: View {
                         Text(olderEntriesDisclosureLabel(olderEntries, expanded: showsOlderEntries))
                             .font(.callout.weight(.medium))
                     }
-                    .foregroundStyle(RecallPalette.accent)
-                    .padding(.vertical, 6)
-                    .padding(.horizontal, 10)
-                    .background(RecallPalette.surface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(RecallPalette.border, lineWidth: 1))
+                    .foregroundStyle(RecallPalette.secondary)
+                    .padding(.vertical, 4)
                 }
                 .buttonStyle(.plain)
             }
@@ -1244,20 +1212,26 @@ private struct TopicDetailContentView: View {
         return t("之前的记录（\(older.count) 条：\(dateLabel) \(shortHead) 等）", "Earlier records (\(older.count): \(dateLabel) \(shortHead)…)")
     }
 
-    private func timelineNodeRow(entry: TopicTimelineEntry, isLast: Bool) -> some View {
+    private func timelineNodeRow(entry: TopicTimelineEntry, topicTitle: String, isLast: Bool) -> some View {
         let isBlocked = entry.status == .blocked
         let dotColor = isBlocked ? RecallPalette.warning : (entry.status == .explored ? RecallPalette.secondary : RecallPalette.accent)
         let sources = entry.evidenceIDs.compactMap { id in
             model.captureRecord(id: id)
         }
+        let points = TopicProse.bullets(from: entry.body)
+        let expanded = expandedTimelineIDs.contains(entry.id)
+        let visiblePoints = expanded ? points : Array(points.prefix(3))
+        let hiddenCount = max(0, points.count - visiblePoints.count)
+        let conclusion = timelineConclusion(entry.headline, topicTitle: topicTitle)
+        let showsRail = !isLast || !visiblePoints.isEmpty || !sources.isEmpty
 
-        return HStack(alignment: .top, spacing: 14) {
+        return HStack(alignment: .top, spacing: 12) {
             VStack(spacing: 0) {
                 Circle()
                     .fill(dotColor)
-                    .frame(width: 9, height: 9)
+                    .frame(width: 8, height: 8)
                     .padding(.top, 6)
-                if !isLast {
+                if showsRail {
                     Rectangle()
                         .fill(RecallPalette.border)
                         .frame(width: 1.5)
@@ -1265,88 +1239,186 @@ private struct TopicDetailContentView: View {
                         .padding(.top, 4)
                 }
             }
-            .frame(width: 12)
+            .frame(width: 12, alignment: .top)
+            .frame(maxHeight: .infinity, alignment: .top)
 
             VStack(alignment: .leading, spacing: 8) {
-                HStack(alignment: .center, spacing: 8) {
-                    Text(entry.date.formatted(.dateTime.month().day()))
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text(timelineWhen(entry.date))
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(RecallPalette.secondary)
-                    Text(TopicListPresentation.relativeTime(entry.date))
-                        .font(.caption)
-                        .foregroundStyle(RecallPalette.secondary)
-                    RecallStatusBadge(title: entry.status.manualMatterLabel, warning: isBlocked)
-
-                    Spacer(minLength: 6)
-
-                    Button(t("更正", "Correct")) {
-                        correcting = entry.event
-                    }
-                    .buttonStyle(.plain)
-                    .font(.caption)
-                    .foregroundStyle(RecallPalette.secondary)
-                }
-
-                if !entry.headline.isEmpty {
-                    Text(entry.headline)
-                        .font(.system(size: 15, weight: .semibold))
-                        .foregroundStyle(RecallPalette.text)
-                        .lineSpacing(3)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .textSelection(.enabled)
-                }
-
-                HStack(alignment: .bottom, spacing: 10) {
-                    if !entry.body.isEmpty {
-                        Text(ReviewTextHighlight.attributed(entry.body))
-                            .font(.system(size: 14))
-                            .foregroundStyle(entry.headline.isEmpty ? RecallPalette.text : RecallPalette.text.opacity(0.86))
-                            .lineSpacing(4)
+                    if !conclusion.isEmpty {
+                        Text(conclusion)
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(RecallPalette.text)
+                            .lineSpacing(3)
                             .fixedSize(horizontal: false, vertical: true)
                             .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    } else {
+                        Spacer(minLength: 0)
                     }
-                    Spacer(minLength: 0)
+                    timelineCorrectionButton(entry)
                 }
 
-                if !sources.isEmpty {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 6) {
-                            ForEach(sources.prefix(5)) { record in
-                                Button {
-                                    source = record
-                                } label: {
-                                    HStack(spacing: 4) {
-                                        Image(systemName: record.textOrigin == .userInput ? "square.and.pencil" : "doc.text")
-                                            .font(.system(size: 10))
-                                        Text((record.sourceAppName ?? t("记录", "Record")) + " " + record.createdAt.formatted(date: .omitted, time: .shortened))
-                                            .font(.caption2)
-                                    }
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 3.5)
+                if !visiblePoints.isEmpty {
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(Array(visiblePoints.enumerated()), id: \.offset) { _, point in
+                            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                                Text("·")
+                                    .font(.system(size: 14, weight: .semibold))
                                     .foregroundStyle(RecallPalette.secondary)
-                                    .background(RecallPalette.background, in: Capsule())
-                                    .overlay(Capsule().stroke(RecallPalette.border, lineWidth: 1))
-                                }
-                                .buttonStyle(.plain)
-                            }
-                            if sources.count > 5 {
-                                Button(t("全部 \(sources.count) 条", "All \(sources.count)")) {
-                                    showsAllSources = true
-                                }
-                                .buttonStyle(.plain)
-                                .font(.caption2)
-                                .foregroundStyle(RecallPalette.accent)
+                                Text(TopicProse.attributed(point))
+                                    .lineSpacing(5)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .textSelection(.enabled)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
                             }
                         }
                     }
                 }
+
+                if hiddenCount > 0 || (expanded && points.count > 3) {
+                    Button {
+                        if expanded {
+                            expandedTimelineIDs.remove(entry.id)
+                        } else {
+                            expandedTimelineIDs.insert(entry.id)
+                        }
+                    } label: {
+                        Text(expanded
+                             ? t("收起", "Show less")
+                             : t("其余 \(hiddenCount) 点", "\(hiddenCount) more"))
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(RecallPalette.secondary)
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                if !sources.isEmpty {
+                    TopicFlowLayout(spacing: 6, lineSpacing: 6) {
+                        ForEach(sources.prefix(5)) { record in
+                            sourceChip(record)
+                        }
+                        if sources.count > 5 {
+                            Button(t("全部 \(sources.count) 条", "All \(sources.count)")) {
+                                showsAllSources = true
+                            }
+                            .buttonStyle(.plain)
+                            .font(.caption)
+                            .foregroundStyle(RecallPalette.secondary)
+                        }
+                    }
+                }
             }
-            .padding(14)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(RecallPalette.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(RecallPalette.border, lineWidth: 1))
-            .padding(.bottom, isLast ? 0 : 10)
+            .padding(.bottom, isLast ? 0 : 16)
         }
+    }
+
+    private func timelineWhen(_ date: Date) -> String {
+        let calendar = Calendar.current
+        let days = calendar.dateComponents([.day], from: calendar.startOfDay(for: date), to: calendar.startOfDay(for: .now)).day ?? 0
+        if days <= 0 { return t("今天", "Today") }
+        if days == 1 { return t("昨天", "Yesterday") }
+        return date.formatted(.dateTime.month().day())
+    }
+
+    private func timelineConclusion(_ headline: String, topicTitle: String) -> String {
+        let trimmed = headline.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        let topic = topicTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !topic.isEmpty, trimmed.hasPrefix(topic) else { return trimmed }
+        let rest = trimmed.dropFirst(topic.count).trimmingCharacters(in: CharacterSet(charactersIn: "：:，,、 "))
+        return rest.isEmpty ? trimmed : String(rest)
+    }
+
+    private func timelineCorrectionButton(_ entry: TopicTimelineEntry) -> some View {
+        Button {
+            correcting = entry.event
+        } label: {
+            Label(t("更正", "Correct"), systemImage: "pencil")
+                .font(.caption)
+                .foregroundStyle(RecallPalette.secondary)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(RecallPalette.border.opacity(0.22), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .help(t("更正这条记录的内容、状态或时间", "Correct what this record says, its status, or when it happened"))
+    }
+
+    private func sourceChip(_ record: CaptureRecord) -> some View {
+        Button {
+            hoveredSourceID = nil
+            source = record
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: record.textOrigin == .userInput ? "square.and.pencil" : "doc.text")
+                    .font(.system(size: 10))
+                Text((record.sourceAppName ?? t("记录", "Record")) + " " + record.createdAt.formatted(date: .omitted, time: .shortened))
+                    .font(.caption)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .foregroundStyle(RecallPalette.secondary)
+            .background(RecallPalette.border.opacity(hoveredSourceID == record.id ? 0.38 : 0.16), in: Capsule())
+        }
+        .buttonStyle(.plain)
+        .fixedSize(horizontal: true, vertical: true)
+        .help(sourcePreviewHelp(record))
+        .onHover { inside in
+            if inside {
+                hoveredSourceID = record.id
+            } else if hoveredSourceID == record.id {
+                hoveredSourceID = nil
+            }
+        }
+        .overlay(alignment: .topLeading) {
+            if hoveredSourceID == record.id {
+                sourcePreview(record)
+                    .fixedSize()
+                    .offset(y: -8)
+                    .allowsHitTesting(false)
+                    .alignmentGuide(.top) { dimension in dimension[.bottom] }
+            }
+        }
+    }
+
+    private func sourcePreviewHelp(_ record: CaptureRecord) -> String {
+        let windowTitle = record.windowTitle?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let name = windowTitle.isEmpty ? (record.sourceAppName ?? t("记录", "Record")) : windowTitle
+        let excerpt = String(record.ocrText.prefix(80)).replacingOccurrences(of: "\n", with: " ")
+        return excerpt.isEmpty ? name : name + " — " + excerpt
+    }
+
+    private func sourcePreview(_ record: CaptureRecord) -> some View {
+        let windowTitle = record.windowTitle?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let summary = record.summary?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let title = windowTitle.isEmpty ? (record.sourceAppName ?? t("记录", "Record")) : windowTitle
+        let excerpt = (summary.isEmpty ? String(record.ocrText.prefix(180)) : summary)
+            .replacingOccurrences(of: "\n", with: " ")
+        return VStack(alignment: .leading, spacing: 6) {
+            Text(title)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(RecallPalette.text)
+                .lineLimit(2)
+            Text(record.createdAt.formatted(date: .abbreviated, time: .shortened))
+                .font(.caption2)
+                .foregroundStyle(RecallPalette.secondary)
+            if !excerpt.isEmpty {
+                Text(excerpt)
+                    .font(.caption)
+                    .foregroundStyle(RecallPalette.secondary)
+                    .lineLimit(4)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(12)
+        .frame(width: 260, alignment: .leading)
+        .background(RecallPalette.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(RecallPalette.border, lineWidth: 1))
+        .shadow(color: Color.black.opacity(0.35), radius: 12, y: 6)
     }
 
     // MARK: - Minimal Inline Progress Composer & Topic Instructions
@@ -1478,32 +1550,10 @@ private struct TopicDetailContentView: View {
     // MARK: - Layer 3: Fixed High-Frequency Action Bar (`记下进展` · `做完了` · `整理 ▾` · `继续问`)
 
     private func actionFooter(file: MatterFile, reading: TopicReading, lifecycle: Topic.Lifecycle) -> some View {
+        let prompts = Array(reading.suggestedPrompts(for: file).prefix(2))
         let hasTypedQuestion = !quickQuestion.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        let prompts = reading.suggestedPrompts(for: file)
 
-        return VStack(alignment: .leading, spacing: 10) {
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 6) {
-                    Text(t("推荐追问：", "Try asking:"))
-                        .font(.caption)
-                        .foregroundStyle(RecallPalette.secondary)
-                    ForEach(prompts, id: \.self) { prompt in
-                        Button {
-                            onAsk(file.id, prompt)
-                        } label: {
-                            Text(prompt)
-                                .font(.caption)
-                                .padding(.horizontal, 9)
-                                .padding(.vertical, 4)
-                                .foregroundStyle(RecallPalette.secondary)
-                                .background(RecallPalette.surface, in: Capsule())
-                                .overlay(Capsule().stroke(RecallPalette.border, lineWidth: 1))
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-            }
-
+        return VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 8) {
                 Button {
                     withAnimation(.easeInOut(duration: 0.16)) {
@@ -1513,8 +1563,8 @@ private struct TopicDetailContentView: View {
                 } label: {
                     Label(t("记下进展", "Log progress"), systemImage: "plus")
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
+                .buttonStyle(.borderedProminent)
+                .controlSize(.regular)
 
                 if lifecycle == .active {
                     Button {
@@ -1523,14 +1573,8 @@ private struct TopicDetailContentView: View {
                         Label(t("做完了", "Mark done"), systemImage: "checkmark")
                     }
                     .buttonStyle(.bordered)
-                    .controlSize(.small)
+                    .controlSize(.regular)
                     .disabled(model.completingMatterIDs.contains(file.id))
-
-                    Button(t("今天先放下", "Pause")) {
-                        Task { await model.setTopicLifecycle(id: file.id, fallbackTitle: file.title, lifecycle: .dormant) }
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
                 } else {
                     Button {
                         Task { await model.reopenTopic(file) }
@@ -1538,45 +1582,77 @@ private struct TopicDetailContentView: View {
                         Label(t("恢复跟进", "Resume"), systemImage: "arrow.uturn.backward")
                     }
                     .buttonStyle(.bordered)
-                    .controlSize(.small)
+                    .controlSize(.regular)
                 }
 
                 organizeMenu(file: file, reading: reading, lifecycle: lifecycle)
+                Spacer(minLength: 0)
+            }
 
-                Spacer(minLength: 6)
-
-                HStack(spacing: 6) {
-                    Image(systemName: "bubble.left.and.bubble.right")
-                        .font(.caption)
-                        .foregroundStyle(RecallPalette.accent)
-                    TextField(t("继续问…", "Ask a follow-up…"), text: $quickQuestion)
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 8) {
+                    Image(systemName: "bubble.left")
+                        .font(.system(size: 13))
+                        .foregroundStyle(RecallPalette.secondary)
+                    TextField(t("问一问这件事…", "Ask about this…"), text: $quickQuestion)
                         .textFieldStyle(.plain)
                         .font(.callout)
-                        .frame(minWidth: 120, maxWidth: 240)
-                        .onSubmit {
-                            let submitted = quickQuestion.trimmingCharacters(in: .whitespacesAndNewlines)
-                            guard !submitted.isEmpty else { return }
-                            quickQuestion = ""
-                            onAsk(file.id, submitted)
-                        }
-                    Button(hasTypedQuestion ? t("提问", "Ask") : t("继续问 →", "Open chat →")) {
-                        let submitted = quickQuestion.trimmingCharacters(in: .whitespacesAndNewlines)
-                        quickQuestion = ""
-                        onAsk(file.id, submitted.isEmpty ? nil : submitted)
+                        .focused($askFieldFocused)
+                        .onSubmit { submitQuickQuestion(for: file) }
+                    Button(action: { submitQuickQuestion(for: file) }) {
+                        Image(systemName: "arrow.up")
+                            .font(.system(size: 11, weight: .bold))
+                            .foregroundStyle(hasTypedQuestion ? RecallPalette.text : RecallPalette.secondary)
+                            .frame(width: 22, height: 22)
+                            .background(RecallPalette.border.opacity(hasTypedQuestion ? 0.55 : 0.28), in: Circle())
                     }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(hasTypedQuestion ? t("提问", "Ask") : t("打开对话", "Open chat"))
+                    .help(hasTypedQuestion ? t("提问", "Ask") : t("打开对话", "Open chat"))
                 }
-                .padding(.leading, 10)
-                .padding(.trailing, 4)
-                .padding(.vertical, 4)
-                .background(RecallPalette.surface, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).stroke(RecallPalette.border, lineWidth: 1))
+                .padding(.leading, 12)
+                .padding(.trailing, 6)
+                .padding(.vertical, 7)
+                .background(RecallPalette.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .stroke(RecallPalette.border.opacity(askFieldFocused ? 0.9 : 0.55), lineWidth: 1)
+                )
+
+                if askFieldFocused && !prompts.isEmpty {
+                    TopicFlowLayout(spacing: 6, lineSpacing: 6) {
+                        ForEach(prompts, id: \.self) { prompt in
+                            Button {
+                                askFieldFocused = false
+                                quickQuestion = ""
+                                onAsk(file.id, prompt)
+                            } label: {
+                                Text(prompt)
+                                    .font(.caption)
+                                    .foregroundStyle(RecallPalette.secondary)
+                                    .multilineTextAlignment(.leading)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 5)
+                                    .background(RecallPalette.border.opacity(0.16), in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
             }
         }
         .padding(.horizontal, 24)
-        .padding(.vertical, 12)
+        .padding(.top, 14)
+        .padding(.bottom, 16)
         .background(RecallPalette.background)
+    }
+
+    private func submitQuickQuestion(for file: MatterFile) {
+        let submitted = quickQuestion.trimmingCharacters(in: .whitespacesAndNewlines)
+        quickQuestion = ""
+        askFieldFocused = false
+        onAsk(file.id, submitted.isEmpty ? nil : submitted)
     }
 
     private func organizeMenu(file: MatterFile, reading: TopicReading, lifecycle: Topic.Lifecycle) -> some View {
@@ -1586,6 +1662,11 @@ private struct TopicDetailContentView: View {
                     progressStatus = .pending
                     composerMarksNextStep = true
                     showsInlineComposer = true
+                }
+            }
+            if !file.evidenceIDs.isEmpty {
+                Button(t("查看来源（\(file.evidenceIDs.count)）", "View sources (\(file.evidenceIDs.count))")) {
+                    showsAllSources = true
                 }
             }
             if !file.latest.evidenceIDs.isEmpty {
@@ -1634,16 +1715,16 @@ private struct TopicDetailContentView: View {
                 requestDeleteTopic(file)
             }
         } label: {
-            HStack(spacing: 4) {
-                Text(t("整理", "Manage"))
-                Image(systemName: "chevron.down")
-                    .font(.system(size: 9, weight: .bold))
-            }
+            Image(systemName: "ellipsis")
+                .font(.system(size: 13, weight: .semibold))
+                .frame(width: 28, height: 22)
         }
         .menuIndicator(.hidden)
         .buttonStyle(.bordered)
-        .controlSize(.small)
+        .controlSize(.regular)
         .fixedSize()
+        .help(t("更多操作", "More actions"))
+        .accessibilityLabel(t("更多操作", "More actions"))
     }
 }
 
@@ -1805,5 +1886,266 @@ private struct MatterCorrectionSheet: View {
                     .disabled(kind == .separate && text.trimmingCharacters(in: .whitespacesAndNewlines).count < 3)
             }
         }.padding(28).frame(width: 560)
+    }
+}
+
+// MARK: - Topic detail reading, flow layout, thin scroller, floating panel
+
+struct TopicDetailOverlay: View {
+    @EnvironmentObject private var model: RecallAppModel
+    let topicID: String
+
+    private var panelHeight: CGFloat {
+        let count = model.matterFiles.first(where: { $0.id == topicID })?.events.count ?? 2
+        return min(680, max(480, 400 + CGFloat(min(count, 4)) * 64))
+    }
+
+    var body: some View {
+        ZStack {
+            ZStack {
+                TopicDetailWindowBlur()
+                Color.black.opacity(0.55)
+            }
+            .ignoresSafeArea()
+            .contentShape(Rectangle())
+            .onTapGesture { model.topicToOpen = nil }
+
+            TopicDetailView(topicID: topicID, continueChat: { _ in })
+                .frame(width: 760, height: panelHeight)
+                .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .stroke(Color.white.opacity(0.08), lineWidth: 1)
+                )
+                .compositingGroup()
+                .shadow(color: Color.black.opacity(0.55), radius: 36, y: 18)
+        }
+    }
+}
+
+private struct TopicDetailWindowBlur: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSVisualEffectView {
+        let view = NSVisualEffectView()
+        view.material = .hudWindow
+        view.blendingMode = .withinWindow
+        view.state = .active
+        return view
+    }
+
+    func updateNSView(_ nsView: NSVisualEffectView, context: Context) {}
+}
+
+@MainActor
+private enum TopicProse {
+    private struct Token {
+        var range: Range<String.Index>
+        var kind: Kind
+    }
+
+    private enum Kind {
+        case file(String)
+        case diff(added: Int, removed: Int)
+    }
+
+    static func bullets(from body: String) -> [String] {
+        let trimmed = body.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+        var sentences: [String] = []
+        var current = ""
+        for character in trimmed {
+            if "。！？\n".contains(character) {
+                let piece = current.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !piece.isEmpty { sentences.append(piece) }
+                current = ""
+            } else {
+                current.append(character)
+            }
+        }
+        let tail = current.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !tail.isEmpty { sentences.append(tail) }
+        return sentences.flatMap(splitGapClause)
+    }
+
+    static func attributed(_ text: String) -> AttributedString {
+        let tokens = tokens(in: text)
+        var result = AttributedString()
+        var cursor = text.startIndex
+        for token in tokens where token.range.lowerBound >= cursor {
+            if token.range.lowerBound > cursor {
+                result += prose(String(text[cursor..<token.range.lowerBound]))
+            }
+            result += chip(token)
+            cursor = token.range.upperBound
+        }
+        if cursor < text.endIndex {
+            result += prose(String(text[cursor...]))
+        }
+        return result
+    }
+
+    private static func splitGapClause(_ sentence: String) -> [String] {
+        let markers = ["，缺少", "，尚未", "，没有", "，仍未", "，还未", "，仍缺"]
+        for marker in markers {
+            guard let range = sentence.range(of: marker) else { continue }
+            let head = sentence[..<range.lowerBound].trimmingCharacters(in: .whitespacesAndNewlines)
+            let gap = (String(marker.dropFirst()) + sentence[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if head.count >= 8, !gap.isEmpty { return [head, gap] }
+        }
+        return [sentence]
+    }
+
+    private static func tokens(in text: String) -> [Token] {
+        let ns = text as NSString
+        let full = NSRange(location: 0, length: ns.length)
+        var found: [(NSRange, Kind)] = []
+        func collect(_ pattern: String, kind: (NSTextCheckingResult, NSString) -> Kind?) {
+            guard let expression = try? NSRegularExpression(pattern: pattern) else { return }
+            for match in expression.matches(in: text, range: full) {
+                if let value = kind(match, ns) { found.append((match.range, value)) }
+            }
+        }
+        collect(#"(?:有\s*)?(\d+)\s*行新增\s*[、，,]\s*(\d+)\s*行删除"#) { match, source in
+            let added = Int(source.substring(with: match.range(at: 1))) ?? 0
+            let removed = Int(source.substring(with: match.range(at: 2))) ?? 0
+            return .diff(added: added, removed: removed)
+        }
+        collect(#"(?:有\s*)?(\d+)\s*行删除\s*[、，,]\s*(\d+)\s*行新增"#) { match, source in
+            let removed = Int(source.substring(with: match.range(at: 1))) ?? 0
+            let added = Int(source.substring(with: match.range(at: 2))) ?? 0
+            return .diff(added: added, removed: removed)
+        }
+        collect(#"[A-Za-z0-9_][A-Za-z0-9_./-]*\.(?:swift|py|ts|tsx|js|jsx|json|md|go|rs|kt|java|rb|yml|yaml|toml|css|html|cpp|h|m|mm)\b"#) { match, source in
+            .file(source.substring(with: match.range))
+        }
+        found.sort { $0.0.location < $1.0.location }
+        var accepted: [Token] = []
+        var occupied = 0
+        for (range, kind) in found {
+            if range.location < occupied { continue }
+            guard let swiftRange = Range(range, in: text) else { continue }
+            accepted.append(Token(range: swiftRange, kind: kind))
+            occupied = range.location + range.length
+        }
+        return accepted
+    }
+
+    private static func prose(_ text: String) -> AttributedString {
+        var piece = AttributedString(text)
+        piece.font = .system(size: 14)
+        piece.foregroundColor = RecallPalette.text.opacity(0.9)
+        return piece
+    }
+
+    private static func chip(_ token: Token) -> AttributedString {
+        let label: String
+        switch token.kind {
+        case .file(let name):
+            label = " \(name) "
+        case .diff(let added, let removed):
+            label = " +\(added) −\(removed) "
+        }
+        var piece = AttributedString(label)
+        piece.font = .system(size: 12, weight: .medium, design: .monospaced)
+        piece.foregroundColor = RecallPalette.text
+        piece.backgroundColor = RecallPalette.border.opacity(0.55)
+        return piece
+    }
+}
+
+private struct TopicFlowLayout: Layout {
+    var spacing: CGFloat = 6
+    var lineSpacing: CGFloat = 6
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let width = proposal.width ?? 640
+        let rows = rows(in: width, subviews: subviews)
+        let height = rows.reduce(CGFloat(0)) { $0 + $1.height } + lineSpacing * CGFloat(max(0, rows.count - 1))
+        return CGSize(width: width, height: height)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let rows = rows(in: bounds.width, subviews: subviews)
+        var y = bounds.minY
+        for row in rows {
+            var x = bounds.minX
+            for item in row.items {
+                item.view.place(at: CGPoint(x: x, y: y), proposal: ProposedViewSize(width: item.size.width, height: item.size.height))
+                x += item.size.width + spacing
+            }
+            y += row.height + lineSpacing
+        }
+    }
+
+    private struct Item {
+        var view: LayoutSubview
+        var size: CGSize
+    }
+
+    private struct Row {
+        var items: [Item]
+        var height: CGFloat
+    }
+
+    private func rows(in width: CGFloat, subviews: Subviews) -> [Row] {
+        var rows: [Row] = []
+        var current: [Item] = []
+        var x: CGFloat = 0
+        var rowHeight: CGFloat = 0
+        let limit = max(width, 1)
+        for subview in subviews {
+            let size = subview.sizeThatFits(ProposedViewSize(width: limit, height: nil))
+            if !current.isEmpty, x + size.width > limit {
+                rows.append(Row(items: current, height: rowHeight))
+                current = []
+                x = 0
+                rowHeight = 0
+            }
+            current.append(Item(view: subview, size: size))
+            rowHeight = max(rowHeight, size.height)
+            x += size.width + spacing
+        }
+        if !current.isEmpty {
+            rows.append(Row(items: current, height: rowHeight))
+        }
+        return rows
+    }
+}
+
+private struct TopicDetailScrollerConfigurator: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView(frame: .zero)
+        view.translatesAutoresizingMaskIntoConstraints = false
+        return view
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        DispatchQueue.main.async {
+            guard let scroll = nsView.enclosingScrollView else { return }
+            scroll.scrollerStyle = .overlay
+            scroll.autohidesScrollers = true
+            if !(scroll.verticalScroller is TopicDetailThinScroller) {
+                let scroller = TopicDetailThinScroller()
+                scroller.scrollerStyle = .overlay
+                scroll.verticalScroller = scroller
+            }
+            scroll.hasVerticalScroller = true
+        }
+    }
+}
+
+private final class TopicDetailThinScroller: NSScroller {
+    override class var isCompatibleWithOverlayScrollers: Bool { true }
+
+    override class func scrollerWidth(for controlSize: NSControl.ControlSize, scrollerStyle: NSScroller.Style) -> CGFloat {
+        6
+    }
+
+    override func drawKnobSlot(in slotRect: NSRect, highlight: Bool) {}
+
+    override func drawKnob() {
+        let knob = rect(for: .knob).insetBy(dx: 1, dy: 1)
+        guard knob.width > 1, knob.height > 1 else { return }
+        NSColor.white.withAlphaComponent(0.38).setFill()
+        NSBezierPath(roundedRect: knob, xRadius: 3, yRadius: 3).fill()
     }
 }
