@@ -787,23 +787,22 @@ private struct CandidateRefineSheet: View {
 struct MemoryOrganizationSettings: View {
     @EnvironmentObject private var model: RecallAppModel
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 0) {
             RecallSwitchRow(title: "在问答和回顾中参考关于我的信息", isOn: Binding(get: { model.state.memoryKnowledgeSettings.referencesEnabled }, set: { value in
                 var settings = model.state.memoryKnowledgeSettings; settings.referenceInChat = value; model.updateMemorySettings(settings)
             }))
-            RecallSwitchRow(title: "自动更新主题小结", isOn: Binding(get: { model.state.memoryKnowledgeSettings.automaticTopicSummaries == true }, set: { value in
+            SettingsDivider()
+            RecallSwitchRow(title: "自动更新主题小结", detail: "开启后，使用已配置的模型在后台整理有新内容的主题；可随时暂停，已有内容仍可阅读。", isOn: Binding(get: { model.state.memoryKnowledgeSettings.automaticTopicSummaries == true }, set: { value in
                 var settings = model.state.memoryKnowledgeSettings; settings.automaticTopicSummaries = value; model.updateMemorySettings(settings)
             }))
-            Text(RecallLocalization.both("开启后，使用已配置的模型在后台整理有新内容的主题；可随时暂停，已有内容仍可阅读。", "When enabled, the configured model updates changed topic summaries in the background. You can pause at any time."))
-                .font(.caption).foregroundStyle(RecallPalette.secondary)
+            SettingsDivider()
             RecallSwitchRow(title: "在后台整理已有记录", isOn: Binding(get: { model.state.memoryKnowledgeSettings.automaticOrganization }, set: { value in
                 var settings = model.state.memoryKnowledgeSettings; settings.automaticOrganization = value; model.updateMemorySettings(settings)
             }))
-            RecallSwitchRow(title: "保留我明确要求记住的内容", isOn: Binding(get: { model.state.memoryKnowledgeSettings.retainExplicitMemories }, set: { value in
+            SettingsDivider()
+            RecallSwitchRow(title: "保留我明确要求记住的内容", detail: "只整理已保存的文本。截图与文本按记录管理中的期限清理；你明确要求记住的必要文字单独保留，直到停用、删除或关闭此项。应用关闭时，到期清理在下次启动后执行。", isOn: Binding(get: { model.state.memoryKnowledgeSettings.retainExplicitMemories }, set: { value in
                 var settings = model.state.memoryKnowledgeSettings; settings.retainExplicitMemories = value; model.updateMemorySettings(settings)
             }))
-            Text(RecallLocalization.text("只整理已保存的文本。截图与文本按记录管理中的期限清理；你明确要求记住的必要文字单独保留，直到停用、删除或关闭此项。应用关闭时，到期清理在下次启动后执行。"))
-                .font(.caption).foregroundStyle(RecallPalette.secondary).fixedSize(horizontal: false, vertical: true)
         }.toggleStyle(.switch).controlSize(.small)
     }
 }

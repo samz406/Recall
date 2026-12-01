@@ -33,7 +33,7 @@ struct EventRulesView: View {
                             HStack(spacing: 12) {
                                 Button { selectedID = rule.id } label: {
                                     VStack(alignment: .leading, spacing: 5) {
-                                        Text(rule.template.title).font(.system(size: 14, weight: .semibold))
+                                        Text(rule.template.title).font(.system(size: 15, weight: .medium))
                                         Text(rule.template.summary).font(.caption).foregroundStyle(RecallPalette.secondary).lineLimit(2)
                                     }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
                                 }.buttonStyle(.plain)
@@ -43,21 +43,24 @@ struct EventRulesView: View {
                                 .overlay(RoundedRectangle(cornerRadius: 12).stroke(selected?.id == rule.id ? RecallPalette.accent : RecallPalette.border, lineWidth: 1))
                         }
                         Button(showsAdvanced ? RecallLocalization.both("收起更多模板", "Hide more templates") : RecallLocalization.both("更多模板（高级）", "More templates (advanced)")) { showsAdvanced.toggle() }
-                            .buttonStyle(.plain).font(.caption).foregroundStyle(RecallPalette.accent).padding(.top, 4)
+                            .settingsLinkButton().padding(.top, 4)
                     }
                 }.frame(width: 290).clipped()
                 ScrollView {
                     if let selected {
-                        VStack(alignment: .leading, spacing: 20) {
-                            Text(selected.template.title).font(RecallTypography.title)
-                            Text(selected.template.summary).font(.callout).foregroundStyle(RecallPalette.secondary)
+                        VStack(alignment: .leading, spacing: 0) {
+                            Text(selected.template.title).font(.system(size: 16, weight: .semibold)).foregroundStyle(RecallPalette.accent)
+                            Text(selected.template.summary).font(.system(size: 13)).foregroundStyle(RecallPalette.secondary)
+                                .frame(maxWidth: 600, alignment: .leading).fixedSize(horizontal: false, vertical: true)
+                                .padding(.top, 4).padding(.bottom, 8)
                             if selected.template == .enterKeyTrigger {
-                                Label(model.enterKeyMonitorStatus.title, systemImage: model.enterKeyMonitorStatus.symbolName).font(.caption).foregroundStyle(RecallPalette.warning)
-                                Text(RecallLocalization.text("仅在 Recall 不在前台时触发；不会拦截按键。需要输入监控、辅助功能和屏幕录制权限。")).font(.caption).foregroundStyle(RecallPalette.secondary)
-                                Button(RecallLocalization.text("检查跨应用权限")) { model.checkEnterKeyMonitor() }
+                                SettingsStatusRow(symbol: model.enterKeyMonitorStatus.symbolName, title: model.enterKeyMonitorStatus.title, detail: RecallLocalization.text("仅在 Recall 不在前台时触发；不会拦截按键。需要输入监控、辅助功能和屏幕录制权限。"), tone: model.enterKeyMonitorStatus == .monitoring ? .normal : .warning) {
+                                    Button(RecallLocalization.text("检查跨应用权限")) { model.checkEnterKeyMonitor() }
+                                        .settingsLinkButton()
+                                }
                             }
                             EventRuleEditor(rule: selected).id(selected.id)
-                        }.recallSurface().padding(.bottom, 24)
+                        }.settingsSurface().padding(.bottom, 24)
                     }
                 }.clipped()
             }.padding(.horizontal, embedded ? 0 : 24).padding(.bottom, 16)
@@ -125,6 +128,7 @@ private struct EventRuleEditor: View {
     @State private var includeChat: Bool
     @State private var includeReminders: Bool
     @State private var allowList: String
+    @FocusState private var allowListFocused: Bool
 
     init(rule: EventRule) {
         self.rule = rule
@@ -136,42 +140,64 @@ private struct EventRuleEditor: View {
         _allowList = State(initialValue: rule.appAllowList.joined(separator: ", "))
     }
 
+    private var persisted: EventRule { model.state.rules.first { $0.id == rule.id } ?? rule }
+    private var allowListSaved: String { persisted.appAllowList.joined(separator: ", ") }
+    private var isDirty: Bool {
+        persisted.scope != scope || persisted.retainImageDays != retainImages || persisted.retainTextDays != retainText
+            || persisted.participatesInChat != includeChat || persisted.participatesInReminders != includeReminders
+            || allowListSaved != allowList
+    }
     var body: some View {
-        Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 10) {
-            GridRow {
-                Text(RecallLocalization.text("采集范围"))
-                Picker(RecallLocalization.text("采集范围"), selection: $scope) {
-                    ForEach(CaptureScope.allCases) { Text($0.title).tag($0) }
-                }
-                .labelsHidden()
+        VStack(alignment: .leading, spacing: 0) {
+            SettingsRow(title: RecallLocalization.text("采集范围")) {
+                SettingsChoice(label: RecallLocalization.text("采集范围"), value: $scope, options: CaptureScope.allCases) { RecallLocalization.text($0.title) }
             }
-            GridRow {
-                Text(RecallLocalization.text("原图保留"))
-                Stepper("\(retainImages) 天", value: $retainImages, in: 0...365).fixedSize()
+            SettingsDivider()
+            SettingsRow(title: RecallLocalization.text("原图保留")) {
+                SettingsCountControl(value: $retainImages, range: 0...365) { RecallLocalization.both("\($0) 天", "\($0) days") }
             }
-            GridRow {
-                Text(RecallLocalization.text("文本保留"))
-                Stepper("\(retainText) 天", value: $retainText, in: 1...3650).fixedSize()
+            SettingsDivider()
+            SettingsRow(title: RecallLocalization.text("文本保留")) {
+                SettingsCountControl(value: $retainText, range: 1...3650) { RecallLocalization.both("\($0) 天", "\($0) days") }
             }
-            GridRow {
+            SettingsDivider()
+            VStack(alignment: .leading, spacing: 8) {
                 Text(RecallLocalization.text("应用白名单"))
-                TextField(RecallLocalization.text("Bundle ID，以逗号分隔"), text: $allowList)
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundStyle(RecallPalette.text)
+                Text(RecallLocalization.text("Bundle ID，以逗号分隔"))
+                    .font(.system(size: 13))
+                    .foregroundStyle(RecallPalette.secondary)
+                    .frame(maxWidth: 600, alignment: .leading)
+                SettingsTextField(prompt: "com.example.app", text: $allowList, focused: $allowListFocused)
+                    .frame(maxWidth: 600)
+            }
+            .padding(.vertical, 16)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            SettingsDivider()
+            RecallSwitchRow(title: "问一问可检索这类记录", isOn: $includeChat)
+            SettingsDivider()
+            RecallSwitchRow(title: "允许对这类记录手动深查待办", isOn: $includeReminders)
+            if isDirty {
+                SettingsDivider()
+                HStack {
+                    Spacer()
+                    Button(RecallLocalization.text("保存规则"), action: save).settingsSecondaryButton()
+                }
+                .padding(.vertical, 12)
             }
         }
-        Divider()
-        RecallSwitchRow(title: "问一问可检索这类记录", isOn: $includeChat)
-        RecallSwitchRow(title: "允许对这类记录手动深查待办", isOn: $includeReminders)
-        Button(RecallLocalization.text("保存规则")) {
-            var updated = model.state.rules.first { $0.id == rule.id } ?? rule
-            updated.scope = scope
-            updated.retainImageDays = retainImages
-            updated.retainTextDays = retainText
-            updated.participatesInChat = includeChat
-            updated.participatesInReminders = includeReminders
-            updated.appAllowList = allowList.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
-            model.updateRule(updated)
-        }
-        .buttonStyle(.borderedProminent)
+    }
+    private func save() {
+        var updated = persisted
+        updated.scope = scope
+        updated.retainImageDays = retainImages
+        updated.retainTextDays = retainText
+        updated.participatesInChat = includeChat
+        updated.participatesInReminders = includeReminders
+        updated.appAllowList = allowList.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+        allowList = updated.appAllowList.joined(separator: ", ")
+        model.updateRule(updated)
     }
 }
 
@@ -283,95 +309,35 @@ struct PrivacyAndModelView: View {
     @State private var showsAllRecentlyDeleted = false
 
     @State private var settingsCategory = "隐私与采集"
-    @State private var showsMemorySettings = false
-    @State private var showsDiagnosticSettings = false
-    @State private var showsGovernance = false
     @State private var showsTime = false
-    private let categories = ["使用偏好", "MCP", "记录管理", "隐私与采集", "模型连接", "每日回顾", "通知与打扰", "记忆整理", "外观", "本地诊断"]
+    private let categories = ["使用偏好", "MCP", "记录管理", "隐私与采集", "模型连接", "每日回顾", "记忆整理", "外观", "本地诊断"]
 
-    init(initialCategory: String = "隐私与采集") { _settingsCategory = State(initialValue: initialCategory) }
+    init(initialCategory: String = "隐私与采集") {
+        let category = initialCategory == "通知与打扰" ? "每日回顾" : initialCategory
+        _settingsCategory = State(initialValue: category)
+    }
 
     var body: some View {
         VStack(spacing: 0) {
             RecallPageHeader(title: "设置", subtitle: "管理本地数据边界、模型使用和每日回顾") { EmptyView() }
-            HStack(alignment: .top, spacing: 18) {
-                VStack(alignment: .leading, spacing: 6) {
-                    ForEach(categories, id: \.self) { value in
-                        Button { settingsCategory = value } label: {
-                            HStack(spacing: 8) {
-                                Text(RecallLocalization.text(value)).font(.system(size: 14, weight: settingsCategory == value ? .semibold : .regular))
-                            }
-                                .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 12).padding(.vertical, 11)
-                                .foregroundStyle(settingsCategory == value ? RecallPalette.accent : RecallPalette.text)
-                                .background(settingsCategory == value ? RecallPalette.selected : .clear, in: RoundedRectangle(cornerRadius: 8))
-                        }.buttonStyle(.plain)
-                    }
-                }.frame(width: RecallLocalization.isEnglish ? 172 : 126)
-                ScrollViewReader { proxy in
-                    ScrollView {
-                        if settingsCategory == "使用偏好" {
-                            WorkflowSettingsView().padding(.bottom, 24)
-                        } else if settingsCategory == "MCP" {
-                            MCPSettingsView().padding(.bottom, 24)
-                        } else if settingsCategory == "记录管理" {
-                            EventRulesView(embedded: true).padding(.bottom, 24)
-                        } else if settingsCategory == "外观" {
-                            AppearanceSettingsView().padding(.bottom, 24)
-                        } else {
-                        VStack(alignment: .leading, spacing: 14) {
-                            privacyStatus
-                            privacyCard.id("隐私与采集")
-                            SensitiveContentSettings()
-                            DiskEncryptionCard()
-                            modelCard.id("模型连接")
-                            dailyCard.id("每日回顾")
-                            AttentionSettingsCard().id("通知与打扰")
-                            DisclosureGroup(isExpanded: $showsMemorySettings) {
-                                VStack(alignment: .leading, spacing: 18) {
-                                    CaptureUnderstandingSettingsView().environmentObject(model)
-                                    Divider()
-                                    MemoryOrganizationSettings().environmentObject(model)
-                                    Divider()
-                                    HStack {
-                                        VStack(alignment: .leading, spacing: 4) {
-                                            Text(RecallLocalization.text("回顾纠正")).font(.subheadline.weight(.medium))
-                                            Text(RecallLocalization.text("查看纠正记录，撤销更改或停用写作偏好。"))
-                                                .font(.caption).foregroundStyle(RecallPalette.secondary)
-                                        }
-                                        Spacer(minLength: 12)
-                                        Button(RecallLocalization.text("管理纠正记录")) { model.showsSummaryFeedbackHistory = true }
-                                    }
-                                }.padding(.top, 16)
-                            } label: {
-                                HStack { Text(RecallLocalization.text("记忆整理")).fontWeight(.semibold); Spacer(); Text(model.state.memoryKnowledgeSettings.automaticOrganization ? "后台整理已开启" : "后台整理已暂停").font(.caption).foregroundStyle(RecallPalette.secondary) }
-                            }.recallSurface().id("记忆整理")
-                            DisclosureGroup(isExpanded: $showsDiagnosticSettings) {
-                                VStack(alignment: .leading, spacing: 12) {
-                                    Text(RecallLocalization.text("仅记录操作结果、权限状态和错误代码，不包含聊天正文、识别文字、截图或密钥。")).font(.caption).foregroundStyle(RecallPalette.secondary)
-                                    Button(RecallLocalization.text("查看日志")) { isShowingDiagnostics = true }
-                                }.padding(.top, 12)
-                            } label: {
-                                HStack { Text(RecallLocalization.text("本地诊断")).fontWeight(.semibold); Spacer(); Text("当前 \(model.diagnosticEntries.count) 条").font(.caption).foregroundStyle(RecallPalette.secondary) }
-                            }.recallSurface().id("本地诊断")
-                            LocalArchiveSafetyCard().environmentObject(model)
-                            DisclosureGroup(RecallLocalization.text("最近删除与忽略规则"), isExpanded: $showsGovernance) { memoryGovernanceSection.padding(.top, 14) }.recallSurface()
-                            HStack {
-                                VStack(alignment: .leading, spacing: 5) {
-                                    Text(RecallLocalization.text("清空本地记忆")).font(.subheadline.weight(.medium))
-                                    Text(RecallLocalization.text("清空全部内容后无法恢复。")).font(.caption).foregroundStyle(RecallPalette.secondary)
-                                }
-                                Spacer()
-                                Button(RecallLocalization.text("删除全部本地记忆"), role: .destructive) { isConfirmingClearAll = true }.disabled(model.isClearingAllData)
-                            }.padding(16)
-                        }.padding(.bottom, 24)
+            GeometryReader { geo in
+                let narrow = geo.size.width < 860
+                Group {
+                    if narrow {
+                        VStack(alignment: .leading, spacing: 12) {
+                            categoryStrip
+                            settingsScroll
                         }
-                    }.clipped().onChange(of: settingsCategory) { _, category in
-                        if category == "记忆整理" { showsMemorySettings = true }
-                        if category == "本地诊断" { showsDiagnosticSettings = true }
-                        if category != "外观" && category != "记录管理" { withAnimation { proxy.scrollTo(category, anchor: .top) } }
+                    } else {
+                        HStack(alignment: .top, spacing: 18) {
+                            categorySidebar
+                            settingsScroll
+                        }
                     }
                 }
-            }.padding(.horizontal, 24).padding(.bottom, 16)
+            }
+            .padding(.horizontal, 24)
+            .padding(.bottom, 16)
         }
         .toggleStyle(.switch).controlSize(.small)
         .background(RecallPalette.background)
@@ -411,86 +377,230 @@ struct PrivacyAndModelView: View {
         }
     }
 
-    private var privacyStatus: some View {
-        ViewThatFits(in: .horizontal) {
-            HStack(spacing: 16) { privacyStatusText; Spacer(minLength: 8); pauseButton }
-            VStack(alignment: .leading, spacing: 12) { privacyStatusText; pauseButton }
-        }.padding(16).background(RecallPalette.selected, in: RoundedRectangle(cornerRadius: 12))
+    private func categoryButton(_ value: String) -> some View {
+        Button { settingsCategory = value } label: {
+            Text(RecallLocalization.text(value))
+                .font(.system(size: 14, weight: settingsCategory == value ? .semibold : .regular))
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 11)
+                .foregroundStyle(settingsCategory == value ? RecallPalette.accent : RecallPalette.text)
+                .background(settingsCategory == value ? RecallPalette.selected : .clear, in: RoundedRectangle(cornerRadius: 8))
+        }
+        .buttonStyle(.plain)
     }
-    private var privacyStatusText: some View {
-        VStack(alignment: .leading, spacing: 5) {
-            Label(model.state.privacy.screenCapturePaused ? "采集已暂停" : "采集由你控制 · 记录保存在本机", systemImage: model.state.privacy.screenCapturePaused ? "pause.circle" : "lock.shield")
-                .font(.subheadline.weight(.medium))
-            Text(model.state.privacy.cloudUseEnabled ? "已允许向连接的模型发送脱敏文本" : "云端模型已关闭，文本不外发")
-                .font(.caption).foregroundStyle(RecallPalette.secondary)
+    private var categorySidebar: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            ForEach(categories, id: \.self, content: categoryButton)
+        }
+        .frame(width: RecallLocalization.isEnglish ? 172 : 126)
+    }
+    private var categoryStrip: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                ForEach(categories, id: \.self) { value in
+                    categoryButton(value).fixedSize(horizontal: true, vertical: false)
+                }
+            }
         }
     }
-    private var pauseButton: some View {
-        Button(model.state.privacy.screenCapturePaused ? "恢复采集" : "暂停全部采集") {
-            var privacy = model.state.privacy; privacy.screenCapturePaused.toggle(); model.updatePrivacy(privacy)
-        }.fixedSize()
+    private var settingsScroll: some View {
+        ScrollView {
+            settingsPanel
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.bottom, 24)
+        }
+        .clipped()
+    }
+    @ViewBuilder private var settingsPanel: some View {
+        switch settingsCategory {
+        case "使用偏好": WorkflowSettingsView()
+        case "MCP": MCPSettingsView()
+        case "记录管理": EventRulesView(embedded: true)
+        case "模型连接": modelCard
+        case "每日回顾":
+            VStack(alignment: .leading, spacing: 16) { dailyCard; AttentionSettingsCard() }
+        case "记忆整理": memoryPanel
+        case "外观": AppearanceSettingsView()
+        case "本地诊断": diagnosticsPanel
+        default:
+            VStack(alignment: .leading, spacing: 16) {
+                privacyCard
+                SensitiveContentSettings()
+                LocalArchiveSafetyCard().environmentObject(model)
+                memoryGovernanceSection
+                clearAllCard
+            }
+        }
+    }
+    private var memoryPanel: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            SettingsCard(
+                title: RecallLocalization.both("记录理解", "Record understanding"),
+                subtitle: RecallLocalization.text("先保存识别文字，再用模型核对事情、角色和状态。回顾可以直接使用已保存的文本，不必等待逐条理解。仅发送脱敏文本，可随时暂停。")
+            ) {
+                CaptureUnderstandingSettingsView().environmentObject(model)
+            }
+            SettingsCard(
+                title: RecallLocalization.text("记忆整理"),
+                subtitle: model.state.memoryKnowledgeSettings.automaticOrganization
+                    ? RecallLocalization.text("后台整理已开启")
+                    : RecallLocalization.text("后台整理已暂停")
+            ) {
+                MemoryOrganizationSettings().environmentObject(model)
+            }
+            SettingsCard(title: RecallLocalization.text("回顾纠正"), subtitle: RecallLocalization.text("查看纠正记录，撤销更改或停用写作偏好。")) {
+                SettingsRow(title: RecallLocalization.text("纠正记录")) {
+                    Button(RecallLocalization.text("管理纠正记录")) { model.showsSummaryFeedbackHistory = true }
+                        .settingsSecondaryButton()
+                }
+            }
+        }
+    }
+    private var diagnosticsPanel: some View {
+        SettingsCard(
+            title: RecallLocalization.text("本地诊断"),
+            subtitle: RecallLocalization.text("仅记录操作结果、权限状态和错误代码，不包含聊天正文、识别文字、截图或密钥。")
+        ) {
+            SettingsRow(title: RecallLocalization.both("当前 \(model.diagnosticEntries.count) 条", "\(model.diagnosticEntries.count) entries")) {
+                Button(RecallLocalization.text("查看日志")) { isShowingDiagnostics = true }
+                    .settingsSecondaryButton()
+            }
+        }
     }
     private var privacyCard: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            Text(RecallLocalization.text("屏幕与数据")).font(.headline).foregroundStyle(RecallPalette.accent)
-            RecallSwitchRow(title: "保留原始截图", detail: "按记录管理中设置的周期清理。关闭后仅保留识别文字。", isOn: privacyBinding(\.retainScreenshots))
-            Text(RecallLocalization.text("排除的应用（不会被采集）")).font(.caption).foregroundStyle(RecallPalette.secondary)
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 116), spacing: 8)], alignment: .leading, spacing: 8) {
-                ForEach(model.state.privacy.excludedBundleIdentifiers.sorted(), id: \.self) { id in
-                    HStack(spacing: 6) {
-                        Text(applicationName(id)).font(.caption).lineLimit(1)
-                        Button { var privacy = model.state.privacy; privacy.excludedBundleIdentifiers.remove(id); model.updatePrivacy(privacy) } label: { Image(systemName: "xmark").font(.system(size: 9)) }.buttonStyle(.plain).accessibilityLabel("不再排除" + applicationName(id))
-                    }.padding(.horizontal, 9).padding(.vertical, 7).background(RecallPalette.selected, in: Capsule()).help(id)
+        SettingsCard(title: RecallLocalization.text("屏幕与数据")) {
+            SettingsStatusRow(
+                symbol: model.state.privacy.screenCapturePaused ? "pause.circle" : "lock.shield",
+                title: RecallLocalization.text(model.state.privacy.screenCapturePaused ? "采集已暂停" : "采集由你控制 · 记录保存在本机"),
+                detail: RecallLocalization.text(model.state.privacy.cloudUseEnabled ? "已允许向连接的模型发送脱敏文本" : "云端模型已关闭，文本不外发"),
+                tone: model.state.privacy.screenCapturePaused ? .warning : .normal
+            ) {
+                Button(RecallLocalization.text(model.state.privacy.screenCapturePaused ? "恢复采集" : "暂停全部采集")) {
+                    var privacy = model.state.privacy
+                    privacy.screenCapturePaused.toggle()
+                    model.updatePrivacy(privacy)
                 }
-                Button(RecallLocalization.text("＋ 添加")) { addExcludedApplication() }.buttonStyle(.borderless)
+                .settingsSecondaryButton()
             }
-            Button(RecallLocalization.text("检查屏幕权限")) { model.requestScreenRecordingAccess() }.buttonStyle(.plain).font(.caption).foregroundStyle(RecallPalette.accent)
-        }.recallSurface()
+            SettingsDivider()
+            RecallSwitchRow(title: "保留原始截图", detail: "按记录管理中设置的周期清理。关闭后仅保留识别文字。", isOn: privacyBinding(\.retainScreenshots))
+            SettingsDivider()
+            VStack(alignment: .leading, spacing: 8) {
+                Text(RecallLocalization.text("排除的应用（不会被采集）"))
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundStyle(RecallPalette.text)
+                SettingsChipFlow(spacing: 8) {
+                    ForEach(model.state.privacy.excludedBundleIdentifiers.sorted(), id: \.self) { id in
+                        excludedChip(id)
+                    }
+                    Button(RecallLocalization.text("＋ 添加")) { addExcludedApplication() }
+                        .settingsLinkButton()
+                }
+            }
+            .padding(.vertical, 16)
+            SettingsDivider()
+            SettingsRow(title: RecallLocalization.text("检查屏幕权限")) {
+                Button(RecallLocalization.text("检查屏幕权限")) { model.requestScreenRecordingAccess() }
+                    .settingsLinkButton()
+            }
+            SettingsDivider()
+            FileVaultStatusRow()
+        }
+    }
+    private func excludedChip(_ id: String) -> some View {
+        HStack(spacing: 6) {
+            Text(applicationName(id)).font(.system(size: 13, weight: .medium)).lineLimit(1)
+            Button {
+                var privacy = model.state.privacy
+                privacy.excludedBundleIdentifiers.remove(id)
+                model.updatePrivacy(privacy)
+            } label: {
+                Image(systemName: "xmark").font(.system(size: 9, weight: .bold))
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(RecallLocalization.text("不再排除") + applicationName(id))
+        }
+        .padding(.horizontal, 10)
+        .frame(height: 28)
+        .foregroundStyle(RecallPalette.text)
+        .background(RecallPalette.selected, in: Capsule())
+        .help(id)
     }
     private var modelCard: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            Text(RecallLocalization.text("模型连接")).font(.headline).foregroundStyle(RecallPalette.accent)
-            HStack(alignment: .top, spacing: 12) {
-                Image(systemName: "cpu").foregroundStyle(RecallPalette.accent).frame(width: 36, height: 36).background(RecallPalette.selected, in: RoundedRectangle(cornerRadius: 9))
-                VStack(alignment: .leading, spacing: 5) {
-                    Text(model.state.llmConfiguration.provider.title).font(.subheadline.weight(.medium))
-                    Text(model.state.llmConfiguration.model).font(.caption)
-                    Text(model.state.llmConfiguration.baseURLString).font(.caption).foregroundStyle(RecallPalette.secondary).lineLimit(1).textSelection(.enabled)
-                    Text(model.state.llmConfiguration.isLocalEndpoint ? RecallLocalization.both("本机模型 · 文字不离开这台 Mac", "On-device model · text stays on this Mac") : !model.state.llmConfiguration.hasCredential ? "尚未配置凭据" : "连接已配置 · 凭据仅保存在本机").font(.caption).foregroundStyle(RecallPalette.secondary)
+        let configuration = model.state.llmConfiguration
+        let connection: (title: String, symbol: String, tone: SettingsTone) = {
+            if configuration.isLocalEndpoint {
+                return (RecallLocalization.both("本机模型 · 文字不离开这台 Mac", "On-device model · text stays on this Mac"), "desktopcomputer", .normal)
+            }
+            if !configuration.hasCredential {
+                return (RecallLocalization.text("尚未配置凭据"), "exclamationmark.triangle", .warning)
+            }
+            return (RecallLocalization.text("连接已配置 · 凭据仅保存在本机"), "checkmark.circle", .normal)
+        }()
+        return SettingsCard(title: RecallLocalization.text("模型连接")) {
+            SettingsRow(title: configuration.provider.title + " · " + configuration.model, detail: configuration.baseURLString, selectableDetail: true) {
+                HStack(spacing: 8) {
+                    Button(RecallLocalization.text("编辑")) {
+                        activeConfiguration = configuration
+                        savedKeyExists = configuration.hasCredential
+                        isEditingModelConnection = true
+                    }
+                    .settingsSecondaryButton()
+                    Button(RecallLocalization.text("删除凭据"), role: .destructive) { model.deleteModelKey() }
+                        .settingsDangerButton()
                 }
-                Spacer(minLength: 0)
-                Button(RecallLocalization.text("删除凭据"), role: .destructive) { model.deleteModelKey() }
-                Button(RecallLocalization.text("编辑")) { activeConfiguration = model.state.llmConfiguration; savedKeyExists = activeConfiguration.hasCredential; isEditingModelConnection = true }
             }
+            SettingsDivider()
+            SettingsStatusRow(symbol: connection.symbol, title: connection.title, tone: connection.tone)
+            SettingsDivider()
             RecallSwitchRow(title: "允许发送脱敏文本", detail: "关闭后，问一问使用本地摘录；模型回顾和自动理解会暂停。", isOn: privacyBinding(\.cloudUseEnabled))
-            Divider()
+            SettingsDivider()
             LocalModelPicker { server, name in
-                var configuration = LLMConfiguration(provider: .openAICompatible, baseURLString: server.baseURL, model: name)
-                configuration.maxOutputTokens = model.state.llmConfiguration.maxOutputTokens
-                activeConfiguration = configuration
-                model.saveModelConnection(configuration: configuration, apiKey: "", excludedBundleIdentifiers: model.state.privacy.excludedBundleIdentifiers)
+                var next = LLMConfiguration(provider: .openAICompatible, baseURLString: server.baseURL, model: name)
+                next.maxOutputTokens = model.state.llmConfiguration.maxOutputTokens
+                activeConfiguration = next
+                model.saveModelConnection(configuration: next, apiKey: "", excludedBundleIdentifiers: model.state.privacy.excludedBundleIdentifiers)
             }
-            Divider()
+            SettingsDivider()
             ReviewReliabilityCard()
-        }.recallSurface()
+        }
     }
     private var dailyCard: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            Text(RecallLocalization.text("每日回顾")).font(.headline).foregroundStyle(RecallPalette.accent)
+        SettingsCard(title: RecallLocalization.text("每日回顾")) {
             RecallSwitchRow(title: "每天自动汇总前一天", detail: "只回顾已保存的记录，需连接模型并允许发送脱敏文本。", isOn: dailySummaryEnabledBinding)
-            HStack {
-                Text(RecallLocalization.text("生成时间")).font(.subheadline)
-                Spacer()
-                Button(String(format: "每天 %02d:%02d ▾", model.state.dailySummarySettings.hour, model.state.dailySummarySettings.minute)) { showsTime = true }
-                    .popover(isPresented: $showsTime) {
-                        VStack(alignment: .leading, spacing: 16) {
-                            DatePicker("每天生成时间", selection: dailySummaryTimeBinding, displayedComponents: .hourAndMinute).datePickerStyle(.field)
-                            Button(RecallLocalization.text("完成")) { showsTime = false }
-                        }.padding(20)
-                    }.disabled(!model.state.dailySummarySettings.isEnabled)
+            SettingsDivider()
+            SettingsRow(title: RecallLocalization.text("生成时间")) {
+                Button { showsTime = true } label: {
+                    SettingsCapsuleChrome(title: String(format: "%02d:%02d", model.state.dailySummarySettings.hour, model.state.dailySummarySettings.minute))
+                }
+                .buttonStyle(.plain)
+                .disabled(!model.state.dailySummarySettings.isEnabled)
+                .opacity(model.state.dailySummarySettings.isEnabled ? 1 : 0.4)
+                .popover(isPresented: $showsTime) {
+                    VStack(alignment: .leading, spacing: 16) {
+                        DatePicker("每天生成时间", selection: dailySummaryTimeBinding, displayedComponents: .hourAndMinute).datePickerStyle(.field)
+                        Button(RecallLocalization.text("完成")) { showsTime = false }.settingsSecondaryButton()
+                    }
+                    .padding(20)
+                }
             }
-            RecallSwitchRow(title: "完成后发送系统通知", detail: "主动开启后才请求通知权限。", isOn: dailySummaryNotificationBinding).disabled(!model.state.dailySummarySettings.isEnabled)
-        }.recallSurface()
+            SettingsDivider()
+            RecallSwitchRow(title: "完成后发送系统通知", detail: "主动开启后才请求通知权限。", isOn: dailySummaryNotificationBinding)
+                .disabled(!model.state.dailySummarySettings.isEnabled)
+        }
+    }
+    private var clearAllCard: some View {
+        SettingsCard(title: RecallLocalization.text("清空本地记忆"), subtitle: RecallLocalization.text("清空全部内容后无法恢复。")) {
+            SettingsRow(
+                title: RecallLocalization.text("删除全部本地记忆"),
+                detail: RecallLocalization.text("时间线、问一问、总结、提醒、长期记忆、截图、最近删除和忽略规则都会清除，且无法撤销。设置会保留。")
+            ) {
+                Button(RecallLocalization.text("删除全部本地记忆"), role: .destructive) { isConfirmingClearAll = true }
+                    .settingsDangerButton()
+                    .disabled(model.isClearingAllData)
+            }
+        }
     }
     private func applicationName(_ id: String) -> String {
         let known = ["com.apple.MobileSMS": "信息", "com.apple.Passwords": "密码", "com.apple.keychainaccess": "钥匙串访问"]
@@ -509,17 +619,19 @@ struct PrivacyAndModelView: View {
 
     private var memoryGovernanceSection: some View {
         VStack(alignment: .leading, spacing: 16) {
-            HStack {
-                Label(RecallLocalization.text("记忆治理"), systemImage: "trash.slash")
-                    .font(.title3.weight(.semibold))
+            HStack(alignment: .firstTextBaseline) {
+                Text(RecallLocalization.text("记忆治理"))
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(RecallPalette.accent)
                 Spacer()
-                Text("最近删除保留 \(MemoryGovernance.retentionDays) 天")
-                    .font(.caption.weight(.medium))
+                Text(RecallLocalization.both("最近删除保留 \(MemoryGovernance.retentionDays) 天", "Recently deleted is kept for \(MemoryGovernance.retentionDays) days"))
+                    .font(.system(size: 13))
                     .foregroundStyle(RecallPalette.secondary)
             }
             Text(RecallLocalization.text("删除的内容会立即退出搜索、问一问、总结和派生提醒；7 天内可恢复。到期时运行中的应用会自动清理，应用关闭时将在下次启动后清理。忽略规则只保存在本机，并在采集时生效。"))
-                .font(.subheadline)
+                .font(.system(size: 13))
                 .foregroundStyle(RecallPalette.secondary)
+                .frame(maxWidth: 600, alignment: .leading)
                 .fixedSize(horizontal: false, vertical: true)
 
             if model.state.recentlyDeletedMemories.isEmpty && model.state.memorySuppressionRules.isEmpty {
@@ -534,15 +646,15 @@ struct PrivacyAndModelView: View {
                 if !model.state.recentlyDeletedMemories.isEmpty {
                     VStack(alignment: .leading, spacing: 10) {
                         HStack {
-                            Text(RecallLocalization.text("最近删除")).font(.headline)
+                            Text(RecallLocalization.text("最近删除")).font(.system(size: 15, weight: .medium))
                             Text("\(model.state.recentlyDeletedMemories.count) 条")
                                 .font(.caption).foregroundStyle(RecallPalette.secondary)
                             Spacer()
                             if model.state.recentlyDeletedMemories.count > 8 {
-                                Button(showsAllRecentlyDeleted ? "收起" : "查看全部") {
+                                Button(showsAllRecentlyDeleted ? RecallLocalization.text("收起") : RecallLocalization.text("查看全部")) {
                                     showsAllRecentlyDeleted.toggle()
                                 }
-                                .buttonStyle(.borderless)
+                                .settingsLinkButton()
                             }
                         }
                         LazyVStack(spacing: 10) {
@@ -563,13 +675,13 @@ struct PrivacyAndModelView: View {
                                     }
                                     Spacer()
                                     Button(RecallLocalization.text("恢复")) { model.restoreRecentlyDeleted(item) }
-                                        .buttonStyle(.bordered)
+                                        .settingsSecondaryButton()
                                         .disabled(item.expiresAt <= .now)
                                     Button(RecallLocalization.text("永久删除"), role: .destructive) {
                                         itemPendingPermanentDeletion = item
                                         isConfirmingPermanentDeletion = true
                                     }
-                                        .buttonStyle(.borderless)
+                                    .settingsDangerButton()
                                 }
                                 .padding(12)
                                 .background(RecallPalette.surface, in: RoundedRectangle(cornerRadius: 12))
@@ -581,7 +693,7 @@ struct PrivacyAndModelView: View {
                 if !model.state.memorySuppressionRules.isEmpty {
                     Divider()
                     VStack(alignment: .leading, spacing: 10) {
-                        Text(RecallLocalization.text("以后忽略")).font(.headline)
+                        Text(RecallLocalization.text("以后忽略")).font(.system(size: 15, weight: .medium))
                         ForEach(model.state.memorySuppressionRules.filter(\.isEnabled).prefix(8)) { rule in
                             HStack(spacing: 12) {
                                 Image(systemName: "nosign").foregroundStyle(RecallPalette.secondary)
@@ -591,16 +703,14 @@ struct PrivacyAndModelView: View {
                                 }
                                 Spacer()
                                 Button(RecallLocalization.text("删除规则"), role: .destructive) { model.removeSuppressionRule(rule) }
-                                    .buttonStyle(.borderless)
+                                    .settingsDangerButton()
                             }
                         }
                     }
                 }
             }
         }
-        .padding(20)
-        .background(RecallPalette.surface, in: RoundedRectangle(cornerRadius: 18))
-        .overlay(RoundedRectangle(cornerRadius: 18).stroke(RecallPalette.border, lineWidth: 1))
+        .settingsSurface()
     }
 
     private var settingsHeader: some View {

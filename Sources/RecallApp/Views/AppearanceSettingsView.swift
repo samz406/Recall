@@ -5,20 +5,14 @@ struct AppearanceSettingsView: View {
     @AppStorage(RecallAppearance.storageKey) private var rawAppearance = RecallAppearance.system.rawValue
     private var selection: RecallAppearance { RecallAppearance(rawValue: rawAppearance) ?? .system }
     var body: some View {
-        VStack(alignment: .leading, spacing: 24) {
-            Text(RecallLocalization.text("外观")).font(.headline).foregroundStyle(RecallPalette.accent)
-            VStack(alignment: .leading, spacing: 6) {
-                Text(RecallLocalization.text("界面主题")).font(.system(size: 18, weight: .semibold))
-                Text(RecallLocalization.text("选择 Recall 的显示外观。")).font(.subheadline).foregroundStyle(RecallPalette.secondary)
-            }
+        SettingsCard(title: RecallLocalization.text("外观"), subtitle: RecallLocalization.text("选择 Recall 的显示外观。")) {
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 16) { themeCards(minimumWidth: 138) }
                 VStack(spacing: 8) { themeCards(minimumWidth: 0, compactRows: true) }
             }
-            Label(RecallLocalization.text("跟随系统时，Recall 会随 macOS 的外观设置自动切换。"), systemImage: "info.circle")
-                .font(.caption).foregroundStyle(RecallPalette.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-        }.recallSurface(padding: 28)
+            .padding(.top, 12)
+            SettingsStatusRow(symbol: "info.circle", title: RecallLocalization.text("跟随系统时，Recall 会随 macOS 的外观设置自动切换。"), tone: .inactive)
+        }
     }
 
     @ViewBuilder private func themeCards(minimumWidth: CGFloat, compactRows: Bool = false) -> some View {

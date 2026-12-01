@@ -7,28 +7,28 @@ struct CaptureUnderstandingSettingsView: View {
     private var waiting: Int { model.state.understandingJobs.filter { [.queued, .retrying, .processing].contains($0.state) }.count }
     private var failed: Int { model.state.understandingJobs.filter { $0.state == .failed }.count }
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 0) {
             RecallSwitchRow(title: "采集后自动理解新记录", detail: "逐条调用模型，默认关闭。", isOn: Binding(get: { model.state.understandingSettings.enabled && model.state.understandingSettings.automatic == true }, set: { value in model.setCaptureUnderstandingEnabled(value) }))
-            Text(RecallLocalization.text("先保存识别文字，再用模型核对事情、角色和状态。回顾可以直接使用已保存的文本，不必等待逐条理解。仅发送脱敏文本，可随时暂停。"))
-                .font(.caption).foregroundStyle(RecallPalette.secondary).fixedSize(horizontal: false, vertical: true)
             if model.state.understandingSettings.enabled && (!model.state.privacy.cloudUseEnabled || !model.state.llmConfiguration.hasCredential) {
-                Label(RecallLocalization.text("连接模型并允许使用脱敏文本后开始整理"), systemImage: "pause.circle")
-                    .font(.caption).foregroundStyle(RecallPalette.secondary)
+                SettingsDivider()
+                SettingsStatusRow(symbol: "pause.circle", title: RecallLocalization.text("连接模型并允许使用脱敏文本后开始整理"), tone: .inactive)
             }
-            HStack(spacing: 12) {
-                Button(RecallLocalization.text("整理近 30 天记录")) { model.queueCaptureUnderstanding() }
-                    .disabled(!model.state.understandingSettings.enabled)
-                Button(RecallLocalization.text("查看进度")) { showQueue = true }
-                Spacer()
-                Text(!model.state.understandingSettings.enabled ? "启用后可整理历史记录" : (waiting > 0 ? "\(waiting) 条待整理" : "暂无等待中的记录"))
-                    .font(.caption).foregroundStyle(RecallPalette.secondary)
-            }
-            if failed > 0 {
-                HStack {
-                    Text("\(failed) 条未通过核对或连接失败，原文仍可使用。")
-                        .font(.caption).foregroundStyle(RecallPalette.secondary)
-                    Button(RecallLocalization.text("重试")) { model.queueCaptureUnderstanding(retryFailed: true) }
+            SettingsDivider()
+            SettingsRow(
+                title: !model.state.understandingSettings.enabled ? RecallLocalization.text("启用后可整理历史记录") : (waiting > 0 ? RecallLocalization.both("\(waiting) 条待整理", "\(waiting) waiting") : RecallLocalization.text("暂无等待中的记录")),
+                detail: failed > 0 ? RecallLocalization.both("\(failed) 条未通过核对或连接失败，原文仍可使用。", "\(failed) could not be checked or the connection failed. The original text is still available.") : ""
+            ) {
+                HStack(spacing: 8) {
+                    Button(RecallLocalization.text("整理近 30 天记录")) { model.queueCaptureUnderstanding() }
+                        .settingsSecondaryButton()
                         .disabled(!model.state.understandingSettings.enabled)
+                    Button(RecallLocalization.text("查看进度")) { showQueue = true }
+                        .settingsLinkButton()
+                    if failed > 0 {
+                        Button(RecallLocalization.text("重试")) { model.queueCaptureUnderstanding(retryFailed: true) }
+                            .settingsSecondaryButton()
+                            .disabled(!model.state.understandingSettings.enabled)
+                    }
                 }
             }
         }.sheet(isPresented: $showQueue) { CaptureUnderstandingQueueView().environmentObject(model) }

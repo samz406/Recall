@@ -17,87 +17,122 @@ struct WorkflowSettingsView: View {
     @State private var lastTimeShortcut = GlobalShortcutBinding.load("lastTime", fallback: .lastTime)
     @State private var identityCapture: UUID?
     @State private var sender = ""
+    @FocusState private var senderFocused: Bool
     @State private var showsAdvanced = false
     var body: some View {
-        VStack(alignment: .leading, spacing: 20) {
+        VStack(alignment: .leading, spacing: 16) {
             if let warning = model.credentialMaintenanceWarning {
-                VStack(alignment: .leading, spacing: 10) {
-                    Text(warning).font(.callout).foregroundStyle(RecallPalette.warning)
+                SettingsCard(title: w("凭据维护", "Credential maintenance")) {
+                    SettingsCallout(text: warning)
                     Button(w("重试凭据迁移与备份清理", "Retry credential migration & cleanup")) {
                         Task { do { try await model.store.retryCredentialMaintenance(); model.credentialMaintenanceWarning = nil; await model.refresh() }
                                catch { model.noticeMessage = error.localizedDescription } }
                     }
-                }.recallSurface()
+                    .settingsSecondaryButton()
+                    .padding(.bottom, 8)
+                }
             }
             languageSection
             shortcutSection
             MeetingMomentsSection()
-            DisclosureGroup(w("聊天身份", "Chat identity"), isExpanded: $showsAdvanced) {
-                identitySection.padding(.top, 14)
-            }.font(.headline)
+            DisclosureGroup(isExpanded: $showsAdvanced) {
+                identitySection.padding(.top, 8)
+            } label: {
+                Text(w("聊天身份", "Chat identity"))
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(RecallPalette.accent)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .settingsSurface()
         }
     }
     private var languageSection: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text(w("使用偏好", "Preferences")).font(.title3.bold())
-            Picker(w("界面语言", "Interface language"), selection: $language) {
-                ForEach(AppLanguage.allCases, id: \.rawValue) { Text($0.label).tag($0.rawValue) }
+        SettingsCard(title: w("使用偏好", "Preferences"), subtitle: w("仅影响新生成的内容，原文与历史回顾保持不变。", "Applies to new output. Original quotes and saved reviews stay unchanged.")) {
+            SettingsRow(title: w("界面语言", "Interface language")) {
+                SettingsChoice(label: w("界面语言", "Interface language"), value: $language, options: AppLanguage.allCases.map(\.rawValue)) { raw in
+                    AppLanguage(rawValue: raw)?.label ?? raw
+                }
             }
-            Picker(w("回顾输出语言", "Review language"), selection: $outputLanguage) {
-                Text(w("跟随界面", "Follow interface")).tag("system")
-                Text("English").tag("en"); Text("简体中文").tag("zh-Hans")
+            SettingsDivider()
+            SettingsRow(title: w("回顾输出语言", "Review language")) {
+                SettingsChoice(label: w("回顾输出语言", "Review language"), value: $outputLanguage, options: ["system", "en", "zh-Hans"]) { raw in
+                    switch raw {
+                    case "en": "English"
+                    case "zh-Hans": "简体中文"
+                    default: w("跟随界面", "Follow interface")
+                    }
+                }
             }
-            Text(w("仅影响新生成的内容，原文与历史回顾保持不变。", "Applies to new output. Original quotes and saved reviews stay unchanged."))
-                .font(.caption).foregroundStyle(RecallPalette.secondary)
-            HStack {
-                Button(w("写一条记录", "Write a record")) { model.showsTextEntry = true }
-                Button(w("查看首次体验", "Try the sample")) { model.showsOnboarding = true }
+            SettingsDivider()
+            SettingsRow(title: w("快速开始", "Start here")) {
+                HStack(spacing: 8) {
+                    Button(w("写一条记录", "Write a record")) { model.showsTextEntry = true }.settingsSecondaryButton()
+                    Button(w("查看首次体验", "Try the sample")) { model.showsOnboarding = true }.settingsLinkButton()
+                }
             }
-        }.recallSurface()
-    }
-    private var shortcutSection: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text(w("全局快捷键", "Global shortcuts")).font(.headline)
-            shortcutRow(w("记录此刻", "Record a moment"), binding: $recordShortcut, action: "record")
-            shortcutRow(w("打开问一问", "Open Ask Recall"), binding: $askShortcut, action: "ask")
-            shortcutRow(w("保存选中文字", "Save selected text"), binding: $selectionShortcut, action: "saveSelection")
-            shortcutRow(w("快速搜索", "Quick search"), binding: $searchShortcut, action: "search")
-            shortcutRow(w("我上次怎么做的", "How did I do this last time"), binding: $lastTimeShortcut, action: "lastTime")
-            Label(model.shortcutsReady ? w("快捷键已注册", "Shortcuts registered") : w("快捷键未注册或有冲突，请更换组合。", "A shortcut could not be registered. Try another combination."), systemImage: model.shortcutsReady ? "checkmark.circle" : "exclamationmark.triangle")
-                .font(.caption).foregroundStyle(model.shortcutsReady ? RecallPalette.accent : RecallPalette.warning)
-            Text(w("点击组合后按新组合，至少包含 ⌘ 或 ⌃。这是明确触发，不开启 Enter 监听。应用退出后快捷键停止。", "Click a shortcut and press a new combination including ⌘ or ⌃. This does not enable Enter monitoring. Shortcuts stop when Recall quits."))
-                .font(.caption).foregroundStyle(RecallPalette.secondary)
-        }.recallSurface()
-    }
-    private func shortcutRow(_ title: String, binding: Binding<GlobalShortcutBinding>, action: String) -> some View {
-        HStack {
-            Toggle(title, isOn: binding.enabled).onChange(of: binding.wrappedValue.enabled) { _, _ in model.saveShortcut(binding.wrappedValue, action: action) }
-            ShortcutRecorder(binding: binding, save: { model.saveShortcut($0, action: action) }, editing: { model.setShortcutRecording($0) }).frame(width: 180, height: 32)
         }
     }
-    private var identitySection: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text(w("聊天中的我", "Your chat identity")).font(.headline)
-            Text(w("只对你选择的应用与窗口生效。填写截图中准确的发言者名称；同名或无法定位时保留未知，不把其他人的话当作你的承诺。", "Applies only to the selected app and window. Enter your exact visible sender name. Unclear or ambiguous authors remain unknown."))
-                .font(.caption).foregroundStyle(RecallPalette.secondary)
-            Picker(w("来源窗口", "Source window"), selection: $identityCapture) {
-                Text(w("选择已记录的聊天窗口", "Choose a saved chat window")).tag(Optional<UUID>.none)
-                ForEach(identitySources) { record in
-                    Text((record.sourceAppName ?? "App") + " · " + (record.windowTitle ?? "")).tag(Optional(record.id))
-                }
+    private var shortcutSection: some View {
+        SettingsCard(title: w("全局快捷键", "Global shortcuts"), subtitle: w("点击组合后按新组合，至少包含 ⌘ 或 ⌃。这是明确触发，不开启 Enter 监听。应用退出后快捷键停止。", "Click a shortcut and press a new combination including ⌘ or ⌃. This does not enable Enter monitoring. Shortcuts stop when Recall quits.")) {
+            shortcutRow(w("记录此刻", "Record a moment"), binding: $recordShortcut, action: "record")
+            SettingsDivider()
+            shortcutRow(w("打开问一问", "Open Ask Recall"), binding: $askShortcut, action: "ask")
+            SettingsDivider()
+            shortcutRow(w("保存选中文字", "Save selected text"), binding: $selectionShortcut, action: "saveSelection")
+            SettingsDivider()
+            shortcutRow(w("快速搜索", "Quick search"), binding: $searchShortcut, action: "search")
+            SettingsDivider()
+            shortcutRow(w("我上次怎么做的", "How did I do this last time"), binding: $lastTimeShortcut, action: "lastTime")
+            SettingsDivider()
+            SettingsStatusRow(
+                symbol: model.shortcutsReady ? "checkmark.circle" : "exclamationmark.triangle",
+                title: model.shortcutsReady ? w("快捷键已注册", "Shortcuts registered") : w("快捷键未注册或有冲突，请更换组合。", "A shortcut could not be registered. Try another combination."),
+                tone: model.shortcutsReady ? .normal : .warning
+            )
+        }
+    }
+    private func shortcutRow(_ title: String, binding: Binding<GlobalShortcutBinding>, action: String) -> some View {
+        SettingsRow(title: title) {
+            HStack(spacing: 8) {
+                ShortcutRecorder(binding: binding, save: { model.saveShortcut($0, action: action) }, editing: { model.setShortcutRecording($0) }).frame(width: 148, height: 32)
+                Toggle(title, isOn: binding.enabled).labelsHidden().onChange(of: binding.wrappedValue.enabled) { _, _ in model.saveShortcut(binding.wrappedValue, action: action) }
             }
-            HStack {
-                TextField(w("我的发言者名称", "My sender name"), text: $sender).textFieldStyle(.roundedBorder)
-                Button(w("确认身份", "Confirm identity")) { if let id = identityCapture { model.saveIdentity(captureID: id, sender: sender); sender = "" } }
-                    .disabled(identityCapture == nil || sender.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        }
+    }
+    private var identityOptions: [UUID?] { [nil] + identitySources.map(\.id) }
+    private func identityTitle(_ id: UUID?) -> String {
+        guard let id, let record = identitySources.first(where: { $0.id == id }) else { return w("选择已记录的聊天窗口", "Choose a saved chat window") }
+        return (record.sourceAppName ?? "App") + " · " + (record.windowTitle ?? "")
+    }
+    private var identitySection: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Text(w("只对你选择的应用与窗口生效。填写截图中准确的发言者名称；同名或无法定位时保留未知，不把其他人的话当作你的承诺。", "Applies only to the selected app and window. Enter your exact visible sender name. Unclear or ambiguous authors remain unknown."))
+                .font(.system(size: 13))
+                .foregroundStyle(RecallPalette.secondary)
+                .frame(maxWidth: 600, alignment: .leading)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.bottom, 8)
+            SettingsRow(title: w("来源窗口", "Source window")) {
+                SettingsChoice(label: w("来源窗口", "Source window"), value: $identityCapture, options: identityOptions, title: identityTitle)
+            }
+            SettingsDivider()
+            SettingsRow(title: w("我的发言者名称", "My sender name")) {
+                HStack(spacing: 8) {
+                    SettingsTextField(prompt: w("我的发言者名称", "My sender name"), text: $sender, focused: $senderFocused)
+                        .frame(width: 220)
+                    Button(w("确认身份", "Confirm identity")) { if let id = identityCapture { model.saveIdentity(captureID: id, sender: sender); sender = "" } }
+                        .settingsSecondaryButton()
+                        .disabled(identityCapture == nil || sender.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
             }
             ForEach(model.state.workflow.identityBindings) { identity in
-                HStack {
-                    Text(identity.sender + " · " + identity.windowTitle).font(.caption)
-                    Spacer(); Button(w("撤销", "Revoke"), role: .destructive) { model.removeIdentity(identity.id) }
+                SettingsDivider()
+                SettingsRow(title: identity.sender, detail: identity.windowTitle) {
+                    Button(w("撤销", "Revoke"), role: .destructive) { model.removeIdentity(identity.id) }
+                        .settingsDangerButton()
                 }
             }
-        }.recallSurface()
+        }
     }
     private var identitySources: [CaptureRecord] {
         var seen = Set<String>()
@@ -117,43 +152,77 @@ struct MCPSettingsView: View {
     @State private var reviews = true
     @State private var allowedApp = ""
     @State private var confirmMCP = false
+    @State private var confirmRevoke = false
     @State private var mcpClient = MCPClientConfig.Client.claudeDesktop
+    @FocusState private var clientNameFocused: Bool
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text(w("Agent 只读访问", "Read-only access for agents")).font(.headline)
-            Text(w("仅开放所选范围的文本，不提供图片、密钥或写入工具。Agent 收到文字后可能发给它使用的模型。客户端名称只是标签，访问令牌才是授权，请仅交给信任的本机客户端。", "Expose only text within your chosen scope. No images, credentials or write tools. An agent may send excerpts to its model. Client names are labels; protect the access token and share it only with a trusted local client."))
-                .font(.caption).foregroundStyle(RecallPalette.secondary)
+        SettingsCard(
+            title: w("Agent 只读访问", "Read-only access for agents"),
+            subtitle: w("仅开放所选范围的文本，不提供图片、密钥或写入工具。客户端名称只是标签，访问令牌才是授权，请仅交给信任的本机客户端。", "Expose only text within your chosen scope. No images, credentials or write tools. Client names are labels; protect the access token and share it only with a trusted local client.")
+        ) {
+            SettingsCallout(text: w("Agent 收到文字后可能发给它使用的模型。", "An agent may send that text to the model it uses."))
             if let grant = model.state.workflow.mcpGrant {
-                Label(grant.clientName, systemImage: "lock.open").foregroundStyle(RecallPalette.accent)
-                Text(grant.from.formatted() + " — " + grant.through.formatted()).font(.caption)
-                Picker(w("客户端", "Client"), selection: $mcpClient) { ForEach(MCPClientConfig.Client.allCases) { Text($0.title).tag($0) } }
-                Text(mcpClient.whereToPaste + " " + (MCPClientConfig.bundledCLI() == nil ? w("未在构建目录找到 recall-cli，复制时会请你选择。", "recall-cli was not found in the build directory; you will be asked to choose it.") : w("已自动找到 recall-cli。", "recall-cli was found automatically.")))
-                    .font(.caption).foregroundStyle(RecallPalette.secondary)
-                HStack {
-                    Button(w("复制连接配置", "Copy connection config")) { copyMCP(grant) }
-                    Button(w("撤销访问", "Revoke access"), role: .destructive) { model.revokeMCP() }
+                SettingsDivider()
+                SettingsStatusRow(symbol: "lock.open", title: grant.clientName, detail: grant.from.formatted() + " — " + grant.through.formatted(), tone: .normal)
+                SettingsDivider()
+                clientRow
+                SettingsDivider()
+                SettingsRow(
+                    title: w("连接配置", "Connection"),
+                    detail: mcpClient.whereToPaste + " " + (MCPClientConfig.bundledCLI() == nil ? w("未在构建目录找到 recall-cli，复制时会请你选择。", "recall-cli was not found in the build directory; you will be asked to choose it.") : w("已自动找到 recall-cli。", "recall-cli was found automatically."))
+                ) {
+                    HStack(spacing: 8) {
+                        Button(w("复制连接配置", "Copy connection config")) { confirmRevoke = false; copyMCP(grant) }
+                            .settingsSecondaryButton()
+                        Button(confirmRevoke ? w("再点一次确认", "Click again to confirm") : w("撤销访问", "Revoke access"), role: .destructive) {
+                            if confirmRevoke { model.revokeMCP(); confirmRevoke = false } else { confirmRevoke = true }
+                        }
+                        .settingsDangerButton()
+                    }
                 }
             } else {
-                Picker(w("客户端", "Client"), selection: $mcpClient) { ForEach(MCPClientConfig.Client.allCases) { Text($0.title).tag($0) } }
+                SettingsDivider()
+                clientRow
                     .onChange(of: mcpClient) { _, value in if !value.suggestedName.isEmpty { client = value.suggestedName } }
-                TextField(w("客户端名称（须与 MCP clientInfo.name 一致）", "Client name (must match MCP clientInfo.name)"), text: $client).textFieldStyle(.roundedBorder)
-                Text(w("预填的名称是常见值；若连接被拒绝，以客户端实际报告的名称为准修改。", "The prefilled name is a common value. If the connection is refused, change it to the name the client actually reports."))
-                    .font(.caption).foregroundStyle(RecallPalette.secondary)
-                CalendarDateTimeField(title: w("从", "From"), date: $from)
-                CalendarDateTimeField(title: w("至", "Through"), date: $through)
-                Picker(w("应用范围", "Application scope"), selection: $allowedApp) {
-                    Text(w("全部可用来源", "All eligible sources")).tag("")
-                    ForEach(apps, id: \.0) { Text($0.1).tag($0.0) }
+                SettingsDivider()
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(w("客户端名称", "Client name")).font(.system(size: 15, weight: .medium)).foregroundStyle(RecallPalette.text)
+                    Text(w("须与 MCP clientInfo.name 一致。预填的名称是常见值；若连接被拒绝，以客户端实际报告的名称为准修改。", "Must match MCP clientInfo.name. The prefilled name is a common value. If the connection is refused, change it to the name the client actually reports."))
+                        .font(.system(size: 13)).foregroundStyle(RecallPalette.secondary)
+                        .frame(maxWidth: 600, alignment: .leading).fixedSize(horizontal: false, vertical: true)
+                    SettingsTextField(prompt: w("客户端名称", "Client name"), text: $client, focused: $clientNameFocused)
+                        .frame(maxWidth: 600)
                 }
-                Toggle(w("允许读取此范围的每日回顾", "Allow daily reviews in this scope"), isOn: $reviews)
-                Button(w("授权此范围", "Authorize this scope")) { confirmMCP = true }
-                    .disabled(client.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || from > through)
+                .padding(.vertical, 16)
+                SettingsDivider()
+                CalendarDateTimeField(title: w("从", "From"), date: $from, alignsControl: true)
+                SettingsDivider()
+                CalendarDateTimeField(title: w("至", "Through"), date: $through, alignsControl: true)
+                SettingsDivider()
+                SettingsRow(title: w("应用范围", "Application scope")) {
+                    SettingsChoice(label: w("应用范围", "Application scope"), value: $allowedApp, options: [""] + apps.map(\.0)) { id in
+                        id.isEmpty ? w("全部可用来源", "All eligible sources") : (apps.first { $0.0 == id }?.1 ?? id)
+                    }
+                }
+                SettingsDivider()
+                RecallSwitchRow(title: w("允许读取此范围的每日回顾", "Allow daily reviews in this scope"), isOn: $reviews)
+                SettingsDivider()
+                SettingsRow(title: w("授权此范围", "Authorize this scope")) {
+                    Button(w("授权此范围", "Authorize this scope")) { confirmMCP = true }
+                        .settingsSecondaryButton()
+                        .disabled(client.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || from > through)
+                }
             }
-        }.recallSurface()
+        }
         .confirmationDialog(w("允许本机 Agent 读取这些内容？", "Allow a local agent to read this scope?"), isPresented: $confirmMCP, titleVisibility: .visible) {
             Button(w("授权", "Authorize")) { model.setMCP(client: client, from: from, through: through, reviews: reviews, appIdentifiers: allowedApp.isEmpty ? [] : [allowedApp]) }
             Button(w("取消", "Cancel"), role: .cancel) {}
+        }
+    }
+    private var clientRow: some View {
+        SettingsRow(title: w("客户端", "Client")) {
+            SettingsChoice(label: w("客户端", "Client"), value: $mcpClient, options: MCPClientConfig.Client.allCases) { $0.title }
         }
     }
     private var apps: [(String, String)] {
@@ -216,32 +285,48 @@ struct MeetingMomentsSection: View {
     @EnvironmentObject private var model: RecallAppModel
     @State private var meetingTitle = ""
     @State private var meetingToDelete: UUID?
+    @FocusState private var titleFocused: Bool
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text(w("会议记录", "Meeting moments")).font(.headline)
-            Text(w("只在你点击开始和结束时各记录一帧，不录音、不自动参会。先切到会议窗口，再回到这里。", "Save one frame when you start and one when you finish. No audio or meeting bot. Switch to the meeting window, then return here."))
-                .font(.caption).foregroundStyle(RecallPalette.secondary)
-            if let target = model.lastExternalTarget { Text(w("将记录：", "Capture target: ") + target.appName).font(.caption).foregroundStyle(RecallPalette.accent) }
-            HStack {
-                TextField(w("会议名称", "Meeting title"), text: $meetingTitle).textFieldStyle(.roundedBorder)
-                Button(w("开始并记录", "Start & save")) { model.startMeeting(meetingTitle); meetingTitle = "" }
-                    .disabled(meetingTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || model.lastExternalTarget == nil || model.state.privacy.screenCapturePaused)
+        SettingsCard(title: w("会议记录", "Meeting moments"), subtitle: w("只在你点击开始和结束时各记录一帧，不录音、不自动参会。先切到会议窗口，再回到这里。", "Save one frame when you start and one when you finish. No audio or meeting bot. Switch to the meeting window, then return here.")) {
+            if let target = model.lastExternalTarget {
+                SettingsStatusRow(symbol: "macwindow", title: w("将记录：", "Capture target: ") + target.appName, tone: .normal)
+                SettingsDivider()
             }
+            VStack(alignment: .leading, spacing: 8) {
+                Text(w("会议名称", "Meeting title")).font(.system(size: 15, weight: .medium)).foregroundStyle(RecallPalette.text)
+                HStack(spacing: 8) {
+                    SettingsTextField(prompt: w("会议名称", "Meeting title"), text: $meetingTitle, focused: $titleFocused)
+                    Button(w("开始并记录", "Start & save")) { model.startMeeting(meetingTitle); meetingTitle = "" }
+                        .settingsSecondaryButton()
+                        .disabled(meetingTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || model.lastExternalTarget == nil || model.state.privacy.screenCapturePaused)
+                }
+                .frame(maxWidth: 600, alignment: .leading)
+            }
+            .padding(.vertical, 16)
             ForEach(model.state.workflow.meetings) { meeting in
-                HStack {
-                    VStack(alignment: .leading) { Text(meeting.title); Text(meeting.startedAt.formatted()).font(.caption).foregroundStyle(RecallPalette.secondary) }
-                    Spacer()
-                    if meeting.endedAt == nil {
-                        Button(w("结束并记录", "Finish & save")) { model.endMeeting(meeting.id) }.disabled(model.lastExternalTarget == nil || model.state.privacy.screenCapturePaused || model.isRecording)
-                    } else { Text(w("已结束", "Finished")).font(.caption).foregroundStyle(RecallPalette.secondary) }
-                    Button(role: .destructive) { meetingToDelete = meeting.id } label: { Image(systemName: "trash") }
+                SettingsDivider()
+                SettingsRow(title: meeting.title, detail: meeting.startedAt.formatted() + (meeting.endedAt == nil ? "" : " · " + w("已结束", "Finished"))) {
+                    HStack(spacing: 8) {
+                        if meeting.endedAt == nil {
+                            Button(w("结束并记录", "Finish & save")) { model.endMeeting(meeting.id) }
+                                .settingsSecondaryButton()
+                                .disabled(model.lastExternalTarget == nil || model.state.privacy.screenCapturePaused || model.isRecording)
+                        }
+                        Button(role: .destructive) { meetingToDelete = meeting.id } label: { Image(systemName: "trash") }
+                            .settingsDangerButton()
+                            .accessibilityLabel(w("删除", "Delete"))
+                    }
                 }
             }
-            Button(w("粘贴或导入纪要", "Paste or import notes")) {
-                if model.showsMeetingPanel { model.showsMeetingPanel = false; DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { model.showsTextEntry = true } }
-                else { model.showsTextEntry = true }
+            SettingsDivider()
+            SettingsRow(title: w("会议纪要", "Meeting notes")) {
+                Button(w("粘贴或导入纪要", "Paste or import notes")) {
+                    if model.showsMeetingPanel { model.showsMeetingPanel = false; DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { model.showsTextEntry = true } }
+                    else { model.showsTextEntry = true }
+                }
+                .settingsLinkButton()
             }
-        }.recallSurface()
+        }
         .confirmationDialog(w("删除这场会议的全部记录和纪要？", "Delete all records and notes for this meeting?"), isPresented: Binding(get: { meetingToDelete != nil }, set: { if !$0 { meetingToDelete = nil } }), titleVisibility: .visible) {
             Button(w("移到最近删除", "Move to Recently Deleted"), role: .destructive) { if let id = meetingToDelete { model.deleteMeeting(id) }; meetingToDelete = nil }
             Button(w("取消", "Cancel"), role: .cancel) { meetingToDelete = nil }

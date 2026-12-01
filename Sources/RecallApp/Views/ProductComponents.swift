@@ -71,15 +71,10 @@ struct RecallSwitchRow: View {
     var detail: String = ""
     @Binding var isOn: Bool
     var body: some View {
-        HStack(alignment: .center, spacing: 20) {
-            VStack(alignment: .leading, spacing: 5) {
-                Text(RecallLocalization.text(title)).font(.system(size: 14, weight: .medium))
-                if !detail.isEmpty { Text(RecallLocalization.text(detail)).font(.caption).foregroundStyle(RecallPalette.secondary).fixedSize(horizontal: false, vertical: true) }
-            }.frame(maxWidth: .infinity, alignment: .leading)
-            Toggle(title, isOn: $isOn).labelsHidden().toggleStyle(.switch).controlSize(.small).fixedSize()
-        }.frame(maxWidth: .infinity)
+        SettingsRow(title: RecallLocalization.text(title), detail: detail.isEmpty ? "" : RecallLocalization.text(detail)) {
+            Toggle(RecallLocalization.text(title), isOn: $isOn).labelsHidden().toggleStyle(.switch).controlSize(.small)
+        }
     }
-
 }
 
 extension View {
