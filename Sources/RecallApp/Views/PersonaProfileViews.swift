@@ -22,7 +22,10 @@ struct PersonaSummaryView: View {
     private var failures: Int { state.personaRefreshJobs.filter { $0.status == .failed }.count }
     private var observedDays: Int { Set(state.personaTraitObservations.map(\.day)).count }
     private var unkeptPatterns: [ContextualPersonaPattern] {
-        computedPortrait.contextualPatterns.filter { !$0.isKeptExplicitly }
+        let claimed = Set(computedPortrait.candidates.flatMap(\.observationIDs))
+        return computedPortrait.contextualPatterns.filter { pattern in
+            !pattern.isKeptExplicitly && Set(pattern.observationIDs).isDisjoint(with: claimed)
+        }
     }
     private var playbooks: [AboutMePlaybook] {
         computedPortrait.playbooks
@@ -51,11 +54,10 @@ struct PersonaSummaryView: View {
             .padding(16)
 
             ForEach(Array(unkeptPatterns.prefix(4))) { pattern in
-                Divider().padding(.horizontal, 16)
-                patternRow(pattern).padding(16)
+                patternRow(pattern).padding(.horizontal, 16).padding(.vertical, 12)
             }
 
-            if !computedPortrait.contextualPatterns.isEmpty && unkeptPatterns.isEmpty && playbooks.isEmpty {
+            if !computedPortrait.contextualPatterns.isEmpty && computedPortrait.contextualPatterns.allSatisfy(\.isKeptExplicitly) && playbooks.isEmpty {
                 Divider().padding(.horizontal, 16)
                 Text(RecallLocalization.both(
                     "近期观察到的习惯都已收入上方「已记住」，目前没有新的待确认习惯。",
@@ -124,6 +126,17 @@ struct PersonaSummaryView: View {
     private func patternRow(_ pattern: ContextualPersonaPattern) -> some View {
         HStack(alignment: .top, spacing: 12) {
             VStack(alignment: .leading, spacing: 6) {
+                Text(RecallLocalization.text(pattern.habitTitle))
+                    .font(.system(size: 15, weight: .medium))
+                    .fixedSize(horizontal: false, vertical: true)
+
+                if let guidance = pattern.responseGuidance {
+                    Text(RecallLocalization.both("记住后，回答时会：\(guidance)", "Once remembered, answers will: \(guidance)"))
+                        .font(.subheadline)
+                        .foregroundStyle(RecallPalette.text)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
                 HStack(spacing: 8) {
                     if let scene = pattern.scene, !scene.isEmpty {
                         Text(RecallLocalization.text(scene))
@@ -137,7 +150,7 @@ struct PersonaSummaryView: View {
                         "近 30 天 \(pattern.observationDays) 天体现",
                         "Seen on \(pattern.observationDays)d in last 30d"
                     ))
-                    .font(.caption2)
+                    .font(.caption)
                     .foregroundStyle(RecallPalette.secondary)
 
                     if pattern.isConfirmed {
@@ -150,17 +163,6 @@ struct PersonaSummaryView: View {
                             .foregroundStyle(RecallPalette.secondary)
                     }
                 }
-
-                Text(RecallLocalization.text(pattern.habitTitle))
-                    .font(.system(size: 14, weight: .medium))
-                    .fixedSize(horizontal: false, vertical: true)
-
-                if let guidance = pattern.responseGuidance {
-                    Text(RecallLocalization.both("回答配合方式：\(guidance)", "Adapts answers by: \(guidance)"))
-                        .font(.caption)
-                        .foregroundStyle(RecallPalette.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 
@@ -172,7 +174,9 @@ struct PersonaSummaryView: View {
                         onKeep(pattern.dimension)
                     }
                 }
-                .controlSize(.small)
+                .buttonStyle(.plain)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(RecallPalette.accent)
                 .help(RecallLocalization.both("保存为你的长期明确偏好，可在上方随时修改或停用。", "Save as an explicit preference."))
 
                 Button(RecallLocalization.both("不准确", "Not right")) {
@@ -182,7 +186,9 @@ struct PersonaSummaryView: View {
                         onRejectObservations?(Set(pattern.observationIDs))
                     }
                 }
-                .controlSize(.small)
+                .buttonStyle(.plain)
+                .font(.caption)
+                .foregroundStyle(RecallPalette.secondary)
                 .help(RecallLocalization.both("撤回这条观察或停止判断该维度。", "Retract this observation or stop inferring this dimension."))
             }
             .fixedSize()

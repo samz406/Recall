@@ -2691,7 +2691,9 @@ final class RecallAppModel: ObservableObject {
         case enabled(Bool), personalizes(Bool), retry, rebuild, clear, reject(Set<UUID>), keep(PersonaDimension)
         case keepPattern(ContextualPersonaPattern)
         case confirmCandidate(AboutMeCandidate, String?)
+        case confirmCandidates([AboutMeCandidate])
         case dismissCandidate(AboutMeCandidate)
+        case dismissCandidates([AboutMeCandidate])
         case restoreCandidates
     }
     @discardableResult
@@ -2701,6 +2703,7 @@ final class RecallAppModel: ObservableObject {
         defer { isUpdatingPersonaProfile = false; refreshPersonaProfileIfNeeded() }
         if let worker = personaProfileTask { worker.cancel(); await worker.value }
         do {
+            var batchNote: String?
             switch action {
             case .enabled(let enabled): try await store.setPersonaProfileEnabled(enabled)
             case .personalizes(let enabled): try await store.setPersonaPersonalization(enabled)
@@ -2714,8 +2717,40 @@ final class RecallAppModel: ObservableObject {
                 guard try await store.keepContextualPattern(pattern) != nil else { return false }
             case .confirmCandidate(let candidate, let custom):
                 _ = try await store.confirmAboutMeCandidate(candidate, customContent: custom)
+            case .confirmCandidates(let list):
+                var saved = 0
+                var failed = false
+                for candidate in list {
+                    do {
+                        _ = try await store.confirmAboutMeCandidate(candidate)
+                        saved += 1
+                    } catch {
+                        failed = true
+                        if saved == 0 { throw error }
+                        break
+                    }
+                }
+                batchNote = failed
+                    ? RecallLocalization.both("已记住 \(saved) 条，其余未能保存，请重试。", "Remembered \(saved). The rest could not be saved. Try again.")
+                    : RecallLocalization.both("已记住 \(saved) 条，后续提问和回顾会结合这些内容。", "Remembered \(saved). Future answers and reviews will use them.")
             case .dismissCandidate(let candidate):
                 try await store.dismissAboutMeCandidate(candidate)
+            case .dismissCandidates(let list):
+                var dismissed = 0
+                var failed = false
+                for candidate in list {
+                    do {
+                        try await store.dismissAboutMeCandidate(candidate)
+                        dismissed += 1
+                    } catch {
+                        failed = true
+                        if dismissed == 0 { throw error }
+                        break
+                    }
+                }
+                batchNote = failed
+                    ? RecallLocalization.both("已忽略 \(dismissed) 条，其余未能忽略，请重试。", "Dismissed \(dismissed). The rest could not be dismissed. Try again.")
+                    : RecallLocalization.both("已忽略 \(dismissed) 条发现，可在右上角菜单恢复。", "Dismissed \(dismissed). Restore them from the menu if needed.")
             case .restoreCandidates:
                 try await store.restoreDismissedAboutMeCandidates()
             }
@@ -2724,8 +2759,13 @@ final class RecallAppModel: ObservableObject {
             case .keep, .keepPattern, .confirmCandidate:
                 rebuildMatterFiles()
                 noticeMessage = RecallLocalization.both("已记入「关于我」，后续相关提问和回顾会主动结合。", "Saved to About Me for relevant future answers and reviews.")
+            case .confirmCandidates:
+                rebuildMatterFiles()
+                noticeMessage = batchNote
             case .dismissCandidate:
                 noticeMessage = RecallLocalization.both("已忽略这条发现，可在右上角菜单恢复。", "Dismissed. You can restore dismissed discoveries from the menu.")
+            case .dismissCandidates:
+                noticeMessage = batchNote
             case .restoreCandidates:
                 noticeMessage = RecallLocalization.both("已恢复之前忽略的发现候选。", "Restored previously dismissed discoveries.")
             default:

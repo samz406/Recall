@@ -400,6 +400,10 @@ enum PersonaInsightVerification {
         try expect(portrait.stalledTopics.contains { $0.title == "合成图标收尾" && $0.daysIdle >= 10 }, "未识别搁置超期的卡点主题")
         try expect(portrait.contextualPatterns.count == 2, "不同场景的观察被吞没而未按场景保留")
         try expect(portrait.candidates.contains { $0.kind == .goal && $0.title.contains("合成记忆引擎升级") }, "零明确记忆时未生成主线发现候选")
+        try expect(portrait.narrative?.contains("在决策风格") != true, "画像摘要把维度名写进了「在…」")
+        try expect(portrait.narrative?.contains("近期你主要围绕") != true, "画像摘要仍在复述待确认主线")
+        try expect(portrait.candidates.contains { $0.kind == .goal && $0.effectLine?.isEmpty == false }, "主线候选未说明记住后的效果")
+        try expect(portrait.candidates.allSatisfy { !$0.supportLabel.contains("回答时会") && !$0.supportLabel.contains("Answers will") }, "频次说明仍混有回答效果")
 
         // Confirming a candidate turns it into an active explicit memory; dismissing hides & can be restored
         let focusCandidate = portrait.candidates.first { $0.kind == .goal }!

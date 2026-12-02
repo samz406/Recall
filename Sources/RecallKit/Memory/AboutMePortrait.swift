@@ -115,6 +115,8 @@ public struct AboutMeCandidate: Identifiable, Hashable, Sendable {
     public var title: String
     public var directiveContent: String
     public var supportLabel: String
+    /// What changes in answers and reviews after the user confirms this candidate.
+    public var effectLine: String?
     public var evidenceQuote: String
     public var sourceIDs: [UUID]
     public var observationIDs: [UUID]
@@ -128,6 +130,7 @@ public struct AboutMeCandidate: Identifiable, Hashable, Sendable {
         title: String,
         directiveContent: String,
         supportLabel: String,
+        effectLine: String? = nil,
         evidenceQuote: String,
         sourceIDs: [UUID] = [],
         observationIDs: [UUID] = []
@@ -140,6 +143,7 @@ public struct AboutMeCandidate: Identifiable, Hashable, Sendable {
         self.title = title
         self.directiveContent = directiveContent
         self.supportLabel = supportLabel
+        self.effectLine = effectLine
         self.evidenceQuote = evidenceQuote
         self.sourceIDs = sourceIDs
         self.observationIDs = observationIDs
@@ -311,10 +315,9 @@ public enum AboutMePortraitEngine {
 
         // 8. Synthesize Top Portrait Narrative
         let (narrative, basis) = Self.buildNarrative(
-            arenas: arenas,
             rhythm: rhythm,
-            activeClaims: activePersonalClaims,
-            patterns: contextualPatterns
+            stalledTopics: stalledTopics,
+            activeClaims: activePersonalClaims
         )
 
         return AboutMePortrait(
@@ -407,8 +410,10 @@ public enum AboutMePortraitEngine {
             // Show confirmed patterns (3+ days) OR high-confidence emerging/scene-specific patterns (1-2 days)
             guard isConfirmed || independent.count >= 2 || newest.confidence >= 0.75 else { continue }
 
-            let scene = independent.sorted { $0.day > $1.day }.compactMap(\.scene).first
+            let rawScene = independent.sorted { $0.day > $1.day }.compactMap(\.scene).first
                 ?? inferredScene(for: newest, summariesByID: summariesByID)
+            // Dimension titles such as "决策风格" are not situations. Prefixing them with "在" reads as broken grammar.
+            let scene = rawScene == newest.dimension.title ? nil : rawScene
             let isKept = guidance.map { g in explicitContents.contains { $0.contains(g) || $0.contains(title) } }
                 ?? explicitContents.contains { $0.contains(title) }
 
@@ -555,6 +560,10 @@ public enum AboutMePortraitEngine {
                 title: RecallLocalization.both("近期核心主线集中在\(names)", "Recent primary focus is on \(names)"),
                 directiveContent: content,
                 supportLabel: RecallLocalization.both("近 30 天跨 \(totalDays) 天推进", "Active across \(totalDays) days in last 30d"),
+                effectLine: RecallLocalization.both(
+                    "记住后，回答和回顾会优先结合这些主线。",
+                    "Once remembered, answers and reviews will prioritize this focus."
+                ),
                 evidenceQuote: String(quote.prefix(140)),
                 sourceIDs: Array(Set(strongArenas.prefix(3).flatMap(\.evidenceIDs)))
             ))
@@ -586,6 +595,10 @@ public enum AboutMePortraitEngine {
                     days > 1 ? "跨 \(days) 天本人记录提及" : "来自你的本人记录线索",
                     days > 1 ? "Mentioned across \(days) days" : "From your own record"
                 ),
+                effectLine: RecallLocalization.both(
+                    "记住后，回答和回顾会参考这句话。",
+                    "Once remembered, answers and reviews will use this."
+                ),
                 evidenceQuote: String(quote.prefix(140)),
                 sourceIDs: claim.sourceIDs
             ))
@@ -615,6 +628,10 @@ public enum AboutMePortraitEngine {
                 title: instruction,
                 directiveContent: directiveText,
                 supportLabel: RecallLocalization.both("提炼自你的回顾纠错反馈", "Learned from your review corrections"),
+                effectLine: RecallLocalization.both(
+                    "记住后，整理和回答都会按这条处理。",
+                    "Once remembered, reviews and answers will follow this."
+                ),
                 evidenceQuote: String((entry.note.isEmpty ? entry.rule.quote : entry.note).prefix(140)),
                 sourceIDs: Array(Set(entry.sources))
             ))
@@ -623,7 +640,6 @@ public enum AboutMePortraitEngine {
         // D. Unkept Contextual Behavioral Insights (including 2-day or scene-specific insights!)
         for pattern in contextualPatterns where !pattern.isKeptExplicitly {
             guard let guidance = pattern.responseGuidance else { continue }
-            let scenePrefix = pattern.scene.map { "（\($0)）" } ?? ""
             let directiveText = RecallLocalization.both("以后回答时\(guidance)。", "In future answers: \(guidance).")
             let key = "pattern:" + CaptureUnderstandingEngine.digest("\(pattern.dimension.rawValue)|\(pattern.value)")
             let summarySources = state.dailySummaries.first(where: { $0.id == pattern.sourceSummaryID })?.sourceCaptureIDs ?? []
@@ -632,11 +648,12 @@ public enum AboutMePortraitEngine {
                 badge: RecallLocalization.both("做事与沟通方式", "Work & style"),
                 kind: .preference,
                 scope: .global,
-                title: pattern.habitTitle + scenePrefix,
+                title: pattern.habitTitle,
                 directiveContent: directiveText,
-                supportLabel: RecallLocalization.both(
-                    "近 30 天有 \(pattern.observationDays) 天体现 · 回答时会：\(guidance)",
-                    "Seen on \(pattern.observationDays)d · Answers will: \(guidance)"
+                supportLabel: patternSupportLabel(pattern),
+                effectLine: RecallLocalization.both(
+                    "记住后，回答时会：\(guidance)",
+                    "Once remembered, answers will: \(guidance)"
                 ),
                 evidenceQuote: pattern.sampleQuote,
                 sourceIDs: summarySources.filter(allowedIDs.contains),
@@ -647,41 +664,33 @@ public enum AboutMePortraitEngine {
         return Array(candidates.prefix(5))
     }
 
+    private static func patternSupportLabel(_ pattern: ContextualPersonaPattern) -> String {
+        let scene = pattern.scene?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let days = pattern.observationDays
+        let dayText = RecallLocalization.both("近 30 天有 \(days) 天体现", "Seen on \(days)d in the last 30")
+        if scene.isEmpty {
+            return RecallLocalization.both("\(pattern.dimension.title) · \(dayText)", dayText)
+        }
+        return RecallLocalization.both("\(pattern.dimension.title) · \(scene) · \(dayText)", "\(scene) · \(dayText)")
+    }
+
+    /// One sentence for the portrait. Confirmed memories win. Inferred focus and habits stay in the
+    /// review list, so the summary does not repeat them or glue a dimension name into "在…".
     private static func buildNarrative(
-        arenas: [AboutMeArena],
         rhythm: AboutMeRhythm,
-        activeClaims: [MemoryClaim],
-        patterns: [ContextualPersonaPattern]
+        stalledTopics: [AboutMeStalledTopic],
+        activeClaims: [MemoryClaim]
     ) -> (String?, String) {
-        var sentences: [String] = []
+        let preferred = activeClaims.first { $0.kind == .goal && !$0.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+            ?? activeClaims.first {
+                [.constraint, .workflow, .preference, .habit].contains($0.kind)
+                    && !AboutMeCategoryFilter.isLexicon($0)
+                    && !$0.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            }
+        let sentence = preferred.map { punctuated($0.content) }
+            ?? activitySentence(activeDays: rhythm.activeDays30d, stalledCount: stalledTopics.count)
 
-        let goals = activeClaims.filter { $0.kind == .goal }.map(\.content)
-        if let primaryGoal = goals.first {
-            sentences.append(primaryGoal.hasSuffix("。") ? primaryGoal : primaryGoal + "。")
-        } else if !arenas.isEmpty {
-            let names = arenas.prefix(3).map { "「\($0.title)」" }.joined(separator: "、")
-            sentences.append(RecallLocalization.both(
-                "近期你主要围绕\(names)等事项推进。",
-                "Recently you've been driving \(names)."
-            ))
-        }
-
-        let principles = activeClaims.filter { [.constraint, .workflow, .preference, .habit].contains($0.kind) && !AboutMeCategoryFilter.isLexicon($0) }
-        if let firstPrinciple = principles.first {
-            let second = principles.dropFirst().first
-            let snippet = second == nil
-                ? firstPrinciple.content
-                : "\(firstPrinciple.content)；\(second!.content)"
-            sentences.append(RecallLocalization.both(
-                "在做事原则与配合方式上，你明确约定：\(snippet)",
-                "Your stated principles and preferences: \(snippet)"
-            ) + (snippet.hasSuffix("。") ? "" : "。"))
-        } else if let topPattern = patterns.first(where: \.isConfirmed) ?? patterns.first(where: { $0.observationDays >= 2 }) {
-            let sceneText = topPattern.scene.map { "在\($0)，" } ?? ""
-            sentences.append("\(sceneText)\(topPattern.habitTitle)。")
-        }
-
-        guard !sentences.isEmpty else {
+        guard let sentence, !sentence.isEmpty else {
             return (nil, RecallLocalization.both("尚无足够记录生成画像", "Not enough records yet"))
         }
 
@@ -698,6 +707,35 @@ public enum AboutMePortraitEngine {
             ? RecallLocalization.both("基于本地有效记录实时合成", "Synthesized locally from valid records")
             : RecallLocalization.both("基于近 30 天 " + basisParts.joined(separator: " 与 ") + " 合成", "Based on " + basisParts.joined(separator: " & "))
 
-        return (sentences.joined(separator: " "), basis)
+        return (sentence, basis)
+    }
+
+    private static func punctuated(_ text: String) -> String {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return trimmed }
+        if ["。", ".", "！", "!", "？", "?"].contains(where: trimmed.hasSuffix) { return trimmed }
+        return trimmed + "。"
+    }
+
+    private static func activitySentence(activeDays: Int, stalledCount: Int) -> String? {
+        if activeDays > 0 && stalledCount > 0 {
+            return RecallLocalization.both(
+                "近 30 天你有 \(activeDays) 天在推进事项，当前有 \(stalledCount) 个卡点可以先处理。",
+                stalledCount == 1
+                    ? "Active on \(activeDays) of the last 30 days. One bottleneck is ready to look at."
+                    : "Active on \(activeDays) of the last 30 days. \(stalledCount) bottlenecks are ready to look at."
+            )
+        }
+        if activeDays > 0 {
+            return RecallLocalization.both(
+                "近 30 天你有 \(activeDays) 天在推进事项，目前没有积压卡点。",
+                "Active on \(activeDays) of the last 30 days, with nothing stalled."
+            )
+        }
+        guard stalledCount > 0 else { return nil }
+        return RecallLocalization.both(
+            "当前有 \(stalledCount) 个卡点可以先处理。",
+            stalledCount == 1 ? "One bottleneck is ready to look at." : "\(stalledCount) bottlenecks are ready to look at."
+        )
     }
 }
