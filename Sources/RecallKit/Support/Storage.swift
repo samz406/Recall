@@ -154,6 +154,8 @@ public struct RecallState: Codable, Sendable {
     /// Proactive notices that went past the daily budget wait here instead of interrupting.
     public var attentionInbox: [AttentionNotice] = []
     public var meetingBriefSettings = MeetingBriefSettings()
+    public static let currentAboutMeCleanResetVersion = 1
+    public var aboutMeCleanResetVersion: Int? = RecallState.currentAboutMeCleanResetVersion
 
     public init(
         rules: [EventRule] = EventRule.defaults(),
@@ -231,7 +233,7 @@ public struct RecallState: Codable, Sendable {
         case pendingPersonaRefresh, personaTraitObservations, personaTraits
         case personaProfileSettings, personaRefreshJobs, personaProfileRevision, personaProfileVersion, rejectedPersonaEvidence
         case dismissedPersonaDimensions
-        case reviewAttemptMetrics, attentionSettings, attentionInbox, meetingBriefSettings
+        case reviewAttemptMetrics, attentionSettings, attentionInbox, meetingBriefSettings, aboutMeCleanResetVersion
     }
 
     public init(from decoder: Decoder) throws {
@@ -296,6 +298,63 @@ public struct RecallState: Codable, Sendable {
         attentionSettings = try container.decodeIfPresent(AttentionSettings.self, forKey: .attentionSettings) ?? AttentionSettings()
         attentionInbox = try container.decodeIfPresent([AttentionNotice].self, forKey: .attentionInbox) ?? []
         meetingBriefSettings = try container.decodeIfPresent(MeetingBriefSettings.self, forKey: .meetingBriefSettings) ?? MeetingBriefSettings()
+        aboutMeCleanResetVersion = try container.decodeIfPresent(Int.self, forKey: .aboutMeCleanResetVersion)
+    }
+
+    /// One-time clean reset of legacy "关于我" synthetic directives, personal claims, and 14-dimension persona
+    /// state for archives predating the redesigned personal context module. Never touches real screenshots,
+    /// manual matter notes, topics, daily/weekly reviews, or reminders.
+    @discardableResult
+    public mutating func resetLegacyAboutMeDataIfNeeded() -> Bool {
+        guard (aboutMeCleanResetVersion ?? 0) < Self.currentAboutMeCleanResetVersion else { return false }
+        aboutMeCleanResetVersion = Self.currentAboutMeCleanResetVersion
+        let legacyDirectiveIDs = Set(captures.filter {
+            $0.memoryDirective != nil && $0.imageRelativePath == nil && $0.manualMatter == nil
+        }.map(\.id))
+        if !legacyDirectiveIDs.isEmpty {
+            captures.removeAll { legacyDirectiveIDs.contains($0.id) }
+            messages.removeAll { $0.role == .assistant && !Set($0.citations).isDisjoint(with: legacyDirectiveIDs) }
+        }
+        memoryKnowledge.claims.removeAll { $0.kind.isPersonal }
+        memoryKnowledge.entities.removeAll { $0.kind == "person" }
+        memoryKnowledge.suppressedKeys = []
+        memoryKnowledge.ledgerInputStamp = nil
+        memoryKnowledgeSettings.disabledClaimKeys = nil
+        memoryKnowledgeSettings.responsePreferences = nil
+        personaProfileSettings = PersonaProfileSettings()
+        personaProfileSettings.enabled = false
+        personaTraitObservations = []
+        personaTraits = []
+        personaRefreshJobs = []
+        pendingPersonaRefresh = []
+        rejectedPersonaEvidence = []
+        dismissedPersonaDimensions = []
+        personaProfileRevision = UUID()
+        conversationSummary = nil
+        return true
+    }
+
+    /// Removes broken third-person LLM meta-narration entries (such as "用户将 “33333333” 写入个人背景。")
+    /// without touching legitimate personal context or response preferences.
+    @discardableResult
+    public mutating func pruneCorruptedPersonalDirectivesIfNeeded() -> Bool {
+        let corruptedIDs = Set(captures.filter { record in
+            guard let directive = record.memoryDirective,
+                  directive.scope != .conversation,
+                  record.imageRelativePath == nil,
+                  record.manualMatter == nil else { return false }
+            return AboutMeStatementNormalizer.containsMetaNarration(directive.content, comparedTo: "")
+                || directive.content.filter(\.isLetter).isEmpty
+        }.map(\.id))
+        guard !corruptedIDs.isEmpty else { return false }
+        captures.removeAll { corruptedIDs.contains($0.id) }
+        messages.removeAll { $0.role == .assistant && !Set($0.citations).isDisjoint(with: corruptedIDs) }
+        memoryKnowledge.claims.removeAll { $0.kind.isPersonal && !Set($0.sourceIDs).isDisjoint(with: corruptedIDs) }
+        let remainingPersonIDs = Set(memoryKnowledge.claims.filter { $0.kind == .person && $0.usable() }.map(\.subjectID))
+        memoryKnowledge.entities.removeAll { $0.kind == "person" && !remainingPersonIDs.contains($0.id) }
+        memoryKnowledge.ledgerInputStamp = nil
+        conversationSummary = nil
+        return true
     }
 }
 
@@ -456,6 +515,12 @@ public actor FileMemoryStore {
                     do { initialDigest = try Self.write(restoredState, encoder: encoder, to: storage.stateURL, expectedDigest: initialDigest) }
                     catch { credentialMaintenanceWarning = "Topic registry migration pending. Saved topics remain readable." }
                 }
+            }
+            let resetLegacy = restoredState.resetLegacyAboutMeDataIfNeeded()
+            let prunedCorrupted = restoredState.pruneCorruptedPersonalDirectivesIfNeeded()
+            if resetLegacy || prunedCorrupted {
+                do { initialDigest = try Self.write(restoredState, encoder: encoder, to: storage.stateURL, expectedDigest: initialDigest) }
+                catch { credentialMaintenanceWarning = "Personal context cleanup pending." }
             }
             state = restoredState
         } else {
@@ -1323,6 +1388,7 @@ public actor FileMemoryStore {
         invalidateMemoryOutputs(sourceIDs: [id])
         state.dailySummaries.removeAll { $0.id == id }
         state.pendingPersonaRefresh.removeAll { $0 == id }
+        state.syncPersonalCandidatesFromDailyReviews()
         try persist()
     }
 

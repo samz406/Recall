@@ -314,6 +314,8 @@ public struct ConversationMessage: Identifiable, Codable, Hashable, Sendable {
     public var appliedMemoryClaimIDs: [UUID]? = nil
     /// Confirmed `PersonaDimension`s referenced while organizing this answer. Resolved live against current state.
     public var appliedPersonaDimensions: [PersonaDimension]? = nil
+    /// Structured response-style preference badges applied while composing this answer.
+    public var appliedStyleBadges: [String]? = nil
 
     public init(id: UUID = UUID(), role: ChatRole, content: String, createdAt: Date = .now, citations: [UUID] = []) {
         self.id = id

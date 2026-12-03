@@ -370,7 +370,6 @@ final class RecallAppModel: ObservableObject {
         armDailySummaryTimer()
         armRecentlyDeletedTimer()
         generateMissedDailySummaryIfNeeded()
-        refreshPersonaProfileIfNeeded()
         armWeeklySchedules()
         runDueWeeklySchedule()
         startSummaryFeedbackWorker()
@@ -452,21 +451,99 @@ final class RecallAppModel: ObservableObject {
         }
     }
 
-    func saveMemoryAgreement(content: String, scope: MemoryScope, scopeID: String? = nil, validUntil: Date? = nil, replacing: MemoryClaim? = nil) async -> Bool {
+    func updateResponsePreferences(_ preferences: ResponseStylePreferences) {
+        var settings = state.memoryKnowledgeSettings
+        settings.effectiveResponsePreferences = preferences
+        updateMemorySettings(settings)
+    }
+
+    @Published var lastPersonalMemorySaveResult: PersonalMemorySaveResult?
+    @Published var lastPersonalMemoryValidationMessage: String?
+
+    func saveMemoryAgreement(
+        content: String,
+        scope: MemoryScope,
+        scopeID: String? = nil,
+        validUntil: Date? = nil,
+        replacing: MemoryClaim? = nil,
+        absorbPureStylePreferences: Bool = false,
+        responder overrideResponder: (any LLMResponding)? = nil
+    ) async -> Bool {
+        lastPersonalMemorySaveResult = nil
+        lastPersonalMemoryValidationMessage = nil
         do {
-            if let replacing { try await store.correctMemory(id: replacing.id, content: content, scope: scope, scopeID: scopeID, validUntil: validUntil) }
-            else {
-                var directive = MemoryDirective.fromUserInput(content) ?? MemoryDirective(content: content, key: "manual:" + UUID().uuidString)
-                directive.scope = scope; directive.scopeID = scopeID; directive.validUntil = validUntil; directive.scopeExplicitlySet = true
-                _ = try await store.remember(directive)
-            }
+            let activeResponder = overrideResponder ?? (isPreview ? nil : dailySummaryResponder())
+            let outcome = try await store.saveRefinedPersonalMemory(
+                content: content,
+                scope: scope,
+                scopeID: scopeID,
+                validUntil: validUntil,
+                replacing: replacing,
+                absorbPureStylePreferences: absorbPureStylePreferences,
+                responder: activeResponder
+            )
             state = await store.snapshot()
             rebuildMatterFiles()
-            noticeMessage = state.memoryKnowledgeSettings.referencesEnabled
-                ? RecallLocalization.both("已记住，后续相关回答会参考。", "Remembered for relevant future answers.")
-                : RecallLocalization.both("已记住，目前已暂停参考，可在设置中恢复。", "Remembered. Personal context is paused; resume it in Settings.")
+            lastPersonalMemorySaveResult = outcome
+            switch outcome {
+            case .absorbedIntoStylePreferences(let badges):
+                let joined = badges.joined(separator: " · ")
+                noticeMessage = RecallLocalization.both(
+                    joined.isEmpty ? "已同步到上方「回答与整理偏好」。" : "已同步开启上方偏好：\(joined)",
+                    joined.isEmpty ? "Synced to Response Preferences above." : "Enabled in Response Preferences: \(joined)"
+                )
+            case .saved:
+                noticeMessage = state.memoryKnowledgeSettings.referencesEnabled
+                    ? RecallLocalization.both("已记住，后续相关回答与回顾会参考。", "Remembered for relevant future answers and reviews.")
+                    : RecallLocalization.both("已记住，目前已暂停参考，可在设置中恢复。", "Remembered. Personal context is paused; resume it in Settings.")
+            }
             return true
-        } catch { recordError(error, source: "Memory", message: "保存记忆约定失败"); return false }
+        } catch let validationError as PersonalMemoryValidationError {
+            lastPersonalMemoryValidationMessage = validationError.message
+            return false
+        } catch {
+            recordError(error, source: "Memory", message: "保存记忆约定失败")
+            return false
+        }
+    }
+
+    func undoPersonalMemorySave(sourceID: UUID) async -> Bool {
+        do {
+            try await store.undoRemembering(sourceID: sourceID)
+            state = await store.snapshot()
+            rebuildMatterFiles()
+            lastPersonalMemorySaveResult = nil
+            noticeMessage = RecallLocalization.both("已撤回刚刚保存的内容。", "Undid the saved memory.")
+            return true
+        } catch {
+            recordError(error, source: "Memory", message: "撤回记忆失败")
+            return false
+        }
+    }
+
+    func revertPersonalMemoryToOriginal(
+        claimID: UUID,
+        originalContent: String,
+        scope: MemoryScope,
+        scopeID: String?,
+        validUntil: Date?
+    ) async -> Bool {
+        do {
+            _ = try await store.correctMemory(
+                id: claimID,
+                content: originalContent,
+                scope: scope,
+                scopeID: scopeID,
+                validUntil: validUntil
+            )
+            state = await store.snapshot()
+            rebuildMatterFiles()
+            noticeMessage = RecallLocalization.both("已恢复为你的原始表述。", "Restored your original wording.")
+            return true
+        } catch {
+            recordError(error, source: "Memory", message: "恢复原始表述失败")
+            return false
+        }
     }
 
     func retireMemory(_ claim: MemoryClaim) {
@@ -2592,7 +2669,6 @@ final class RecallAppModel: ObservableObject {
                 if (reason == .generate || reason == .regenerate), pendingPeriodReview == nil { dailyToOpen = summary.id }
                 // Do not run whole-archive maintenance in the user's completion path.
                 // Pending local derived work is drained on the existing maintenance cycle.
-                refreshPersonaProfileIfNeeded()
                 if !Task.isCancelled, state.dailySummarySettings.notifyWhenReady == true {
                     let notice = AttentionNotice(kind: .dailyReview, title: RecallLocalization.both("每日回顾已生成", "Daily review ready"),
                                                  body: summary.day.formatted(date: .abbreviated, time: .omitted), dailyReviewID: summary.id)
@@ -2656,35 +2732,10 @@ final class RecallAppModel: ObservableObject {
         }
     }
 
-    /// Optional work is separately injected in previews and yields to active user-facing tasks.
+    /// Retired: 30-second background 14-dimension persona polling is disabled.
     func refreshPersonaProfileIfNeeded() {
-        guard !isPreview || personaResponderOverride != nil else { return }
-        if !isPreview && personaProfileTimer == nil {
-            personaProfileTimer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
-                Task { @MainActor [weak self] in self?.refreshPersonaProfileIfNeeded() }
-            }
-        }
-        guard !isRefreshingPersonaProfile, !isUpdatingPersonaProfile, state.personaProfileSettings.enabled,
-              state.privacy.cloudUseEnabled, !isThinking, !isGeneratingDailySummary, !isGeneratingWeeklyReview else { return }
-        // Do not read Keychain or construct a model connection when the queue is empty or backed off.
-        guard state.personaRefreshJobs.contains(where: {
-            $0.status == .queued || ($0.status == .failed && $0.attempts < 3 && ($0.retryAt ?? .distantFuture) <= .now)
-        }) else { return }
-        isRefreshingPersonaProfile = true
-        personaProfileTask = Task(priority: .utility) {
-            defer { isRefreshingPersonaProfile = false; personaProfileTask = nil }
-            // Do not reuse a daily-review test responder for a different request purpose.
-            guard let responder = personaResponderOverride ?? dailySummaryResponder() else { return }
-            for _ in 0..<3 {
-                guard !Task.isCancelled, !isThinking, !isGeneratingDailySummary, !isGeneratingWeeklyReview else { break }
-                do {
-                    let didWork = try await store.refreshPersonaProfile(responder: responder)
-                    state = await store.snapshot()
-                    if !didWork { break }
-                } catch is CancellationError { break }
-                catch { recordError(error, source: "PersonaProfile", message: "行为观察未完成，已保留进度"); break }
-            }
-        }
+        personaProfileTimer?.invalidate()
+        personaProfileTimer = nil
     }
 
     enum PersonaProfileAction {

@@ -7,6 +7,7 @@ struct ChatAnswerSources: View {
     let citations: [UUID]
     var appliedClaimIDs: [UUID] = []
     var appliedPersonaDimensions: [PersonaDimension] = []
+    var appliedStyleBadges: [String] = []
     var onRegenerateNeutral: (() -> Void)? = nil
     @State private var showsSources = false
     @State private var showsPersonalContext = false
@@ -21,20 +22,17 @@ struct ChatAnswerSources: View {
         }
     }
 
-    private var liveAppliedTraits: [PersonaTraitState] {
-        guard model.state.memoryKnowledgeSettings.referencesEnabled,
-              model.state.personaProfileSettings.enabled,
-              model.state.personaProfileSettings.personalizesResponses,
-              !appliedPersonaDimensions.isEmpty else { return [] }
-        let wanted = Set(appliedPersonaDimensions)
-        return model.state.confirmedPersonaTraits.filter { wanted.contains($0.dimension) }
+    private var liveStyleBadges: [String] {
+        guard model.state.memoryKnowledgeSettings.referencesEnabled, !appliedStyleBadges.isEmpty else { return [] }
+        let activeNow = Set(model.state.memoryKnowledgeSettings.effectiveResponsePreferences.activeBadges)
+        return appliedStyleBadges.filter { activeNow.contains($0) }
     }
 
     var body: some View {
         let ids = workspace.availableIDs(citations)
         let appliedClaims = liveAppliedClaims
-        let appliedTraits = liveAppliedTraits
-        let personalTotal = appliedClaims.count + appliedTraits.count
+        let styleBadges = liveStyleBadges
+        let personalTotal = appliedClaims.count + (styleBadges.isEmpty ? 0 : 1)
 
         VStack(alignment: .leading, spacing: 8) {
             if personalTotal > 0 {
@@ -43,11 +41,11 @@ struct ChatAnswerSources: View {
                         Image(systemName: "sparkles")
                             .font(.system(size: 11, weight: .semibold))
                         Text(RecallLocalization.both(
-                            "已结合「关于我」的 \(personalTotal) 项背景与原则",
-                            "Personalized with \(personalTotal) About Me item\(personalTotal == 1 ? "" : "s")"
+                            "已结合「关于我」的 \(personalTotal) 项背景与偏好",
+                            "Personalized with \(personalTotal) About Me setting\(personalTotal == 1 ? "" : "s")"
                         ))
                         .font(.caption.weight(.medium))
-                        let badges = Self.uniqueBadges(appliedClaims.map(AboutMeCategoryFilter.badge) + appliedTraits.map { _ in RecallLocalization.both("近期习惯", "Recent habit") })
+                        let badges = Self.uniqueBadges(styleBadges + appliedClaims.map(AboutMeCategoryFilter.badge))
                         if !badges.isEmpty {
                             Text("· " + badges.joined(separator: " / "))
                                 .font(.caption)
@@ -68,7 +66,7 @@ struct ChatAnswerSources: View {
                 .popover(isPresented: $showsPersonalContext, arrowEdge: .bottom) {
                     ChatPersonalContextPopover(
                         claims: appliedClaims,
-                        traits: appliedTraits,
+                        styleBadges: styleBadges,
                         onOpenClaim: { claim in
                             showsPersonalContext = false
                             model.knowledgeToOpen = claim.id
@@ -76,9 +74,6 @@ struct ChatAnswerSources: View {
                         },
                         onPauseClaim: { claim in
                             model.setMemoryReference(claim, enabled: false)
-                        },
-                        onDismissTrait: { dim in
-                            model.dismissPersonaTrait(dim)
                         },
                         onOpenAboutMe: {
                             showsPersonalContext = false
@@ -211,10 +206,9 @@ private struct ChatSourceCapsuleButton: View {
 private struct ChatPersonalContextPopover: View {
     @EnvironmentObject private var model: RecallAppModel
     let claims: [MemoryClaim]
-    let traits: [PersonaTraitState]
+    let styleBadges: [String]
     let onOpenClaim: (MemoryClaim) -> Void
     let onPauseClaim: (MemoryClaim) -> Void
-    let onDismissTrait: (PersonaDimension) -> Void
     let onOpenAboutMe: () -> Void
     let onRegenerateNeutral: (() -> Void)?
 
@@ -230,8 +224,8 @@ private struct ChatPersonalContextPopover: View {
                     .foregroundStyle(RecallPalette.accent)
             }
             Text(RecallLocalization.both(
-                "仅用于理解你的背景、原则与表达偏好，绝不替代客观事实来源；如不适用可随时暂停或无偏好重答。",
-                "Shapes background understanding and preferences only — never substitutes for factual evidence."
+                "仅用于理解你的背景、语境与回答偏好，绝不替代客观事实来源；如不适用可随时暂停或无偏好重答。",
+                "Shapes background context and response style only — never substitutes for factual evidence."
             ))
             .font(.caption)
             .foregroundStyle(RecallPalette.secondary)
@@ -241,6 +235,29 @@ private struct ChatPersonalContextPopover: View {
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 10) {
+                    if !styleBadges.isEmpty {
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack(spacing: 6) {
+                                Text(RecallLocalization.both("回答与整理偏好", "Response preferences"))
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(RecallPalette.accent)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(RecallPalette.selected, in: RoundedRectangle(cornerRadius: 4))
+                                Spacer()
+                                Button(RecallLocalization.both("调整", "Adjust")) { onOpenAboutMe() }
+                                    .buttonStyle(.plain)
+                                    .font(.caption)
+                                    .foregroundStyle(RecallPalette.accent)
+                            }
+                            Text(styleBadges.joined(separator: " · "))
+                                .font(.callout)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .padding(10)
+                        .background(RecallPalette.background, in: RoundedRectangle(cornerRadius: 8))
+                    }
+
                     ForEach(claims) { claim in
                         VStack(alignment: .leading, spacing: 5) {
                             HStack(spacing: 6) {
@@ -250,9 +267,11 @@ private struct ChatPersonalContextPopover: View {
                                     .padding(.horizontal, 6)
                                     .padding(.vertical, 2)
                                     .background(RecallPalette.selected, in: RoundedRectangle(cornerRadius: 4))
-                                Text(RecallLocalization.text(claim.scope.title))
-                                    .font(.caption2)
-                                    .foregroundStyle(RecallPalette.secondary)
+                                if claim.scope != .global {
+                                    Text(RecallLocalization.text(claim.scope.title))
+                                        .font(.caption2)
+                                        .foregroundStyle(RecallPalette.secondary)
+                                }
                                 Spacer()
                                 Button(RecallLocalization.both("修改", "Edit")) { onOpenClaim(claim) }
                                     .buttonStyle(.plain)
@@ -266,33 +285,6 @@ private struct ChatPersonalContextPopover: View {
                             Text(claim.content)
                                 .font(.callout)
                                 .fixedSize(horizontal: false, vertical: true)
-                        }
-                        .padding(10)
-                        .background(RecallPalette.background, in: RoundedRectangle(cornerRadius: 8))
-                    }
-
-                    ForEach(traits) { trait in
-                        VStack(alignment: .leading, spacing: 5) {
-                            HStack(spacing: 6) {
-                                Text(RecallLocalization.both("观察到的习惯", "Observed habit"))
-                                    .font(.caption2.weight(.semibold))
-                                    .foregroundStyle(RecallPalette.secondary)
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 2)
-                                    .background(RecallPalette.border.opacity(0.35), in: RoundedRectangle(cornerRadius: 4))
-                                Spacer()
-                                Button(RecallLocalization.both("不准确", "Not right")) { onDismissTrait(trait.dimension) }
-                                    .buttonStyle(.plain)
-                                    .font(.caption)
-                                    .foregroundStyle(RecallPalette.secondary)
-                            }
-                            Text(RecallLocalization.text(trait.dimension.valueTitle(trait.value)))
-                                .font(.callout.weight(.medium))
-                            if let guidance = trait.responseGuidance {
-                                Text(RecallLocalization.both("配合方式：\(guidance)", "Adapts by: \(guidance)"))
-                                    .font(.caption)
-                                    .foregroundStyle(RecallPalette.secondary)
-                            }
                         }
                         .padding(10)
                         .background(RecallPalette.background, in: RoundedRectangle(cornerRadius: 8))

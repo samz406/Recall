@@ -194,11 +194,19 @@ public struct DailyKnowledgeEngine: Sendable {
         }.sorted { $0.latest.date > $1.latest.date }
     }
 
-    /// Preferences, agreements and people stated by the user, as long-term memory candidates.
+    /// Long-term personal context, principles and people/terminology stated by the user.
+    /// Business/implementation rules belonging to a specific ticket stay in `matterFiles` and are excluded here.
     public func personalClaims(in state: RecallState, now: Date = .now) -> [MemoryClaim] {
         let kinds: [DailyItemKind: MemoryClaimKind] = [.preference: .preference, .agreement: .constraint, .person: .person]
-        let grouped = Dictionary(grouping: entries(in: state).filter {
-            kinds[$0.knowledge.kind] != nil && $0.knowledge.ownedByUser
+        let grouped = Dictionary(grouping: entries(in: state).filter { entry in
+            guard kinds[entry.knowledge.kind] != nil, entry.knowledge.ownedByUser else { return false }
+            return AboutMeStatementNormalizer.qualifiesAsPersonalBackground(
+                title: entry.item.title,
+                detail: entry.item.detail,
+                quotes: entry.knowledge.quotes,
+                kind: entry.knowledge.kind,
+                topic: entry.knowledge.topic
+            )
         }) { entry in kinds[entry.knowledge.kind]!.rawValue + ":" + Self.topicKey(entry.item.title) }
         return grouped.compactMap { key, entries -> MemoryClaim? in
             guard let first = entries.min(by: { $0.summary.day < $1.summary.day }),
@@ -212,9 +220,12 @@ public struct DailyKnowledgeEngine: Sendable {
                 }
             }
             let identifier = MemoryKnowledgeEngine.id("daily:" + key)
-            let quote = last.knowledge.quotes.first ?? (last.item.detail.isEmpty ? last.item.title : last.item.detail)
+            let cleanedTitle = AboutMeStatementNormalizer.cleanUserStatement(last.item.title)
+            let cleanedDetail = AboutMeStatementNormalizer.cleanUserStatement(last.item.detail)
+            let statement = cleanedTitle.count >= 6 ? cleanedTitle : (cleanedDetail.isEmpty ? cleanedTitle : cleanedDetail)
+            guard !statement.isEmpty else { return nil }
             var claim = MemoryClaim(id: identifier, key: identifier.uuidString, subjectID: "user",
-                title: first.item.title, content: quote, kind: kind,
+                title: cleanedTitle.isEmpty ? statement : cleanedTitle, content: statement, kind: kind,
                 state: .tentative, scope: .global, scopeID: nil, evidence: evidence,
                 dependencies: [], supersedes: [], status: nil, resultStatus: nil, nextAction: nil,
                 validFrom: first.summary.day, validUntil: Calendar.current.date(byAdding: .day, value: kind == .goal ? 30 : 180, to: last.summary.day),

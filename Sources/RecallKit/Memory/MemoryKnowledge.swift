@@ -64,7 +64,7 @@ public struct MemoryDirective: Codable, Hashable, Sendable {
         self.validUntil = validUntil
     }
     public static func fromUserInput(_ text: String) -> MemoryDirective? {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = AboutMeStatementNormalizer.cleanUserStatement(text)
         guard (2...800).contains(trimmed.count) else { return nil }
         if let parsed = parse(trimmed) { return parsed }
         if let parsedWithPrefix = parse("记住：" + trimmed) {
@@ -100,8 +100,9 @@ public struct MemoryDirective: Codable, Hashable, Sendable {
         let explicitRemember = text.hasPrefix("记住") || text.hasPrefix("请记住")
         guard explicitRemember || ["简洁", "详细", "篇幅", "少换行", "精简", "简短", "正式", "自然", "语气", "口吻", "中文", "英文", "只写工作", "私人", "老规矩"].contains(where: text.contains) else { return nil }
         var content = text.replacingOccurrences(of: #"^(?:请)?记住[：:，,\s]*"#, with: "", options: .regularExpression)
-        content = content.trimmingCharacters(in: .whitespacesAndNewlines)
+        content = AboutMeStatementNormalizer.cleanUserStatement(content)
         let oneTurn = content.hasPrefix("这次") || content.hasPrefix("本次")
+        if !oneTurn, AboutMeStatementNormalizer.validationFailureReason(for: content) != nil { return nil }
         let scope: MemoryScope = oneTurn ? .conversation :
             (content.contains("周报") || content.contains("工作总结") ? .work :
              (content.contains("学习") ? .learning : MemoryPersonalization.inferredScope(content)))
@@ -141,14 +142,21 @@ public struct MemoryDirective: Codable, Hashable, Sendable {
         return directive
     }
     static func normalized(_ text: String) -> String { text.lowercased().filter { $0.isLetter || $0.isNumber } }
-    static func personName(in text: String) -> String? {
-        let patterns = [#"(?:我的)?(?:女儿|儿子|妻子|爱人|丈夫|同事|朋友)(?:叫|是)[：:]?([\p{Han}A-Za-z]{2,16})"#,
-                        #"^([\p{Han}A-Za-z]{2,16}?)(?:的生日是|生日是|是我的(?:女儿|儿子|妻子|爱人|丈夫|同事|朋友))"#]
+    public static func personName(in text: String) -> String? {
+        let excluded: Set<String> = ["我", "本人", "我们", "用户", "大家", "团队", "公司", "项目", "系统", "记录"]
+        let patterns = [
+            #"(?:我的)?(?:女儿|儿子|妻子|爱人|丈夫|同事|朋友|上级|搭档|导师)(?:叫|是)[：:]?([\p{Han}A-Za-z]{2,16})"#,
+            #"^([\p{Han}A-Za-z]{2,16}?)(?:的生日是|生日是|是我的(?:女儿|儿子|妻子|爱人|丈夫|同事|朋友|搭档))"#,
+            #"^([\p{Han}A-Za-z]{2,12}?)(?:主要负责|平时负责|目前负责|负责|分管|主抓|主要盯|对接)"#
+        ]
         for pattern in patterns {
             guard let regex = try? NSRegularExpression(pattern: pattern),
                   let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
                   let range = Range(match.range(at: 1), in: text) else { continue }
-            return String(text[range])
+            let candidate = String(text[range])
+            if !excluded.contains(candidate), !candidate.hasPrefix("在我的"), !candidate.hasPrefix("我的") {
+                return candidate
+            }
         }
         return nil
     }
@@ -234,7 +242,12 @@ public struct MemoryKnowledgeSettings: Codable, Hashable, Sendable {
     public var automaticTopicSummaries: Bool? = nil
     public var referenceInChat: Bool? = nil
     public var disabledClaimKeys: [String]? = nil
+    public var responsePreferences: ResponseStylePreferences? = nil
     public var referencesEnabled: Bool { referenceInChat ?? true }
+    public var effectiveResponsePreferences: ResponseStylePreferences {
+        get { responsePreferences ?? ResponseStylePreferences() }
+        set { responsePreferences = newValue.isEmpty ? nil : newValue }
+    }
     public func references(_ claim: MemoryClaim) -> Bool {
         referencesEnabled && !(disabledClaimKeys ?? []).contains(claim.key)
     }
@@ -676,10 +689,11 @@ public struct MemoryKnowledgeEngine: Sendable {
         for (id, value) in namedContexts where !result.entities.contains(where: { $0.id == id }) {
             result.entities.append(MemoryEntity(id: id, name: value.name, aliases: oldEntities[id]?.aliases ?? [], kind: "topic", sourceIDs: Array(value.sources).sorted { $0.uuidString < $1.uuidString }))
         }
-        let people = Dictionary(grouping: result.claims.filter { $0.kind == .person }, by: \.subjectID)
+        let people = Dictionary(grouping: result.claims.filter { $0.kind == .person && !AboutMeCategoryFilter.isLexicon($0) }, by: \.subjectID)
         for (key, items) in people {
-            guard let first = items.first else { continue }
-            result.entities.append(MemoryEntity(id: key, name: MemoryDirective.personName(in: first.content) ?? first.title,
+            guard let first = items.first,
+                  let extractedName = MemoryDirective.personName(in: first.content) ?? (first.title.count <= 16 ? first.title : nil) else { continue }
+            result.entities.append(MemoryEntity(id: key, name: extractedName,
                 aliases: oldEntities[key]?.aliases ?? [], kind: "person", sourceIDs: items.flatMap(\.sourceIDs).memoryUnique()))
         }
         result.sourceVersions = versions; result.updatedAt = now; result.organizationVersion = Self.organizationVersion

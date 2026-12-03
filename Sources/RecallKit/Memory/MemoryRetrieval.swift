@@ -210,8 +210,10 @@ public struct MemoryRetrievalEngine: Sendable {
     public func selectedPersonalClaims(question: String, claims: [MemoryClaim], conversationID: UUID?, entities: Set<String> = [], now: Date = .now) -> [MemoryClaim] {
         let terms = QuestionTerms.topicTerms(question)
         let relevant = claims.filter { claim in
-            if claim.kind == .person {
-                guard terms.contains(where: { $0.count >= 2 && claim.content.localizedCaseInsensitiveContains($0) }) else { return false }
+            if claim.kind == .person && !AboutMeCategoryFilter.isLexicon(claim) {
+                let termHit = terms.contains(where: { $0.count >= 2 && claim.content.localizedCaseInsensitiveContains($0) })
+                let nameHit = MemoryDirective.personName(in: claim.content).map { question.localizedCaseInsensitiveContains($0) } ?? false
+                guard termHit || nameHit else { return false }
             } else if [.goal, .habit].contains(claim.kind) && !claim.explicit {
                 // Unconfirmed/observed goals or habits require topical overlap; user-explicit role/focus & habits apply across their scope.
                 guard terms.contains(where: { $0.count >= 2 && claim.content.localizedCaseInsensitiveContains($0) }) else { return false }

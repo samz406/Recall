@@ -31,11 +31,9 @@ extension RecallAppModel {
 
     // MARK: "About me" opt-in
 
-    /// Asked once, after the first saved review, and only when a model is connected.
-    var shouldAskAboutPersona: Bool {
-        !isPreview && state.personaProfileSettings.askedAt == nil && !state.personaProfileSettings.enabled
-            && state.privacy.cloudUseEnabled && state.llmConfiguration.hasCredential && !state.dailySummaries.isEmpty
-    }
+    /// Retired: 14-dimension background personality inference is replaced by user-owned structured preferences
+    /// and explicit personal context. Never interrupt with a one-time personality analysis prompt.
+    var shouldAskAboutPersona: Bool { false }
     func answerPersonaQuestion(enable: Bool) {
         Task {
             do { try await store.markPersonaAsked(enable: enable); state = await store.snapshot(); if enable { refreshPersonaProfileIfNeeded() } }

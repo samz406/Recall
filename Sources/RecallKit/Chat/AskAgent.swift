@@ -27,6 +27,7 @@ struct AskTranscript: Sendable {
     var missingReviewDays: [Date] = []
     var appliedClaimIDs: [UUID] = []
     var appliedPersonaDimensions: [PersonaDimension] = []
+    var appliedStyleBadges: [String] = []
 }
 
 /// Interpreted items the answer may cite, in the order they were read.
@@ -77,7 +78,8 @@ public enum AskAgent {
                 inspectedSourceIDs: (reading.shown.flatMap(\.sourceIDs) + profileIDs).memoryUnique(),
                 missingReviewDays: reading.missingReviewDays,
                 appliedClaimIDs: usedPersonal ? resolvedProfile.claimIDs : [],
-                appliedPersonaDimensions: usedPersonal ? resolvedProfile.personaDimensions : []
+                appliedPersonaDimensions: usedPersonal ? resolvedProfile.personaDimensions : [],
+                appliedStyleBadges: usedPersonal ? resolvedProfile.appliedStyleBadges : []
             )
         }
 

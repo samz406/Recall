@@ -2283,6 +2283,7 @@ private struct RecallMessageCard: View {
                 citations: message.citations,
                 appliedClaimIDs: message.appliedMemoryClaimIDs ?? [],
                 appliedPersonaDimensions: message.appliedPersonaDimensions ?? [],
+                appliedStyleBadges: message.appliedStyleBadges ?? [],
                 onRegenerateNeutral: { model.regenerateChatAnswer(message, skipPersonalContext: true) }
             )
             HStack(spacing: 14) {

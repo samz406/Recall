@@ -292,6 +292,21 @@ public struct PersonalMemorySelection: Sendable {
     public var claimIDs: [UUID]
     public var personaDimensions: [PersonaDimension]
     public var sourceIDs: [UUID]
+    public var appliedStyleBadges: [String]
+
+    public init(
+        text: String,
+        claimIDs: [UUID],
+        personaDimensions: [PersonaDimension] = [],
+        sourceIDs: [UUID],
+        appliedStyleBadges: [String] = []
+    ) {
+        self.text = text
+        self.claimIDs = claimIDs
+        self.personaDimensions = personaDimensions
+        self.sourceIDs = sourceIDs
+        self.appliedStyleBadges = appliedStyleBadges
+    }
 }
 
 public enum PersonalMemoryContext {
@@ -303,8 +318,11 @@ public enum PersonalMemoryContext {
                 && ($0.isMemoryEvidenceArchive != true || $0.memoryDirective != nil) && $0.eventTemplate != .dailyReview
         }
     }
-    /// Resolves both the prompt block and the exact IDs/dimensions used so the UI can surface transparent attribution.
+    /// Resolves both the prompt block and the exact IDs/style badges used so the UI can surface transparent attribution.
     public static func resolve(in state: RecallState, question: String, topicIDs: Set<String> = [], conversationID: UUID? = nil, includesObservations: Bool = false, now: Date = .now) -> PersonalMemorySelection {
+        guard state.memoryKnowledgeSettings.referencesEnabled else {
+            return PersonalMemorySelection(text: "", claimIDs: [], personaDimensions: [], sourceIDs: [], appliedStyleBadges: [])
+        }
         let allowed = Set(sourceRecords(in: state).filter { source in state.rules.first { $0.template == source.eventTemplate }?.participatesInChat ?? true }.map(\.id))
         let eligibleClaims = state.memoryKnowledge.claims.filter {
             $0.kind.isPersonal && $0.usable(at: now) && state.memoryKnowledgeSettings.references($0)
@@ -313,17 +331,29 @@ public enum PersonalMemoryContext {
         let engine = MemoryRetrievalEngine()
         let selectedClaims = engine.selectedPersonalClaims(question: question, claims: eligibleClaims, conversationID: conversationID, entities: topicIDs, now: now)
         let explicit = engine.preferenceContext(question: question, claims: eligibleClaims, conversationID: conversationID, entities: topicIDs, now: now) ?? ""
-        let selectedTraits = includesObservations ? PersonaPersonalization.selectedTraits(in: state, now: now) : []
-        let inferred = includesObservations ? PersonaPersonalization.text(in: state, now: now) : ""
-        let text = [explicit, inferred].filter { !$0.isEmpty }.joined(separator: "\n\n")
+
+        let overriddenSlots = Set(selectedClaims.compactMap { MemoryPersonalization.preferenceSlot($0.content) })
+        let existingTexts = selectedClaims.map(\.content)
+        let stylePrefs = state.memoryKnowledgeSettings.effectiveResponsePreferences
+        let styleLines = stylePrefs.instructions(excludingSlots: overriddenSlots, existingTexts: existingTexts)
+        let styleBlock: String
+        if styleLines.isEmpty {
+            styleBlock = ""
+        } else {
+            styleBlock = "用户设定的回答与整理偏好（当次会话的明确要求优先；不扩大权限，不作为新发生的事实依据）：\n"
+                + styleLines.map { "- " + $0 }.joined(separator: "\n")
+        }
+        let appliedBadges = styleLines.isEmpty ? [] : stylePrefs.activeBadges
+        let text = [explicit, styleBlock].filter { !$0.isEmpty }.joined(separator: "\n\n")
         return PersonalMemorySelection(
             text: text,
             claimIDs: selectedClaims.map(\.id),
-            personaDimensions: selectedTraits.map(\.dimension),
-            sourceIDs: selectedClaims.flatMap(\.sourceIDs).memoryUnique()
+            personaDimensions: [],
+            sourceIDs: selectedClaims.flatMap(\.sourceIDs).memoryUnique(),
+            appliedStyleBadges: appliedBadges
         )
     }
-    /// Inferred observations shape conversational answers only; generated reviews stay free of them.
+    /// Structured preferences and explicit personal memories shape answers and reviews; background persona traits are retired.
     public static func text(in state: RecallState, question: String, topicIDs: Set<String> = [], conversationID: UUID? = nil, includesObservations: Bool = false) -> String {
         resolve(in: state, question: question, topicIDs: topicIDs, conversationID: conversationID, includesObservations: includesObservations).text
     }

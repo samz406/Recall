@@ -120,10 +120,9 @@ extension FileMemoryStore {
             let liveSummaries = Set(state.dailySummaries.map(\.id))
             state.pendingDailyReviewMaintenance.removeAll { !liveSummaries.contains($0) }
             state.pendingDailyReviewMaintenance.append(saved.id)
-            state.pendingPersonaRefresh.removeAll { !liveSummaries.contains($0) }
-            state.pendingPersonaRefresh.append(saved.id)
-            // 新一天的主题进入登记表，下一次回顾才有已有主题可选。
+            // 新一天的主题进入登记表，下一次回顾才有已有主题可选；同时同步更新关于我的高置信度候选，无需等待 5 分钟后台维护。
             syncTopicRegistry(for: saved)
+            state.syncPersonalCandidatesFromDailyReviews()
             let reminders = DailyReviewReminderEngine.reconcile(&state)
             do { try persistReviewState(indexChanged: true) } catch { state = previous; throw error }
             let metrics = await meter.finish(start: start, saveMilliseconds: DailyReviewMeter.milliseconds(since: saveStart))

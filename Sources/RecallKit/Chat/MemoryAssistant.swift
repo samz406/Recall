@@ -341,6 +341,7 @@ public final class MemoryAssistant: Sendable {
         if !skipPersonalContext, response.content != AnswerGrounding.noEvidence, !citations.isEmpty {
             if !fallbackPersonal.claimIDs.isEmpty { assistantMessage.appliedMemoryClaimIDs = fallbackPersonal.claimIDs }
             if !fallbackPersonal.personaDimensions.isEmpty { assistantMessage.appliedPersonaDimensions = fallbackPersonal.personaDimensions }
+            if !fallbackPersonal.appliedStyleBadges.isEmpty { assistantMessage.appliedStyleBadges = fallbackPersonal.appliedStyleBadges }
         }
         try Task.checkCancellation()
         try await store.addAnswer(assistantMessage, inConversation: conversation.id, topicID: scope.topicID)
@@ -449,6 +450,7 @@ public final class MemoryAssistant: Sendable {
         if !outcome.missingReviewDays.isEmpty { message.missingReviewDays = outcome.missingReviewDays.sorted() }
         if !outcome.appliedClaimIDs.isEmpty { message.appliedMemoryClaimIDs = outcome.appliedClaimIDs }
         if !outcome.appliedPersonaDimensions.isEmpty { message.appliedPersonaDimensions = outcome.appliedPersonaDimensions }
+        if !outcome.appliedStyleBadges.isEmpty { message.appliedStyleBadges = outcome.appliedStyleBadges }
         try Task.checkCancellation()
         try await store.addAnswer(message, inConversation: conversationID, topicID: scope.topicID)
         return message
