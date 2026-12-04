@@ -8,7 +8,7 @@ extension RecallLayoutPreviews {
     @MainActor static func verifyChatSources() async throws {
         let records: [CaptureRecord] = (0..<6_351).map { i in
             var row = CaptureRecord(eventTemplate: .manualMoment, sourceAppName: "Synthetic Browser",
-                sourceBundleIdentifier: "synthetic.browser", contentHash: "source-\(i)", ocrText: "原始合成来源 \(i)")
+                sourceBundleIdentifier: "synthetic.browser", windowTitle: "合成来源标题 \(i)", contentHash: "source-\(i)", ocrText: "原始合成来源 \(i)")
             row.summary = "合成来源标题 \(i)"; return row
         }
         let ids = Array(records.suffix(452).map(\.id)), workspace = ChatSourcesWorkspace()
@@ -22,11 +22,19 @@ extension RecallLayoutPreviews {
         }
         guard workspace.buildCount == builds, workspace.revision == revision else { throw ChatSourceFailure.failed("无关消息变化重建了来源索引") }
         let correctedID = ids[0], slot = state.captures.firstIndex { $0.id == correctedID }!
-        state.captures[slot].summary = "用户更正后的来源标题"
+        state.captures[slot].correctedText = "用户更正后的来源标题"
         workspace.update(state)
         let updated = try workspace.snapshot().page(citations: ids)
         guard updated.rows.first?.title == "用户更正后的来源标题", workspace.revision != revision else {
             throw ChatSourceFailure.failed("同 ID 更正未失效来源缓存")
+        }
+        let reviewRevision = workspace.revision
+        let reviewTargetID = ids[1]
+        let reviewItem = DailySummaryItem(section: .progress, title: "每日回顾事项标题", detail: "详情", evidenceIDs: [reviewTargetID])
+        state.dailySummaries = [DailySummary(day: .now, content: "", sourceCaptureIDs: [reviewTargetID], todos: [], generationKind: .cloud, items: [reviewItem])]
+        workspace.update(state)
+        guard workspace.revision != reviewRevision, workspace.row(for: reviewTargetID, citationNumber: 2)?.title == "每日回顾事项标题" else {
+            throw ChatSourceFailure.failed("每日回顾更新未同步刷新来源标题缓存")
         }
         let priorSnapshot = workspace.snapshot()
         state.captures.removeAll { $0.id == correctedID }; workspace.update(state)
@@ -41,6 +49,18 @@ extension RecallLayoutPreviews {
         let model = try RecallAppModel(previewState: RecallState())
         defer { try? FileManager.default.removeItem(at: model.storage.rootURL) }
         model.state = RecallState(captures: Array(records.suffix(452)))
+        if let validURL = URL(string: EvidenceLinkRouter.link(ids[1])) {
+            model.openChatCitationURL(validURL)
+            guard model.sourceToOpen?.id == ids[1] else { throw ChatSourceFailure.failed("点击正文引用链接未打开对应来源详情") }
+        }
+        model.sourceToOpen = nil
+        if let missingURL = URL(string: EvidenceLinkRouter.link(UUID())) {
+            model.openChatCitationURL(missingURL)
+            guard model.sourceToOpen == nil, model.noticeMessage?.contains("已删除") == true else {
+                throw ChatSourceFailure.failed("点击已删除引用链接未给出轻量提示")
+            }
+        }
+        model.noticeMessage = nil
         let host = NSHostingView(rootView: ChatSourcesPopover(workspace: model.chatSources, citations: ids, onOpen: { _ in })
             .environmentObject(model).recallColors().frame(width: 430, height: 470))
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 430, height: 470), styleMask: [.borderless], backing: .buffered, defer: false)

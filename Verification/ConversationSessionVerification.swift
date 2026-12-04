@@ -151,6 +151,161 @@ enum ConversationSessionVerification {
         try expect(preserved && afterCancel.messages.last?.id == partialReply.id, "中断生成未保留已输出的流式回复")
         try expect(citationsAfterCancel.isEmpty, "中断后的迟到引用仍写回了当前会话")
 
-        print("PASS: pure user sessions preserve messages across scope changes, isolate conversation directives, support /compact, edit-resend, and partial-stop preservation")
+        // 会话重命名（后续追加消息不覆盖、清空恢复默认标题）、置顶排序、正文全文搜索与无损撤销删除（含会话级 MemoryClaim 恢复）。
+        try await reopened.renameConversation(id: sessionA, customTitle: "季度架构复盘专场")
+        try await reopened.addMessage(ConversationMessage(role: .user, content: "追加问题不应覆盖自定义标题，包含正文关键词 PhoenixAnchor"))
+        let afterRenameSessions = await reopened.conversationSessions()
+        let renamedA = afterRenameSessions.first { $0.id == sessionA }
+        try expect(renamedA?.title == "季度架构复盘专场" && renamedA?.hasCustomTitle == true,
+                   "重命名未生效或被后续消息覆盖：\(String(describing: renamedA?.title))")
+
+        // 正文搜索：标题与范围均不含 PhoenixAnchor，但消息正文命中并返回上下文片段。
+        let bodyMatch = renamedA?.matches(query: "PhoenixAnchor", scopeLabel: "全部记忆")
+        try expect(bodyMatch?.matched == true && bodyMatch?.bodySnippet?.contains("PhoenixAnchor") == true,
+                   "历史对话正文搜索未命中或未返回片段：\(String(describing: bodyMatch))")
+        let titleMatch = renamedA?.matches(query: "季度架构", scopeLabel: "全部记忆")
+        try expect(titleMatch?.matched == true && titleMatch?.bodySnippet == nil,
+                   "命中标题时不应额外生成正文片段")
+
+        // 清空自定义标题恢复默认自动标题。
+        try await reopened.renameConversation(id: sessionA, customTitle: "   ")
+        let restoredTitleA = await reopened.conversationSessions().first { $0.id == sessionA }
+        try expect(restoredTitleA?.title == "第二个独立话题" && restoredTitleA?.hasCustomTitle == false,
+                   "清空自定义标题后未恢复自动标题：\(String(describing: restoredTitleA?.title))")
+
+        // 置顶排序：旧会话 sessionB 置顶后应排在更新的 sessionA 前面，且重开存档后保留。
+        try await reopened.setConversationPinned(id: sessionB, isPinned: true)
+        let pinnedOrder = await reopened.conversationSessions()
+        try expect(pinnedOrder.first?.id == sessionB && pinnedOrder.first?.isPinned == true,
+                   "置顶会话未排在列表首位")
+        let reopenedAfterPin = try verificationStore(storage: storage)
+        let persistedPin = await reopenedAfterPin.conversationSessions()
+        try expect(persistedPin.first?.id == sessionB && persistedPin.first?.isPinned == true,
+                   "重开存档后丢失了会话置顶状态")
+
+        // 删除会话并无损撤销：连带过期的会话级 MemoryClaim 必须一并恢复。
+        _ = try await reopenedAfterPin.selectConversationSession(id: sessionA)
+        let undoSnapshot = try await reopenedAfterPin.deleteConversationCapturingUndo(id: sessionA)
+        try expect(undoSnapshot != nil, "删除会话未返回撤销快照")
+        let snapAfterDelete = await reopenedAfterPin.snapshot()
+        let prefAfterDelete = PersonalMemoryContext.text(in: snapAfterDelete, question: "整理进展", conversationID: sessionA)
+        try expect(!prefAfterDelete.contains("简短"), "删除会话后其会话级指令未停用")
+        let sessionsAfterDelete = await reopenedAfterPin.conversationSessions()
+        try expect(!(sessionsAfterDelete.contains { $0.id == sessionA }), "删除会话后仍出现在列表中")
+
+        if let undoSnapshot {
+            try await reopenedAfterPin.restoreDeletedConversation(undoSnapshot)
+        }
+        let restoredSessions = await reopenedAfterPin.conversationSessions()
+        let snapAfterUndo = await reopenedAfterPin.snapshot()
+        let prefAfterUndo = PersonalMemoryContext.text(in: snapAfterUndo, question: "整理进展", conversationID: sessionA)
+        try expect(restoredSessions.contains { $0.id == sessionA && $0.isActive },
+                   "撤销删除后未恢复原会话及其活跃状态")
+        try expect(snapAfterUndo.messages.contains { $0.content.contains("PhoenixAnchor") },
+                   "撤销删除后未完整恢复消息内容")
+        try expect(prefAfterUndo.contains("简短"),
+                   "撤销删除会话后未恢复其会话级 MemoryClaim")
+
+        // 动态追问推荐器（ChatFollowUpGenerator）场景验证。
+        try verifyFollowUpSuggestions()
+
+        print("PASS: pure user sessions preserve messages across scope changes, isolate conversation directives, support /compact, edit-resend, partial-stop preservation, rename/pin/body-search/undo-delete, and dynamic follow-up suggestions")
+    }
+
+    private static func verifyFollowUpSuggestions() throws {
+        let now = Date.now
+        let refCapID = UUID()
+        let openCapID = UUID()
+        let decisionCapID = UUID()
+        let topic2CapID = UUID()
+
+        var state = RecallState()
+        let review = DailySummary(
+            day: now,
+            content: "",
+            sourceCaptureIDs: [refCapID, openCapID, decisionCapID],
+            todos: [],
+            generationKind: .cloud,
+            items: [
+                DailySummaryItem(
+                    section: .insights,
+                    title: "研读组织变革与能力网络",
+                    detail: "摘录了团队协作演进观点",
+                    evidenceIDs: [refCapID],
+                    knowledge: DailyItemKnowledge(topic: "组织变革", kind: .reference, status: "completed", ownedByUser: true, quotes: ["组织变革"])
+                ),
+                DailySummaryItem(
+                    section: .progress,
+                    title: "推进 Nova 存储索引迁移",
+                    detail: "待完成边界压测",
+                    evidenceIDs: [openCapID],
+                    knowledge: DailyItemKnowledge(topic: "Nova存储迁移", kind: .matter, status: "inProgress", ownedByUser: true, quotes: ["存储索引"])
+                )
+            ]
+        )
+        state.dailySummaries = [review]
+
+        let openMatter = MatterFile(
+            id: "topic:nova-storage",
+            title: "Nova存储迁移",
+            events: [MatterEvent(id: UUID(), title: "Nova存储迁移", detail: "推进索引迁移，待边界压测", recordedAt: now, status: .progressed, evidenceIDs: [openCapID])]
+        )
+        let secondMatter = MatterFile(
+            id: "topic:atlas-search",
+            title: "Atlas检索提速",
+            events: [MatterEvent(id: UUID(), title: "Atlas检索提速", detail: "等待缓存失效方案确认", recordedAt: now, status: .blocked, evidenceIDs: [topic2CapID])]
+        )
+
+        // 1. Learning / reference question: actionable takeaways, never "明早 9 点提醒我跟进".
+        let refAnswer = ConversationMessage(role: .assistant, content: "最近研读了组织变革相关笔记。[1]", citations: [refCapID])
+        let refSuggestions = ChatFollowUpGenerator.suggestions(
+            lastQuestion: "最近学了哪些管理知识笔记？",
+            lastAnswer: refAnswer,
+            scope: .all,
+            matterFiles: [openMatter, secondMatter],
+            state: state
+        )
+        try expect(refSuggestions.contains { $0.label.contains("行动启发") || $0.label.contains("核心要点") },
+                   "学习/资料类提问未推荐行动启发或核心要点追问：\(refSuggestions)")
+        try expect(!refSuggestions.contains { $0.label.contains("提醒") },
+                   "学习/资料类提问不应突兀推荐明早 9 点提醒：\(refSuggestions)")
+
+        // 2. Open / in-progress matter: blockers + tomorrow reminder.
+        let openAnswer = ConversationMessage(role: .assistant, content: "Nova 存储迁移正在推进中。[1]", citations: [openCapID])
+        let openSuggestions = ChatFollowUpGenerator.suggestions(
+            lastQuestion: "Nova 存储迁移现在进展怎样？",
+            lastAnswer: openAnswer,
+            scope: MemoryQueryScope(topicID: openMatter.id, topicEvidenceIDs: [openCapID]),
+            matterFiles: [openMatter, secondMatter],
+            state: state
+        )
+        try expect(openSuggestions.contains { $0.label.contains("待办") || $0.label.contains("阻碍") }
+                   && openSuggestions.contains { $0.label.contains("明早 9 点提醒") },
+                   "推进中事项未推荐待办/阻碍与跟进提醒：\(openSuggestions)")
+
+        // 3. Decision / solution question: timeline of evolution & edge cases.
+        let decisionAnswer = ConversationMessage(role: .assistant, content: "最终决定采用分层索引方案。[1]", citations: [decisionCapID])
+        let decisionSuggestions = ChatFollowUpGenerator.suggestions(
+            lastQuestion: "当时为什么决定采用这个方案？",
+            lastAnswer: decisionAnswer,
+            scope: .all,
+            matterFiles: [openMatter, secondMatter],
+            state: state
+        )
+        try expect(decisionSuggestions.contains { $0.label.contains("方案演变") }
+                   && decisionSuggestions.contains { $0.label.contains("边界条件") },
+                   "决策类问题未推荐方案演变与边界条件追问：\(decisionSuggestions)")
+
+        // 4. Cross-topic global overview hitting 2+ matters: dynamic topic drill-down.
+        let overviewAnswer = ConversationMessage(role: .assistant, content: "本周推进了 Nova 和 Atlas 两项工作。[1][2]", citations: [openCapID, topic2CapID])
+        let overviewSuggestions = ChatFollowUpGenerator.suggestions(
+            lastQuestion: "总结本周进展",
+            lastAnswer: overviewAnswer,
+            scope: .all,
+            matterFiles: [openMatter, secondMatter],
+            state: state
+        )
+        try expect(overviewSuggestions.contains { $0.prompt.contains("Nova存储迁移") || $0.prompt.contains("Atlas检索提速") },
+                   "跨主题盘点未生成带主题名的动态展开追问：\(overviewSuggestions)")
     }
 }

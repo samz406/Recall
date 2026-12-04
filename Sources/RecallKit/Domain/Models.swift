@@ -316,6 +316,8 @@ public struct ConversationMessage: Identifiable, Codable, Hashable, Sendable {
     public var appliedPersonaDimensions: [PersonaDimension]? = nil
     /// Structured response-style preference badges applied while composing this answer.
     public var appliedStyleBadges: [String]? = nil
+    /// Set when a restricted scope (recent days or topic) yielded no usable citations, prompting the UI to offer broadening to all memories.
+    public var suggestsBroadeningScope: Bool? = nil
 
     public init(id: UUID = UUID(), role: ChatRole, content: String, createdAt: Date = .now, citations: [UUID] = []) {
         self.id = id

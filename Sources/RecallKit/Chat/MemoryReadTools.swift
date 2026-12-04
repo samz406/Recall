@@ -171,12 +171,16 @@ struct MemoryReadTools: Sendable {
 
     private var interpreted: InterpretedEvidence { InterpretedEvidence(state: state, calendar: calendar) }
 
-    /// Multi-day overview in one read. A day with a saved review contributes its items; a day without one
-    /// contributes only records that already have an interpretation, and is otherwise listed as missing a review.
+    /// Multi-day overview in one read (up to 90 days).
+    /// - `span <= 14` days: full day-by-day daily reviews (`items` + `ledger`), interleaved across days.
+    /// - `15...90` days: integrates verified overlapping `WeeklyReport`s (`周期回顾`) first, then samples core
+    ///   daily review items evenly across the span and deduplicates shared sources.
     /// Raw screen text is never part of the result.
     func overview(_ args: [String: Any]) -> MemoryToolResult {
-        guard let window = dayWindow(args, maxDays: 14) else { return reject(dayWindowError(args, maxDays: 14)) }
-        let records = allowedCaptures().filter { $0.createdAt >= window.start && $0.createdAt < window.end }
+        guard let window = dayWindow(args, maxDays: 90) else { return reject(dayWindowError(args, maxDays: 90)) }
+        let allowed = allowedCaptures()
+        let allowedIDs = Set(allowed.map(\.id))
+        let records = allowed.filter { $0.createdAt >= window.start && $0.createdAt < window.end }
         let byDay = Dictionary(grouping: records) { calendar.startOfDay(for: $0.createdAt) }
         var reviewByDay: [Date: DailySummary] = [:]
         for review in allowedReviews() where calendar.startOfDay(for: review.day) >= calendar.startOfDay(for: window.start) && calendar.startOfDay(for: review.day) < window.end {
@@ -184,31 +188,117 @@ struct MemoryReadTools: Sendable {
         }
         let days = (calendar.dateComponents([.day], from: calendar.startOfDay(for: window.start),
                                             to: calendar.startOfDay(for: window.end.addingTimeInterval(-0.001))).day ?? 0) + 1
-        let budget = max(1_800, 22_000 / max(days, 1))
-        var blocks: [[InterpretedEvidence.Entry]] = []
-        var missing: [Date] = []
+        if days <= 14 {
+            let budget = max(1_800, 22_000 / max(days, 1))
+            var blocks: [[InterpretedEvidence.Entry]] = []
+            var missing: [Date] = []
+            var lines: [String] = []
+            var day = calendar.startOfDay(for: window.start)
+            while day < window.end {
+                guard let next = calendar.date(byAdding: .day, value: 1, to: day) else { break }
+                let label = Self.dayString(day, calendar: calendar)
+                if let review = reviewByDay[day] {
+                    let entries = interpreted.entries(of: review, budget: budget)
+                    blocks.append(entries)
+                    lines.append("\(label) 每日回顾：\(entries.count) 项")
+                } else if let dayRecords = byDay[day], !dayRecords.isEmpty {
+                    let entries = dayRecords.sorted { $0.createdAt < $1.createdAt }.compactMap(interpreted.entry(for:)).prefix(12)
+                    blocks.append(Array(entries))
+                    missing.append(day)
+                    lines.append("\(label) 没有每日回顾，共 \(dayRecords.count) 条记录" + (entries.isEmpty ? "，都还没有整理，不能作为回答依据。" : "，其中 \(entries.count) 条已整理。"))
+                } else {
+                    lines.append("\(label) 没有记录。")
+                }
+                day = next
+            }
+            let entries = Self.interleaved(blocks.map { $0.map(\.id) }).compactMap { id in blocks.joined().first { $0.id == id } }
+            guard !entries.isEmpty || !missing.isEmpty else { return note("这一段没有记录。") }
+            return pack(lines.joined(separator: "\n"), entries: entries, missingReviewDays: missing)
+        }
+
+        // Long span (15...90 days): verified period reviews + core daily items sampled evenly across the window.
         var lines: [String] = []
+        var weeklyEntries: [InterpretedEvidence.Entry] = []
+        var coveredByWeeklyReport: [ReviewPeriod] = []
+        let overlappingReports = state.weeklyReports
+            .filter { report in
+                report.isReadable
+                    && !report.sourceVersions.isEmpty
+                    && report.period.start < window.end
+                    && report.period.end > window.start
+                    && WeeklyReviewEngine.sourcesUnchanged(report, in: state)
+            }
+            .sorted { lhs, rhs in
+                lhs.period.end == rhs.period.end ? lhs.updatedAt > rhs.updatedAt : lhs.period.end > rhs.period.end
+            }
+        for report in overlappingReports {
+            var reportAdded = 0
+            for row in report.readingRows {
+                let rowSources = row.item.sourceIDs.memoryUnique()
+                guard !rowSources.isEmpty,
+                      Set(rowSources).isSubset(of: allowedIDs),
+                      rowSources.allSatisfy({ report.sourceVersions[$0] != nil }) else { continue }
+                let title = row.title.trimmingCharacters(in: .whitespacesAndNewlines)
+                let summary = row.summary.trimmingCharacters(in: .whitespacesAndNewlines)
+                var text = title
+                if !summary.isEmpty && summary != title {
+                    text = text.isEmpty ? summary : "\(text)：\(summary)"
+                }
+                if let action = row.action?.trimmingCharacters(in: .whitespacesAndNewlines), !action.isEmpty {
+                    text += RecallLocalization.both("（下一步：\(action)）", " (Next: \(action))")
+                }
+                let redacted = PrivacyEngine().redact(String(text.prefix(600))).trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !redacted.isEmpty else { continue }
+                let anchorDate = row.item.excerpts.map(\.date).max() ?? report.period.end.addingTimeInterval(-1)
+                let clampedDay = calendar.startOfDay(for: min(max(anchorDate, window.start), window.end.addingTimeInterval(-0.001)))
+                weeklyEntries.append(InterpretedEvidence.Entry(
+                    id: UUID(),
+                    day: clampedDay,
+                    label: "周期回顾",
+                    text: redacted,
+                    sourceIDs: rowSources
+                ))
+                reportAdded += 1
+            }
+            if reportAdded > 0 {
+                coveredByWeeklyReport.append(report.period)
+                lines.append("\(report.period.label) 周期回顾：\(reportAdded) 项")
+            }
+        }
+
+        let reviewedDays = reviewByDay.keys.sorted(by: >)
+        let perDayBudget = min(1_800, max(600, 18_000 / max(reviewedDays.count, 1)))
+        var dailyBlocks: [[InterpretedEvidence.Entry]] = []
+        var missing: [Date] = []
         var day = calendar.startOfDay(for: window.start)
         while day < window.end {
             guard let next = calendar.date(byAdding: .day, value: 1, to: day) else { break }
             let label = Self.dayString(day, calendar: calendar)
             if let review = reviewByDay[day] {
-                let entries = interpreted.entries(of: review, budget: budget)
-                blocks.append(entries)
-                lines.append("\(label) 每日回顾：\(entries.count) 项")
+                let entries = interpreted.entries(of: review, budget: perDayBudget, coreOnly: true)
+                if !entries.isEmpty {
+                    dailyBlocks.append(entries)
+                    lines.append("\(label) 每日回顾（核心）：\(entries.count) 项")
+                }
             } else if let dayRecords = byDay[day], !dayRecords.isEmpty {
-                let entries = dayRecords.sorted { $0.createdAt < $1.createdAt }.compactMap(interpreted.entry(for:)).prefix(12)
-                blocks.append(Array(entries))
-                missing.append(day)
-                lines.append("\(label) 没有每日回顾，共 \(dayRecords.count) 条记录" + (entries.isEmpty ? "，都还没有整理，不能作为回答依据。" : "，其中 \(entries.count) 条已整理。"))
-            } else {
-                lines.append("\(label) 没有记录。")
+                let entries = Array(dayRecords.sorted { $0.createdAt < $1.createdAt }.compactMap(interpreted.entry(for:)).prefix(6))
+                if !entries.isEmpty { dailyBlocks.append(entries) }
+                let coveredByPeriod = coveredByWeeklyReport.contains { $0.contains(day) }
+                if !coveredByPeriod {
+                    missing.append(day)
+                    lines.append("\(label) 没有每日回顾，共 \(dayRecords.count) 条记录" + (entries.isEmpty ? "，都还没有整理。" : "，其中 \(entries.count) 条已整理。"))
+                }
             }
             day = next
         }
-        let entries = Self.interleaved(blocks.map { $0.map(\.id) }).compactMap { id in blocks.joined().first { $0.id == id } }
-        guard !entries.isEmpty || !missing.isEmpty else { return note("这一段没有记录。") }
-        return pack(lines.joined(separator: "\n"), entries: entries, missingReviewDays: missing)
+
+        // Interleave daily blocks from newest to oldest by week/day so recent days don't crowd out earlier weeks.
+        let orderedDailyBlocks = dailyBlocks.reversed()
+        let dailyByID = Dictionary(orderedDailyBlocks.joined().map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let interleavedDaily = Self.interleaved(orderedDailyBlocks.map { $0.map(\.id) }).compactMap { dailyByID[$0] }
+        let combined = InterpretedEvidence.deduplicate(weeklyEntries + interleavedDaily)
+        guard !combined.isEmpty || !missing.isEmpty else { return note("这一段没有记录。") }
+        return pack(lines.joined(separator: "\n"), entries: combined, missingReviewDays: missing)
     }
 
     static func interleaved(_ lists: [[UUID]]) -> [UUID] {
@@ -223,7 +313,7 @@ struct MemoryReadTools: Sendable {
     }
 
     private func listDays(_ args: [String: Any]) -> MemoryToolResult {
-        guard let window = dayWindow(args, maxDays: 31) else { return reject(dayWindowError(args, maxDays: 31)) }
+        guard let window = dayWindow(args, maxDays: 90) else { return reject(dayWindowError(args, maxDays: 90)) }
         let allowed = allowedCaptures().filter { $0.createdAt >= window.start && $0.createdAt < window.end }
         let reviews = allowedReviews()
         var lines: [String] = []
@@ -246,7 +336,7 @@ struct MemoryReadTools: Sendable {
         guard let query = text(args, "query"), !query.isEmpty, query.count <= 300 else { return reject("需要 300 字以内的查询词。") }
         let bounds: DayWindow?
         if text(args, "from") != nil || text(args, "to") != nil {
-            guard let value = dayWindow(args, maxDays: 31) else { return reject(dayWindowError(args, maxDays: 31)) }
+            guard let value = dayWindow(args, maxDays: 90) else { return reject(dayWindowError(args, maxDays: 90)) }
             bounds = value
         } else { bounds = nil }
         let app = text(args, "app")

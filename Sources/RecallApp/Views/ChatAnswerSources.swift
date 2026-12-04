@@ -29,7 +29,11 @@ struct ChatAnswerSources: View {
     }
 
     var body: some View {
-        let ids = workspace.availableIDs(citations)
+        let numbered = workspace.numberedEntries(for: citations).compactMap { entry -> ChatSourceRow? in
+            guard entry.record != nil else { return nil }
+            return workspace.row(for: entry.id, citationNumber: entry.number)
+        }
+        let ids = numbered.map(\.id)
         let appliedClaims = liveAppliedClaims
         let styleBadges = liveStyleBadges
         let personalTotal = appliedClaims.count + (styleBadges.isEmpty ? 0 : 1)
@@ -97,21 +101,22 @@ struct ChatAnswerSources: View {
                    model.state.memoryKnowledge.claims.contains(where: { $0.usable() && $0.sourceIDs.contains(id) }) {
                     Button(RecallLocalization.both("撤销记住", "Undo remember")) { model.undoRemembering(id) }.font(.caption)
                 }
-                ForEach(Array(ids.prefix(2)), id: \.self) { id in
-                    if let record = workspace.record(id: id) {
-                        ChatSourceCapsuleButton(record: record) { open(id) }
-                    }
+                ForEach(Array(numbered.prefix(2))) { row in
+                    ChatSourceCapsuleButton(row: row) { open(row.id) }
                 }
-                if ids.count > 2 {
+                if numbered.count > 2 {
+                    let remaining = numbered.dropFirst(2).map {
+                        ChatSourceIndex.NumberedCitation(number: $0.citationNumber ?? 0, id: $0.id)
+                    }
                     Button { showsSources = true } label: {
                         HStack(spacing: 5) {
-                            Text(RecallLocalization.both("另有 \(ids.count - 2) 条来源", "\(ids.count - 2) more sources"))
+                            Text(RecallLocalization.both("另有 \(numbered.count - 2) 条来源", "\(numbered.count - 2) more sources"))
                             Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold))
                         }.font(.caption).padding(.horizontal, 9).padding(.vertical, 5)
                             .background(RecallPalette.border.opacity(0.25), in: RoundedRectangle(cornerRadius: 7))
                     }.buttonStyle(.plain).fixedSize()
                         .popover(isPresented: $showsSources, arrowEdge: .bottom) {
-                            ChatSourcesPopover(workspace: workspace, citations: Array(ids.dropFirst(2)), onOpen: open)
+                            ChatSourcesPopover(workspace: workspace, numberedCitations: remaining, onOpen: open)
                         }
                 }
             }
@@ -130,13 +135,9 @@ struct ChatAnswerSources: View {
 }
 
 private struct ChatSourceCapsuleButton: View {
-    let record: CaptureRecord
+    let row: ChatSourceRow
     let onOpen: () -> Void
     @State private var isHovered = false
-
-    private var row: ChatSourceRow {
-        ChatSourceRow(record)
-    }
 
     private var appLabel: String {
         let trimmed = row.app.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -144,7 +145,7 @@ private struct ChatSourceCapsuleButton: View {
     }
 
     private var timeLabel: String {
-        record.createdAt.formatted(.dateTime.month().day().hour().minute())
+        row.createdAt.formatted(.dateTime.month().day().hour().minute())
     }
 
     private var compactTitle: String {
@@ -154,20 +155,33 @@ private struct ChatSourceCapsuleButton: View {
     }
 
     private var hoverSummary: String {
+        let prefix = row.citationNumber.map { "[\($0)] " } ?? ""
         let titleLine = row.title.trimmingCharacters(in: .whitespacesAndNewlines)
         let metaLine = "\(appLabel) · \(timeLabel)"
         if titleLine.isEmpty {
-            return metaLine
+            return prefix + metaLine
         }
-        return "\(titleLine)\n\(metaLine)"
+        return "\(prefix)\(titleLine)\n\(metaLine)"
     }
 
     var body: some View {
         Button(action: onOpen) {
             HStack(spacing: 5) {
-                Image(systemName: "doc.text")
-                    .font(.system(size: 10.5, weight: .medium))
-                    .foregroundStyle(isHovered ? RecallPalette.accent : RecallPalette.secondary)
+                if let number = row.citationNumber, number > 0 {
+                    Text("\(number)")
+                        .font(.system(size: 10, weight: .semibold, design: .rounded))
+                        .foregroundStyle(isHovered ? RecallPalette.onAccent : RecallPalette.accent)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(
+                            isHovered ? RecallPalette.accent : RecallPalette.accent.opacity(0.14),
+                            in: Capsule()
+                        )
+                } else {
+                    Image(systemName: "doc.text")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(isHovered ? RecallPalette.accent : RecallPalette.secondary)
+                }
                 if compactTitle.isEmpty {
                     Text("\(appLabel) · \(timeLabel)")
                         .font(.caption)
@@ -315,28 +329,44 @@ private struct ChatPersonalContextPopover: View {
 /// Bounded rows in a real popover: opening it never constructs a menu of hundreds of OCR summaries.
 struct ChatSourcesPopover: View {
     @ObservedObject var workspace: ChatSourcesWorkspace
-    let citations: [UUID]
+    let numberedCitations: [ChatSourceIndex.NumberedCitation]
     let onOpen: (UUID) -> Void
     @State private var search = ""
     @State private var page = 0
     @State private var loaded: ChatSourcePage?
     @State private var loadedKey: QueryKey?
     @State private var failed = false
+
+    init(workspace: ChatSourcesWorkspace, numberedCitations: [ChatSourceIndex.NumberedCitation], onOpen: @escaping (UUID) -> Void) {
+        self.workspace = workspace
+        self.numberedCitations = numberedCitations
+        self.onOpen = onOpen
+    }
+
+    init(workspace: ChatSourcesWorkspace, citations: [UUID], onOpen: @escaping (UUID) -> Void) {
+        self.workspace = workspace
+        self.numberedCitations = citations.enumerated().map {
+            ChatSourceIndex.NumberedCitation(number: $0.offset + 1, id: $0.element)
+        }
+        self.onOpen = onOpen
+    }
+
     private struct QueryKey: Hashable, Sendable {
         let revision: UUID
-        let citations: [UUID]
+        let citations: [ChatSourceIndex.NumberedCitation]
         let search: String
         let page: Int
     }
-    private var key: QueryKey { QueryKey(revision: workspace.revision, citations: citations, search: search, page: page) }
+    private var key: QueryKey { QueryKey(revision: workspace.revision, citations: numberedCitations, search: search, page: page) }
     private var visible: ChatSourcePage? { loadedKey == key ? loaded : nil }
+    private var citationIDs: [UUID] { numberedCitations.map(\.id) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
                 Text(RecallLocalization.both("更多来源", "More sources")).font(.headline)
                 Spacer()
-                Text(RecallLocalization.both("\(workspace.availableIDs(citations).count) 条", "\(workspace.availableIDs(citations).count) sources"))
+                Text(RecallLocalization.both("\(workspace.availableIDs(citationIDs).count) 条", "\(workspace.availableIDs(citationIDs).count) sources"))
                     .font(.caption).foregroundStyle(RecallPalette.secondary)
             }
             TextField(RecallLocalization.both("搜索标题或应用", "Search titles or apps"), text: $search)
@@ -381,13 +411,29 @@ struct ChatSourcesPopover: View {
     }
 
     private func sourceRow(_ row: ChatSourceRow) -> some View {
-        HStack(alignment: .top, spacing: 9) {
-            Image(systemName: "doc.text").foregroundStyle(RecallPalette.accent).padding(.top, 2)
+        let appLabel = row.app.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? RecallLocalization.text("时间线") : row.app
+        let timeLabel = row.createdAt.formatted(.dateTime.month().day().hour().minute())
+        return HStack(alignment: .top, spacing: 9) {
+            if let number = row.citationNumber, number > 0 {
+                Text("[\(number)]")
+                    .font(.system(size: 11, weight: .semibold, design: .rounded))
+                    .foregroundStyle(RecallPalette.accent)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 2)
+                    .background(RecallPalette.selected, in: RoundedRectangle(cornerRadius: 5))
+            } else {
+                Image(systemName: "doc.text").foregroundStyle(RecallPalette.accent).padding(.top, 2)
+            }
             VStack(alignment: .leading, spacing: 4) {
-                Text(row.title.isEmpty ? RecallLocalization.text("时间线") : row.title)
-                    .font(.system(size: 13, weight: .medium)).lineLimit(2).multilineTextAlignment(.leading)
-                Text(row.app + " · " + row.createdAt.formatted(.dateTime.month().day().hour().minute()))
-                    .font(.system(size: 11)).foregroundStyle(RecallPalette.secondary).lineLimit(1)
+                if row.title.isEmpty {
+                    Text("\(appLabel) · \(timeLabel)")
+                        .font(.system(size: 13, weight: .medium)).lineLimit(2).multilineTextAlignment(.leading)
+                } else {
+                    Text(row.title)
+                        .font(.system(size: 13, weight: .medium)).lineLimit(2).multilineTextAlignment(.leading)
+                    Text("\(appLabel) · \(timeLabel)")
+                        .font(.system(size: 11)).foregroundStyle(RecallPalette.secondary).lineLimit(1)
+                }
             }
             Spacer(minLength: 0)
             Image(systemName: "chevron.right").font(.system(size: 10)).foregroundStyle(RecallPalette.secondary)
@@ -412,7 +458,7 @@ struct ChatSourcesPopover: View {
             if !requested.search.isEmpty { try await Task.sleep(for: .milliseconds(150)) }
             try Task.checkCancellation()
             let worker = Task.detached(priority: .userInitiated) {
-                try snapshot.page(citations: requested.citations, search: requested.search, page: requested.page)
+                try snapshot.page(numberedCitations: requested.citations, search: requested.search, page: requested.page)
             }
             let result = try await withTaskCancellationHandler { try await worker.value } onCancel: { worker.cancel() }
             guard !Task.isCancelled, key == requested else { return }
@@ -429,8 +475,9 @@ struct ChatSourcesPreview: View {
     @StateObject private var workspace = ChatSourcesWorkspace()
     private static let records: [CaptureRecord] = (0..<452).map { index in
         var record = CaptureRecord(eventTemplate: .manualMoment, sourceAppName: index.isMultiple(of: 2) ? "Synthetic Browser" : "Synthetic Chat",
+            windowTitle: index.isMultiple(of: 2) ? "Atlas 发布流程核对 \(index + 1)" : "Nova 方案与验收边界 \(index + 1)",
             contentHash: "preview-source-\(index)", ocrText: "合成的来源正文，点击详情后才读取完整记录。")
-        record.summary = index.isMultiple(of: 2) ? "Atlas 发布流程核对 \(index + 1)" : "Nova 方案与验收边界 \(index + 1)"
+        record.summary = record.windowTitle
         return record
     }
     var body: some View {

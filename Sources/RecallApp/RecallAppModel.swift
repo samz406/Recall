@@ -183,6 +183,7 @@ final class RecallAppModel: ObservableObject {
     private var chatRequestID = UUID()
     @Published var noticeMessage: String?
     @Published var deletionUndoNotice: RecentlyDeletedMemory?
+    @Published var deletedConversationUndo: DeletedConversationUndoSnapshot?
     @Published private(set) var enterKeyMonitorStatus: GlobalEnterKeyRecorderStatus = .disabled
     @Published private(set) var diagnosticEntries: [RecallDiagnosticEntry]
     @Published private(set) var reminderDeliveryStates: [UUID: ReminderDeliveryState] = [:]
@@ -219,6 +220,7 @@ final class RecallAppModel: ObservableObject {
     @Published private(set) var isUpdatingPersonaProfile = false
     private var dailyReviewTask: Task<Void, Never>?
     private let dailyReviewResponderOverride: (any LLMResponding)?
+    private let chatResponderOverride: (any LLMResponding)?
     private var dailyReviewStatusID: UUID?
     private var dailyReviewBackfillPausedUntil: Date?
     private var isDailyReviewBackfillPaused: Bool { dailyReviewBackfillPausedUntil.map { Date.now < $0 } ?? false }
@@ -237,17 +239,24 @@ final class RecallAppModel: ObservableObject {
         var schedule: ReviewSchedule? = nil
     }
     @Published private(set) var pendingPeriodReview: PendingPeriodReview?
+    struct PendingChatContinuation: Equatable {
+        let sessionID: UUID
+        let assistantMessageID: UUID
+        let days: Set<Date>
+    }
+    @Published private(set) var pendingChatContinuation: PendingChatContinuation?
     /// Tracks scheduled triggers that already attempted daily-review backfill so a failed day does not loop forever.
     private var attemptedScheduleBackfillTriggers: [UUID: Date] = [:]
     private let diagnosticLog: RecallDiagnosticLogStore
     private var reminderActionObserver: NSObjectProtocol?
     private var appActiveObserver: NSObjectProtocol?
 
-    init(previewState: RecallState? = nil, reminderCreationScheduler: (any ReminderCreationScheduling)? = nil, storageOverride: RecallStorage? = nil, preloadedStore: FileMemoryStore? = nil, dailyReviewResponder: (any LLMResponding)? = nil, topicReviewResponder: (any LLMResponding)? = nil, personaResponder: (any LLMResponding)? = nil) throws {
+    init(previewState: RecallState? = nil, reminderCreationScheduler: (any ReminderCreationScheduling)? = nil, storageOverride: RecallStorage? = nil, preloadedStore: FileMemoryStore? = nil, dailyReviewResponder: (any LLMResponding)? = nil, topicReviewResponder: (any LLMResponding)? = nil, personaResponder: (any LLMResponding)? = nil, chatResponder: (any LLMResponding)? = nil) throws {
         self.isPreview = previewState != nil
         self.personaResponderOverride = personaResponder
         self.topicReviewResponderOverride = topicReviewResponder
         self.dailyReviewResponderOverride = dailyReviewResponder
+        self.chatResponderOverride = chatResponder
         self.reminderCreationScheduler = reminderCreationScheduler ?? LocalNotificationScheduler()
         do {
             let storage: RecallStorage
@@ -1643,6 +1652,7 @@ final class RecallAppModel: ObservableObject {
     }
 
     func startNewChat() {
+        pendingChatContinuation = nil
         chatTask?.cancel()
         chatTask = nil
         chatRequestID = UUID()
@@ -1667,6 +1677,7 @@ final class RecallAppModel: ObservableObject {
 
     func selectChatSession(_ session: ConversationSessionSummary) {
         guard !isThinking else { return }
+        pendingChatContinuation = nil
         Task {
             do {
                 let restored = try await store.selectConversationSession(id: session.id)
@@ -1681,15 +1692,59 @@ final class RecallAppModel: ObservableObject {
 
     func deleteChatSession(_ session: ConversationSessionSummary) {
         guard !isThinking else { return }
+        pendingChatContinuation = nil
         Task {
             do {
-                try await store.deleteConversation(id: session.id)
+                let undoSnapshot = try await store.deleteConversationCapturingUndo(id: session.id)
+                let active = await store.activeConversationState()
+                applyRestoredChatScope(topicID: active.topicID, recentDays: active.recentDays)
+                state = await store.snapshot()
+                chatSessions = await store.conversationSessions()
+                deletedConversationUndo = undoSnapshot
+            } catch {
+                recordError(error, source: "Chat", message: "删除历史对话失败")
+            }
+        }
+    }
+
+    func undoDeleteChatSession() {
+        guard let snapshot = deletedConversationUndo, !isThinking else { return }
+        deletedConversationUndo = nil
+        Task {
+            do {
+                try await store.restoreDeletedConversation(snapshot)
                 let active = await store.activeConversationState()
                 applyRestoredChatScope(topicID: active.topicID, recentDays: active.recentDays)
                 state = await store.snapshot()
                 chatSessions = await store.conversationSessions()
             } catch {
-                recordError(error, source: "Chat", message: "删除历史对话失败")
+                recordError(error, source: "Chat", message: "恢复已删除对话失败")
+            }
+        }
+    }
+
+    func dismissDeletedConversationUndo() {
+        deletedConversationUndo = nil
+    }
+
+    func renameChatSession(_ session: ConversationSessionSummary, customTitle: String?) {
+        Task {
+            do {
+                try await store.renameConversation(id: session.id, customTitle: customTitle)
+                chatSessions = await store.conversationSessions()
+            } catch {
+                recordError(error, source: "Chat", message: "重命名历史对话失败")
+            }
+        }
+    }
+
+    func togglePinChatSession(_ session: ConversationSessionSummary) {
+        Task {
+            do {
+                try await store.setConversationPinned(id: session.id, isPinned: !session.isPinned)
+                chatSessions = await store.conversationSessions()
+            } catch {
+                recordError(error, source: "Chat", message: "更新对话置顶状态失败")
             }
         }
     }
@@ -1712,6 +1767,23 @@ final class RecallAppModel: ObservableObject {
                 ask(question, skipPersonalContext: skipPersonalContext)
             } catch {
                 recordError(error, source: "Chat", message: "准备重新回答失败")
+            }
+        }
+    }
+
+    func broadenScopeAndRegenerate(_ message: ConversationMessage) {
+        guard !isThinking else { return }
+        pendingChatContinuation = nil
+        chatScope = .all
+        Task {
+            do {
+                try await store.updateConversationScope(topicID: nil, recentDays: nil)
+                guard let question = try await store.prepareRegeneration(removingAssistantMessageID: message.id) else { return }
+                state = await store.snapshot()
+                chatSessions = await store.conversationSessions()
+                ask(question)
+            } catch {
+                recordError(error, source: "Chat", message: "切换范围并重查失败")
             }
         }
     }
@@ -1790,6 +1862,7 @@ final class RecallAppModel: ObservableObject {
                         guard let self, self.chatRequestID == requestID else { return }
                         self.chatStatusMessage = text
                     },
+                    model: chatResponderOverride,
                     onPartial: { [weak self] text in
                         guard let self, self.chatRequestID == requestID else { return }
                         self.typingMessageContent = text
@@ -1945,6 +2018,7 @@ final class RecallAppModel: ObservableObject {
     }
 
     func stopChat() {
+        pendingChatContinuation = nil
         let partial = typingMessageContent.trimmingCharacters(in: .whitespacesAndNewlines)
         let lastUser = state.messages.last(where: { $0.role == .user })
         chatRequestID = UUID()
@@ -2561,7 +2635,78 @@ final class RecallAppModel: ObservableObject {
         noticeMessage = "将依次补生成 \(missing.count) 天的每日回顾。"
         enqueueDailyReviews(Array(missing), reason: .generate)
     }
+
+    func backfillReviewsAndContinueChat(message: ConversationMessage, days: [Date]) {
+        let calendar = Calendar.current
+        let missing = Set(days.map { calendar.startOfDay(for: $0) }).filter { $0 <= Date.now && state.dailyReview(on: $0) == nil }
+        guard !missing.isEmpty else { return }
+        guard state.privacy.cloudUseEnabled else { noticeMessage = "请先允许发送脱敏文本，再补生成这些天的每日回顾。"; return }
+        let immediateSessionID = chatSessions.first(where: { $0.isActive })?.id
+        let placeholderID = immediateSessionID ?? UUID()
+        pendingChatContinuation = PendingChatContinuation(
+            sessionID: placeholderID,
+            assistantMessageID: message.id,
+            days: missing
+        )
+        if immediateSessionID == nil {
+            Task {
+                let realID = await store.activeConversationState().sessionID
+                if let current = self.pendingChatContinuation,
+                   current.sessionID == placeholderID,
+                   current.assistantMessageID == message.id {
+                    self.pendingChatContinuation = PendingChatContinuation(
+                        sessionID: realID,
+                        assistantMessageID: current.assistantMessageID,
+                        days: current.days
+                    )
+                }
+            }
+        }
+        backfillDailyReviews(Array(missing))
+    }
+
+    func cancelPendingChatContinuation() {
+        pendingChatContinuation = nil
+    }
+
+    func remainingDays(for pending: PendingChatContinuation) -> Int {
+        let calendar = Calendar.current
+        let remaining = pending.days.filter { day in
+            state.dailyReview(on: day) == nil
+                && (generatingDailyReviewDay.map { calendar.isDate($0, inSameDayAs: day) } == true
+                    || pendingDailySummaries.contains { calendar.isDate($0.day, inSameDayAs: day) })
+        }
+        return max(1, remaining.count)
+    }
+
+    private func continuePendingChatIfReady() {
+        guard let pending = pendingChatContinuation, !isGeneratingDailySummary, !isGeneratingWeeklyReview else { return }
+        let calendar = Calendar.current
+        let waiting = pendingDailySummaries.contains { item in pending.days.contains { calendar.isDate($0, inSameDayAs: item.day) } }
+        guard !waiting else { return }
+        pendingChatContinuation = nil
+        let generatedCount = pending.days.filter { state.dailyReview(on: $0) != nil }.count
+        guard generatedCount > 0 else {
+            noticeMessage = RecallLocalization.both(
+                "每日回顾未能生成，未自动重新回答；请稍后重试。",
+                "Daily reviews could not be generated; auto-continuation cancelled."
+            )
+            return
+        }
+        Task {
+            let liveSession = await store.activeConversationState()
+            let liveState = await store.snapshot()
+            guard liveSession.sessionID == pending.sessionID,
+                  let target = liveState.messages.first(where: { $0.id == pending.assistantMessageID && $0.role == .assistant }) else {
+                return
+            }
+            self.state = liveState
+            self.regenerateChatAnswer(target)
+        }
+    }
+
     func cancelDailyReview() {
+        pendingChatContinuation = nil
         guard let id = dailyReviewStatusID, requestTaskCancellation(id) else { return }
         // Stopping the backfill also drops the period review that was waiting for it.
         pendingPeriodReview = nil
@@ -2719,7 +2864,7 @@ final class RecallAppModel: ObservableObject {
                 let reminderNotice = outcome.reminders.added > 0 ? "，新增 \(outcome.reminders.added) 项待确认" : ""
                 finishTask(taskID, state: partial ? .partial : .succeeded,
                     message: "回顾已保存" + reminderNotice, destination: .daily(summary.id), detail: outcome.metrics.detail)
-                if (reason == .generate || reason == .regenerate), pendingPeriodReview == nil { dailyToOpen = summary.id }
+                if (reason == .generate || reason == .regenerate), pendingPeriodReview == nil, pendingChatContinuation == nil { dailyToOpen = summary.id }
                 // Do not run whole-archive maintenance in the user's completion path.
                 // Pending local derived work is drained on the existing maintenance cycle.
                 let shouldDeliverSystemNotice = reason == .scheduled || !NSApp.isActive
@@ -2780,6 +2925,7 @@ final class RecallAppModel: ObservableObject {
             }
         }
         continuePendingPeriodReviewIfReady()
+        continuePendingChatIfReady()
     }
 
     func reviewInsight(_ insight: PersonalInsight, rating: InsightFeedbackRating) {

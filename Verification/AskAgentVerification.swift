@@ -36,7 +36,9 @@ enum AskAgentVerification {
         try await scopedMultiTurnMetaFollowUpAndDeduplication()
         try await chatInlineRemindersAndFallbacks()
         try await groundingCompositeNumbersQuotesAndOrphanHeadings()
-        print("PASS: 26 ask-agent scenarios (stream, direct answer, tools, refusal, budget, fallback, deletion, cancellation, greeting, reply, status, synthesis, topic scope, grounding, midday refresh, multi-turn meta follow-up, inline reminders, composite-number/quote/heading grounding)")
+        try await streamingProgressAndAuditStatusWithoutPartialLeak()
+        try await longSpanOverviewWeeklyReportAndBroadenScope()
+        print("PASS: 28 ask-agent scenarios (stream, direct answer, tools, refusal, budget, fallback, deletion, cancellation, greeting, reply, status, synthesis, topic scope, grounding, midday refresh, multi-turn meta follow-up, inline reminders, composite-number/quote/heading grounding, streaming/audit status, 90-day weekly-report overview & broaden scope)")
     }
 
     private static func streamLines() throws {
@@ -831,6 +833,264 @@ enum AskAgentVerification {
                    "限定主题下点击无主题词的快捷追问时，第一轮规划未预载该主题证据")
         try expect(scopedAnswer.citations == [cap.id] && scopedAnswer.content.contains("5:30"),
                    "限定主题下关键结论追问未能直接产出带来源回答：\(scopedAnswer.content)")
+    }
+
+    private static func streamingProgressAndAuditStatusWithoutPartialLeak() async throws {
+        let (storage, store, placeholder) = try await fixture("placeholder")
+        defer { try? FileManager.default.removeItem(at: storage.rootURL) }
+        _ = try await store.deleteCapture(id: placeholder.id)
+        let yesterday = Calendar.current.date(byAdding: .day, value: -1, to: Calendar.current.startOfDay(for: .now))!.addingTimeInterval(3_600)
+        let cap = CaptureRecord(
+            eventTemplate: .manualMoment,
+            createdAt: yesterday,
+            sourceAppName: "合成笔记",
+            contentHash: "stream-status-cap",
+            ocrText: "合成项目 Alpha 在 11月18日 完成了 3 项基准测试",
+            textOrigin: .userInput
+        )
+        try await store.addCapture(cap)
+        let review = DailySummary(
+            day: yesterday,
+            content: "",
+            sourceCaptureIDs: [cap.id],
+            todos: [],
+            generationKind: .cloud,
+            items: [
+                DailySummaryItem(
+                    section: .progress,
+                    title: "Alpha 完成 3 项基准测试",
+                    detail: "11月18日已完成 3 项基准测试",
+                    evidenceIDs: [cap.id],
+                    knowledge: DailyItemKnowledge(topic: "Alpha", kind: .matter, status: "completed", ownedByUser: true, quotes: ["3 项基准测试"])
+                )
+            ]
+        )
+        try await store.upsertDailySummary(review)
+
+        actor StreamingStub: LLMResponding {
+            func answer(to request: LLMRequest) async throws -> LLMAnswer {
+                if request.purpose == .answerVerification {
+                    return LLMAnswer(content: #"{"unsupported":[]}"#, citedCaptureIDs: [])
+                }
+                return LLMAnswer(content: "昨天 Alpha 完成了 3 项基准测试。[1]", citedCaptureIDs: [])
+            }
+            func answerStream(to request: LLMRequest, onText: @escaping @Sendable (String) async -> Void) async throws -> LLMAnswer {
+                await onText("<think>内部思考</think>昨天 Alpha ")
+                let full = "<think>内部思考</think>昨天 Alpha 完成了 3 项基准测试。[1]"
+                await onText(full)
+                return LLMAnswer(content: full, citedCaptureIDs: [])
+            }
+        }
+
+        var statuses: [String] = []
+        var partials: [String] = []
+        let answer = try await MemoryAssistant(store: store).ask(
+            "昨天我做了什么",
+            onStatus: { statuses.append($0) },
+            model: StreamingStub(),
+            onPartial: { partials.append($0) }
+        )
+        try expect(partials.isEmpty, "流式阶段违反红线调用了 onPartial，可能外露未核验文本")
+        try expect(statuses.contains(where: { $0.contains("已定位") && $0.contains("正在撰写回答") }), "缺少已定位事项并开始撰写的状态提示：\(statuses)")
+        try expect(statuses.contains(where: { $0.contains("已生成") && $0.contains("字") }), "流式接收阶段缺少已生成字数进度提示：\(statuses)")
+        try expect(statuses.contains(where: { $0.contains("正在逐句核对日期、数字与完成状态") }), "核验阶段缺少 audit 状态提示：\(statuses)")
+        try expect(answer.citations == [cap.id] && answer.content.contains("3 项基准测试"), "核验后的最终回答不正确：\(answer.content)")
+    }
+
+    private static func longSpanOverviewWeeklyReportAndBroadenScope() async throws {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(identifier: "Asia/Shanghai")!
+        let now = cal.date(from: DateComponents(year: 2026, month: 12, day: 4, hour: 15))!
+
+        // 1. overviewArguments recognizes 30-day / last-month / this-month overview phrasing.
+        try expect(AskAgent.overviewArguments("总结最近三十天进展", now: now, calendar: cal) != nil, "最近三十天未命中本地概览快通道")
+        try expect(AskAgent.overviewArguments("总结上个月进展", now: now, calendar: cal) != nil, "上个月未命中本地概览快通道")
+        try expect(AskAgent.overviewArguments("最近一个月做了什么", now: now, calendar: cal) != nil, "最近一个月未命中本地概览快通道")
+
+        // 2. 30-day overview integrates verified WeeklyReport + core daily items while filtering invalidated/stale/excluded reports.
+        let (storage, store, placeholder) = try await fixture("placeholder")
+        defer { try? FileManager.default.removeItem(at: storage.rootURL) }
+        _ = try await store.deleteCapture(id: placeholder.id)
+
+        let today = Calendar.current.startOfDay(for: .now)
+        let d22 = Calendar.current.date(byAdding: .day, value: -22, to: today)!.addingTimeInterval(3_600)
+        let d10 = Calendar.current.date(byAdding: .day, value: -10, to: today)!.addingTimeInterval(3_600)
+        let d3 = Calendar.current.date(byAdding: .day, value: -3, to: today)!.addingTimeInterval(3_600)
+
+        let validNote = ManualMatterNote(
+            title: "存储架构分阶段迁移评审",
+            detail: "完成存储架构分阶段迁移方案评审",
+            status: .progressed,
+            eventAt: d22,
+            reviewCategory: .work
+        )
+        var capWeeklyValid = try validNote.capture(recordedAt: d22)
+        capWeeklyValid.sourceAppName = "合成笔记"
+        capWeeklyValid.sourceBundleIdentifier = "example.allowed"
+        let capWeeklyStale = CaptureRecord(
+            eventTemplate: .manualMoment,
+            createdAt: d22.addingTimeInterval(60),
+            sourceAppName: "合成笔记",
+            sourceBundleIdentifier: "example.allowed",
+            contentHash: "wk-stale",
+            ocrText: "过期周期记录正文",
+            textOrigin: .userInput
+        )
+        let capExcluded = CaptureRecord(
+            eventTemplate: .manualMoment,
+            createdAt: d10,
+            sourceAppName: "合成私密",
+            sourceBundleIdentifier: "example.excluded",
+            contentHash: "wk-excluded",
+            ocrText: "EXCLUDED-WEEKLY-SECRET",
+            textOrigin: .userInput
+        )
+        let capDailyCore = CaptureRecord(
+            eventTemplate: .enterKeyTrigger,
+            createdAt: d3,
+            sourceAppName: "合成终端",
+            sourceBundleIdentifier: "example.allowed",
+            contentHash: "daily-core",
+            ocrText: "RAWOCR-LONGSPAN 近期检索提速验证",
+            textOrigin: .screenOCR
+        )
+        for cap in [capWeeklyValid, capWeeklyStale, capExcluded, capDailyCore] {
+            try await store.addCapture(cap)
+        }
+        var privacy = await store.snapshot().privacy
+        privacy.excludedBundleIdentifiers.insert("example.excluded")
+        try await store.updatePrivacy(privacy)
+
+        let dailyReview = DailySummary(
+            day: d3,
+            content: "",
+            sourceCaptureIDs: [capDailyCore.id],
+            todos: [],
+            generationKind: .cloud,
+            items: [
+                DailySummaryItem(
+                    section: .progress,
+                    title: "完成长跨度检索提速验证",
+                    detail: "30 天查询耗时控制在预期内",
+                    evidenceIDs: [capDailyCore.id],
+                    knowledge: DailyItemKnowledge(topic: "检索提速", kind: .matter, status: "completed", ownedByUser: true, quotes: ["检索提速"])
+                )
+            ]
+        )
+        try await store.upsertDailySummary(dailyReview)
+
+        var snap = await store.snapshot()
+        snap.memoryKnowledge = MemoryKnowledgeEngine().reconcile(snap, force: true)
+        let periodStart = Calendar.current.date(byAdding: .day, value: -25, to: today)!
+        let periodEnd = Calendar.current.date(byAdding: .day, value: -18, to: today)!
+        let period = ReviewPeriod(start: periodStart, end: periodEnd, timeZoneIdentifier: Calendar.current.timeZone.identifier)
+
+        let validItem = ReviewItem(
+            id: "topic:storage-migration",
+            title: "存储架构分阶段迁移评审",
+            category: .work,
+            section: .progress,
+            previous: nil,
+            excerpts: [ReviewExcerpt(id: UUID(), date: d22, text: "完成存储架构分阶段迁移方案评审", status: .progressed, sourceIDs: [capWeeklyValid.id])],
+            featuredIDs: [capWeeklyValid.id],
+            nextAction: nil,
+            nextActionSourceIDs: [],
+            narrative: ReviewNarrative(title: "存储架构分阶段迁移评审", summary: "已完成方案评审并确定分阶段验收边界。", evidenceIDs: [capWeeklyValid.id])
+        )
+        let validVersion = WeeklyReviewEngine.sourceVersion(id: capWeeklyValid.id, state: snap)!
+        var validReport = try await WeeklyReviewEngine().generate(in: snap, period: period, template: ReviewTemplate(kind: .personal))
+        validReport.createdAt = d22
+        validReport.updatedAt = d22
+        validReport.items = [validItem]
+        validReport.sourceVersions = [capWeeklyValid.id: validVersion]
+        validReport.dailySynthesisVersion = 1
+
+        var invalidatedReport = validReport
+        invalidatedReport.id = UUID()
+        invalidatedReport.items = [
+            ReviewItem(
+                id: "topic:invalidated",
+                title: "INVALIDATED-REPORT-LEAK",
+                category: .work,
+                section: .progress,
+                previous: nil,
+                excerpts: [ReviewExcerpt(id: UUID(), date: d22, text: "INVALIDATED-REPORT-LEAK", status: .progressed, sourceIDs: [capWeeklyValid.id])],
+                featuredIDs: [capWeeklyValid.id],
+                nextAction: nil,
+                nextActionSourceIDs: [],
+                narrative: ReviewNarrative(title: "INVALIDATED-REPORT-LEAK", summary: "不应出现", evidenceIDs: [capWeeklyValid.id])
+            )
+        ]
+        invalidatedReport.invalidate()
+
+        var staleReport = validReport
+        staleReport.id = UUID()
+        staleReport.items = [
+            ReviewItem(
+                id: "topic:stale",
+                title: "STALE-VERSION-LEAK",
+                category: .work,
+                section: .progress,
+                previous: nil,
+                excerpts: [ReviewExcerpt(id: UUID(), date: d22, text: "STALE-VERSION-LEAK", status: .progressed, sourceIDs: [capWeeklyStale.id])],
+                featuredIDs: [capWeeklyStale.id],
+                nextAction: nil,
+                nextActionSourceIDs: [],
+                narrative: ReviewNarrative(title: "STALE-VERSION-LEAK", summary: "旧版本不应出现", evidenceIDs: [capWeeklyStale.id])
+            )
+        ]
+        staleReport.sourceVersions = [capWeeklyStale.id: "memory2:outdated-signature"]
+
+        let excludedVersion = WeeklyReviewEngine.sourceVersion(id: capExcluded.id, state: snap)!
+        var excludedReport = validReport
+        excludedReport.id = UUID()
+        excludedReport.createdAt = d10
+        excludedReport.updatedAt = d10
+        excludedReport.period = ReviewPeriod(start: Calendar.current.date(byAdding: .day, value: -14, to: today)!, end: Calendar.current.date(byAdding: .day, value: -7, to: today)!, timeZoneIdentifier: Calendar.current.timeZone.identifier)
+        excludedReport.items = [
+            ReviewItem(
+                id: "topic:excluded",
+                title: "EXCLUDED-REPORT-LEAK",
+                category: .work,
+                section: .progress,
+                previous: nil,
+                excerpts: [ReviewExcerpt(id: UUID(), date: d10, text: "EXCLUDED-REPORT-LEAK", status: .progressed, sourceIDs: [capExcluded.id])],
+                featuredIDs: [capExcluded.id],
+                nextAction: nil,
+                nextActionSourceIDs: [],
+                narrative: ReviewNarrative(title: "EXCLUDED-REPORT-LEAK", summary: "被排除应用的报告不应出现", evidenceIDs: [capExcluded.id])
+            )
+        ]
+        excludedReport.sourceVersions = [capExcluded.id: excludedVersion]
+        var persistedState = await store.snapshot()
+        persistedState.weeklyReports = [validReport, invalidatedReport, staleReport, excludedReport]
+        let encoder = JSONEncoder(); encoder.dateEncodingStrategy = .iso8601
+        try encoder.encode(persistedState).write(to: storage.stateURL)
+        let reloadedStore = try verificationStore(storage: storage)
+
+        let monthModel = ScriptedAskModel { request in
+            let wIdx = (request.context.firstIndex { $0.ocrText.contains("存储架构分阶段迁移评审") } ?? 0) + 1
+            let dIdx = (request.context.firstIndex { $0.ocrText.contains("长跨度检索提速验证") } ?? 0) + 1
+            return LLMAnswer(
+                content: "最近三十天推进了两项重点工作：\n\n- 完成了存储架构分阶段迁移方案评审。[\(wIdx)]\n- 完成了长跨度检索提速验证。[\(dIdx)]",
+                citedCaptureIDs: []
+            )
+        }
+        let monthAnswer = try await MemoryAssistant(store: reloadedStore).ask("总结最近三十天进展", model: monthModel)
+        let monthSent = await monthModel.recorded().flatMap(\.context).map(\.ocrText).joined(separator: "\n")
+        try expect(monthSent.contains("存储架构分阶段迁移评审") && monthSent.contains("完成长跨度检索提速验证"),
+                   "30 天概览未同时融合有效周期回顾与每日核心事项：\(monthSent)")
+        try expect(!monthSent.contains("INVALIDATED-REPORT-LEAK") && !monthSent.contains("STALE-VERSION-LEAK") && !monthSent.contains("EXCLUDED-REPORT-LEAK") && !monthSent.contains("RAWOCR-LONGSPAN"),
+                   "失效、过期、被排除的周期报告或原始 OCR 泄露进了长跨度上下文：\(monthSent)")
+        try expect(Set(monthAnswer.citations) == Set([capWeeklyValid.id, capDailyCore.id]),
+                   "30 天概览引用来源未对应到周期回顾与每日回顾原记录：\(monthAnswer.citations)")
+
+        // 3. Restricted scope with no evidence sets suggestsBroadeningScope == true.
+        let narrowScope = MemoryQueryScope(recentDays: 1)
+        let emptyModel = ScriptedAskModel { _ in LLMAnswer(content: AnswerGrounding.noEvidence, citedCaptureIDs: []) }
+        let narrowAnswer = try await MemoryAssistant(store: reloadedStore).ask("存储架构分阶段迁移评审结果", scope: narrowScope, model: emptyModel)
+        try expect(narrowAnswer.citations.isEmpty && narrowAnswer.suggestsBroadeningScope == true,
+                   "受限范围查无结果时未标记 suggestsBroadeningScope")
     }
 
     static func fixture(_ text: String) async throws -> (RecallStorage, FileMemoryStore, CaptureRecord) {

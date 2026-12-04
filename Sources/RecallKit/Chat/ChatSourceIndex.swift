@@ -7,14 +7,34 @@ public struct ChatSourceRow: Identifiable, Sendable, Equatable {
     public let title: String
     public let app: String
     public let createdAt: Date
-    public init(_ record: CaptureRecord) {
-        id = record.id; createdAt = record.createdAt
+    public let citationNumber: Int?
+
+    public init(_ record: CaptureRecord, reviewTitle: String? = nil, citationNumber: Int? = nil) {
+        id = record.id
+        createdAt = record.createdAt
+        self.citationNumber = citationNumber
         app = Self.bounded(record.sourceAppName ?? "", limit: 64)
-        let choices = [record.correctedText, record.understanding?.facts.first?.subject, record.summary, record.windowTitle]
-        let savedTitle = choices.compactMap { $0 }.first { !$0.prefix(128).allSatisfy(\.isWhitespace) }
-        let opening = String((record.correctedText ?? record.ocrText).prefix(384)).split(whereSeparator: \.isNewline).first.map(String.init)
-        title = Self.bounded(savedTitle ?? opening ?? "", limit: 96)
+        let choices: [String?] = [
+            record.correctedText,
+            reviewTitle,
+            record.understanding?.facts.first?.subject,
+            InterpretedEvidence.readableText(record),
+            record.windowTitle
+        ]
+        let chosen = choices.compactMap(Self.firstNonEmptyLine).first ?? ""
+        title = Self.bounded(chosen, limit: 96)
     }
+
+    private static func firstNonEmptyLine(_ text: String?) -> String? {
+        guard let text else { return nil }
+        let slice = String(text.prefix(384))
+        for rawLine in slice.split(whereSeparator: \.isNewline) {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty { return trimmed }
+        }
+        return nil
+    }
+
     private static func bounded(_ text: String, limit: Int) -> String {
         // Bound the input *before* trimming/counting, even for unusually large old summaries.
         let prefix = String(text.prefix(limit + 1)).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -33,27 +53,88 @@ public struct ChatSourcePage: Sendable {
 }
 
 public struct ChatSourceIndex: Sendable {
-    private let records: [UUID: CaptureRecord]
-    public init(captures: [CaptureRecord]) {
-        records = Dictionary(captures.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
+    public struct NumberedCitation: Hashable, Sendable {
+        public let number: Int
+        public let id: UUID
+
+        public init(number: Int, id: UUID) {
+            self.number = number
+            self.id = id
+        }
     }
+
+    private let records: [UUID: CaptureRecord]
+    private let reviewTitles: [UUID: String]
+
+    public init(captures: [CaptureRecord], reviews: [DailySummary] = []) {
+        records = Dictionary(captures.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
+        var titles: [UUID: String] = [:]
+        for review in reviews.sorted(by: { $0.day < $1.day }) {
+            for entry in review.ledger {
+                let text = entry.title.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !text.isEmpty else { continue }
+                for id in entry.evidenceIDs { titles[id] = text }
+            }
+            for item in review.items {
+                let text = item.title.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !text.isEmpty else { continue }
+                for id in item.evidenceIDs { titles[id] = text }
+            }
+        }
+        reviewTitles = titles
+    }
+
     public func record(id: UUID) -> CaptureRecord? { records[id] }
+    public func reviewTitle(for id: UUID) -> String? { reviewTitles[id] }
+
+    public func row(for id: UUID, citationNumber: Int? = nil) -> ChatSourceRow? {
+        records[id].map { ChatSourceRow($0, reviewTitle: reviewTitles[id], citationNumber: citationNumber) }
+    }
+
     /// Keep citation order, remove duplicates and references whose sources are no longer permitted.
     public func availableIDs(_ citations: [UUID]) -> [UUID] {
         var seen = Set<UUID>()
         return citations.filter { records[$0] != nil && seen.insert($0).inserted }
     }
+
+    /// Preserves each citation's 1-based position from `citations` even if earlier records were deleted.
+    public func numberedEntries(for citations: [UUID]) -> [(number: Int, id: UUID, record: CaptureRecord?)] {
+        var seen = Set<UUID>()
+        var result: [(number: Int, id: UUID, record: CaptureRecord?)] = []
+        result.reserveCapacity(citations.count)
+        for (index, id) in citations.enumerated() where seen.insert(id).inserted {
+            result.append((number: index + 1, id: id, record: records[id]))
+        }
+        return result
+    }
+
     public func page(citations: [UUID], search: String = "", page: Int = 0) throws -> ChatSourcePage {
+        let numbered = numberedEntries(for: citations)
+            .filter { $0.record != nil }
+            .map { NumberedCitation(number: $0.number, id: $0.id) }
+        return try self.page(numberedCitations: numbered, search: search, page: page)
+    }
+
+    public func page(numberedCitations: [(number: Int, id: UUID)], search: String = "", page: Int = 0) throws -> ChatSourcePage {
+        try self.page(
+            numberedCitations: numberedCitations.map { NumberedCitation(number: $0.number, id: $0.id) },
+            search: search,
+            page: page
+        )
+    }
+
+    public func page(numberedCitations: [NumberedCitation], search: String = "", page: Int = 0) throws -> ChatSourcePage {
         try Task.checkCancellation()
-        let ids = availableIDs(citations)
+        var seen = Set<UUID>()
+        let available = numberedCitations.filter { records[$0.id] != nil && seen.insert($0.id).inserted }
         let query = String(search.prefix(128)).trimmingCharacters(in: .whitespacesAndNewlines)
-        let selected: [UUID]
-        if query.isEmpty { selected = ids }
-        else {
-            selected = try ids.filter { id in
+        let selected: [NumberedCitation]
+        if query.isEmpty {
+            selected = available
+        } else {
+            selected = try available.filter { item in
                 try Task.checkCancellation()
-                guard let record = records[id] else { return false }
-                let row = ChatSourceRow(record)
+                guard let row = row(for: item.id, citationNumber: item.number) else { return false }
                 return row.title.range(of: query, options: [.caseInsensitive, .diacriticInsensitive]) != nil
                     || row.app.range(of: query, options: [.caseInsensitive, .diacriticInsensitive]) != nil
             }
@@ -61,9 +142,9 @@ public struct ChatSourceIndex: Sendable {
         let lastPage = max(0, (selected.count - 1) / ChatSourcePage.pageSize)
         let current = min(max(0, page), lastPage), start = current * ChatSourcePage.pageSize
         let visible = selected.dropFirst(start).prefix(ChatSourcePage.pageSize)
-        let rows = try visible.compactMap { id -> ChatSourceRow? in
+        let rows = try visible.compactMap { item -> ChatSourceRow? in
             try Task.checkCancellation()
-            return records[id].map(ChatSourceRow.init)
+            return row(for: item.id, citationNumber: item.number)
         }
         return ChatSourcePage(rows: rows, total: selected.count, page: current)
     }

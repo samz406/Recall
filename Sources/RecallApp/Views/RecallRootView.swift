@@ -324,6 +324,12 @@ private struct RecallNoticeAndUndoModifier: ViewModifier {
                 guard !Task.isCancelled, model.deletionUndoNotice?.id == id else { return }
                 model.dismissDeletionUndoNotice()
             }
+            .task(id: model.deletedConversationUndo?.id) {
+                guard let id = model.deletedConversationUndo?.id else { return }
+                try? await Task.sleep(for: .seconds(5))
+                guard !Task.isCancelled, model.deletedConversationUndo?.id == id else { return }
+                model.dismissDeletedConversationUndo()
+            }
             .onChange(of: model.noticeMessage) { _, notice in
                 noticeDismissal?.cancel()
                 guard notice != nil else { return }
@@ -360,6 +366,28 @@ private struct RecallNoticeAndUndoModifier: ViewModifier {
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
                 Button { model.topicActionUndo = nil } label: { Image(systemName: "xmark") }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(RecallPalette.secondary)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+            .background(.regularMaterial, in: Capsule())
+            .overlay(Capsule().stroke(RecallPalette.border, lineWidth: 1))
+            .shadow(color: RecallPalette.shadow.opacity(0.14), radius: 12, y: 5)
+            .padding(.bottom, 22)
+            .transition(.move(edge: .bottom).combined(with: .opacity))
+            .zIndex(110)
+        } else if let deletedChat = model.deletedConversationUndo {
+            HStack(spacing: 14) {
+                Image(systemName: "trash")
+                    .foregroundStyle(RecallPalette.secondary)
+                Text(RecallLocalization.both("已删除对话「\(deletedChat.title)」", "Deleted chat “\(deletedChat.title)”"))
+                    .font(.subheadline.weight(.medium))
+                    .lineLimit(1)
+                Button(RecallLocalization.both("撤销", "Undo")) { model.undoDeleteChatSession() }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                Button { model.dismissDeletedConversationUndo() } label: { Image(systemName: "xmark") }
                     .buttonStyle(.plain)
                     .foregroundStyle(RecallPalette.secondary)
             }
@@ -1359,26 +1387,18 @@ private struct ChatView: View {
         guard !model.isThinking,
               let last = visibleMessages.last,
               last.role == .assistant,
-              !last.citations.isEmpty,
-              !last.content.hasPrefix("已记住："),
-              !last.content.hasPrefix("Remembered:") else {
+              !last.citations.isEmpty else {
             return []
         }
-        let pool: [QuickPromptItem] = [
-            QuickPromptItem(
-                label: RecallLocalization.both("还有哪些待办或未定项？", "Remaining to-dos or open items?"),
-                prompt: RecallLocalization.both("围绕这件事还有哪些待办或未定事项？", "What to-dos or open items remain around this?")
-            ),
-            QuickPromptItem(
-                label: RecallLocalization.both("按时间线梳理关键节点", "Timeline of key milestones"),
-                prompt: RecallLocalization.both("按时间先后梳理这件事的关键节点与结论", "Lay out the key milestones and decisions in chronological order")
-            ),
-            QuickPromptItem(
-                label: RecallLocalization.both("明早 9 点提醒我跟进", "Remind me tomorrow at 9 AM"),
-                prompt: RecallLocalization.both("明天上午 9 点提醒我跟进这件事", "Remind me tomorrow at 9 AM to follow up on this")
-            )
-        ]
-        return Array(pool.filter { !askedQuestionsSet.contains($0.prompt) }.prefix(2))
+        let lastQuestion = visibleMessages.dropLast().last(where: { $0.role == .user })?.content ?? ""
+        return ChatFollowUpGenerator.suggestions(
+            lastQuestion: lastQuestion,
+            lastAnswer: last,
+            scope: model.chatScope,
+            matterFiles: model.matterFiles,
+            state: model.state,
+            askedPrompts: askedQuestionsSet
+        ).map { QuickPromptItem(label: $0.label, prompt: $0.prompt) }
     }
 
     var body: some View {
@@ -1401,6 +1421,12 @@ private struct ChatView: View {
                             },
                             onDelete: { session in
                                 model.deleteChatSession(session)
+                            },
+                            onRename: { session, newTitle in
+                                model.renameChatSession(session, customTitle: newTitle)
+                            },
+                            onTogglePin: { session in
+                                model.togglePinChatSession(session)
                             },
                             onNewChat: startFreshChat,
                             onCollapse: {
@@ -1508,6 +1534,12 @@ private struct ChatView: View {
                         },
                         onDelete: { session in
                             model.deleteChatSession(session)
+                        },
+                        onRename: { session, newTitle in
+                            model.renameChatSession(session, customTitle: newTitle)
+                        },
+                        onTogglePin: { session in
+                            model.togglePinChatSession(session)
                         }
                     )
                 }
@@ -1814,6 +1846,8 @@ private struct ChatSessionSidebar: View {
     let topicTitle: (String) -> String
     let onSelect: (ConversationSessionSummary) -> Void
     let onDelete: (ConversationSessionSummary) -> Void
+    let onRename: (ConversationSessionSummary, String?) -> Void
+    let onTogglePin: (ConversationSessionSummary) -> Void
     let onNewChat: () -> Void
     let onCollapse: () -> Void
 
@@ -1859,7 +1893,9 @@ private struct ChatSessionSidebar: View {
                 isDisabled: isDisabled,
                 topicTitle: topicTitle,
                 onSelect: onSelect,
-                onDelete: onDelete
+                onDelete: onDelete,
+                onRename: onRename,
+                onTogglePin: onTogglePin
             )
             .padding(.horizontal, 10)
             .padding(.bottom, 10)
@@ -1877,6 +1913,8 @@ private struct ChatSessionHistoryPopover: View {
     let topicTitle: (String) -> String
     let onSelect: (ConversationSessionSummary) -> Void
     let onDelete: (ConversationSessionSummary) -> Void
+    let onRename: (ConversationSessionSummary, String?) -> Void
+    let onTogglePin: (ConversationSessionSummary) -> Void
 
     var body: some View {
         let visibleCount = sessions.count + (isCurrentDraft && !sessions.isEmpty ? 1 : 0)
@@ -1897,7 +1935,9 @@ private struct ChatSessionHistoryPopover: View {
                 isDisabled: isDisabled,
                 topicTitle: topicTitle,
                 onSelect: onSelect,
-                onDelete: onDelete
+                onDelete: onDelete,
+                onRename: onRename,
+                onTogglePin: onTogglePin
             )
         }
         .padding(14)
@@ -1914,10 +1954,14 @@ private struct ChatSessionListContent: View {
     let topicTitle: (String) -> String
     let onSelect: (ConversationSessionSummary) -> Void
     let onDelete: (ConversationSessionSummary) -> Void
+    let onRename: (ConversationSessionSummary, String?) -> Void
+    let onTogglePin: (ConversationSessionSummary) -> Void
 
     @State private var searchQuery = ""
-    @State private var confirmingDeleteID: UUID?
+    @State private var renamingSessionID: UUID?
+    @State private var renameDraft = ""
     @State private var hoveredID: UUID?
+    @FocusState private var renameFieldFocused: Bool
 
     private func scopeLabel(for session: ConversationSessionSummary) -> String {
         if let topicID = session.topicID {
@@ -1929,13 +1973,40 @@ private struct ChatSessionListContent: View {
         return RecallLocalization.text("全部记忆")
     }
 
-    private var filteredSessions: [ConversationSessionSummary] {
+    private struct FilteredSession: Identifiable {
+        let session: ConversationSessionSummary
+        let bodySnippet: String?
+        var id: UUID { session.id }
+    }
+
+    private var filteredSessions: [FilteredSession] {
         let query = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !query.isEmpty else { return sessions }
-        return sessions.filter { session in
-            session.title.range(of: query, options: [.caseInsensitive, .diacriticInsensitive]) != nil
-                || scopeLabel(for: session).range(of: query, options: [.caseInsensitive, .diacriticInsensitive]) != nil
+        guard !query.isEmpty else {
+            return sessions.map { FilteredSession(session: $0, bodySnippet: nil) }
         }
+        return sessions.compactMap { session in
+            let match = session.matches(query: query, scopeLabel: scopeLabel(for: session))
+            guard match.matched else { return nil }
+            return FilteredSession(session: session, bodySnippet: match.bodySnippet)
+        }
+    }
+
+    private func beginRenaming(_ session: ConversationSessionSummary) {
+        renamingSessionID = session.id
+        renameDraft = session.title
+        renameFieldFocused = true
+    }
+
+    private func commitRename(_ session: ConversationSessionSummary) {
+        let trimmed = renameDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        renamingSessionID = nil
+        renameFieldFocused = false
+        onRename(session, trimmed.isEmpty ? nil : trimmed)
+    }
+
+    private func cancelRename() {
+        renamingSessionID = nil
+        renameFieldFocused = false
     }
 
     var body: some View {
@@ -1945,7 +2016,7 @@ private struct ChatSessionListContent: View {
                     Image(systemName: "magnifyingglass")
                         .font(.system(size: 11.5))
                         .foregroundStyle(RecallPalette.secondary)
-                    TextField(RecallLocalization.both("搜索对话标题或范围…", "Search chats…"), text: $searchQuery)
+                    TextField(RecallLocalization.both("搜索标题、范围或对话内容…", "Search title, scope, or messages…"), text: $searchQuery)
                         .textFieldStyle(.plain)
                         .font(.system(size: 12.5))
                     if !searchQuery.isEmpty {
@@ -1964,7 +2035,7 @@ private struct ChatSessionListContent: View {
                 .background(RecallPalette.background.opacity(0.75), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                 .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(RecallPalette.border.opacity(0.55), lineWidth: 1))
                 .onChange(of: searchQuery) { _, _ in
-                    confirmingDeleteID = nil
+                    cancelRename()
                 }
             }
 
@@ -2025,97 +2096,135 @@ private struct ChatSessionListContent: View {
                             )
                         }
 
-                        ForEach(filteredSessions) { session in
+                        ForEach(filteredSessions) { entry in
+                            let session = entry.session
                             let highlighted = session.isActive && !isCurrentDraft
-                            let isConfirming = confirmingDeleteID == session.id
-                            if isConfirming {
+                            let isRenaming = renamingSessionID == session.id
+                            if isRenaming {
                                 HStack(spacing: 6) {
-                                    Text(RecallLocalization.both("确认删除「\(session.title)」？", "Delete “\(session.title)”?"))
-                                        .font(.system(size: 12, weight: .medium))
-                                        .foregroundStyle(RecallPalette.text)
-                                        .lineLimit(1)
-                                    Spacer(minLength: 4)
-                                    Button(RecallLocalization.text("删除")) {
-                                        confirmingDeleteID = nil
-                                        onDelete(session)
+                                    TextField(
+                                        RecallLocalization.both("留空恢复默认标题", "Leave blank for default title"),
+                                        text: $renameDraft
+                                    )
+                                    .textFieldStyle(.roundedBorder)
+                                    .font(.system(size: 12.5))
+                                    .focused($renameFieldFocused)
+                                    .onSubmit { commitRename(session) }
+                                    .onExitCommand { cancelRename() }
+
+                                    Button(RecallLocalization.both("保存", "Save")) {
+                                        commitRename(session)
                                     }
-                                    .buttonStyle(.plain)
-                                    .font(.system(size: 11.5, weight: .semibold))
-                                    .foregroundStyle(RecallPalette.danger)
-                                    .padding(.horizontal, 7)
-                                    .padding(.vertical, 3)
-                                    .background(RecallPalette.danger.opacity(0.12), in: Capsule())
-                                    .disabled(isDisabled)
+                                    .buttonStyle(.borderedProminent)
+                                    .controlSize(.mini)
 
                                     Button(RecallLocalization.text("取消")) {
-                                        confirmingDeleteID = nil
+                                        cancelRename()
                                     }
                                     .buttonStyle(.plain)
                                     .font(.system(size: 11.5))
                                     .foregroundStyle(RecallPalette.secondary)
-                                    .padding(.horizontal, 5)
-                                    .padding(.vertical, 3)
                                 }
-                                .padding(.vertical, 8)
+                                .padding(.vertical, 6)
                                 .padding(.horizontal, 8)
-                                .background(
-                                    RecallPalette.surface,
-                                    in: RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                )
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                        .strokeBorder(RecallPalette.danger.opacity(0.35), lineWidth: 1)
-                                )
+                                .background(RecallPalette.surface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(RecallPalette.accent.opacity(0.45), lineWidth: 1))
                             } else {
-                                HStack(spacing: 4) {
+                                HStack(spacing: 2) {
                                     Button {
-                                        confirmingDeleteID = nil
+                                        cancelRename()
                                         onSelect(session)
                                     } label: {
                                         HStack(alignment: .top, spacing: 8) {
-                                            Circle()
-                                                .fill(highlighted ? RecallPalette.accent : Color.clear)
-                                                .frame(width: 6, height: 6)
-                                                .padding(.top, 6)
+                                            if session.isPinned {
+                                                Image(systemName: "pin.fill")
+                                                    .font(.system(size: 9.5, weight: .semibold))
+                                                    .foregroundStyle(RecallPalette.accent)
+                                                    .frame(width: 10)
+                                                    .padding(.top, 4)
+                                            } else {
+                                                Circle()
+                                                    .fill(highlighted ? RecallPalette.accent : Color.clear)
+                                                    .frame(width: 6, height: 6)
+                                                    .padding(.top, 6)
+                                                    .padding(.horizontal, 2)
+                                            }
                                             VStack(alignment: .leading, spacing: 4) {
                                                 Text(session.title)
                                                     .font(.system(size: 13, weight: highlighted ? .semibold : .regular))
                                                     .foregroundStyle(RecallPalette.text)
                                                     .lineLimit(1)
-                                                HStack(spacing: 5) {
-                                                    Text(scopeLabel(for: session))
-                                                    Text("·")
-                                                    Text(RecallLocalization.both("\(session.messageCount) 条", "\(session.messageCount) msgs"))
-                                                    Text("·")
-                                                    Text(session.updatedAt.formatted(.dateTime.month().day().hour().minute()))
+                                                if let snippet = entry.bodySnippet {
+                                                    Text(snippet)
+                                                        .font(.system(size: 11))
+                                                        .foregroundStyle(RecallPalette.accent.opacity(0.9))
+                                                        .lineLimit(1)
+                                                } else {
+                                                    HStack(spacing: 5) {
+                                                        Text(scopeLabel(for: session))
+                                                        Text("·")
+                                                        Text(RecallLocalization.both("\(session.messageCount) 条", "\(session.messageCount) msgs"))
+                                                        Text("·")
+                                                        Text(session.updatedAt.formatted(.dateTime.month().day().hour().minute()))
+                                                    }
+                                                    .font(.system(size: 11))
+                                                    .foregroundStyle(RecallPalette.secondary)
+                                                    .lineLimit(1)
                                                 }
-                                                .font(.system(size: 11))
-                                                .foregroundStyle(RecallPalette.secondary)
-                                                .lineLimit(1)
                                             }
                                             Spacer(minLength: 0)
                                         }
                                         .padding(.vertical, 7)
-                                        .padding(.leading, 8)
+                                        .padding(.leading, 6)
                                         .contentShape(Rectangle())
                                     }
                                     .buttonStyle(.plain)
                                     .disabled(isDisabled)
 
-                                    Button {
-                                        confirmingDeleteID = session.id
-                                    } label: {
-                                        Image(systemName: "trash")
-                                            .font(.system(size: 11))
-                                            .foregroundStyle(RecallPalette.secondary)
-                                            .frame(width: 26, height: 26)
-                                            .contentShape(Rectangle())
+                                    if hoveredID == session.id || highlighted {
+                                        HStack(spacing: 2) {
+                                            Button {
+                                                onTogglePin(session)
+                                            } label: {
+                                                Image(systemName: session.isPinned ? "pin.slash" : "pin")
+                                                    .font(.system(size: 10.5))
+                                                    .foregroundStyle(session.isPinned ? RecallPalette.accent : RecallPalette.secondary)
+                                                    .frame(width: 22, height: 24)
+                                                    .contentShape(Rectangle())
+                                            }
+                                            .buttonStyle(.plain)
+                                            .disabled(isDisabled)
+                                            .help(session.isPinned ? RecallLocalization.both("取消置顶", "Unpin") : RecallLocalization.both("置顶对话", "Pin chat"))
+
+                                            Button {
+                                                beginRenaming(session)
+                                            } label: {
+                                                Image(systemName: "pencil")
+                                                    .font(.system(size: 10.5))
+                                                    .foregroundStyle(RecallPalette.secondary)
+                                                    .frame(width: 22, height: 24)
+                                                    .contentShape(Rectangle())
+                                            }
+                                            .buttonStyle(.plain)
+                                            .disabled(isDisabled)
+                                            .help(RecallLocalization.both("重命名对话", "Rename chat"))
+
+                                            Button {
+                                                cancelRename()
+                                                onDelete(session)
+                                            } label: {
+                                                Image(systemName: "trash")
+                                                    .font(.system(size: 10.5))
+                                                    .foregroundStyle(RecallPalette.secondary)
+                                                    .frame(width: 22, height: 24)
+                                                    .contentShape(Rectangle())
+                                            }
+                                            .buttonStyle(.plain)
+                                            .disabled(isDisabled)
+                                            .help(RecallLocalization.text("删除对话"))
+                                        }
+                                        .padding(.trailing, 4)
                                     }
-                                    .buttonStyle(.plain)
-                                    .disabled(isDisabled)
-                                    .opacity(hoveredID == session.id || highlighted ? 1 : 0.45)
-                                    .help(RecallLocalization.text("删除对话"))
-                                    .padding(.trailing, 4)
                                 }
                                 .background(
                                     highlighted
@@ -2125,6 +2234,28 @@ private struct ChatSessionListContent: View {
                                 )
                                 .onHover { hovering in
                                     hoveredID = hovering ? session.id : (hoveredID == session.id ? nil : hoveredID)
+                                }
+                                .contextMenu {
+                                    Button {
+                                        onTogglePin(session)
+                                    } label: {
+                                        Label(
+                                            session.isPinned ? RecallLocalization.both("取消置顶", "Unpin") : RecallLocalization.both("置顶", "Pin"),
+                                            systemImage: session.isPinned ? "pin.slash" : "pin"
+                                        )
+                                    }
+                                    Button {
+                                        beginRenaming(session)
+                                    } label: {
+                                        Label(RecallLocalization.both("重命名", "Rename"), systemImage: "pencil")
+                                    }
+                                    Divider()
+                                    Button(role: .destructive) {
+                                        cancelRename()
+                                        onDelete(session)
+                                    } label: {
+                                        Label(RecallLocalization.text("删除对话"), systemImage: "trash")
+                                    }
                                 }
                             }
                         }
@@ -2145,6 +2276,7 @@ private struct RecallMessageCard: View {
     @State private var copiedFeedback = false
     @State private var isEditingUserMessage = false
     @State private var editedQuestion = ""
+    @State private var showsDislikeSources = false
 
     private func copyContent(_ text: String) {
         NSPasteboard.general.clearContents()
@@ -2275,17 +2407,77 @@ private struct RecallMessageCard: View {
     private var assistantMessageView: some View {
         let showsActions = isLatestAssistant || isHovered || copiedFeedback || message.helpful != nil
         return VStack(alignment: .leading, spacing: 12) {
-            MarkdownParagraphText(markdown: ChatResponseFormatter().format(message.content))
+            MarkdownParagraphText(
+                markdown: ChatResponseFormatter().format(message.content),
+                citations: message.citations
+            )
+            .environment(\.openURL, OpenURLAction { url in
+                guard EvidenceLinkRouter.captureID(url) != nil else { return .discarded }
+                model.openChatCitationURL(url)
+                return .handled
+            })
             if let attachment = message.reminderAttachment {
                 ChatInlineReminderCard(attachment: attachment, sourceCaptureIDs: message.citations)
             }
-            if let days = message.missingReviewDays?.filter({ model.state.dailyReview(on: $0) == nil }), !days.isEmpty {
-                Button(RecallLocalization.both(days.count == 1 ? "生成这天的回顾" : "生成这 \(days.count) 天的回顾",
-                                               days.count == 1 ? "Generate this day's review" : "Generate \(days.count) daily reviews")) {
-                    model.backfillDailyReviews(days)
+            if let pending = model.pendingChatContinuation, pending.assistantMessageID == message.id {
+                let remaining = model.remainingDays(for: pending)
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text(RecallLocalization.both(
+                        "正在补生成回顾（剩余 \(remaining) 天），完成后将自动重新回答…",
+                        "Generating reviews (\(remaining) day\(remaining == 1 ? "" : "s") left); will re-answer automatically…"
+                    ))
+                    .font(.caption)
+                    .foregroundStyle(RecallPalette.secondary)
+                    Button(RecallLocalization.both("取消自动续答", "Cancel auto-continue")) {
+                        model.cancelPendingChatContinuation()
+                    }
+                    .buttonStyle(.borderless)
+                    .font(.caption)
+                    .foregroundStyle(RecallPalette.accent)
                 }
-                .buttonStyle(.bordered).controlSize(.small)
-                .disabled(model.isGeneratingDailySummary)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(RecallPalette.surface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(RecallPalette.border.opacity(0.6), lineWidth: 1))
+            } else if let days = message.missingReviewDays?.filter({ model.state.dailyReview(on: $0) == nil }), !days.isEmpty {
+                HStack(spacing: 8) {
+                    Button(RecallLocalization.both(
+                        days.count == 1 ? "生成这天的回顾并继续回答" : "生成这 \(days.count) 天的回顾并继续回答",
+                        days.count == 1 ? "Generate review & re-answer" : "Generate \(days.count) reviews & re-answer"
+                    )) {
+                        model.backfillReviewsAndContinueChat(message: message, days: days)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .disabled(model.isGeneratingDailySummary || model.isThinking)
+
+                    Button(RecallLocalization.both("仅生成回顾", "Generate only")) {
+                        model.backfillDailyReviews(days)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(model.isGeneratingDailySummary)
+                }
+            }
+            if message.suggestsBroadeningScope == true, model.chatScope.isRestricted {
+                Button {
+                    model.broadenScopeAndRegenerate(message)
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "magnifyingglass.circle")
+                            .font(.system(size: 11.5, weight: .medium))
+                        Text(RecallLocalization.both("在全部记忆中重新查找", "Search again across all memories"))
+                            .font(.caption.weight(.medium))
+                    }
+                    .foregroundStyle(RecallPalette.accent)
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 5.5)
+                    .background(RecallPalette.selected, in: Capsule())
+                    .overlay(Capsule().strokeBorder(RecallPalette.accent.opacity(0.28), lineWidth: 1))
+                }
+                .buttonStyle(.plain)
+                .disabled(model.isThinking)
             }
             ChatAnswerSources(
                 workspace: model.chatSources,
@@ -2324,6 +2516,10 @@ private struct RecallMessageCard: View {
             .foregroundStyle(RecallPalette.secondary)
             .opacity(showsActions ? 1 : 0)
             .animation(.easeOut(duration: 0.14), value: showsActions)
+
+            if message.helpful == false {
+                dislikeTroubleshootingRow
+            }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .contentShape(Rectangle())
@@ -2334,13 +2530,112 @@ private struct RecallMessageCard: View {
                 .background(RecallPalette.accent, in: RoundedRectangle(cornerRadius: 8)).offset(x: -ChatLayout.avatarGutter)
         }
     }
+
+    @ViewBuilder
+    private var dislikeTroubleshootingRow: some View {
+        let numberedCitations = model.chatSources.numberedEntries(for: message.citations).compactMap { entry -> ChatSourceIndex.NumberedCitation? in
+            guard entry.record != nil else { return nil }
+            return ChatSourceIndex.NumberedCitation(number: entry.number, id: entry.id)
+        }
+        let hasPersonalContext = !(message.appliedMemoryClaimIDs ?? []).isEmpty || !(message.appliedStyleBadges ?? []).isEmpty
+
+        HStack(spacing: 8) {
+            if !numberedCitations.isEmpty {
+                Button {
+                    if numberedCitations.count == 1, let first = numberedCitations.first,
+                       let record = model.chatSources.record(id: first.id) {
+                        model.sourceToOpen = record
+                    } else {
+                        showsDislikeSources = true
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "doc.text.magnifyingglass")
+                            .font(.system(size: 10.5))
+                        Text(RecallLocalization.both("核对或排除引用来源", "Check or exclude sources"))
+                    }
+                    .font(.caption)
+                    .foregroundStyle(RecallPalette.text.opacity(0.88))
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4.5)
+                    .background(RecallPalette.surface, in: Capsule())
+                    .overlay(Capsule().strokeBorder(RecallPalette.border.opacity(0.75), lineWidth: 1))
+                }
+                .buttonStyle(.plain)
+                .popover(isPresented: $showsDislikeSources, arrowEdge: .bottom) {
+                    ChatSourcesPopover(
+                        workspace: model.chatSources,
+                        numberedCitations: numberedCitations,
+                        onOpen: { id in
+                            showsDislikeSources = false
+                            if let record = model.chatSources.record(id: id) {
+                                model.sourceToOpen = record
+                            }
+                        }
+                    )
+                }
+            }
+
+            Button {
+                if isLatestAssistant {
+                    model.ask(RecallLocalization.both("请把上一轮回答精简为最核心的几条结论", "Please simplify the last answer to the core points."))
+                } else {
+                    model.regenerateChatAnswer(message)
+                }
+            } label: {
+                Text(RecallLocalization.both("精简重答", "Answer more concisely"))
+                    .font(.caption)
+                    .foregroundStyle(RecallPalette.text.opacity(0.88))
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4.5)
+                    .background(RecallPalette.surface, in: Capsule())
+                    .overlay(Capsule().strokeBorder(RecallPalette.border.opacity(0.75), lineWidth: 1))
+            }
+            .buttonStyle(.plain)
+            .disabled(model.isThinking)
+
+            if hasPersonalContext {
+                Button {
+                    model.regenerateChatAnswer(message, skipPersonalContext: true)
+                } label: {
+                    Text(RecallLocalization.both("不带个人偏好重答", "Retry without preferences"))
+                        .font(.caption)
+                        .foregroundStyle(RecallPalette.text.opacity(0.88))
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4.5)
+                        .background(RecallPalette.surface, in: Capsule())
+                        .overlay(Capsule().strokeBorder(RecallPalette.border.opacity(0.75), lineWidth: 1))
+                }
+                .buttonStyle(.plain)
+                .disabled(model.isThinking)
+            }
+
+            if model.chatScope.isRestricted {
+                Button {
+                    model.broadenScopeAndRegenerate(message)
+                } label: {
+                    Text(RecallLocalization.both("切换全部记忆重答", "Retry across all memories"))
+                        .font(.caption)
+                        .foregroundStyle(RecallPalette.accent)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4.5)
+                        .background(RecallPalette.selected, in: Capsule())
+                        .overlay(Capsule().strokeBorder(RecallPalette.accent.opacity(0.28), lineWidth: 1))
+                }
+                .buttonStyle(.plain)
+                .disabled(model.isThinking)
+            }
+        }
+        .transition(.opacity.combined(with: .move(edge: .top)))
+    }
 }
 
 private struct MarkdownParagraphText: View, Equatable {
     let markdown: String
+    var citations: [UUID] = []
 
     var body: some View {
-        let blocks = MarkdownParagraphCache.paragraphs(for: markdown)
+        let blocks = MarkdownParagraphCache.paragraphs(for: markdown, citations: citations)
         VStack(alignment: .leading, spacing: 12) {
             ForEach(Array(blocks.enumerated()), id: \.offset) { item in
                 Text(item.element)
@@ -2366,10 +2661,13 @@ private enum MarkdownParagraphCache {
         return c
     }()
 
-    static func paragraphs(for markdown: String) -> [AttributedString] {
-        let key = markdown as NSString
+    static func paragraphs(for markdown: String, citations: [UUID] = []) -> [AttributedString] {
+        let keyString = citations.isEmpty
+            ? markdown
+            : markdown + "\u{0}" + citations.map(\.uuidString).joined(separator: ",")
+        let key = keyString as NSString
         if let hit = cache.object(forKey: key) { return hit.blocks }
-        let parsed = ChatResponseFormatter().attributedParagraphs(markdown)
+        let parsed = ChatResponseFormatter().attributedParagraphs(markdown, citations: citations)
         cache.setObject(Box(parsed), forKey: key)
         return parsed
     }

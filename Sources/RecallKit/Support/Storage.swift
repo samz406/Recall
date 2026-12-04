@@ -1959,34 +1959,109 @@ public actor FileMemoryStore {
         }
     }
 
+    /// 重命名指定历史 Session；传入空字符串或 nil 恢复自动标题。
+    public func renameConversation(id: UUID, customTitle: String?) throws {
+        try Task.checkCancellation()
+        let previousArchive = conversationArchive
+        do {
+            try persistConversation(touchUpdatedAt: false)
+            guard conversationArchive.renameThread(id: id, customTitle: customTitle) else { return }
+            try ConversationStore.writeArchive(conversationArchive, to: storage.conversationURL, encoder: encoder)
+        } catch {
+            conversationArchive = previousArchive
+            throw error
+        }
+    }
+
+    /// 设置指定历史 Session 的置顶状态。
+    public func setConversationPinned(id: UUID, isPinned: Bool) throws {
+        try Task.checkCancellation()
+        let previousArchive = conversationArchive
+        do {
+            try persistConversation(touchUpdatedAt: false)
+            guard conversationArchive.setThreadPinned(id: id, isPinned: isPinned) else { return }
+            try ConversationStore.writeArchive(conversationArchive, to: storage.conversationURL, encoder: encoder)
+        } catch {
+            conversationArchive = previousArchive
+            throw error
+        }
+    }
+
     /// 删除单条历史 Session；若删除的是当前 Session，自动回退到最新剩余 Session 或新空白 Session。
     public func deleteConversation(id: UUID) throws {
+        _ = try deleteConversationCapturingUndo(id: id)
+    }
+
+    /// 删除单条历史 Session 并返回可无损撤销的快照（含被连带标记过期的会话级记忆指令）。
+    @discardableResult
+    public func deleteConversationCapturingUndo(id: UUID, ttl: TimeInterval = 5, now: Date = .now) throws -> DeletedConversationUndoSnapshot? {
         try Task.checkCancellation()
         let previousState = state
         let previousArchive = conversationArchive
+        let previousConversationID = conversationID
         let wasCurrent = conversationArchive.currentThreadID == id
         do {
-            if !wasCurrent { try persistConversation(touchUpdatedAt: false) }
-            let active = conversationArchive.deleteThread(id: id)
-            var expiredConversationClaim = false
+            try persistConversation(touchUpdatedAt: false)
+            guard let deleted = conversationArchive.deleteThreadCapturingSnapshot(id: id) else { return nil }
+            var expiredClaims: [(id: UUID, previousValidUntil: Date?)] = []
             for i in state.memoryKnowledge.claims.indices where state.memoryKnowledge.claims[i].scope == .conversation
                 && state.memoryKnowledge.claims[i].scopeID == id.uuidString
                 && state.memoryKnowledge.claims[i].state == .active {
+                expiredClaims.append((id: state.memoryKnowledge.claims[i].id, previousValidUntil: state.memoryKnowledge.claims[i].validUntil))
                 state.memoryKnowledge.claims[i].state = .expired
-                state.memoryKnowledge.claims[i].validUntil = .now
-                expiredConversationClaim = true
+                state.memoryKnowledge.claims[i].validUntil = now
             }
             if wasCurrent {
-                state.messages = active.messages
-                state.conversationSummary = active.conversationSummary
-                state.conversationSummaryCoveredMessageCount = active.coveredMessageCount
+                state.messages = deleted.active.messages
+                state.conversationSummary = deleted.active.conversationSummary
+                state.conversationSummaryCoveredMessageCount = deleted.active.coveredMessageCount
                 conversationID = UUID()
             }
             try ConversationStore.writeArchive(conversationArchive, to: storage.conversationURL, encoder: encoder)
-            if expiredConversationClaim { try writeState() }
+            if !expiredClaims.isEmpty { try writeState() }
+            return DeletedConversationUndoSnapshot(
+                thread: deleted.removed,
+                wasActive: deleted.wasActive,
+                expiredClaims: expiredClaims,
+                expiresAt: now.addingTimeInterval(ttl)
+            )
         } catch {
             state = previousState
             conversationArchive = previousArchive
+            conversationID = previousConversationID
+            throw error
+        }
+    }
+
+    /// 无损恢复此前通过 `deleteConversationCapturingUndo` 删除的会话与关联会话级指令。
+    public func restoreDeletedConversation(_ snapshot: DeletedConversationUndoSnapshot) throws {
+        try Task.checkCancellation()
+        let previousState = state
+        let previousArchive = conversationArchive
+        let previousConversationID = conversationID
+        do {
+            try persistConversation(touchUpdatedAt: false)
+            conversationArchive.restoreThread(snapshot.thread, makeActive: snapshot.wasActive)
+            var restoredClaim = false
+            for entry in snapshot.expiredClaims {
+                if let index = state.memoryKnowledge.claims.firstIndex(where: { $0.id == entry.id }) {
+                    state.memoryKnowledge.claims[index].state = .active
+                    state.memoryKnowledge.claims[index].validUntil = entry.previousValidUntil
+                    restoredClaim = true
+                }
+            }
+            if snapshot.wasActive {
+                state.messages = snapshot.thread.messages
+                state.conversationSummary = snapshot.thread.conversationSummary
+                state.conversationSummaryCoveredMessageCount = snapshot.thread.coveredMessageCount
+                conversationID = UUID()
+            }
+            try ConversationStore.writeArchive(conversationArchive, to: storage.conversationURL, encoder: encoder)
+            if restoredClaim { try writeState() }
+        } catch {
+            state = previousState
+            conversationArchive = previousArchive
+            conversationID = previousConversationID
             throw error
         }
     }

@@ -217,29 +217,66 @@ public struct ChatResponseFormatter: Sendable {
 
     /// Renders Markdown paragraphs into `AttributedString` blocks suitable for SwiftUI `Text`,
     /// preserving single-line breaks, section titles, and bullet/numbered list structure without gluing blocks together.
-    public func attributedParagraphs(_ content: String) -> [AttributedString] {
+    /// When `citations` is supplied, only safe `[n]` markers in range are bound to `recall://capture/<uuid>` links;
+    /// any external links parsed from Markdown are stripped.
+    public func attributedParagraphs(_ content: String, citations: [UUID] = []) -> [AttributedString] {
         format(content)
             .components(separatedBy: "\n\n")
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
             .map { block in
-                let normalizedLines = block.components(separatedBy: "\n").map { rawLine -> String in
-                    let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
-                    if let headingRange = trimmed.range(of: #"^#{1,6}\s+"#, options: .regularExpression) {
-                        let title = String(trimmed[headingRange.upperBound...]).trimmingCharacters(in: .whitespaces)
-                        return title.hasPrefix("**") ? title : "**\(title)**"
-                    }
-                    if let bulletRange = trimmed.range(of: #"^[-*]\s+"#, options: .regularExpression) {
-                        return "• " + String(trimmed[bulletRange.upperBound...])
-                    }
-                    return trimmed
-                }
-                let joined = normalizedLines.joined(separator: "\n")
-                if let parsed = try? AttributedString(markdown: joined, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace, failurePolicy: .returnPartiallyParsedIfPossible)) {
-                    return parsed
-                }
-                return AttributedString(joined)
+                let parsed = parseMarkdownBlock(block)
+                return attachCitationLinks(to: parsed, citations: citations)
             }
+    }
+
+    private func parseMarkdownBlock(_ block: String) -> AttributedString {
+        let normalizedLines = block.components(separatedBy: "\n").map { rawLine -> String in
+            let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+            if let headingRange = trimmed.range(of: #"^#{1,6}\s+"#, options: .regularExpression) {
+                let title = String(trimmed[headingRange.upperBound...]).trimmingCharacters(in: .whitespaces)
+                return title.hasPrefix("**") ? title : "**\(title)**"
+            }
+            if let bulletRange = trimmed.range(of: #"^[-*]\s+"#, options: .regularExpression) {
+                return "• " + String(trimmed[bulletRange.upperBound...])
+            }
+            return trimmed
+        }
+        let joined = normalizedLines.joined(separator: "\n")
+        var result: AttributedString
+        if let parsed = try? AttributedString(markdown: joined, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace, failurePolicy: .returnPartiallyParsedIfPossible)) {
+            result = parsed
+        } else {
+            result = AttributedString(joined)
+        }
+        // Strip any untrusted links parsed from Markdown body text.
+        for run in result.runs where run.link != nil {
+            result[run.range].link = nil
+        }
+        return result
+    }
+
+    private func attachCitationLinks(to source: AttributedString, citations: [UUID]) -> AttributedString {
+        guard !citations.isEmpty, let regex = try? NSRegularExpression(pattern: #"\[(\d+)\]"#) else {
+            return source
+        }
+        var result = source
+        let plain = String(result.characters)
+        let ns = plain as NSString
+        let matches = regex.matches(in: plain, range: NSRange(location: 0, length: ns.length))
+        for match in matches {
+            guard match.numberOfRanges >= 2,
+                  let index = Int(ns.substring(with: match.range(at: 1))),
+                  index >= 1, index <= citations.count,
+                  let stringRange = Range(match.range, in: plain),
+                  let url = URL(string: EvidenceLinkRouter.link(citations[index - 1])) else { continue }
+            let startOffset = plain.distance(from: plain.startIndex, to: stringRange.lowerBound)
+            let length = plain.distance(from: stringRange.lowerBound, to: stringRange.upperBound)
+            let attrStart = result.characters.index(result.characters.startIndex, offsetBy: startOffset)
+            let attrEnd = result.characters.index(attrStart, offsetBy: length)
+            result[attrStart..<attrEnd].link = url
+        }
+        return result
     }
 }
 
@@ -459,11 +496,77 @@ public struct ExtractiveMemoryResponder: LLMResponding {
 
         let citationLines = request.context.enumerated().map { index, record in
             let date = record.createdAt.formatted(date: .abbreviated, time: .shortened)
-            let excerpt = record.ocrText.replacingOccurrences(of: "\n", with: " ").prefix(260)
+            let cleaned = Self.stripInternalAnnotations(record.ocrText)
+            let excerpt = cleaned.replacingOccurrences(of: "\n", with: " ").prefix(260)
             return "[\(index + 1)] \(date) · \(record.sourceAppName ?? "未知来源")：\(excerpt)"
         }
         let preface = RecallLocalization.both("以下是基于本地检索记录的可追溯摘要；它不使用云端模型。", "Local search results with sources. No cloud model was used.")
         return LLMAnswer(content: "\(preface)\n\n\(citationLines.joined(separator: "\n\n"))", citedCaptureIDs: request.context.map(\.id))
+    }
+
+    /// Formats organized `InterpretedEvidence.Entry` items for offline mode without exposing raw screen OCR
+    /// or internal LLM-only prompt annotations.
+    public func answer(
+        to question: String,
+        entries: [InterpretedEvidence.Entry],
+        missingReviewDays: [Date] = []
+    ) -> LLMAnswer {
+        let uniqueEntries = Array(InterpretedEvidence.deduplicate(entries).prefix(20))
+        guard !uniqueEntries.isEmpty else {
+            return LLMAnswer(
+                content: RecallLocalization.both(
+                    "我没有在本地记忆中找到与“\(question)”相关的已整理记录。",
+                    "No matching organized local records were found for ‘\(question)’."
+                ),
+                citedCaptureIDs: []
+            )
+        }
+        let formatter = DateFormatter()
+        formatter.dateFormat = RecallLocalization.both("M月d日", "MMM d")
+        let preface = RecallLocalization.both(
+            "当前为本地离线模式（未使用云端模型），以下是与你的问题相关的已整理事项：",
+            "Offline mode (no cloud model used). Here are the related organized items:"
+        )
+        let lines = uniqueEntries.enumerated().map { index, entry in
+            let clean = Self.stripInternalAnnotations(entry.text)
+                .replacingOccurrences(of: "\n", with: " ")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            return "- \(formatter.string(from: entry.day)) · \(entry.label)：\(clean) [\(index + 1)]"
+        }
+        let rawBody = preface + "\n\n" + lines.joined(separator: "\n")
+        let renumbered = AnswerGrounding.renumber(rawBody, entries: uniqueEntries)
+        var content = renumbered.content
+        if !missingReviewDays.isEmpty {
+            let dayList = missingReviewDays.sorted().map { formatter.string(from: $0) }.joined(separator: RecallLocalization.both("、", ", "))
+            let note = RecallLocalization.both(
+                "\(dayList) 还有未生成每日回顾的屏幕记录，未直接展开原始截图文字。",
+                "\(dayList) also has screen captures without a daily review; raw screen OCR is not expanded here."
+            )
+            content += "\n\n" + note
+        }
+        return LLMAnswer(content: content, citedCaptureIDs: renumbered.sourceIDs)
+    }
+
+    /// Removes internal model-only prompt annotations that should never surface directly to the user.
+    public static func stripInternalAnnotations(_ text: String) -> String {
+        let filtered = text.components(separatedBy: .newlines).compactMap { rawLine -> String? in
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            guard !line.isEmpty else { return nil }
+            if line.hasPrefix("记录时间：") && (line.contains("实际发生时间未确认") || line.contains("用户确认发生时间：")) {
+                return nil
+            }
+            if line.hasPrefix("含用户反馈更正；原始截图文字仍保留在时间线") {
+                return nil
+            }
+            if line.contains("历史记录，不能当作当前状态") || line.contains("仅知首次记录时间，不保证发生于当日") || line.contains("说话人与实际状态未确认") {
+                return nil
+            }
+            if line.hasPrefix("原文：") {
+                return String(line.dropFirst(3)).trimmingCharacters(in: .whitespaces)
+            }
+            return line
+        }
+        return filtered.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
     }
 }
 

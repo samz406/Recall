@@ -185,7 +185,13 @@ public struct AnswerGrounding: Sendable {
         return cleaned
     }
 
-    public static func verify(draft: String, question: String, entries: [InterpretedEvidence.Entry], responder: any LLMResponding) async throws -> Result {
+    public static func verify(
+        draft: String,
+        question: String,
+        entries: [InterpretedEvidence.Entry],
+        responder: any LLMResponding,
+        onStatus: (@MainActor @Sendable (String) -> Void)? = nil
+    ) async throws -> Result {
         let trimmed = stripThinking(draft).trimmingCharacters(in: .whitespacesAndNewlines)
         if isNoEvidenceReply(trimmed) || entries.isEmpty { return Result(content: noEvidence, sourceIDs: [], removedCount: 0) }
         let all = units(trimmed)
@@ -194,6 +200,7 @@ public struct AnswerGrounding: Sendable {
         var auditUnavailable = false
         let checkable = all.indices.filter { !removed.contains($0) && isRisky(all[$0]) }
         if !checkable.isEmpty {
+            await onStatus?(RecallLocalization.both("正在逐句核对日期、数字与完成状态…", "Verifying dates, numbers, and completion status…"))
             do {
                 let flagged = try await audit(units: all, indexes: checkable, question: question, entries: entries, responder: responder)
                 removed.formUnion(flagged)

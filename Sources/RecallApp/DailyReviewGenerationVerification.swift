@@ -79,7 +79,8 @@ extension RecallLayoutPreviews {
         try await verifyFailedRegenerationCanBeRetried()
         try await verifyExplicitDailyBatch()
         try await verifyDailyBatchCancellation()
-        print("PASS: native daily generation saved-date skip, manual isolation, deduplication, failed-task supersession, regeneration retry, date-scoped status, batch and cancellation")
+        try await verifyBackfillReviewsAndContinueChat()
+        print("PASS: native daily generation saved-date skip, manual isolation, deduplication, failed-task supersession, regeneration retry, date-scoped status, batch, cancellation, and chat backfill auto-continue")
     }
     @MainActor private static func verifySingleDayIsolation() async throws {
         let responder = DailyGenerationModel(pauseFirst: true)
@@ -206,5 +207,84 @@ extension RecallLayoutPreviews {
         if let id = model.tasks.first?.id { model.retryTask(id) }
         try await waitForDailyGeneration(model)
         guard model.state.dailySummaries.count == 1 else { throw DailyGenerationFailure.failed("取消后无法手动重试") }
+    }
+
+    @MainActor private static func verifyBackfillReviewsAndContinueChat() async throws {
+        actor ChatContinuationStub: LLMResponding {
+            var chatCalls = 0
+            func count() -> Int { chatCalls }
+            func answer(to request: LLMRequest) async throws -> LLMAnswer {
+                if request.purpose == .answerVerification {
+                    return LLMAnswer(content: #"{"unsupported":[]}"#, citedCaptureIDs: [])
+                }
+                chatCalls += 1
+                if request.purpose == .chatPlanning {
+                    return LLMAnswer(content: #"{"answer":"补生成回顾后的自动续答结果：Atlas 合成分页验证已完成。[1]"}"#, citedCaptureIDs: [])
+                }
+                return LLMAnswer(content: "补生成回顾后的自动续答结果：Atlas 合成分页验证已完成。[1]", citedCaptureIDs: [])
+            }
+        }
+
+        // 1. Normal completion: generates missing review, does NOT set dailyToOpen, auto-regenerates in place.
+        let dailyResponder = DailyGenerationModel()
+        let chatStub = ChatContinuationStub()
+        let calendar = Calendar.current, today = calendar.startOfDay(for: .now)
+        let yesterday = calendar.date(byAdding: .day, value: -1, to: today)!
+        var state = RecallState()
+        state.privacy.cloudUseEnabled = true
+        state.llmConfiguration = LLMConfiguration(provider: .openAICompatible, baseURLString: "https://synthetic.invalid/v1", model: "synthetic")
+        state.llmConfiguration.credentialReference = UUID().uuidString
+        let cap = CaptureRecord(
+            eventTemplate: .manualMoment,
+            createdAt: yesterday.addingTimeInterval(43_200),
+            sourceAppName: "Synthetic Notes",
+            contentHash: "chat-backfill-cap",
+            ocrText: "Atlas 合成分页验证已经完成，原始来源保留。",
+            textOrigin: .userInput
+        )
+        state.captures = [cap]
+        let userMsg = ConversationMessage(role: .user, content: "昨天我做了什么")
+        var assistantMsg = ConversationMessage(role: .assistant, content: "昨天还没有每日回顾。", citations: [])
+        assistantMsg.missingReviewDays = [yesterday]
+        state.messages = [userMsg, assistantMsg]
+
+        let model = try RecallAppModel(previewState: state, dailyReviewResponder: dailyResponder, chatResponder: chatStub)
+        defer { try? FileManager.default.removeItem(at: model.storage.rootURL) }
+        // Let initial chatSessions sync finish.
+        for _ in 0..<50 where model.chatSessions.isEmpty { try await Task.sleep(for: .milliseconds(10)) }
+
+        model.backfillReviewsAndContinueChat(message: assistantMsg, days: [yesterday])
+        guard model.pendingChatContinuation?.assistantMessageID == assistantMsg.id else {
+            throw DailyGenerationFailure.failed("补生成回顾并续答未登记 pendingChatContinuation")
+        }
+        try await waitForDailyGeneration(model)
+        for _ in 0..<200 {
+            if !model.isThinking, model.state.messages.last?.content.contains("自动续答结果") == true { break }
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        guard model.dailyToOpen == nil else {
+            throw DailyGenerationFailure.failed("问一问等待续答期间不应误跳每日回顾详情页")
+        }
+        guard model.pendingChatContinuation == nil,
+              model.state.messages.last?.content.contains("自动续答结果") == true else {
+            throw DailyGenerationFailure.failed("补生成每日回顾完成后未在原会话自动原地重答：\(model.state.messages.last?.content ?? "nil")")
+        }
+
+        // 2. Cancelling daily review clears pendingChatContinuation and does NOT trigger regeneration.
+        let pausedResponder = DailyGenerationModel(pauseFirst: true)
+        let cancelChatStub = ChatContinuationStub()
+        let model2 = try RecallAppModel(previewState: state, dailyReviewResponder: pausedResponder, chatResponder: cancelChatStub)
+        defer { try? FileManager.default.removeItem(at: model2.storage.rootURL) }
+        for _ in 0..<50 where model2.chatSessions.isEmpty { try await Task.sleep(for: .milliseconds(10)) }
+        model2.backfillReviewsAndContinueChat(message: assistantMsg, days: [yesterday])
+        try await waitForDailyGeneration(model2, paused: pausedResponder)
+        model2.cancelDailyReview()
+        await pausedResponder.release()
+        try await waitForDailyGeneration(model2)
+        try await Task.sleep(for: .milliseconds(60))
+        let cancelCalls = await cancelChatStub.count()
+        guard model2.pendingChatContinuation == nil, cancelCalls == 0 else {
+            throw DailyGenerationFailure.failed("取消补生成回顾后未终止自动续答")
+        }
     }
 }

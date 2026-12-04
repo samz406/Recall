@@ -177,7 +177,8 @@ public final class MemoryAssistant: Sendable {
                         "该时段内没有找到这个主题的记录（此主题最近一条相关记录在 \(latestDay)，可去掉具体日期直接追问当前进展）。",
                         "No records for this topic were found in that period (the latest record on this topic is from \(latestDay); ask without a date filter to review progress)."
                     )
-                    let answer = ConversationMessage(role: .assistant, content: note, citations: [])
+                    var answer = ConversationMessage(role: .assistant, content: note, citations: [])
+                    if scope.isRestricted { answer.suggestsBroadeningScope = true }
                     try await store.addAnswer(answer, inConversation: conversation.id, topicID: scope.topicID)
                     return answer
                 }
@@ -271,10 +272,113 @@ public final class MemoryAssistant: Sendable {
             recentMessages: requiresFreshEvidenceTurn ? [] : plan.recentMessages
         )
         let response: LLMAnswer
+        var localMissingReviewDays: [Date] = []
 
         switch state.privacy.cloudUseEnabled ? state.llmConfiguration.provider : .localOnly {
         case .localOnly:
-            response = try await ExtractiveMemoryResponder().answer(to: request)
+            let recordIDs = plan.evidence.flatMap { retrieval.sourceIDs[$0.id] ?? [$0.id] }.memoryUnique()
+            let extracted = InterpretedEvidence(state: state).entries(forRecords: recordIDs, reviews: state.dailySummaries)
+            var entries = extracted.entries
+            var uncovered: [CaptureRecord] = []
+            for record in extracted.uncovered {
+                // Legacy manual text fixtures without textOrigin/screenshot/OCR recognition stay readable offline,
+                // while all screenOCR / screenshot captures remain strictly unexpanded.
+                if record.textOrigin == nil, record.imageRelativePath == nil, record.recognition == nil,
+                   record.eventTemplate == .manualMoment {
+                    let clean = privacyEngine.redact(
+                        String(ExtractiveMemoryResponder.stripInternalAnnotations(record.correctedText ?? record.ocrText).prefix(600))
+                    )
+                    if !clean.isEmpty {
+                        entries.append(InterpretedEvidence.Entry(
+                            id: record.id,
+                            day: Calendar.current.startOfDay(for: record.createdAt),
+                            label: record.sourceAppName ?? "记录",
+                            text: clean,
+                            sourceIDs: [record.id]
+                        ))
+                        continue
+                    }
+                }
+                uncovered.append(record)
+            }
+            let summariesByID = Dictionary(
+                state.dailySummaries.map { ($0.id, $0) },
+                uniquingKeysWith: { first, _ in first }
+            )
+            for item in plan.evidence where item.sourceBundleIdentifier == "im.recall.daily-summary" {
+                guard let summary = summariesByID[item.id] else { continue }
+                let structured = InterpretedEvidence(state: state).entries(of: summary, budget: 2_000)
+                if !structured.isEmpty {
+                    for entry in structured where !entries.contains(where: { $0.id == entry.id }) {
+                        entries.append(entry)
+                    }
+                } else {
+                    let body = privacyEngine.redact(String(summary.content.trimmingCharacters(in: .whitespacesAndNewlines).prefix(600)))
+                    guard !body.isEmpty, !entries.contains(where: { $0.id == summary.id }) else { continue }
+                    let sources = summary.sourceCaptureIDs.isEmpty ? [summary.id] : summary.sourceCaptureIDs
+                    entries.append(InterpretedEvidence.Entry(
+                        id: summary.id,
+                        day: Calendar.current.startOfDay(for: summary.day),
+                        label: "每日回顾",
+                        text: body,
+                        sourceIDs: sources
+                    ))
+                }
+            }
+            let claimsByID = Dictionary(
+                state.memoryKnowledge.claims.filter { $0.usable() }.map { ($0.id, $0) },
+                uniquingKeysWith: { first, _ in first }
+            )
+            for item in plan.evidence where item.sourceBundleIdentifier == "im.recall.memory-claim" {
+                guard let sources = retrieval.sourceIDs[item.id], !sources.isEmpty,
+                      !entries.contains(where: { $0.id == item.id }) else { continue }
+                let cleanText: String
+                let entryDay: Date
+                let entryLabel: String
+                if let claim = claimsByID[item.id] {
+                    let title = claim.title.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let body = claim.content.trimmingCharacters(in: .whitespacesAndNewlines)
+                    var composed = (!title.isEmpty && !body.localizedCaseInsensitiveContains(title))
+                        ? "[\(title)] \(body)"
+                        : (body.isEmpty ? title : body)
+                    if let nextAction = claim.nextAction?.trimmingCharacters(in: .whitespacesAndNewlines), !nextAction.isEmpty {
+                        composed += RecallLocalization.both("（后续行动：\(nextAction)）", " (Next: \(nextAction))")
+                    }
+                    cleanText = privacyEngine.redact(String(composed.prefix(600)))
+                    entryDay = Calendar.current.startOfDay(for: claim.date)
+                    entryLabel = claim.kind.title
+                } else {
+                    cleanText = privacyEngine.redact(String(ExtractiveMemoryResponder.stripInternalAnnotations(item.ocrText).prefix(600)))
+                    entryDay = Calendar.current.startOfDay(for: item.createdAt)
+                    entryLabel = item.sourceAppName ?? "主题"
+                }
+                guard !cleanText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
+                entries.append(InterpretedEvidence.Entry(
+                    id: item.id,
+                    day: entryDay,
+                    label: entryLabel,
+                    text: cleanText,
+                    sourceIDs: sources
+                ))
+            }
+            entries = Array(InterpretedEvidence.deduplicate(entries).prefix(30))
+            let uncoveredDays = Array(Set(uncovered.map { Calendar.current.startOfDay(for: $0.createdAt) })).sorted()
+            if !entries.isEmpty {
+                localMissingReviewDays = uncoveredDays
+                response = ExtractiveMemoryResponder().answer(to: question, entries: entries, missingReviewDays: uncoveredDays)
+            } else if !uncovered.isEmpty {
+                localMissingReviewDays = uncoveredDays
+                let formatter = DateFormatter()
+                formatter.dateFormat = RecallLocalization.both("M月d日", "MMM d")
+                let list = uncoveredDays.map { formatter.string(from: $0) }.joined(separator: RecallLocalization.both("、", ", "))
+                let note = RecallLocalization.both(
+                    "命中的记录分布在 \(list)，目前都还是尚未生成每日回顾的屏幕截图。本地离线模式下不直接展开原始屏幕文字；你可以点击下方来源查看原图，或在开启模型后补生成每日回顾。",
+                    "Matching records on \(list) are screen captures without a daily review yet. Raw screen text is not expanded in offline mode; open the sources below or enable a model to generate daily reviews."
+                )
+                response = LLMAnswer(content: note, citedCaptureIDs: uncovered.map(\.id).memoryUnique())
+            } else {
+                response = ExtractiveMemoryResponder().answer(to: question, entries: [])
+            }
         case .openAICompatible, .anthropicCompatible:
             // Same rule as the agent: only interpreted items go to the model, never raw screen text.
             let recordIDs = plan.evidence.flatMap { retrieval.sourceIDs[$0.id] ?? [$0.id] }.memoryUnique()
@@ -325,7 +429,7 @@ public final class MemoryAssistant: Sendable {
             let responder = LiveMemoryResponder(base: base, store: store, original: originalState, originalCaptureRevision: originalCaptureRevision)
             let cloudAnswer = try await responder.answerCancellably(to: cloudRequest)
             await onStep?("model", Self.milliseconds(from: modelStarted, clock: clock))
-            let checked = try await AnswerGrounding.verify(draft: cloudAnswer.content, question: question, entries: entries, responder: responder)
+            let checked = try await AnswerGrounding.verify(draft: cloudAnswer.content, question: question, entries: entries, responder: responder, onStatus: onStatus)
             response = LLMAnswer(content: checked.content, citedCaptureIDs: checked.sourceIDs)
         }
 
@@ -360,6 +464,12 @@ public final class MemoryAssistant: Sendable {
         let formattedContent = ChatResponseFormatter().format(response.content)
         let citations = response.citedCaptureIDs.flatMap { id in retrieval.sourceIDs[id] ?? [id] }.memoryUnique()
         var assistantMessage = ConversationMessage(role: .assistant, content: formattedContent, citations: citations)
+        if !localMissingReviewDays.isEmpty {
+            assistantMessage.missingReviewDays = localMissingReviewDays
+        }
+        if scope.isRestricted && citations.isEmpty && localMissingReviewDays.isEmpty {
+            assistantMessage.suggestsBroadeningScope = true
+        }
         if !skipPersonalContext, response.content != AnswerGrounding.noEvidence, !citations.isEmpty {
             if !fallbackPersonal.claimIDs.isEmpty { assistantMessage.appliedMemoryClaimIDs = fallbackPersonal.claimIDs }
             if !fallbackPersonal.personaDimensions.isEmpty { assistantMessage.appliedPersonaDimensions = fallbackPersonal.personaDimensions }
@@ -470,6 +580,9 @@ public final class MemoryAssistant: Sendable {
         guard await store.conversationSnapshot().id == conversationID else { throw CancellationError() }
         var message = ConversationMessage(role: .assistant, content: ChatResponseFormatter().format(outcome.content), citations: outcome.citations.memoryUnique())
         if !outcome.missingReviewDays.isEmpty { message.missingReviewDays = outcome.missingReviewDays.sorted() }
+        if scope.isRestricted && message.citations.isEmpty && (message.missingReviewDays?.isEmpty ?? true) && !outcome.isDirectReply {
+            message.suggestsBroadeningScope = true
+        }
         if !outcome.appliedClaimIDs.isEmpty { message.appliedMemoryClaimIDs = outcome.appliedClaimIDs }
         if !outcome.appliedPersonaDimensions.isEmpty { message.appliedPersonaDimensions = outcome.appliedPersonaDimensions }
         if !outcome.appliedStyleBadges.isEmpty { message.appliedStyleBadges = outcome.appliedStyleBadges }

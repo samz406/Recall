@@ -12,6 +12,18 @@ extension RecallAppModel {
         else { noticeMessage = RecallLocalization.both("来源不存在或已不可用。", "This source is no longer available.") }
     }
 
+    func openChatCitationURL(_ url: URL) {
+        guard let id = EvidenceLinkRouter.captureID(url) else { return }
+        if let record = chatSources.record(id: id) {
+            sourceToOpen = record
+        } else {
+            noticeMessage = RecallLocalization.both(
+                "该引用来源已删除或不在当前可见范围内。",
+                "This cited source was deleted or is outside the current visible scope."
+            )
+        }
+    }
+
     func configureShortcuts() {
         guard !isLoadingSavedState, !isPreview, !isRecordingShortcut else { return }
         let record = GlobalShortcutBinding.load("record", fallback: .record), ask = GlobalShortcutBinding.load("ask", fallback: .ask)

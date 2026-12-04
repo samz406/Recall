@@ -51,7 +51,9 @@ public struct InterpretedEvidence: Sendable {
     /// The entries of one saved review: highlighted items first, then the day's other matters/agreements,
     /// followed by structured reference/reading notes from the review ledger so study materials and non-highlighted
     /// records remain answerable without exposing raw OCR.
-    func entries(of review: DailySummary, budget: Int) -> [Entry] {
+    /// When `coreOnly` is true (used for long multi-week spans), auxiliary reference fragments are omitted unless
+    /// a day has no core items at all.
+    func entries(of review: DailySummary, budget: Int, coreOnly: Bool = false) -> [Entry] {
         let day = calendar.startOfDay(for: review.day)
         var result: [Entry] = []
         var titles: Set<String> = []
@@ -71,6 +73,21 @@ public struct InterpretedEvidence: Sendable {
             used += text.count
             let label = kind == .reference ? "每日回顾·资料线索" : "每日回顾"
             result.append(Entry(id: id, day: day, label: label, text: text, sourceIDs: sourceIDs))
+        }
+        if coreOnly {
+            let primaryItems = review.items.filter { $0.knowledge?.kind != .reference }
+            let chosenItems = primaryItems.isEmpty ? review.items : primaryItems
+            for item in chosenItems {
+                add(id: item.id, topic: item.knowledge?.topic, title: item.title, detail: item.detail,
+                    status: item.knowledge?.status, kind: item.knowledge?.kind, sourceIDs: item.evidenceIDs)
+            }
+            if result.isEmpty {
+                for entry in review.ledger where entry.kind == .matter || entry.kind == .agreement {
+                    add(id: entry.id, topic: entry.topic, title: entry.title, detail: entry.detail,
+                        status: entry.status, kind: entry.kind, sourceIDs: entry.evidenceIDs)
+                }
+            }
+            return result
         }
         for item in review.items {
             add(id: item.id, topic: item.knowledge?.topic, title: item.title, detail: item.detail,

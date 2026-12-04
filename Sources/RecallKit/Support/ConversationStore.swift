@@ -8,6 +8,9 @@ public struct ConversationSessionSummary: Identifiable, Hashable, Sendable {
     public var messageCount: Int
     public var updatedAt: Date
     public var isActive: Bool
+    public var isPinned: Bool
+    public var hasCustomTitle: Bool
+    private var bodyEntries: [String]
 
     public init(
         id: UUID,
@@ -16,7 +19,10 @@ public struct ConversationSessionSummary: Identifiable, Hashable, Sendable {
         recentDays: Int? = nil,
         messageCount: Int,
         updatedAt: Date,
-        isActive: Bool
+        isActive: Bool,
+        isPinned: Bool = false,
+        hasCustomTitle: Bool = false,
+        bodyEntries: [String] = []
     ) {
         self.id = id
         self.title = title
@@ -25,6 +31,63 @@ public struct ConversationSessionSummary: Identifiable, Hashable, Sendable {
         self.messageCount = messageCount
         self.updatedAt = updatedAt
         self.isActive = isActive
+        self.isPinned = isPinned
+        self.hasCustomTitle = hasCustomTitle
+        self.bodyEntries = bodyEntries
+    }
+
+    /// Searches session title, scope label, and lightweight body entries.
+    /// Returns a 1-line context snippet when only the conversation body matched.
+    public func matches(query: String, scopeLabel: String) -> (matched: Bool, bodySnippet: String?) {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return (true, nil) }
+        if title.range(of: trimmed, options: [.caseInsensitive, .diacriticInsensitive]) != nil
+            || scopeLabel.range(of: trimmed, options: [.caseInsensitive, .diacriticInsensitive]) != nil {
+            return (true, nil)
+        }
+        for text in bodyEntries.reversed() {
+            if let range = text.range(of: trimmed, options: [.caseInsensitive, .diacriticInsensitive]) {
+                return (true, Self.extractSnippet(from: text, around: range))
+            }
+        }
+        return (false, nil)
+    }
+
+    private static func extractSnippet(from text: String, around range: Range<String.Index>) -> String {
+        let lead = 14
+        let tail = 34
+        let start = text.index(range.lowerBound, offsetBy: -lead, limitedBy: text.startIndex) ?? text.startIndex
+        let end = text.index(range.upperBound, offsetBy: tail, limitedBy: text.endIndex) ?? text.endIndex
+        let prefix = start > text.startIndex ? "…" : ""
+        let suffix = end < text.endIndex ? "…" : ""
+        return prefix + String(text[start..<end]).trimmingCharacters(in: .whitespacesAndNewlines) + suffix
+    }
+}
+
+/// Snapshot captured when deleting a conversation so it can be restored losslessly (including conversation-scoped claims).
+public struct DeletedConversationUndoSnapshot: Identifiable, Sendable {
+    public let id: UUID
+    public let threadID: UUID
+    public let title: String
+    public let expiresAt: Date
+    let thread: ConversationArchive.Thread
+    let wasActive: Bool
+    let expiredClaims: [(id: UUID, previousValidUntil: Date?)]
+
+    init(
+        id: UUID = UUID(),
+        thread: ConversationArchive.Thread,
+        wasActive: Bool,
+        expiredClaims: [(id: UUID, previousValidUntil: Date?)],
+        expiresAt: Date
+    ) {
+        self.id = id
+        self.threadID = thread.id
+        self.title = thread.displayTitle
+        self.expiresAt = expiresAt
+        self.thread = thread
+        self.wasActive = wasActive
+        self.expiredClaims = expiredClaims
     }
 }
 
@@ -66,6 +129,8 @@ struct ConversationArchive: Codable, Sendable {
     struct Thread: Codable, Identifiable, Sendable {
         var id: UUID = UUID()
         var title: String = ""
+        var customTitle: String? = nil
+        var isPinned: Bool = false
         var topicID: String? = nil
         var recentDays: Int? = nil
         var messages: [ConversationMessage] = []
@@ -75,12 +140,72 @@ struct ConversationArchive: Codable, Sendable {
         var createdAt: Date = .now
         var updatedAt: Date = .now
 
+        init(
+            id: UUID = UUID(),
+            title: String = "",
+            customTitle: String? = nil,
+            isPinned: Bool = false,
+            topicID: String? = nil,
+            recentDays: Int? = nil,
+            messages: [ConversationMessage] = [],
+            lastCitedSourceIDs: [UUID] = [],
+            conversationSummary: String? = nil,
+            coveredMessageCount: Int = 0,
+            createdAt: Date = .now,
+            updatedAt: Date = .now
+        ) {
+            self.id = id
+            self.title = title
+            self.customTitle = customTitle
+            self.isPinned = isPinned
+            self.topicID = topicID
+            self.recentDays = recentDays
+            self.messages = messages
+            self.lastCitedSourceIDs = lastCitedSourceIDs
+            self.conversationSummary = conversationSummary
+            self.coveredMessageCount = coveredMessageCount
+            self.createdAt = createdAt
+            self.updatedAt = updatedAt
+        }
+
+        private enum CodingKeys: String, CodingKey {
+            case id, title, customTitle, isPinned, topicID, recentDays, messages, lastCitedSourceIDs, conversationSummary, coveredMessageCount, createdAt, updatedAt
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+            title = try c.decodeIfPresent(String.self, forKey: .title) ?? ""
+            customTitle = try c.decodeIfPresent(String.self, forKey: .customTitle)
+            isPinned = try c.decodeIfPresent(Bool.self, forKey: .isPinned) ?? false
+            topicID = try c.decodeIfPresent(String.self, forKey: .topicID)
+            recentDays = try c.decodeIfPresent(Int.self, forKey: .recentDays)
+            messages = try c.decodeIfPresent([ConversationMessage].self, forKey: .messages) ?? []
+            lastCitedSourceIDs = try c.decodeIfPresent([UUID].self, forKey: .lastCitedSourceIDs) ?? []
+            conversationSummary = try c.decodeIfPresent(String.self, forKey: .conversationSummary)
+            coveredMessageCount = try c.decodeIfPresent(Int.self, forKey: .coveredMessageCount) ?? 0
+            createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt) ?? .now
+            updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? createdAt
+        }
+
         var scopeKey: String {
             topicID.map(ConversationArchive.topicScope) ?? ConversationArchive.globalScope
         }
 
         var nonSystemMessages: [ConversationMessage] {
             messages.filter { $0.role != .system }
+        }
+
+        var hasCustomTitle: Bool {
+            !(customTitle?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        }
+
+        var displayTitle: String {
+            if let custom = customTitle?.trimmingCharacters(in: .whitespacesAndNewlines), !custom.isEmpty {
+                return custom
+            }
+            let rawTitle = title.isEmpty ? Self.deriveTitle(from: messages) : title
+            return rawTitle.isEmpty ? RecallLocalization.both("未命名对话", "Untitled chat") : rawTitle
         }
 
         static func deriveTitle(from messages: [ConversationMessage]) -> String {
@@ -286,17 +411,52 @@ struct ConversationArchive: Codable, Sendable {
     }
 
     mutating func deleteThread(id: UUID) -> Thread {
-        let removedScope = threads.first(where: { $0.id == id })?.scopeKey
+        if let result = deleteThreadCapturingSnapshot(id: id) {
+            return result.active
+        }
+        return ensureActiveThread()
+    }
+
+    mutating func deleteThreadCapturingSnapshot(id: UUID) -> (removed: Thread, wasActive: Bool, active: Thread)? {
+        guard let removed = threads.first(where: { $0.id == id }) else { return nil }
+        let wasActive = currentThreadID == id
         threads.removeAll { $0.id == id }
-        if let removedScope, activeThreadByScope[removedScope] == id {
-            activeThreadByScope.removeValue(forKey: removedScope)
+        if activeThreadByScope[removed.scopeKey] == id {
+            activeThreadByScope.removeValue(forKey: removed.scopeKey)
         }
         if activeThreadID == id {
             activeThreadID = nil
         }
         let active = ensureActiveThread()
         syncLegacyScopes()
-        return active
+        return (removed, wasActive, active)
+    }
+
+    mutating func restoreThread(_ thread: Thread, makeActive: Bool) {
+        threads.removeAll { $0.id == thread.id }
+        threads.append(thread)
+        if makeActive {
+            threads.removeAll { $0.id != thread.id && $0.nonSystemMessages.isEmpty }
+            activeThreadID = thread.id
+            activeScope = thread.scopeKey
+            activeThreadByScope[thread.scopeKey] = thread.id
+        }
+        syncLegacyScopes()
+    }
+
+    @discardableResult
+    mutating func renameThread(id: UUID, customTitle: String?) -> Bool {
+        guard let index = threads.firstIndex(where: { $0.id == id }) else { return false }
+        let trimmed = customTitle?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        threads[index].customTitle = trimmed.isEmpty ? nil : String(trimmed.prefix(80))
+        return true
+    }
+
+    @discardableResult
+    mutating func setThreadPinned(id: UUID, isPinned: Bool) -> Bool {
+        guard let index = threads.firstIndex(where: { $0.id == id }) else { return false }
+        threads[index].isPinned = isPinned
+        return true
     }
 
     @discardableResult
@@ -324,19 +484,28 @@ struct ConversationArchive: Codable, Sendable {
         return threads
             .filter { !$0.nonSystemMessages.isEmpty }
             .sorted { lhs, rhs in
-                lhs.updatedAt == rhs.updatedAt ? lhs.createdAt > rhs.createdAt : lhs.updatedAt > rhs.updatedAt
+                if lhs.isPinned != rhs.isPinned { return lhs.isPinned }
+                return lhs.updatedAt == rhs.updatedAt ? lhs.createdAt > rhs.createdAt : lhs.updatedAt > rhs.updatedAt
             }
             .map { thread in
-                let rawTitle = thread.title.isEmpty ? Thread.deriveTitle(from: thread.messages) : thread.title
-                let fallback = RecallLocalization.both("未命名对话", "Untitled chat")
+                let bodyEntries = thread.nonSystemMessages.suffix(40).map { msg in
+                    let collapsed = msg.content
+                        .components(separatedBy: .whitespacesAndNewlines)
+                        .filter { !$0.isEmpty }
+                        .joined(separator: " ")
+                    return String(collapsed.prefix(400))
+                }
                 return ConversationSessionSummary(
                     id: thread.id,
-                    title: rawTitle.isEmpty ? fallback : rawTitle,
+                    title: thread.displayTitle,
                     topicID: thread.topicID,
                     recentDays: thread.recentDays,
                     messageCount: thread.nonSystemMessages.count,
                     updatedAt: thread.updatedAt,
-                    isActive: thread.id == activeID
+                    isActive: thread.id == activeID,
+                    isPinned: thread.isPinned,
+                    hasCustomTitle: thread.hasCustomTitle,
+                    bodyEntries: bodyEntries
                 )
             }
     }
