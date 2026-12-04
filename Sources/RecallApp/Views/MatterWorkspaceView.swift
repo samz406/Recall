@@ -1366,7 +1366,6 @@ private struct TopicDetailContentView: View {
         }
         .buttonStyle(.plain)
         .fixedSize(horizontal: true, vertical: true)
-        .help(sourcePreviewHelp(record))
         .onHover { inside in
             if inside {
                 hoveredSourceID = record.id
@@ -1374,15 +1373,24 @@ private struct TopicDetailContentView: View {
                 hoveredSourceID = nil
             }
         }
-        .overlay(alignment: .topLeading) {
-            if hoveredSourceID == record.id {
-                sourcePreview(record)
-                    .fixedSize()
-                    .offset(y: -8)
-                    .allowsHitTesting(false)
-                    .alignmentGuide(.top) { dimension in dimension[.bottom] }
-            }
+        .popover(isPresented: sourcePreviewPresented(record), arrowEdge: .bottom) {
+            sourcePreview(record)
+                .presentationBackground(RecallPalette.surface)
         }
+        .accessibilityHint(sourcePreviewHelp(record))
+    }
+
+    private func sourcePreviewPresented(_ record: CaptureRecord) -> Binding<Bool> {
+        Binding(
+            get: { hoveredSourceID == record.id },
+            set: { isShown in
+                if isShown {
+                    hoveredSourceID = record.id
+                } else if hoveredSourceID == record.id {
+                    hoveredSourceID = nil
+                }
+            }
+        )
     }
 
     private func sourcePreviewHelp(_ record: CaptureRecord) -> String {
@@ -1416,9 +1424,6 @@ private struct TopicDetailContentView: View {
         }
         .padding(12)
         .frame(width: 260, alignment: .leading)
-        .background(RecallPalette.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(RecallPalette.border, lineWidth: 1))
-        .shadow(color: Color.black.opacity(0.35), radius: 12, y: 6)
     }
 
     // MARK: - Minimal Inline Progress Composer & Topic Instructions
