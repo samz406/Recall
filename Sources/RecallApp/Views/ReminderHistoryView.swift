@@ -13,6 +13,7 @@ struct ReminderHistoryView: View {
     @State private var confirmsSource = false
     let previewHover: Bool
     let showSources: (ReminderCandidate) -> Void
+    let remindAgain: (ReminderCandidate) -> Void
     private let pageSize = 20
 
     /// Built when reminders change; filtered results are rebuilt only when a filter or the debounced search changes.
@@ -60,6 +61,8 @@ struct ReminderHistoryView: View {
                 }
                 footer
             }
+            .frame(maxWidth: 1_100)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .onChange(of: filter) { _, _ in page = 1; applyFilters() }
         .task(id: search) {
@@ -105,8 +108,8 @@ struct ReminderHistoryView: View {
                 Button { filter = value } label: {
                     Text(value.title + " \(count)").font(.system(size: 13, weight: filter == value ? .medium : .regular))
                         .fixedSize().padding(.horizontal, 12).padding(.vertical, 7)
-                        .foregroundStyle(filter == value ? RecallPalette.onAccent : RecallPalette.secondary)
-                        .background(filter == value ? RecallPalette.accent : RecallPalette.border.opacity(0.35), in: Capsule())
+                        .foregroundStyle(filter == value ? RecallPalette.onAccent : (count == 0 ? RecallPalette.secondary.opacity(0.55) : RecallPalette.secondary))
+                        .background(filter == value ? RecallPalette.accent : RecallPalette.border.opacity(count == 0 ? 0.18 : 0.35), in: Capsule())
                 }.buttonStyle(.plain).accessibilityAddTraits(filter == value ? .isSelected : [])
             }
         }
@@ -121,9 +124,10 @@ struct ReminderHistoryView: View {
                     Button { search = "" } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(RecallPalette.secondary) }
                         .buttonStyle(.plain).accessibilityLabel("清除历史搜索")
                 }
-            }.padding(.horizontal, 11).frame(minWidth: 180, idealWidth: 210, maxWidth: 260).frame(height: 34)
+            }.padding(.horizontal, 11).frame(minWidth: 150, idealWidth: 180, maxWidth: 200).frame(height: 34)
                 .background(RecallPalette.surface, in: RoundedRectangle(cornerRadius: 9))
                 .overlay(RoundedRectangle(cornerRadius: 9).stroke(RecallPalette.border, lineWidth: 1))
+            if showsSourceMenu {
             Menu {
                 Button(RecallLocalization.text("全部来源")) { sourceID = nil }
                 ForEach(index.sourceChoices) { source in
@@ -146,14 +150,23 @@ struct ReminderHistoryView: View {
             }.menuStyle(.borderlessButton).padding(.horizontal, 12).frame(minWidth: 116, maxWidth: 180).frame(height: 34)
                 .background(RecallPalette.surface, in: RoundedRectangle(cornerRadius: 9))
                 .overlay(RoundedRectangle(cornerRadius: 9).stroke(RecallPalette.border, lineWidth: 1))
+            }
         }
+    }
+
+    private func againCandidate(_ row: ReminderHistoryRow) -> ReminderCandidate {
+        ReminderCandidate(title: row.title, detail: row.latest.detail, confidence: 1, status: .proposed, origin: .manual, recurrence: row.latest.recurrence)
+    }
+
+    /// One source needs no picker. Keep it when a source is selected or a blocked app can be restored.
+    private var showsSourceMenu: Bool {
+        sourceID != nil || index.sourceChoices.count > 1 || !model.state.reminderLearningProfile.disabledReminderApplications.isEmpty
     }
     private func dayGroup(_ group: ReminderHistoryDay, compact: Bool) -> some View {
         VStack(spacing: 9) {
             HStack {
                 Text(group.title()).font(.system(size: 14, weight: .semibold))
                 Spacer()
-                Text("\(group.recordCount) 条").font(.system(size: 13)).foregroundStyle(RecallPalette.secondary)
             }
             VStack(spacing: 0) {
                 ForEach(Array(group.rows.enumerated()), id: \.element.id) { offset, row in
@@ -161,6 +174,7 @@ struct ReminderHistoryView: View {
                     ReminderHistoryEntry(row: row, compact: compact, previewHovered: previewHover && row.id == firstRowID,
                         busy: model.isUpdatingReminderHistory,
                         source: { showSources(row.sourceReminder) },
+                        remindAgain: { remindAgain(againCandidate(row)) },
                         restore: { model.restoreReminderHistory(row.reminderIDs) },
                         block: { disabledSource = $0; confirmsSource = true },
                         delete: { deletion = HistoryDeletion(ids: row.reminderIDs, onlyDismissed: false); confirmsDeletion = true })
@@ -224,11 +238,13 @@ private struct ReminderHistoryEntry: View {
     let previewHovered: Bool
     let busy: Bool
     let source: () -> Void
+    let remindAgain: () -> Void
     let restore: () -> Void
     let block: (ReminderSourceChoice) -> Void
     let delete: () -> Void
     @State private var hovered = false
-    private enum Focus: Hashable { case row, source, restore, block, delete, more }
+    @State private var expanded = false
+    private enum Focus: Hashable { case row, source, restore, block, delete, more, remind }
     @FocusState private var focus: Focus?
     private var showsActions: Bool { hovered || focus != nil || previewHovered }
     private var color: Color {
@@ -248,10 +264,13 @@ private struct ReminderHistoryEntry: View {
     }
 
     private var rowContent: some View {
-        HStack(spacing: 12) {
-            stateIcon
-            entryTitle
-            trailingControls
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 12) {
+                stateIcon
+                entryTitle
+                trailingControls
+            }
+            if expanded { expandedDetail }
         }
     }
 
@@ -284,14 +303,15 @@ private struct ReminderHistoryEntry: View {
 
     private func handleReturnKey() -> KeyPress.Result {
         guard focus == Focus.row else { return .ignored }
-        source()
+        expanded.toggle()
         return .handled
     }
 
     private var describedRow: some View {
         keyboardRow
             .contextMenu {
-                Button(RecallLocalization.text("查看来源"), action: source)
+                Button(RecallLocalization.both("再提醒一次", "Remind again"), action: remindAgain)
+                Button(RecallLocalization.both("详情", "Details"), action: source)
                 actions
             }
             .accessibilityElement(children: .contain)
@@ -304,57 +324,71 @@ private struct ReminderHistoryEntry: View {
 
     private var accessibleRow: some View {
         describedRow
-            .accessibilityAction(named: Text(RecallLocalization.text("查看来源"))) { source() }
+            .accessibilityAction(named: Text(RecallLocalization.both("再提醒一次", "Remind again"))) { remindAgain() }
+            .accessibilityAction(named: Text(RecallLocalization.both("详情", "Details"))) { source() }
             .accessibilityAction(named: Text(RecallLocalization.text("恢复为待确认"))) { restore() }
             .accessibilityAction(named: Text(RecallLocalization.text("删除历史记录"))) { delete() }
     }
 
     private var stateIcon: some View {
-        Image(systemName: icon).font(.system(size: 13, weight: .medium)).foregroundStyle(color)
-            .frame(width: 30, height: 30).background(color.opacity(0.10), in: Circle())
+        let completed = row.latest.status == .completed
+        return Image(systemName: icon).font(.system(size: 13, weight: .medium))
+            .foregroundStyle(completed ? RecallPalette.onAccent : color)
+            .frame(width: 30, height: 30)
+            .background(completed ? color : color.opacity(0.10), in: Circle())
     }
     private var entryTitle: some View {
         VStack(alignment: .leading, spacing: 3) {
             HStack(spacing: 8) {
                 Text(row.title).font(.system(size: 15)).lineLimit(1).truncationMode(.tail)
-                    .foregroundStyle(row.latest.status == .dismissed ? RecallPalette.secondary : RecallPalette.text)
+                    .foregroundStyle(row.latest.status == .dismissed || row.latest.status == .completed ? RecallPalette.secondary : RecallPalette.text)
                 if row.reminders.count > 1 { duplicateBadge }
             }
-            Text(RecallLocalization.text("来自 ") + row.sourceDescription + " · " + reminderHistoryTime(row.date))
+            Text(row.sourceDescription + " · " + historyClosure(row))
                 .font(.system(size: 13)).foregroundStyle(RecallPalette.secondary).lineLimit(1)
-        }.frame(maxWidth: .infinity, alignment: .leading).help(row.title)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .contentShape(Rectangle())
+        .onTapGesture { expanded.toggle() }
+        .help(row.title)
     }
     private var duplicateBadge: some View {
         Text("×\(row.reminders.count)").font(.system(size: 11)).foregroundStyle(RecallPalette.secondary)
             .padding(.horizontal, 7).padding(.vertical, 2).background(RecallPalette.border.opacity(0.35), in: Capsule())
             .fixedSize().help("同一天、同来源和同状态的 \(row.reminders.count) 条记录；恢复或删除会处理这整组")
     }
+    private var expandedDetail: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            let detail = row.latest.detail.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !detail.isEmpty {
+                Text(detail).font(.system(size: 13)).foregroundStyle(RecallPalette.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+            Text(RecallLocalization.both("重复：", "Repeats: ") + RecallLocalization.text(row.latest.recurrence.title))
+                .font(.system(size: 12)).foregroundStyle(RecallPalette.secondary)
+        }
+        .padding(.leading, 42)
+        .padding(.bottom, 4)
+    }
     @ViewBuilder private var trailingControls: some View {
         if showsActions {
             if compact { compactActions } else { wideActions }
-        } else {
-            Text(label).font(.system(size: 12)).foregroundStyle(color).padding(.horizontal, 9).padding(.vertical, 3)
-                .background(color.opacity(0.10), in: Capsule()).fixedSize()
         }
     }
     private var compactActions: some View {
         HStack(spacing: 12) {
-            Button(RecallLocalization.text("查看来源"), action: source).buttonStyle(.plain).focused($focus, equals: Focus.source)
-            Menu { actions } label: { Image(systemName: "ellipsis") }
+            Button(RecallLocalization.both("再提醒一次", "Remind again"), action: remindAgain).buttonStyle(.plain).focused($focus, equals: Focus.remind)
+            Menu { visibleActions } label: { Image(systemName: "ellipsis") }
                 .menuStyle(.borderlessButton).fixedSize().accessibilityLabel("历史记录操作").focused($focus, equals: Focus.more)
         }
     }
     private var wideActions: some View {
         HStack(spacing: 12) {
-            Button(RecallLocalization.text("查看来源"), action: source).focused($focus, equals: Focus.source)
-            Button(RecallLocalization.text("恢复为待确认"), action: restore).focused($focus, equals: Focus.restore)
-            if let application = row.sources.first, row.sources.count == 1 && application.isApplication {
-                Button(RecallLocalization.text("不再从此应用识别")) { block(application) }.focused($focus, equals: Focus.block)
-            } else if row.sources.contains(where: \.isApplication) {
-                Menu("停止识别来源") { applicationActions }
-            }
+            Button(RecallLocalization.both("再提醒一次", "Remind again"), action: remindAgain).focused($focus, equals: Focus.remind)
+            Button(RecallLocalization.both("详情", "Details"), action: source).focused($focus, equals: Focus.source)
             Button(action: delete) { Image(systemName: "trash") }
                 .accessibilityLabel("删除历史记录").focused($focus, equals: Focus.delete)
+            Menu { overflowActions } label: { Image(systemName: "ellipsis") }
+                .menuStyle(.borderlessButton).fixedSize().accessibilityLabel("更多历史操作").focused($focus, equals: Focus.more)
         }.buttonStyle(.plain)
     }
     @ViewBuilder private var actions: some View {
@@ -362,6 +396,14 @@ private struct ReminderHistoryEntry: View {
         applicationActions
         Divider()
         Button(RecallLocalization.text("删除历史记录"), role: .destructive, action: delete)
+    }
+    @ViewBuilder private var visibleActions: some View {
+        Button(RecallLocalization.both("详情", "Details"), action: source)
+        actions
+    }
+    @ViewBuilder private var overflowActions: some View {
+        Button(RecallLocalization.text("恢复为待确认"), action: restore).focused($focus, equals: Focus.restore)
+        applicationActions
     }
     @ViewBuilder private var applicationActions: some View {
         ForEach(row.sources.filter(\.isApplication)) { application in
@@ -373,4 +415,14 @@ private struct ReminderHistoryEntry: View {
 private func reminderHistoryTime(_ date: Date) -> String {
     let parts = Calendar.current.dateComponents([.hour, .minute], from: date)
     return String(format: "%02d:%02d", parts.hour ?? 0, parts.minute ?? 0)
+}
+
+private func historyClosure(_ row: ReminderHistoryRow) -> String {
+    let time = reminderHistoryTime(row.date)
+    switch row.latest.status {
+    case .completed: return RecallLocalization.both("已于 \(time) 完成", "Completed at \(time)")
+    case .cancelled: return RecallLocalization.both("已于 \(time) 取消", "Cancelled at \(time)")
+    case .dismissed: return RecallLocalization.both("已于 \(time) 忽略", "Dismissed at \(time)")
+    default: return time
+    }
 }

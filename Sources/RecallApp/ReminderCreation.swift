@@ -59,10 +59,10 @@ struct ReminderCreationResult {
     let notificationIssue: String?
     var message: String {
         if let notificationIssue {
-            return RecallLocalization.both("已保存到‘待确认’，通知尚未安排。", "Saved to To confirm. Notifications are not scheduled. ") + notificationIssue
+            return RecallLocalization.both("提醒已保存，到点不会弹出。", "Saved, but it will not pop up. ") + notificationIssue
         }
         let date = reminder.dueAt?.formatted(date: .abbreviated, time: .shortened) ?? ""
-        return RecallLocalization.both("已保存到‘待处理’，将在 \(date) 提醒。", "Saved to Pending. Reminder scheduled for \(date).")
+        return RecallLocalization.both("已创建，将在 \(date) 提醒。", "Created. Reminder set for \(date).")
     }
 }
 

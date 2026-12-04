@@ -41,6 +41,7 @@ struct ReminderDiscoveryStatusView: View {
             else if let latest {
                 Text(RecallLocalization.text("已同步每日回顾 · ") + latest.day.formatted(.dateTime.month().day()))
             } else { Text(RecallLocalization.text("生成每日回顾后，明确行动会自动进入待确认")) }
+            if let last = checkpoint.lastRunAt { Text(scanText(last)) }
             if (checkpoint.earlierEligibleCount ?? 0) > 0 {
                 Button(RecallLocalization.text("继续扫更早记录")) { model.discoverReminders(force: false, extendEarlier: true) }
                     .buttonStyle(.plain).foregroundStyle(RecallPalette.accent)
@@ -50,5 +51,11 @@ struct ReminderDiscoveryStatusView: View {
                 Button(RecallLocalization.text("继续发现")) { model.retryReminderDiscovery() }
             }
         }
+    }
+
+    private func scanText(_ date: Date) -> String {
+        let sameDay = Calendar.current.isDateInToday(date)
+        let stamp = date.formatted(date: sameDay ? .omitted : .abbreviated, time: .shortened)
+        return RecallLocalization.both("上次扫描 \(stamp)", "Last scan \(stamp)")
     }
 }

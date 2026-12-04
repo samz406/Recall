@@ -17,6 +17,7 @@ struct TodayWorkspaceView: View {
     @EnvironmentObject private var model: RecallAppModel
     @AppStorage("recall.today.tab") private var tab = TodayTab.overview.rawValue
     @State private var quickProgressDraft: QuickProgressDraft?
+    @State private var reminderSubtitle = ""
     enum TodayTab: String { case overview, reviews, reminders }
 
     private var proposedReminderCount: Int {
@@ -36,7 +37,7 @@ struct TodayWorkspaceView: View {
         VStack(alignment: .leading, spacing: 0) {
             RecallPageHeader(
                 title: t("今天", "Today"),
-                subtitle: t("十秒看清上次停在哪，先做最要紧的一件", "See where you stopped in seconds and tackle what matters first")
+                subtitle: headerSubtitle
             ) {
                 if (TodayTab(rawValue: tab) ?? .overview) == .overview {
                     HStack(spacing: 10) {
@@ -89,11 +90,21 @@ struct TodayWorkspaceView: View {
         .onChange(of: model.navigationRevision) { _, _ in followDestination() }
         .onReceive(NotificationCenter.default.publisher(for: .recallOpenReminders)) { _ in tab = TodayTab.reminders.rawValue }
         .onChange(of: model.reviewsRequested) { _, requested in if requested { tab = TodayTab.reviews.rawValue } }
+        .onPreferenceChange(ReminderPageSubtitlePreference.self) { reminderSubtitle = $0 }
         .sheet(item: $quickProgressDraft) { draft in
             QuickProgressSheet(draft: draft, recentTopics: recentTopicTitles) { note in
                 await model.saveManualMatter(note)
             }
         }
+    }
+
+    private var headerSubtitle: String {
+        if (TodayTab(rawValue: tab) ?? .overview) == .reminders {
+            return reminderSubtitle.isEmpty
+                ? t("管理你要处理的事项", "Manage what you want to handle")
+                : reminderSubtitle
+        }
+        return t("十秒看清上次停在哪，先做最要紧的一件", "See where you stopped in seconds and tackle what matters first")
     }
 
     private func followDestination() {
