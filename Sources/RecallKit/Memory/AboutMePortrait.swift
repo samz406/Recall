@@ -57,6 +57,122 @@ public enum AboutMeCategoryFilter: String, CaseIterable, Sendable {
     }
 }
 
+/// Extracts bidirectional synonym pairs (acronyms/terms ↔ full names, person names ↔ aliases)
+/// from user-enabled "关于我" entries for local search recall and read-only daily review topic unification.
+public enum AboutMeLexicon {
+    public struct Pair: Hashable, Sendable {
+        public var alias: String
+        public var expansion: String
+        public var coreExpansion: String
+        public var claimID: UUID?
+    }
+
+    public static func activePairs(in state: RecallState, now: Date = .now) -> [Pair] {
+        guard state.memoryKnowledgeSettings.referencesEnabled else { return [] }
+        let invalid = Set(state.matterCorrections.filter { $0.kind == .notMine || $0.kind == .inaccurate }.flatMap(\.evidenceIDs))
+        let excluded = state.privacy.excludedBundleIdentifiers
+        let allowed = Set(state.captures.lazy.filter {
+            !invalid.contains($0.id) && !excluded.contains($0.sourceBundleIdentifier ?? "")
+        }.map(\.id))
+
+        var pairs: [Pair] = []
+        for claim in state.memoryKnowledge.claims where claim.kind.isPersonal && claim.usable(at: now)
+            && state.memoryKnowledgeSettings.references(claim)
+            && !claim.sourceIDs.isEmpty && Set(claim.sourceIDs).isSubset(of: allowed)
+            && AboutMeCategoryFilter.isLexicon(claim) {
+            if let parsed = parseTermPair(from: claim.content, claimID: claim.id) {
+                pairs.append(parsed)
+            }
+        }
+        for entity in state.memoryKnowledge.entities where entity.kind == "person" && !entity.aliases.isEmpty
+            && !entity.sourceIDs.isEmpty && Set(entity.sourceIDs).isSubset(of: allowed) {
+            let cleanName = entity.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard (2...24).contains(cleanName.count) else { continue }
+            for rawAlias in entity.aliases {
+                let alias = rawAlias.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard (2...24).contains(alias.count), alias.caseInsensitiveCompare(cleanName) != .orderedSame else { continue }
+                pairs.append(Pair(alias: alias, expansion: cleanName, coreExpansion: cleanName, claimID: nil))
+            }
+        }
+        return pairs.memoryUnique()
+    }
+
+    public static func parseTermPair(from raw: String, claimID: UUID? = nil) -> Pair? {
+        let patterns = [
+            #"(?:在我的记录里[，,：:\s]*|我们(?:内部|团队|平时)?(?:常)?说的\s*)?[「“"'《\[]?([A-Za-z0-9_\-\p{Han}]{2,24})[」”"'》\]]?\s*(?:指的是|简称|代号是|代号为|代号|缩写是|全称是|代表|即|refers\s+to|stands\s+for|means)\s*[：:\s]*[「“"']?([^。；;！!\n」”"']{2,60})"#
+        ]
+        for pattern in patterns {
+            guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]),
+                  let match = regex.firstMatch(in: raw, range: NSRange(raw.startIndex..., in: raw)),
+                  let lhsRange = Range(match.range(at: 1), in: raw),
+                  let rhsRange = Range(match.range(at: 2), in: raw) else { continue }
+            var alias = String(raw[lhsRange]).trimmingCharacters(in: CharacterSet(charactersIn: " 「」“”\"'：:，,"))
+            for prefix in ["在我的记录里", "我的记录里", "我们常说的", "常说的", "内部说的"] where alias.hasPrefix(prefix) {
+                alias.removeFirst(prefix.count)
+                alias = alias.trimmingCharacters(in: CharacterSet(charactersIn: " 「」“”\"'：:，,"))
+            }
+            let expansion = String(raw[rhsRange]).trimmingCharacters(in: CharacterSet(charactersIn: " 「」“”\"'：:，,。；;"))
+            guard (2...24).contains(alias.count), (2...60).contains(expansion.count),
+                  alias.caseInsensitiveCompare(expansion) != .orderedSame else { continue }
+            var core = expansion
+            for suffix in ["改造项目", "重构项目", "建设项目", "升级项目", "专项", "项目", "工程"] where core.count > suffix.count + 2 && core.hasSuffix(suffix) {
+                core.removeLast(suffix.count)
+                break
+            }
+            return Pair(alias: alias, expansion: expansion, coreExpansion: core, claimID: claimID)
+        }
+        return nil
+    }
+
+    public static func expandedSearchTerms(for query: String, baseTerms: [String], in state: RecallState, now: Date = .now) -> [String] {
+        var result = baseTerms
+        let pairs = activePairs(in: state, now: now)
+        guard !pairs.isEmpty else { return result }
+        let probes = ([query.trimmingCharacters(in: .whitespacesAndNewlines)] + baseTerms).filter { $0.count >= 2 }
+        for pair in pairs {
+            let hitsAlias = probes.contains { $0.localizedCaseInsensitiveContains(pair.alias) }
+            let hitsExpansion = probes.contains { probe in
+                probe.localizedCaseInsensitiveContains(pair.expansion)
+                    || (pair.coreExpansion.count >= 3 && probe.localizedCaseInsensitiveContains(pair.coreExpansion))
+                    || (probe.count >= 3 && pair.expansion.localizedCaseInsensitiveContains(probe))
+            }
+            if hitsAlias {
+                result.append(pair.expansion)
+                if pair.coreExpansion != pair.expansion { result.append(pair.coreExpansion) }
+            }
+            if hitsExpansion {
+                result.append(pair.alias)
+            }
+        }
+        return result.memoryUnique()
+    }
+
+    /// Compact read-only glossary & person context for daily review topic unification.
+    public static func dailyReviewGlossaryContext(in state: RecallState, now: Date = .now) -> String {
+        guard state.memoryKnowledgeSettings.referencesEnabled else { return "" }
+        let invalid = Set(state.matterCorrections.filter { $0.kind == .notMine || $0.kind == .inaccurate }.flatMap(\.evidenceIDs))
+        let excluded = state.privacy.excludedBundleIdentifiers
+        let allowed = Set(state.captures.lazy.filter {
+            !invalid.contains($0.id) && !excluded.contains($0.sourceBundleIdentifier ?? "")
+        }.map(\.id))
+        let items = state.memoryKnowledge.claims.filter { claim in
+            claim.explicit && claim.usable(at: now) && state.memoryKnowledgeSettings.references(claim)
+                && (claim.kind == .person || AboutMeCategoryFilter.isLexicon(claim))
+                && !claim.sourceIDs.isEmpty && Set(claim.sourceIDs).isSubset(of: allowed)
+        }.sorted { $0.updatedAt > $1.updatedAt }
+        guard !items.isEmpty else { return "" }
+        var lines: [String] = []
+        var total = 0
+        for item in items.prefix(12) {
+            let line = PrivacyEngine().redact(item.content)
+            guard !line.isEmpty, total + line.count <= 800 else { continue }
+            lines.append(line)
+            total += line.count
+        }
+        return lines.joined(separator: "；")
+    }
+}
+
 public struct AboutMeArena: Identifiable, Hashable, Sendable {
     public var id: String
     public var title: String

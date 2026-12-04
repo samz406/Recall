@@ -139,6 +139,9 @@ public struct MemoryDirective: Codable, Hashable, Sendable {
                 directive.validUntil = calendar.date(byAdding: .day, value: content.contains("明天") ? 2 : 1, to: calendar.startOfDay(for: now))
             }
         }
+        if !oneTurn {
+            directive = enrichExplicitKind(directive, raw: content)
+        }
         return directive
     }
     static func normalized(_ text: String) -> String { text.lowercased().filter { $0.isLetter || $0.isNumber } }

@@ -108,7 +108,11 @@ extension PeriodReviewFromDaily {
                 let single = try validate(Draft(overview: "", items: [item]), prepared: prepared, itemLimit: itemLimit,
                     detailLimit: detailLimit, template: template, complete: complete, checkCoverage: false)
                 kept += single.items
-                changedOwnership = changedOwnership || single.items[0].section != item.section
+                let isUnownedReference = single.items[0].evidence.allSatisfy { evidence in
+                    guard let entry = prepared.entries[evidence.id] else { return true }
+                    return !entry.knowledge.ownedByUser || entry.knowledge.kind == .reference
+                }
+                changedOwnership = changedOwnership || (single.items[0].section != item.section && isUnownedReference)
             } catch let error as ModelReviewError {
                 guard case .validation(let issue) = error else { throw error }
                 if firstIssue == nil { firstIssue = issue }

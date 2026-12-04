@@ -94,16 +94,38 @@ public final class MemoryAssistant: Sendable {
             if directive.scope == .global, directive.scopeExplicitlySet != true, let topicID = scope.topicID {
                 directive.scope = .project; directive.scopeID = topicID
             }
-            let record = try await store.remember(directive)
+            let savedStatement: String
+            let citationIDs: [UUID]
+            if directive.scope == .conversation {
+                let record = try await store.remember(directive)
+                savedStatement = directive.content
+                citationIDs = [record.id]
+            } else {
+                let outcome = try await store.saveRefinedPersonalMemory(
+                    content: directive.content,
+                    scope: directive.scope,
+                    scopeID: directive.scopeID,
+                    validUntil: directive.validUntil,
+                    absorbPureStylePreferences: false,
+                    responder: model
+                )
+                if case .saved(let statement, _, _, _, _, let sourceID) = outcome {
+                    savedStatement = statement
+                    citationIDs = sourceID.map { [$0] } ?? []
+                } else {
+                    savedStatement = directive.content
+                    citationIDs = []
+                }
+            }
             let includesTask = ["解释", "分析", "总结", "写一", "帮我", "告诉", "查一下", "看看", "怎么", "什么", "聊聊"].contains(where: question.contains)
             if directive.scope != .conversation || !includesTask {
-            let settings = await store.snapshot().memoryKnowledgeSettings
-            let usage = settings.referencesEnabled ? "后续相关回答会参考。" : "目前已暂停参考，可在设置中恢复。"
-            let answer = ConversationMessage(role: .assistant,
-                content: "已记住：" + directive.content + "\n适用范围：" + directive.scope.title + "。" + usage + "可在‘记忆 → 关于我’修改或停止使用。",
-                citations: [record.id])
-            try await store.addMessage(answer, inConversation: conversation.id)
-            return answer
+                let settings = await store.snapshot().memoryKnowledgeSettings
+                let usage = settings.referencesEnabled ? "后续相关回答会参考。" : "目前已暂停参考，可在设置中恢复。"
+                let answer = ConversationMessage(role: .assistant,
+                    content: "已记住：" + savedStatement + "\n适用范围：" + directive.scope.title + "。" + usage + "可在‘记忆 → 关于我’修改或停止使用。",
+                    citations: citationIDs)
+                try await store.addMessage(answer, inConversation: conversation.id)
+                return answer
             }
         }
         if let reply = ConversationalReply.reply(to: question) {

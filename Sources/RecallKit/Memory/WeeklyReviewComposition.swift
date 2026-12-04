@@ -177,9 +177,9 @@ struct WeeklyReviewComposition: Sendable {
                     CaptureRecord(eventTemplate: .manualMoment, createdAt: period.end, sourceAppName: "周回顾证据",
                         contentHash: topic.topicID, ocrText: try encode(topic), textOrigin: .userInput)
                 }
-                let preferenceClaims = MemoryKnowledgeEngine().cloudEligibleClaims(in: state)
                 let questionScope = template.kind.requiresWorkScope ? "工作周报" : (template.kind == .learning ? "学习回顾" : "个人回顾")
-                let preferences = MemoryRetrievalEngine().preferenceContext(question: questionScope, claims: preferenceClaims, conversationID: nil, entities: Set(items.map(\.id)))
+                let resolvedPrefs = PersonalMemoryContext.text(in: state, question: questionScope, topicIDs: Set(items.map(\.id)))
+                let preferences = resolvedPrefs.isEmpty ? nil : resolvedPrefs
                 let generalFeedback = SummaryFeedbackLearning.context(in: state, kind: .period, templateID: template.id)
                 let topicFeedback = batch.compactMap { topic -> String? in
                     let rules = SummaryFeedbackLearning.rules(in: state, kind: .period, templateID: template.id, topicID: topic.topicID).filter { $0.topicID == topic.topicID }

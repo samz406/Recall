@@ -49,7 +49,7 @@ public struct DailyKnowledgeEngine: Sendable {
         let live = Set(captures.map(\.id))
         let recordedAt = Dictionary(uniqueKeysWithValues: captures.map { ($0.id, dates[$0.id] ?? $0.createdAt) })
         return state.dailySummaries.flatMap { summary -> [Entry] in
-            let ledgerEntries: [Entry] = summary.ledger.compactMap { row in
+            var ledgerEntries: [Entry] = summary.ledger.compactMap { row in
                 makeEntry(summary: summary, id: row.id, section: row.section, title: row.title, detail: row.detail,
                     topic: row.topic, kind: row.kind, status: row.status, owned: row.ownedByUser, category: row.category,
                     quotes: row.quotes, evidenceIDs: row.evidenceIDs, live: live, invalid: invalid, recordedAt: recordedAt)
@@ -64,7 +64,19 @@ public struct DailyKnowledgeEngine: Sendable {
                 return makeEntry(summary: summary, id: item.id, section: item.section.rawValue, title: item.title, detail: item.detail,
                     topic: knowledge.topic, kind: knowledge.kind, status: knowledge.status, owned: knowledge.ownedByUser, category: knowledge.category,
                     quotes: quotes, evidenceIDs: item.evidenceIDs, live: live, invalid: invalid, recordedAt: recordedAt,
-                    reminderID: knowledge.reminderID, explicitCommitment: knowledge.explicitCommitment, condition: knowledge.condition, sourceVersions: knowledge.sourceVersions)
+                    topicID: knowledge.topicID, reminderID: knowledge.reminderID, explicitCommitment: knowledge.explicitCommitment, condition: knowledge.condition, sourceVersions: knowledge.sourceVersions)
+            }
+            // Carry `topicID` / `reminderID` onto deduplicated ledger entries so period synthesis keeps exact identity links.
+            for idx in ledgerEntries.indices {
+                if let matched = highlights.first(where: { h in
+                    ledgerEntries[idx].item.id == h.item.id || (ledgerEntries[idx].knowledge.topic == h.knowledge.topic
+                        && ledgerEntries[idx].item.title == h.item.title
+                        && Set(ledgerEntries[idx].sources) == Set(h.sources))
+                }) {
+                    if ledgerEntries[idx].knowledge.topicID == nil { ledgerEntries[idx].knowledge.topicID = matched.knowledge.topicID }
+                    if ledgerEntries[idx].knowledge.reminderID == nil { ledgerEntries[idx].knowledge.reminderID = matched.knowledge.reminderID }
+                    ledgerEntries[idx].item.knowledge = ledgerEntries[idx].knowledge
+                }
             }
             // The daily reading view and its ledger are written independently. A highlight missing
             // from the ledger must still reach period synthesis. Only exact duplicates are removed;
@@ -86,7 +98,7 @@ public struct DailyKnowledgeEngine: Sendable {
     private func makeEntry(summary: DailySummary, id: UUID, section: String, title: String, detail: String,
                            topic: String?, kind: DailyItemKind, status: String, owned: Bool, category: String?,
                            quotes: [DailyLedgerQuote], evidenceIDs: [UUID], live: Set<UUID>, invalid: Set<UUID>,
-                           recordedAt: [UUID: Date], reminderID: UUID? = nil, explicitCommitment: Bool? = nil,
+                           recordedAt: [UUID: Date], topicID: UUID? = nil, reminderID: UUID? = nil, explicitCommitment: Bool? = nil,
                            condition: String? = nil, sourceVersions: [String: String]? = nil) -> Entry? {
         let sources = evidenceIDs.filter { live.contains($0) && !invalid.contains($0) }
         guard !sources.isEmpty else { return nil }
@@ -101,6 +113,7 @@ public struct DailyKnowledgeEngine: Sendable {
         let keptQuotes = quotes.filter { $0.sourceIDs.isEmpty || !$0.sourceIDs.filter(sourceSet.contains).isEmpty }.map(\.text)
         var knowledge = DailyItemKnowledge(topic: topic, kind: keptKind, status: status, ownedByUser: keptOwned,
             quotes: keptQuotes.isEmpty ? quotes.map(\.text) : keptQuotes, category: category)
+        knowledge.topicID = topicID
         knowledge.reminderID = reminderID
         knowledge.explicitCommitment = explicitCommitment
         knowledge.condition = condition

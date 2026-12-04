@@ -147,9 +147,25 @@ public enum ReviewDigest {
             value.count <= 120 && readable(value) && value != summary && value != title ? value : nil
         }
         let sourceOnly = item.id.hasPrefix("reference:model:")
-        return ReviewDigestRow(item: item,
-            title: sourceOnly ? RecallLocalization.both("相关记录：", "Source record: ") + title : title,
-            summary: sourceOnly ? RecallLocalization.both("来源记录提到：", "The source record says: ") + summary : summary,
+        let finalTitle: String
+        let finalSummary: String
+        if sourceOnly {
+            var strippedTitle = title
+            for prefix in ["相关记录：", "Source record: "] where strippedTitle.hasPrefix(prefix) {
+                strippedTitle.removeFirst(prefix.count)
+            }
+            var strippedSummary = summary
+            for prefix in ["来源记录提到：", "记录谈及：", "记录谈及", "The source record says: "] where strippedSummary.hasPrefix(prefix) {
+                strippedSummary.removeFirst(prefix.count)
+                strippedSummary = strippedSummary.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            finalTitle = RecallLocalization.both("相关记录：", "Source record: ") + strippedTitle
+            finalSummary = RecallLocalization.both("来源记录提到：", "The source record says: ") + strippedSummary
+        } else {
+            finalTitle = title
+            finalSummary = summary
+        }
+        return ReviewDigestRow(item: item, title: finalTitle, summary: finalSummary,
             action: sourceOnly ? nil : action, isExtractive: extractive)
     }
 
@@ -224,8 +240,16 @@ public extension WeeklyReport {
         separatesSupplementaryRecords ? digestRows.filter { $0.item.section == .notes } : []
     }
     /// Empty bodies are presented by the app as an explanation card, never as a pointer sentence.
+    /// Preserves the model's coherent overview unless it is absent or leaks a separated supplementary note.
     var readingOverview: String {
+        guard isReadable else { return "" }
         guard !supplementaryRows.isEmpty else { return overview }
+        guard !readingRows.isEmpty else { return "" }
+        if let modelText = modelOverview?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !modelText.isEmpty,
+           !supplementaryRows.contains(where: { !$0.item.title.isEmpty && modelText.contains($0.item.title) }) {
+            return modelText
+        }
         let titles = readingRows.prefix(3).map(\.title)
         return titles.isEmpty ? "" : RecallLocalization.both("本期重点：", "Period highlights: ") + titles.joined(separator: "；") + "。"
     }

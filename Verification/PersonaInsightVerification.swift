@@ -260,6 +260,26 @@ enum PersonaInsightVerification {
         try expect(!(reply.appliedMemoryClaimIDs ?? []).isEmpty && !(reply.appliedStyleBadges ?? []).isEmpty, "问一问未记录生效的背景条目与结构化回答偏好标签")
         let neutral = try await assistant.ask("清结算对账压测有什么进展", model: askProbe, skipPersonalContext: true)
         try expect((neutral.appliedMemoryClaimIDs ?? []).isEmpty && (neutral.appliedStyleBadges ?? []).isEmpty, "无个人偏好重答仍附带了关于我偏好")
+
+        // 3. Bidirectional glossary search expansion + Daily Review glossary context + unified Ask "记住：" path
+        let rememberLexiconReply = try await assistant.ask("记住：在我的记录里，「R2」指的是二代清结算网关改造项目", model: nil)
+        try expect(rememberLexiconReply.content.hasPrefix("已记住：") && rememberLexiconReply.citations.count == 1, "问一问记住术语缺少可撤回引用回执")
+        snap = await store.snapshot()
+        guard let chatLexicon = snap.memoryKnowledge.claims.first(where: { $0.usable(at: now.addingTimeInterval(8)) && $0.content.contains("R2") }) else {
+            throw Failure(errorDescription: "问一问记住术语未写入记忆账本")
+        }
+        try expect(AboutMeCategoryFilter.isLexicon(chatLexicon), "问一问记住术语未识别为专属术语分类")
+        let expandedTerms = AboutMeLexicon.expandedSearchTerms(for: "二代清结算网关有什么新进展", baseTerms: ["二代清结算网关"], in: snap, now: now.addingTimeInterval(8))
+        try expect(expandedTerms.contains("R2"), "按全称提问未能通过关于我术语词表双向扩展出缩写代号 R2")
+        let reverseExpanded = AboutMeLexicon.expandedSearchTerms(for: "R2 进度怎么样", baseTerms: ["R2"], in: snap, now: now.addingTimeInterval(8))
+        try expect(reverseExpanded.contains(where: { $0.contains("二代清结算网关") }), "按代号提问未能反向扩展出项目全称")
+        try expect(AboutMeLexicon.dailyReviewGlossaryContext(in: snap, now: now.addingTimeInterval(8)).contains("R2"), "每日回顾术语词表未包含已启用的专属术语")
+
+        // Ask "记住：" creates a traceable, undoable claim via refined pipeline without leaving ghost state after undo
+        let styleReply = try await assistant.ask("记住：以后回答时措辞正式规范", model: nil)
+        try expect(styleReply.citations.count == 1, "问一问记住约定应返回单条可追溯来源以支持一键撤回与暂停")
+        try await store.undoRemembering(sourceID: styleReply.citations[0])
+        try expect(!(await store.snapshot()).memoryKnowledge.claims.contains(where: { $0.usable(at: now.addingTimeInterval(9)) && $0.content.contains("正式规范") }), "撤回问一问记住的内容后仍残留生效状态")
     }
 
     /// Verifies optional LLM semantic rewrite + semantic duplicate replacement, and deterministic local fallback on failure.

@@ -8,9 +8,10 @@ enum PeriodReviewPresentationVerification {
 
     static func run() throws {
         try emptyBody()
+        try overviewPreservationAndCleanExport()
         try todayCoverage()
         try versionGroups()
-        print("PASS: 3 period-review presentation scenarios (empty work body with only related records, today reported separately with an exclude-today period, same-range versions grouped newest first)")
+        print("PASS: 4 period-review presentation scenarios (empty work body, coherent model overview & clean export, today coverage, version grouping)")
     }
 
     /// Built through the archive's decoder, the same path saved reports take.
@@ -49,6 +50,22 @@ enum PeriodReviewPresentationVerification {
         try expect(!edited.hasNoBody, "用户编辑过的回顾被当作无正文")
         let error = WeeklyReviewError.noReadableContent(template: work.name, relatedCount: 2)
         try expect(error.errorDescription?.contains("2 条相关记录") == true && error.errorDescription?.contains("未保存") == true, "无正文的说明没有给出原因")
+    }
+
+    static func overviewPreservationAndCleanExport() throws {
+        let today = Calendar.current.startOfDay(for: .now)
+        let period = ReviewPeriod(start: today.addingTimeInterval(-7 * 86_400), end: today)
+        let work = ReviewTemplate(kind: .work)
+        var generated = report(work, items: [item(.progress, "完成清结算压测"), item(.notes, "外部渠道维护通知")], period: period)
+        generated.modelOverview = "本周完成了清结算核心链路压测并确认性能达标，下周推进灰度切流。"
+        try expect(generated.readingOverview == generated.modelOverview, "工作周报含补充记录时误将模型通顺导语降级为标题拼接")
+        try expect(generated.markdown.contains("本周完成了清结算核心链路压测") && !generated.markdown.contains("外部渠道维护通知"), "导出周报丢失模型导语或混入补充记录")
+
+        // Extractive rows export clean Markdown without internal system disclaimers
+        let ex = ReviewExcerpt(id: UUID(), date: today.addingTimeInterval(-86_400), text: "已完成账务核对脚本联调并通过沙箱验证。", status: .completed, sourceIDs: [UUID()])
+        let extractiveItem = ReviewItem(id: "extractive-1", title: "账务核对脚本联调", category: .work, section: .progress, previous: nil, excerpts: [ex], featuredIDs: [ex.id], nextAction: nil, nextActionSourceIDs: [])
+        let extractiveReport = report(work, items: [extractiveItem], period: period)
+        try expect(!extractiveReport.markdown.contains("部分小结来自明确归属的简短事实"), "导出 Markdown 仍混入系统内部说明文字")
     }
 
     static func todayCoverage() throws {

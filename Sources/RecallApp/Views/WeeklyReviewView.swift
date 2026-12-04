@@ -519,29 +519,48 @@ struct WeeklyReviewView: View {
         }
     }
     private func reportHeading(_ report: WeeklyReport, detail: ReviewPresentationCache.WeeklyDetailSnapshot) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Label(detail.displayName, systemImage: report.template.kind.symbol).font(.title2.weight(.semibold))
-            Text(detail.periodLabel).font(.callout.monospacedDigit()).foregroundStyle(RecallPalette.secondary)
+        let refreshed = detail.refreshedPeriod
+        let gaps = detail.gaps
+        let metaLine: String = {
+            guard report.isReadable else { return detail.periodLabel }
+            if detail.hasNoBody {
+                let extra = detail.supplementaryCount == 0 ? "" : RecallLocalization.both(" · \(detail.supplementaryCount) 条相关记录", " · \(detail.supplementaryCount) related records")
+                return detail.periodLabel + " · " + RecallLocalization.both("暂无正文", "No body") + extra
+            }
+            let editedSuffix = report.editedMarkdown == nil ? "" : RecallLocalization.both(" · 已编辑", " · Edited")
+            return detail.periodLabel + " · " + RecallLocalization.both(
+                "\(detail.readingRows.count) 项内容 · 涵盖 \(detail.coveredDayCount) 个记录日",
+                "\(detail.readingRows.count) items · \(detail.coveredDayCount) recorded days"
+            ) + editedSuffix
+        }()
+        return VStack(alignment: .leading, spacing: 8) {
+            Label(detail.displayName, systemImage: report.template.kind.symbol)
+                .font(.title2.weight(.semibold))
+            Text(metaLine)
+                .font(.callout.monospacedDigit())
+                .foregroundStyle(RecallPalette.secondary)
             if let glanceSentence = detail.glanceSentence {
-                Label(glanceSentence, systemImage: "chart.bar").font(.callout).foregroundStyle(RecallPalette.text.opacity(0.85))
+                Label(glanceSentence, systemImage: "chart.bar")
+                    .font(.callout)
+                    .foregroundStyle(RecallPalette.text.opacity(0.85))
             }
-            let refreshed = detail.refreshedPeriod
-            let gaps = detail.gaps
-            Text(gaps.headline).font(.caption).foregroundStyle(RecallPalette.secondary)
             if gaps.hasActionableGaps && !detail.hasNoBody {
-                let buttonTitle = gaps.missingRecordedDays.isEmpty && gaps.todayNeedsUpdate
-                    ? RecallLocalization.both("补上今天并重新生成", "Include today and regenerate")
-                    : RecallLocalization.both("补生成 \(gaps.allMissingDays.count) 天并重新生成", "Fill \(gaps.allMissingDays.count) days and regenerate")
-                Button(buttonTitle) {
-                    model.backfillThenGenerateWeeklyReview(days: gaps.allMissingDays, period: refreshed, template: report.template, scope: report.scope)
-                }.buttonStyle(.bordered).controlSize(.small)
+                HStack(spacing: 12) {
+                    Text(gaps.headline)
+                        .font(.caption)
+                        .foregroundStyle(RecallPalette.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    let buttonTitle = gaps.missingRecordedDays.isEmpty && gaps.todayNeedsUpdate
+                        ? RecallLocalization.both("补上今天并重新生成", "Include today and regenerate")
+                        : RecallLocalization.both("补生成 \(gaps.allMissingDays.count) 天并重新生成", "Fill \(gaps.allMissingDays.count) days and regenerate")
+                    Button(buttonTitle) {
+                        model.backfillThenGenerateWeeklyReview(days: gaps.allMissingDays, period: refreshed, template: report.template, scope: report.scope)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
                     .disabled(model.isGeneratingDailySummary || model.isGeneratingWeeklyReview || model.pendingPeriodReview != nil || !model.state.privacy.cloudUseEnabled)
-            }
-            if report.isReadable {
-                Text(detail.hasNoBody
-                     ? RecallLocalization.both("暂无正文", "No body") + (detail.supplementaryCount == 0 ? "" : RecallLocalization.both(" · \(detail.supplementaryCount) 条相关记录", " · \(detail.supplementaryCount) related records"))
-                     : "\(detail.readingRows.count) 项内容 · 涵盖 \(detail.coveredDayCount) 个记录日" + (report.editedMarkdown == nil ? "" : " · 已编辑"))
-                    .font(.caption).foregroundStyle(RecallPalette.secondary)
+                }
+                .padding(.top, 2)
             }
         }
     }
@@ -603,35 +622,111 @@ struct WeeklyReviewView: View {
         }
     }
     private func reportSections(_ report: WeeklyReport, detail: ReviewPresentationCache.WeeklyDetailSnapshot) -> some View {
-        VStack(alignment: .leading, spacing: 30) {
+        VStack(alignment: .leading, spacing: 28) {
             ForEach(report.template.sections) { section in
                 if let items = detail.rowsBySection[section], !items.isEmpty {
-                    VStack(alignment: .leading, spacing: 20) {
+                    VStack(alignment: .leading, spacing: 14) {
                         Label(report.heading(section), systemImage: section.symbol)
-                            .font(.headline).foregroundStyle(sectionColor(section))
-                        ForEach(items) { row in reviewItem(row, report: report) }
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(sectionColor(section))
+                        VStack(alignment: .leading, spacing: 0) {
+                            ForEach(Array(items.enumerated()), id: \.element.id) { index, row in
+                                if index > 0 {
+                                    Divider().padding(.vertical, 14)
+                                }
+                                reviewItem(row, report: report)
+                            }
+                        }
                     }
                 }
             }
         }
     }
     private func reviewItem(_ row: ReviewDigestRow, report: WeeklyReport) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text(row.title).font(.system(size: 16, weight: .semibold)).fixedSize(horizontal: false, vertical: true)
-            if !row.summary.isEmpty { Text(row.summary).fixedSize(horizontal: false, vertical: true) }
+        let spanText = itemDateSpanLabel(row.item, report: report)
+        let sourceCount = row.item.sourceIDs.count
+        let canSetPlanReminder = row.item.section == .plans && row.action == nil && !row.item.id.hasPrefix("reference:")
+        return VStack(alignment: .leading, spacing: 9) {
+            Text(row.title)
+                .font(.system(size: 15.5, weight: .semibold))
+                .fixedSize(horizontal: false, vertical: true)
+            if !row.summary.isEmpty {
+                Text(ReviewTextHighlight.attributed(row.summary))
+                    .font(.system(size: 14.5))
+                    .lineSpacing(6)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             if let action = row.action {
                 VStack(alignment: .leading, spacing: 6) {
-                    Text(RecallLocalization.text("已明确的后续安排")).font(.caption).foregroundStyle(RecallPalette.secondary)
-                    Text(action).fixedSize(horizontal: false, vertical: true)
-                    Button(RecallLocalization.text("设为提醒")) { model.prepareReminder(title: action, detail: row.title, sourceIDs: row.item.nextActionSourceIDs) }
-                }.padding(14).frame(maxWidth: .infinity, alignment: .leading)
-                    .background(RecallPalette.selected, in: RoundedRectangle(cornerRadius: 12))
+                    Text(RecallLocalization.text("已明确的后续安排"))
+                        .font(.caption)
+                        .foregroundStyle(RecallPalette.secondary)
+                    Text(action)
+                        .font(.system(size: 14))
+                        .fixedSize(horizontal: false, vertical: true)
+                    Button(RecallLocalization.text("设为提醒")) {
+                        model.prepareReminder(title: action, detail: row.title, sourceIDs: row.item.nextActionSourceIDs)
+                    }
+                    .controlSize(.small)
+                }
+                .padding(12)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(RecallPalette.selected, in: RoundedRectangle(cornerRadius: 10))
             }
-        }.font(.system(size: 15)).lineSpacing(6).textSelection(.enabled).padding(.leading, 2)
-            .contextMenu {
-                Button(RecallLocalization.text("反馈这条内容")) { model.summaryFeedbackTarget = .period(report, item: row.item) }
-                Button(RecallLocalization.text("查看这条内容的来源")) { sourceItem = row.item }
+            HStack(spacing: 12) {
+                if let spanText {
+                    Text(spanText)
+                        .monospacedDigit()
+                        .foregroundStyle(RecallPalette.secondary)
+                }
+                if sourceCount > 0 {
+                    Button {
+                        sourceItem = row.item
+                    } label: {
+                        Text(RecallLocalization.both("\(sourceCount) 条来源", "\(sourceCount) source\(sourceCount == 1 ? "" : "s")"))
+                            .foregroundStyle(RecallPalette.accent)
+                    }
+                    .buttonStyle(.plain)
+                }
+                Button {
+                    model.summaryFeedbackTarget = .period(report, item: row.item)
+                } label: {
+                    Text(RecallLocalization.both("纠偏反馈", "Feedback"))
+                        .foregroundStyle(RecallPalette.secondary)
+                }
+                .buttonStyle(.plain)
+
+                if canSetPlanReminder {
+                    Button {
+                        model.prepareReminder(title: row.title, detail: row.summary, sourceIDs: row.item.sourceIDs)
+                    } label: {
+                        Label(RecallLocalization.both("设为提醒", "Set reminder"), systemImage: "bell")
+                            .foregroundStyle(RecallPalette.accent)
+                    }
+                    .buttonStyle(.plain)
+                }
+                Spacer(minLength: 0)
             }
+            .font(RecallTypography.annotation)
+        }
+        .textSelection(.enabled)
+        .padding(.leading, 2)
+        .contextMenu {
+            Button(RecallLocalization.text("反馈这条内容")) { model.summaryFeedbackTarget = .period(report, item: row.item) }
+            Button(RecallLocalization.text("查看这条内容的来源")) { sourceItem = row.item }
+        }
+    }
+    private func itemDateSpanLabel(_ item: ReviewItem, report: WeeklyReport) -> String? {
+        let cal = report.period.calendar
+        let days = Array(Set(item.excerpts.map { cal.startOfDay(for: $0.date) })).sorted()
+        guard let first = days.first, let last = days.last else { return nil }
+        if days.count == 1 {
+            return stamp(first, report: report)
+        }
+        return RecallLocalization.both(
+            "\(stamp(first, report: report))–\(stamp(last, report: report)) · 跨 \(days.count) 天",
+            "\(stamp(first, report: report))–\(stamp(last, report: report)) · \(days.count)d"
+        )
     }
     private func stamp(_ date: Date, report: WeeklyReport) -> String {
         let formatter = DateFormatter(); formatter.locale = Locale(identifier: "zh_CN")

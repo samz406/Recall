@@ -196,6 +196,7 @@ enum PeriodReviewCoverageVerification {
         try await verifyLargeArchivePreflight(state, engine: engine)
         try await verifyModelClassification(state, engine: engine)
         try await verifyStructuralFilters(state, engine: engine)
+        try await verifyLiveCompletionTopicAliasAndMainlineOrdering(engine: engine)
         // A selected mislabelled topic is not filtered with its historical personal category.
         let file = DailyKnowledgeEngine().matterFiles(in: state).first { $0.title == "Vega 地区列表" }!
         let scope = ReviewScope(topicIDs: [WeeklyReviewEngine.topicID(for: file)])
@@ -207,6 +208,93 @@ enum PeriodReviewCoverageVerification {
         try expect(DailyKnowledgeEngine().fingerprint(in: state, includingHighlights: true) != DailyKnowledgeEngine().fingerprint(in: changed, includingHighlights: true),
             "生成中每日展示内容变化没有进入并发校验")
         print("PASS: complete period synthesis covers all daily ledger/reading items and workstreams, model classification, >5 rendered/exported items, 15 merged sources, omission repair/rejection and scoped mislabelled topics and fully model-led classification")
+    }
+
+    private static func verifyLiveCompletionTopicAliasAndMainlineOrdering(engine: PeriodReviewFromDaily) async throws {
+        var state = RecallState()
+        state.privacy.cloudUseEnabled = true
+        let canonicalTopic = Topic(id: UUID(), title: "二代清结算网关改造", aliases: ["R2 网关联调"])
+        state.topicRegistry = TopicRegistry(topics: [canonicalTopic])
+
+        let remID = UUID()
+        let d1 = day(0), d2 = day(1), d3 = day(2)
+        let cap1 = CaptureRecord(eventTemplate: .workCheckpoint, createdAt: d1.addingTimeInterval(3_600), contentHash: "sync-1", ocrText: "推进 R2 网关联调第一阶段")
+        let cap2 = CaptureRecord(eventTemplate: .workCheckpoint, createdAt: d2.addingTimeInterval(3_600), contentHash: "sync-2", ocrText: "完成二代清结算网关压测校验")
+        let cap3 = CaptureRecord(eventTemplate: .workCheckpoint, createdAt: d3.addingTimeInterval(3_600), contentHash: "sync-3", ocrText: "周五前补齐压测报告归档")
+        state.captures = [cap1, cap2, cap3]
+        state.reminders = [
+            ReminderCandidate(id: remID, title: "补齐压测报告归档", detail: "", dueAt: d3.addingTimeInterval(7_200), sourceCaptureIDs: [cap3.id], confidence: 1.0, status: .completed)
+        ]
+
+        func makeDay(_ d: Date, cap: CaptureRecord, topic: String, status: String, rem: UUID? = nil) -> DailySummary {
+            let itemTitle = topic + "事项记录"
+            var k = DailyItemKnowledge(topic: topic, kind: .matter, status: status, ownedByUser: true, quotes: [cap.ocrText], category: "work")
+            k.reminderID = rem
+            let item = DailySummaryItem(section: rem == nil ? .progress : .actions, title: itemTitle, detail: cap.ocrText, evidenceIDs: [cap.id], knowledge: k)
+            var s = DailySummary(day: d, content: cap.ocrText, sourceCaptureIDs: [cap.id], todos: [], generationKind: .cloud, items: [item])
+            s.day = d
+            s.items = [item]
+            s.ledger = [DailyMatterLedgerEntry(topic: topic, kind: .matter, status: status, section: rem == nil ? "progress" : "actions", title: itemTitle, detail: cap.ocrText, ownedByUser: true, quotes: [DailyLedgerQuote(text: cap.ocrText, sourceIDs: [cap.id], speaker: "user")], evidenceIDs: [cap.id], occurredAt: cap.createdAt, category: "work")]
+            return s
+        }
+        state.dailySummaries = [
+            makeDay(d1, cap: cap1, topic: "R2 网关联调", status: "inProgress"),
+            makeDay(d2, cap: cap2, topic: "二代清结算网关改造", status: "inProgress"),
+            makeDay(d3, cap: cap3, topic: "压测报告归档", status: "pending", rem: remID)
+        ]
+
+        let prepared = try engine.prepare(in: state, period: period, template: ReviewTemplate(kind: .work))
+        try expect(prepared.titles().filter({ $0 == "二代清结算网关改造" }).count == 2, "跨日曾用名主题未通过 TopicRegistry 归一为标准主题名")
+
+        actor MainlineProbe: LLMResponding {
+            var seenStatusByTitle: [String: String] = [:]
+            func statuses() -> [String: String] { seenStatusByTitle }
+            func answer(to request: LLMRequest) async throws -> LLMAnswer {
+                let rows = try JSONSerialization.jsonObject(with: Data(request.context[0].ocrText.utf8)) as! [[String: Any]]
+                for r in rows {
+                    if let t = r["title"] as? String, let st = r["status"] as? String {
+                        seenStatusByTitle[t] = st
+                    }
+                }
+                let gatewayRows = rows.filter { ($0["topic"] as? String) == "二代清结算网关改造" }
+                let archiveRows = rows.filter { ($0["topic"] as? String) == "压测报告归档" }
+                // Deliberately emit the 1-day minor item FIRST and also misplace the completed reminder into "plans"
+                let out: [String: Any] = [
+                    "overview": "本周推进二代清结算网关改造压测并完成报告归档。",
+                    "items": [
+                        [
+                            "section": "progress",
+                            "title": "单日核对记录",
+                            "detail": "推进网关联调第一阶段并记录初步参数。",
+                            "evidence": [["id": gatewayRows[0]["id"]!, "quote": gatewayRows[0]["title"]!]]
+                        ],
+                        [
+                            "section": "progress",
+                            "title": "连续推进二代清结算网关改造与压测",
+                            "detail": "跨两天完成网关联调与压测校验，性能指标达标。",
+                            "evidence": gatewayRows.map { ["id": $0["id"]!, "quote": $0["title"]!] }
+                        ],
+                        [
+                            "section": "plans",
+                            "title": "补齐压测报告归档",
+                            "detail": "周五前补齐压测报告归档并同步团队。",
+                            "evidence": archiveRows.map { ["id": $0["id"]!, "quote": $0["title"]!] }
+                        ]
+                    ],
+                    "coverage": rows.map { ["id": $0["id"]!, "disposition": "used", "category": "work"] }
+                ]
+                return LLMAnswer(content: String(decoding: try JSONSerialization.data(withJSONObject: out), as: UTF8.self), citedCaptureIDs: [])
+            }
+        }
+
+        let probe = MainlineProbe()
+        let generated = try await engine.generate(in: state, period: period, template: ReviewTemplate(kind: .work), responder: probe)
+        let statuses = await probe.statuses()
+        try expect(statuses["压测报告归档事项记录"] == "completed", "已在提醒中完成的待办未在周报准备时同步为 completed")
+        try expect(!generated.draft.items.contains(where: { $0.section == "plans" }), "已完成的提醒仍留在了周报的后续安排中")
+        try expect(generated.draft.overview == "本周推进二代清结算网关改造压测并完成报告归档。", "已完成待办降级时误破坏了模型生成的通顺周报导语")
+        let progressItems = generated.draft.items.filter { $0.section == "progress" }
+        try expect(progressItems.first?.title == "连续推进二代清结算网关改造与压测", "跨多日核心主线未能优先排在单日零星事项之前")
     }
 
     private static func verifyLargeArchivePreflight(_ fixture: RecallState, engine: PeriodReviewFromDaily) async throws {

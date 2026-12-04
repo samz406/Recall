@@ -306,10 +306,11 @@ public struct WeeklyReport: Codable, Identifiable, Equatable, Sendable {
         guard isReadable else { return "原始记录已删除或更正，请重新生成这份回顾。" }
         if let editedMarkdown { return editedMarkdown }
         let digest = readingRows
-        var lines = ["# \(displayName)", "", period.label, "", readingOverview, ""]
-        if digest.contains(where: \.isExtractive) {
-            lines += ["部分小结来自明确归属的简短事实；完整过程保留在应用的整理依据中。", ""]
+        var lines = ["# \(displayName)", "", period.label]
+        if !readingOverview.isEmpty {
+            lines += ["", readingOverview]
         }
+        lines.append("")
         for section in template.sections {
             let rows = digest.filter { $0.item.section == section }
             guard !rows.isEmpty else { continue }
@@ -546,10 +547,9 @@ public struct WeeklyReviewEngine: Sendable {
         await onPhase?("核验来源")
         var ids = Set(items.flatMap(\.sourceIDs))
         if state.privacy.cloudUseEnabled && responder != nil {
-            let preferenceClaims = MemoryKnowledgeEngine().cloudEligibleClaims(in: state)
             let questionScope = template.kind.requiresWorkScope ? "工作周报" : (template.kind == .learning ? "学习回顾" : "个人回顾")
-            let context = MemoryRetrievalEngine().preferenceContext(question: questionScope, claims: preferenceClaims, conversationID: nil, entities: Set(items.map(\.id))) ?? ""
-            for claim in preferenceClaims where context.contains(claim.content) { ids.formUnion(claim.sourceIDs) }
+            let resolved = PersonalMemoryContext.resolve(in: state, question: questionScope, topicIDs: Set(items.map(\.id)))
+            ids.formUnion(resolved.sourceIDs)
         }
         let versions = Dictionary(uniqueKeysWithValues: ids.compactMap { id in Self.sourceVersion(id: id, state: state).map { (id, $0) } })
         var report = WeeklyReport(createdAt: now, updatedAt: now, period: period, template: template, scope: scope,

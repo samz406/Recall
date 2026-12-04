@@ -209,14 +209,24 @@ public struct MemoryRetrievalEngine: Sendable {
 
     public func selectedPersonalClaims(question: String, claims: [MemoryClaim], conversationID: UUID?, entities: Set<String> = [], now: Date = .now) -> [MemoryClaim] {
         let terms = QuestionTerms.topicTerms(question)
+        func matchesQuestion(_ item: MemoryClaim) -> Bool {
+            if terms.contains(where: { $0.count >= 2 && item.content.localizedCaseInsensitiveContains($0) }) { return true }
+            if let name = MemoryDirective.personName(in: item.content), question.localizedCaseInsensitiveContains(name) { return true }
+            if AboutMeCategoryFilter.isLexicon(item), let pair = AboutMeLexicon.parseTermPair(from: item.content) {
+                if question.localizedCaseInsensitiveContains(pair.alias)
+                    || question.localizedCaseInsensitiveContains(pair.expansion)
+                    || (pair.coreExpansion.count >= 3 && question.localizedCaseInsensitiveContains(pair.coreExpansion)) {
+                    return true
+                }
+            }
+            return false
+        }
         let relevant = claims.filter { claim in
             if claim.kind == .person && !AboutMeCategoryFilter.isLexicon(claim) {
-                let termHit = terms.contains(where: { $0.count >= 2 && claim.content.localizedCaseInsensitiveContains($0) })
-                let nameHit = MemoryDirective.personName(in: claim.content).map { question.localizedCaseInsensitiveContains($0) } ?? false
-                guard termHit || nameHit else { return false }
+                guard matchesQuestion(claim) else { return false }
             } else if [.goal, .habit].contains(claim.kind) && !claim.explicit {
                 // Unconfirmed/observed goals or habits require topical overlap; user-explicit role/focus & habits apply across their scope.
-                guard terms.contains(where: { $0.count >= 2 && claim.content.localizedCaseInsensitiveContains($0) }) else { return false }
+                guard matchesQuestion(claim) else { return false }
             }
             return [.preference, .constraint, .workflow, .goal, .habit, .person].contains(claim.kind) && claim.usable(at: now)
                 && MemoryPersonalization.applies(claim, question: question, entities: entities, conversationID: conversationID)
@@ -227,6 +237,8 @@ public struct MemoryRetrievalEngine: Sendable {
             let x = priority(a), y = priority(b)
             if x != y { return x > y }
             if a.explicit != b.explicit { return a.explicit && !b.explicit }
+            let hitA = matchesQuestion(a), hitB = matchesQuestion(b)
+            if hitA != hitB { return hitA && !hitB }
             return a.updatedAt > b.updatedAt
         }
         guard !relevant.isEmpty else { return [] }

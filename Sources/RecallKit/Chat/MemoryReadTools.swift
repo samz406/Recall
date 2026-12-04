@@ -84,13 +84,21 @@ struct MemoryReadTools: Sendable {
         let bounds = range.map { DayWindow(start: $0.startDate, end: $0.endDate) }
         var entries = structuredMatches(query: question, reviews: reviews, allowedIDs: Set(allowed.map(\.id)), bounds: bounds)
         let byID = Dictionary(uniqueKeysWithValues: allowed.map { ($0.id, $0) })
-        let terms = QuestionTerms.topicTerms(question)
+        let baseTerms = QuestionTerms.topicTerms(question)
+        let terms = AboutMeLexicon.expandedSearchTerms(for: question, baseTerms: baseTerms, in: state)
         var ids: [UUID] = []
         if let textIndex, !terms.isEmpty {
             ids = textIndex.ids(matching: terms, start: bounds?.start, end: bounds?.end, limit: limit * 4).filter { byID[$0] != nil }
         }
         if ids.isEmpty {
-            ids = MemorySearchEngine().search(MemorySearchQuery(text: question, startDate: bounds?.start, endDate: bounds?.end), in: allowed, limit: limit * 4).map(\.capture.id)
+            let matched = MemorySearchEngine().search(MemorySearchQuery(text: question, startDate: bounds?.start, endDate: bounds?.end), in: allowed, limit: limit * 4).map(\.capture.id)
+            if !matched.isEmpty {
+                ids = matched
+            } else if terms.count > baseTerms.count {
+                ids = allowed.filter { record in
+                    terms.contains { record.searchableText.localizedCaseInsensitiveContains($0) }
+                }.sorted { $0.createdAt > $1.createdAt }.prefix(limit * 4).map(\.id)
+            }
         }
         for entry in interpreted.entries(forRecords: ids, reviews: reviews).entries where !entries.contains(where: { InterpretedEvidence.isDuplicate(entry, of: $0) }) {
             entries.append(entry)
@@ -256,7 +264,8 @@ struct MemoryReadTools: Sendable {
             : []
         let byID = Dictionary(uniqueKeysWithValues: records.map { ($0.id, $0) })
         var matches: [CaptureRecord] = []
-        let terms = QuestionTerms.topicTerms(query)
+        let baseTerms = QuestionTerms.topicTerms(query)
+        let terms = AboutMeLexicon.expandedSearchTerms(for: query, baseTerms: baseTerms, in: state)
         if let textIndex, !terms.isEmpty {
             matches = textIndex.ids(matching: terms, start: bounds?.start, end: bounds?.end, limit: 60).compactMap { byID[$0] }
         }
@@ -278,7 +287,8 @@ struct MemoryReadTools: Sendable {
 
     /// Direct search over already-organized review items, ledger entries, and active topic claims.
     private func structuredMatches(query: String, reviews: [DailySummary], allowedIDs: Set<UUID>, bounds: DayWindow?) -> [InterpretedEvidence.Entry] {
-        let terms = QuestionTerms.topicTerms(query)
+        let baseTerms = QuestionTerms.topicTerms(query)
+        let terms = AboutMeLexicon.expandedSearchTerms(for: query, baseTerms: baseTerms, in: state)
         let needle = query.trimmingCharacters(in: .whitespacesAndNewlines)
         let checkTerms = terms.isEmpty ? (needle.isEmpty ? [] : [needle]) : terms
         guard !checkTerms.isEmpty else { return [] }

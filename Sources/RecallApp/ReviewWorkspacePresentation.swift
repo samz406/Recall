@@ -280,17 +280,7 @@ extension RecallAppModel {
         let supplementaryCount = separatesSupplementary ? (digest.count - readingRows.count) : 0
         let hasNoBody = report.isReadable && report.editedMarkdown == nil && readingRows.isEmpty
 
-        let readingOverview: String
-        if !report.isReadable {
-            readingOverview = ""
-        } else if supplementaryCount > 0 {
-            let titles = readingRows.prefix(3).map(\.title)
-            readingOverview = titles.isEmpty
-                ? ""
-                : RecallLocalization.both("本期重点：", "Period highlights: ") + titles.joined(separator: "；") + "。"
-        } else {
-            readingOverview = report.overview
-        }
+        let readingOverview = report.readingOverview
 
         var rowsBySection: [ReviewSection: [ReviewDigestRow]] = [:]
         for section in report.template.sections {
