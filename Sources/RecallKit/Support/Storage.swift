@@ -684,9 +684,16 @@ public actor FileMemoryStore {
             return
         }
         guard !correction.evidenceIDs.isEmpty else { return }
+        let calendar = Calendar.current
+        let affectedDays = Set(state.dailySummaries
+            .filter { !Set($0.sourceCaptureIDs).isDisjoint(with: correction.evidenceIDs) }
+            .map { calendar.startOfDay(for: $0.day) })
         state.pendingRecoveryCleanup = true
         state.matterCorrections.append(correction)
         invalidateMemoryOutputs(sourceIDs: Set(correction.evidenceIDs))
+        if !affectedDays.isEmpty {
+            state.dailyReviewAttemptedDays.removeAll { affectedDays.contains(calendar.startOfDay(for: $0)) }
+        }
         // Prevent old assistant conclusions from surviving a correction via conversation compression.
         state.conversationSummary = nil
         state.conversationSummaryCoveredMessageCount = state.messages.count
@@ -705,6 +712,10 @@ public actor FileMemoryStore {
             }
         }
         state.reminderDiscoveryCheckpoint = ReminderDiscoveryCheckpoint()
+        state.memoryKnowledge.ledgerInputStamp = nil
+        state.syncPersonalCandidatesFromDailyReviews(now: correction.createdAt)
+        DailyReviewReminderEngine.reconcile(&state, now: correction.createdAt)
+        for day in affectedDays { projectDayFromMatters(day) }
         try persist()
     }
 
@@ -1527,6 +1538,10 @@ public actor FileMemoryStore {
         )
         forgetSummaryFeedback(reportID: id)
         state.dailySummaries.removeAll { $0.id == id }
+        state.memoryKnowledge.ledgerInputStamp = nil
+        state.syncPersonalCandidatesFromDailyReviews(now: now)
+        DailyReviewReminderEngine.reconcile(&state, now: now)
+        projectDayFromMatters(summary.day)
         state.recentlyDeletedMemories.insert(transaction, at: 0)
         try persist()
         return transaction
@@ -1551,16 +1566,24 @@ public actor FileMemoryStore {
             affectedDays: [original.day]
         )
         state.dailySummaries[index].items.removeAll { $0.id == itemID }
-        state.dailySummaries[index].modelOverview = nil
+        state.dailySummaries[index].ledger.removeAll { DailySummary.ledgerEntry($0, matches: item) }
+        if state.dailySummaries[index].items.isEmpty
+            || DailySummary.overview(state.dailySummaries[index].modelOverview, mentions: item) {
+            state.dailySummaries[index].modelOverview = nil
+        }
         state.dailySummaries[index].content = state.dailySummaries[index].modelCoverage == nil
             ? DailySummaryItemParser.markdown(from: state.dailySummaries[index].items)
             : DailySummaryItemParser.reviewedMarkdown(from: state.dailySummaries[index].items)
         if item.section.canonical == .actions {
             let itemEvidence = Set(item.evidenceIDs)
             state.dailySummaries[index].todos.removeAll { todo in
-                todo.title == item.title || (!itemEvidence.isEmpty && !todo.sourceCaptureIDs.filter(itemEvidence.contains).isEmpty)
+                todo.id == item.actionCandidateID || todo.title == item.title || (!itemEvidence.isEmpty && !todo.sourceCaptureIDs.filter(itemEvidence.contains).isEmpty)
             }
         }
+        state.memoryKnowledge.ledgerInputStamp = nil
+        state.syncPersonalCandidatesFromDailyReviews(now: now)
+        DailyReviewReminderEngine.reconcile(&state, now: now)
+        projectDayFromMatters(original.day)
         state.recentlyDeletedMemories.insert(transaction, at: 0)
         try persist()
         return transaction
@@ -1623,6 +1646,15 @@ public actor FileMemoryStore {
             state.memoryKnowledge.suppressedKeys = (state.memoryKnowledge.suppressedKeys + knowledge.suppressedKeys).memoryUnique()
         }
         if !transaction.captures.isEmpty { applyKnowledge(MemoryKnowledgeEngine().reconcile(state, force: true)) }
+        if !transaction.summaries.isEmpty {
+            state.memoryKnowledge.ledgerInputStamp = nil
+            for summary in transaction.summaries {
+                syncTopicRegistry(for: summary)
+                projectDayFromMatters(summary.day)
+            }
+            state.syncPersonalCandidatesFromDailyReviews(now: now)
+            DailyReviewReminderEngine.reconcile(&state, now: now)
+        }
         do {
             for path in transaction.screenshotPaths { try storage.restoreScreenshot(relativePath: path) }
             try persist()

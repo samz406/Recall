@@ -139,9 +139,17 @@ public struct SummaryFeedbackEngine: Sendable {
         for i in resolution.rules.indices {
             var rule = resolution.rules[i]
             guard persistent, rule.quote.count >= 4, feedback.text.contains(rule.quote) else { throw SummaryFeedbackError.invalid }
-            rule.reviewKind = feedback.target.kind; rule.templateID = feedback.target.templateID; rule.topicID = feedback.target.topicID
-            if feedback.target.kind == .daily, ["这件事", "该项目", "这个项目", "这个主题"].contains(where: rule.quote.contains), rule.topicID == nil {
-                throw SummaryFeedbackError.invalid
+            rule.reviewKind = feedback.target.kind; rule.templateID = feedback.target.templateID
+            let wantsTopicScope = ["这件事", "该项目", "这个项目", "这个主题"].contains(where: rule.quote.contains)
+            if feedback.target.kind == .daily {
+                if wantsTopicScope {
+                    guard let topicID = feedback.target.topicID else { throw SummaryFeedbackError.invalid }
+                    rule.topicID = topicID
+                } else {
+                    rule.topicID = nil
+                }
+            } else {
+                rule.topicID = feedback.target.topicID
             }
             rule.allReviews = rule.allReviews && (feedback.text.contains("所有总结") || feedback.text.contains("所有回顾"))
             if rule.allReviews { rule.topicID = nil; rule.templateID = nil }

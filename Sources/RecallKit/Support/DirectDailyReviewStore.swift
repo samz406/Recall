@@ -75,8 +75,10 @@ extension FileMemoryStore {
             defer { activeDailyReviewDays.remove(reviewDay) }
 
             // Claim the date before requesting the model. Even a failed or interrupted attempt
-            // can then only be repeated by an explicit user action.
-            try recordDailyReviewAttempt(on: reviewDay, now: start, calendar: calendar)
+            // can then only be repeated by an explicit user action — except for transient network
+            // transport errors (e.g. Wi-Fi still reconnecting right after Mac wake), which release
+            // the attempt marker so scheduled backfill can retry after a backoff.
+            let recordedAttemptNow = try recordDailyReviewAttempt(on: reviewDay, now: start, calendar: calendar)
             let baseline = state
             await onProgress?(ReviewGenerationProgress(.preparing, detail: "正在读取所选日期的材料；已有整理直接复用，其余使用脱敏原文。"))
             let preparation = Task.detached(priority: .userInitiated) {
@@ -90,10 +92,18 @@ extension FileMemoryStore {
                     && Date.now.timeIntervalSince(checkpoint.createdAt) <= 7 * 86_400
                     && checkpoint.sourceVersions.allSatisfy { input.sourceVersions[$0.key] == $0.value }
             }
-            let result = try await DirectDailyReviewEngine(limits: limits).generate(input, checkpoints: checkpoints,
-                beforeCall: { try await self.validateDirectDailyReview(input, baseline: baseline) },
-                saveCheckpoint: { try await self.saveDailyReviewCheckpoint($0, input: input, baseline: baseline) },
-                onProgress: onProgress, onCacheHit: { await meter.hit() }, responder: meter)
+            let result: ModelReviewResult
+            do {
+                result = try await DirectDailyReviewEngine(limits: limits).generate(input, checkpoints: checkpoints,
+                    beforeCall: { try await self.validateDirectDailyReview(input, baseline: baseline) },
+                    saveCheckpoint: { try await self.saveDailyReviewCheckpoint($0, input: input, baseline: baseline) },
+                    onProgress: onProgress, onCacheHit: { await meter.hit() }, responder: meter)
+            } catch {
+                if policy == .scheduled && recordedAttemptNow && Self.isTransientNetworkError(error) {
+                    try? releaseDailyReviewAttempt(on: reviewDay, calendar: calendar)
+                }
+                throw error
+            }
             try Task.checkCancellation(); try validateDirectDailyReview(input, baseline: baseline)
             guard !result.items.isEmpty else { throw WeeklyReviewError.noEvidence }
             var summary = result.dailySummary(day: day)
@@ -138,13 +148,47 @@ extension FileMemoryStore {
         }
     }
 
-    private func recordDailyReviewAttempt(on day: Date, now: Date, calendar: Calendar) throws {
+    @discardableResult
+    private func recordDailyReviewAttempt(on day: Date, now: Date, calendar: Calendar) throws -> Bool {
         let today = calendar.startOfDay(for: now)
         guard let earliest = calendar.date(byAdding: .day, value: -DailySummarySettings.automaticLookbackDays, to: today),
-              (earliest...today).contains(day), !state.hasAttemptedDailyReview(on: day, calendar: calendar) else { return }
+              (earliest...today).contains(day), !state.hasAttemptedDailyReview(on: day, calendar: calendar) else { return false }
         let previous = state
         state.dailyReviewAttemptedDays = state.dailyReviewAttemptedDays.filter { (earliest...today).contains($0) } + [day]
         do { try persistReviewState(invalidateAnalysis: false) } catch { state = previous; throw error }
+        return true
+    }
+
+    private func releaseDailyReviewAttempt(on day: Date, calendar: Calendar) throws {
+        guard state.hasAttemptedDailyReview(on: day, calendar: calendar) else { return }
+        let previous = state
+        state.dailyReviewAttemptedDays.removeAll { calendar.isDate($0, inSameDayAs: day) }
+        do { try persistReviewState(invalidateAnalysis: false) } catch { state = previous; throw error }
+    }
+
+    /// True when an error indicates a transient network transport failure (e.g. Wi-Fi still reconnecting after wake)
+    /// rather than a model output/validation/authorization error.
+    public static func isTransientNetworkError(_ error: Error) -> Bool {
+        if let urlError = error as? URLError {
+            switch urlError.code {
+            case .notConnectedToInternet, .networkConnectionLost, .cannotFindHost,
+                 .cannotConnectToHost, .dnsLookupFailed, .timedOut,
+                 .dataNotAllowed, .internationalRoamingOff, .callIsActive:
+                return true
+            default:
+                return false
+            }
+        }
+        let nsError = error as NSError
+        if nsError.domain == NSURLErrorDomain {
+            return [
+                NSURLErrorNotConnectedToInternet, NSURLErrorNetworkConnectionLost,
+                NSURLErrorCannotFindHost, NSURLErrorCannotConnectToHost,
+                NSURLErrorDNSLookupFailed, NSURLErrorTimedOut,
+                NSURLErrorDataNotAllowed, NSURLErrorInternationalRoamingOff
+            ].contains(nsError.code)
+        }
+        return false
     }
 
     private func validateDirectDailyReview(_ input: DailyReviewInput, baseline: RecallState) throws {

@@ -155,6 +155,15 @@ struct RecallRootView: View {
             if let id = note.userInfo?["weeklyReportID"] as? String { model.weeklyReportToOpen = UUID(uuidString: id); model.reviewsRequested = true }
             section = .today
         }
+        .onReceive(NotificationCenter.default.publisher(for: .recallOpenDailyReview)) { note in
+            if let id = note.userInfo?["dailySummaryID"] as? String, let uuid = UUID(uuidString: id) {
+                model.weeklyReportToOpen = nil
+                model.reviewTopicToOpen = nil
+                model.dailyToOpen = uuid
+                model.reviewsRequested = true
+            }
+            section = .today
+        }
         .modifier(RecallNoticeAndUndoModifier())
         .modifier(RecallCaptureEntryPoints())
     }

@@ -897,6 +897,50 @@ public struct DailySummary: Identifiable, Codable, Hashable, Sendable {
         items = modelCoverage == nil ? DailySummaryItemParser.sanitized(decodedItems) : DailySummaryItemParser.modelValidated(decodedItems)
         ledger = try container.decodeIfPresent([DailyMatterLedgerEntry].self, forKey: .ledger) ?? []
     }
+
+    /// Matches a ledger row corresponding to a highlight item, covering both newly generated
+    /// summaries (shared UUID) and previously persisted summaries (independent UUIDs).
+    public static func ledgerEntry(_ entry: DailyMatterLedgerEntry, matches item: DailySummaryItem) -> Bool {
+        if entry.id == item.id { return true }
+        let entryTitle = DailyReviewPresentation.key(entry.title)
+        let itemTitle = DailyReviewPresentation.key(item.title)
+        guard !entryTitle.isEmpty, entryTitle == itemTitle else { return false }
+        let sameSection = DailySummarySection(rawValue: entry.section)?.canonical == item.section.canonical
+        let entrySources = Set(entry.evidenceIDs)
+        let itemSources = Set(item.evidenceIDs)
+        let sharesEvidence = (!entrySources.isEmpty && !itemSources.isEmpty && !entrySources.isDisjoint(with: itemSources))
+            || (entrySources.isEmpty && itemSources.isEmpty)
+        if sameSection && sharesEvidence { return true }
+        let entryTopic = entry.topic.map(DailyReviewPresentation.key) ?? ""
+        let itemTopic = item.knowledge?.topic.map(DailyReviewPresentation.key) ?? ""
+        return sameSection && entryTopic == itemTopic && entry.detail == item.detail
+    }
+
+    /// Returns true when the day's overview appears to mention the given item's title or topic.
+    public static func overview(_ overview: String?, mentions item: DailySummaryItem) -> Bool {
+        guard let overview, !overview.isEmpty else { return false }
+        let overviewKey = DailyReviewPresentation.key(overview)
+        guard !overviewKey.isEmpty else { return false }
+        let titleKey = DailyReviewPresentation.key(item.title)
+        if titleKey.count >= 4, overviewKey.contains(titleKey) { return true }
+        if let topic = item.knowledge?.topic {
+            let topicKey = DailyReviewPresentation.key(topic)
+            if topicKey.count >= 2, overviewKey.contains(topicKey) { return true }
+        }
+        return false
+    }
+}
+
+public enum DailySummaryTargetDay: String, Codable, CaseIterable, Hashable, Sendable {
+    case previousDay
+    case sameDay
+
+    public var title: String {
+        switch self {
+        case .previousDay: RecallLocalization.both("前一天（适合早间）", "Previous day (morning)")
+        case .sameDay: RecallLocalization.both("当天（适合晚间）", "Same day (evening)")
+        }
+    }
 }
 
 public struct DailySummarySettings: Codable, Hashable, Sendable {
@@ -906,16 +950,39 @@ public struct DailySummarySettings: Codable, Hashable, Sendable {
     public var minute: Int
     /// 默认关闭；只有用户在设置中明确打开后才请求通知权限。
     public var notifyWhenReady: Bool?
+    /// 自动汇总的目标日期：默认 `previousDay`（汇总前一天，兼容历史配置）；用户可切换为 `sameDay`（晚间汇总当天）。
+    public var targetDay: DailySummaryTargetDay?
 
-    public init(isEnabled: Bool = false, hour: Int = 0, minute: Int = 5, notifyWhenReady: Bool = false) {
+    public var resolvedTargetDay: DailySummaryTargetDay { targetDay ?? .previousDay }
+
+    public init(
+        isEnabled: Bool = false,
+        hour: Int = 0,
+        minute: Int = 5,
+        notifyWhenReady: Bool = false,
+        targetDay: DailySummaryTargetDay? = nil
+    ) {
         self.isEnabled = isEnabled
         self.hour = min(max(hour, 0), 23)
         self.minute = min(max(minute, 0), 59)
         self.notifyWhenReady = notifyWhenReady
+        self.targetDay = targetDay
     }
 
     public func triggerDate(on day: Date, calendar: Calendar = .current) -> Date {
         calendar.date(bySettingHour: hour, minute: minute, second: 0, of: day) ?? day
+    }
+
+    /// Returns the wall-clock date/time when an automatic review for `targetDay` becomes due.
+    public func scheduledTriggerDate(forTargetDay targetDay: Date, calendar: Calendar = .current) -> Date {
+        let start = calendar.startOfDay(for: targetDay)
+        switch resolvedTargetDay {
+        case .previousDay:
+            let nextDay = calendar.date(byAdding: .day, value: 1, to: start) ?? start.addingTimeInterval(86_400)
+            return triggerDate(on: nextDay, calendar: calendar)
+        case .sameDay:
+            return triggerDate(on: start, calendar: calendar)
+        }
     }
 }
 

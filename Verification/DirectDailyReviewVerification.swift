@@ -40,6 +40,7 @@ enum DirectDailyReviewVerification {
             let final = request.question.contains("生成最终回顾，")
             if mode == "fail-final", final { throw LLMResponseFailure(reason: .service) }
             if mode == "rate" { throw LLMResponseFailure(reason: .rateLimited) }
+            if mode == "offline" { throw URLError(.notConnectedToInternet) }
             if mode == "capacity", docs.count > 2 { throw LLMResponseFailure(reason: .contextLimit) }
             if mode == "bad-json" || (mode == "repair-json" && ordinal == 1) { return LLMAnswer(content: "{broken", citedCaptureIDs: []) }
             let selected = docs.last!, id = selected["id"] as! String
@@ -81,6 +82,9 @@ enum DirectDailyReviewVerification {
         try await sameDateHasOneActiveGeneration()
         try await checkpointsWithdrawWithSources()
         try await maintenanceAndMigration()
+        try await ledgerSyncAndTopicScopedFeedback()
+        try await transientNetworkAndCorrectionReleaseAttempt()
+        try await scheduleTargetDayCalculation()
         print("PASS: direct daily reviews recover same-day progress in one call, preserve current evidence and actions, and retain group provenance")
     }
     static func generate(_ f: ModelReviewVerification.Fixture, model: Model, store: FileMemoryStore? = nil,
@@ -597,6 +601,155 @@ enum DirectDailyReviewVerification {
         let restored = try JSONDecoder().decode(RecallState.self, from: JSONSerialization.data(withJSONObject: object))
         try expect(restored.dailyReviewCheckpoints.isEmpty && restored.pendingDailyReviewMaintenance.isEmpty
             && restored.dailyReviewAttemptedDays.isEmpty, "旧数据无法兼容新链路")
+    }
+
+    static func ledgerSyncAndTopicScopedFeedback() async throws {
+        let f = try await ModelReviewVerification.fixture(raw: true)
+        defer { try? FileManager.default.removeItem(at: f.storage.rootURL) }
+        let srcA = f.records[0]
+        let srcB = f.records.count > 1 ? f.records[1] : srcA
+        let day = Calendar.current.startOfDay(for: srcA.createdAt)
+        let olderDay = Calendar.current.date(byAdding: .day, value: -2, to: day)!
+        let itemA = DailySummaryItem(
+            section: .progress,
+            title: "Atlas 分页边界验证完成",
+            detail: "已完成 Atlas 分页边界用例验证。",
+            evidenceIDs: [srcA.id],
+            knowledge: DailyItemKnowledge(topic: "Atlas 分页边界", kind: .matter, status: "completed", ownedByUser: true, quotes: ["分页边界"])
+        )
+        let itemB = DailySummaryItem(
+            section: .progress,
+            title: "Beta 缓存配置调整",
+            detail: "更新了 Beta 缓存 TTL 参数。",
+            evidenceIDs: [srcB.id],
+            knowledge: DailyItemKnowledge(topic: "Beta 缓存配置", kind: .matter, status: "inProgress", ownedByUser: true, quotes: ["缓存配置"])
+        )
+        var summary = DailySummary(
+            day: olderDay,
+            content: DailySummaryItemParser.reviewedMarkdown(from: [itemA, itemB]),
+            sourceCaptureIDs: Array(Set([srcA.id, srcB.id])),
+            todos: [],
+            generationKind: .cloud,
+            items: [itemA, itemB]
+        )
+        summary.modelCoverage = try JSONDecoder().decode(
+            ModelReviewCoverage.self,
+            from: Data("{\"version\":1,\"sourceCount\":2,\"factCount\":2,\"uncertainBlockCount\":0,\"createdAt\":0}".utf8)
+        )
+        summary.modelOverview = "当天推进了 Atlas 分页边界验证。"
+        summary.ledger = [
+            DailyMatterLedgerEntry(id: itemA.id, topic: "Atlas 分页边界", kind: .matter, status: "completed", section: "progress",
+                title: itemA.title, detail: itemA.detail, ownedByUser: true,
+                quotes: [DailyLedgerQuote(text: "分页边界", sourceIDs: [srcA.id], speaker: "user")],
+                evidenceIDs: [srcA.id], occurredAt: olderDay),
+            // Intentionally give itemB's ledger entry an independent UUID to test legacy matching too.
+            DailyMatterLedgerEntry(topic: "Beta 缓存配置", kind: .matter, status: "inProgress", section: "progress",
+                title: itemB.title, detail: itemB.detail, ownedByUser: true,
+                quotes: [DailyLedgerQuote(text: "缓存配置", sourceIDs: [srcB.id], speaker: "user")],
+                evidenceIDs: [srcB.id], occurredAt: olderDay)
+        ]
+        var newerSummary = DailySummary(day: day, content: "## 当天进展\n\n- 较新的一天", sourceCaptureIDs: [srcA.id], todos: [], generationKind: .cloud)
+        newerSummary.modelCoverage = try JSONDecoder().decode(
+            ModelReviewCoverage.self,
+            from: Data("{\"version\":1,\"sourceCount\":1,\"factCount\":1,\"uncertainBlockCount\":0,\"createdAt\":0}".utf8)
+        )
+        try await f.store.upsertDailySummary(summary)
+        try await f.store.upsertDailySummary(newerSummary)
+
+        // 1) Deleting Beta removes it from both items and ledger, while preserving overview that only mentions Atlas.
+        guard let deletedB = try await f.store.removeDailySummaryItem(summaryID: summary.id, itemID: itemB.id, reason: .noLongerNeeded) else {
+            throw ModelReviewVerification.Failure(message: "无法删除单条总结项")
+        }
+        let afterDeleteB = await f.store.snapshot()
+        let updatedSummary = afterDeleteB.dailySummaries.first { $0.id == summary.id }!
+        try expect(updatedSummary.items.count == 1 && updatedSummary.ledger.count == 1, "单条删除未同步移除 ledger 条目")
+        try expect(!DailyKnowledgeEngine().matterFiles(in: afterDeleteB).contains { $0.title == "Beta 缓存配置" }, "单条删除后主题仍从 ledger 复活")
+        try expect(updatedSummary.modelOverview == "当天推进了 Atlas 分页边界验证。", "删除无关条目不应清空整篇概览")
+
+        // Restore Beta and then delete Atlas (which IS mentioned in overview).
+        _ = try await f.store.restoreRecentlyDeleted(id: deletedB.id)
+        let afterRestore = await f.store.snapshot()
+        try expect(afterRestore.dailySummaries.first { $0.id == summary.id }?.ledger.count == 2, "恢复单条删除后未恢复 ledger")
+
+        guard let deletedA = try await f.store.removeDailySummaryItem(summaryID: summary.id, itemID: itemA.id, reason: .inaccurate) else {
+            throw ModelReviewVerification.Failure(message: "无法删除 Atlas 条目")
+        }
+        let afterDeleteA = await f.store.snapshot()
+        try expect(afterDeleteA.dailySummaries.first { $0.id == summary.id }?.modelOverview == nil, "删除概览提及的条目时未清理概览")
+        _ = try await f.store.restoreRecentlyDeleted(id: deletedA.id)
+
+        // 2) Feedback on an item updates ledger, keeps chronological sort order, and allows topic-scoped daily rules.
+        let beforeFeedback = await f.store.snapshot()
+        let liveOlder = beforeFeedback.dailySummaries.first { $0.id == summary.id }!
+        let target = SummaryFeedbackTarget.daily(liveOlder, item: liveOlder.items[0])
+        try expect(target.topicID != nil, "每日回顾单条反馈未写入 topicID")
+        _ = try await f.store.submitSummaryFeedback(target: target, text: "以后这个项目先写结果，并且把这条改为已完成联调。")
+        guard let job = try await f.store.claimSummaryFeedback(modelAvailable: true) else {
+            throw ModelReviewVerification.Failure(message: "未能领取每日回顾反馈任务")
+        }
+        let feedbackResponder = FixedFeedbackResponder(
+            proposal: """
+            {"diagnosis":"expression","message":"已调整表述并记住该项目的写法偏好。","changes":[{"itemID":"\(liveOlder.items[0].id.uuidString)","remove":false,"title":"Atlas 分页边界已完成联调","detail":"已完成 Atlas 分页边界联调，待上线验证。","section":"progress","sourceIDs":["\(srcA.id.uuidString)"]}],"corrections":[],"rules":[{"kind":"outcomesFirst","quote":"以后这个项目先写结果","reviewKind":"daily","allReviews":false}]}
+            """
+        )
+        let currentState = await f.store.snapshot()
+        let plan = try await SummaryFeedbackEngine().resolve(job, in: currentState, responder: feedbackResponder)
+        try await f.store.finishSummaryFeedback(job, plan: plan, configuration: currentState.llmConfiguration, privacy: currentState.privacy)
+        let afterFeedback = await f.store.snapshot()
+        try expect(afterFeedback.dailySummaries.first?.day == day, "修改较早日期回顾后破坏了日期降序排列")
+        let revised = afterFeedback.dailySummaries.first { $0.id == summary.id }!
+        try expect(revised.ledger.contains { $0.title == "Atlas 分页边界已完成联调" }, "反馈修改条目后未同步更新 ledger")
+        try expect(SummaryFeedbackLearning.context(in: afterFeedback, kind: .daily).contains("先写具体结果"), "每日回顾未加载单主题范围的反馈规则")
+    }
+
+    private actor FixedFeedbackResponder: LLMResponding {
+        let proposal: String
+        init(proposal: String) { self.proposal = proposal }
+        func answer(to request: LLMRequest) async throws -> LLMAnswer {
+            if request.purpose == .summaryFeedbackAudit {
+                return LLMAnswer(content: "{\"addressesFeedback\":true,\"supported\":true,\"preservesOthers\":true,\"correctAttribution\":true,\"preservesTime\":true,\"rulesExplicit\":true}", citedCaptureIDs: [])
+            }
+            return LLMAnswer(content: proposal, citedCaptureIDs: [])
+        }
+    }
+
+    static func transientNetworkAndCorrectionReleaseAttempt() async throws {
+        let f = try await ModelReviewVerification.fixture(raw: true)
+        defer { try? FileManager.default.removeItem(at: f.storage.rootURL) }
+        try await f.store.updateDailySummarySettings(DailySummarySettings(isEnabled: true))
+        do {
+            _ = try await generate(f, model: Model("offline"), policy: .scheduled)
+            throw ModelReviewVerification.Failure(message: "断网时不应保存回顾")
+        } catch is URLError { }
+        let afterOffline = await f.store.snapshot()
+        try expect(!afterOffline.hasAttemptedDailyReview(on: f.records[0].createdAt), "瞬态断网错误不应永久锁定自动补生成日期")
+        let outcome = try await generate(f, model: Model(), policy: .scheduled)
+        try expect(!outcome.summary.items.isEmpty, "恢复联网后自动补生成应成功")
+        let afterSuccess = await f.store.snapshot()
+        try expect(afterSuccess.hasAttemptedDailyReview(on: f.records[0].createdAt), "成功生成后应记录已尝试日期")
+
+        try await f.store.saveMatterCorrection(MatterCorrection(evidenceIDs: [f.records[0].id], kind: .notMine))
+        let afterCorrection = await f.store.snapshot()
+        try expect(!afterCorrection.hasAttemptedDailyReview(on: f.records[0].createdAt), "排除来源后应释放当天尝试标记以便重算")
+    }
+
+    static func scheduleTargetDayCalculation() async throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 8 * 3600)!
+        let monday = calendar.date(from: DateComponents(year: 2026, month: 12, day: 1, hour: 0, minute: 0))!
+        let tuesday = calendar.date(from: DateComponents(year: 2026, month: 12, day: 2, hour: 0, minute: 0))!
+        let wedMorning = calendar.date(from: DateComponents(year: 2026, month: 12, day: 3, hour: 9, minute: 0))!
+        let tueEvening = calendar.date(from: DateComponents(year: 2026, month: 12, day: 2, hour: 21, minute: 5))!
+
+        let prevEvening = DailySummarySettings(isEnabled: true, hour: 21, minute: 0, targetDay: .previousDay)
+        try expect(wedMorning >= prevEvening.scheduledTriggerDate(forTargetDay: monday, calendar: calendar), "早间检查应判定前天（周一）已到触发时间")
+        try expect(wedMorning < prevEvening.scheduledTriggerDate(forTargetDay: tuesday, calendar: calendar), "前一天模式在周三早间不应提前触发周二")
+
+        let sameEvening = DailySummarySettings(isEnabled: true, hour: 21, minute: 0, targetDay: .sameDay)
+        try expect(tueEvening >= sameEvening.scheduledTriggerDate(forTargetDay: tuesday, calendar: calendar), "当天模式在 21:05 应立即触发当天汇总")
+
+        let legacy = try JSONDecoder().decode(DailySummarySettings.self, from: Data("{\"isEnabled\":true,\"hour\":0,\"minute\":5}".utf8))
+        try expect(legacy.resolvedTargetDay == .previousDay, "旧配置缺少 targetDay 时应安全回退为前一天")
     }
 }
 

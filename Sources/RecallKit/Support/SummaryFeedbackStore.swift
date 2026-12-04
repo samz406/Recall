@@ -127,26 +127,70 @@ extension FileMemoryStore {
             }
             if var summary = entry.dailyBefore {
                 summary.versions = Array(([DailyReviewVersion(summary: summary)] + (summary.versions ?? [])).prefix(8))
+                var shouldClearOverview = false
                 for change in plan.resolution.changes {
                     if let id = change.itemID, let i = summary.items.firstIndex(where: { $0.id.uuidString == id }) {
-                        if change.remove { summary.items.remove(at: i); continue }
+                        let oldItem = summary.items[i]
+                        if DailySummary.overview(summary.modelOverview, mentions: oldItem) {
+                            shouldClearOverview = true
+                        }
+                        if change.remove {
+                            summary.items.remove(at: i)
+                            summary.ledger.removeAll { DailySummary.ledgerEntry($0, matches: oldItem) }
+                            continue
+                        }
                         summary.items[i].title = change.title; summary.items[i].detail = change.detail
                         summary.items[i].section = DailySummarySection(rawValue: change.section) ?? .progress
                         summary.items[i].evidenceIDs = change.sourceIDs
+                        for ledgerIndex in summary.ledger.indices where DailySummary.ledgerEntry(summary.ledger[ledgerIndex], matches: oldItem) {
+                            summary.ledger[ledgerIndex].title = change.title
+                            summary.ledger[ledgerIndex].detail = change.detail
+                            summary.ledger[ledgerIndex].section = change.section
+                            summary.ledger[ledgerIndex].evidenceIDs = change.sourceIDs
+                        }
                     } else if change.itemID == nil, !change.remove {
-                        summary.items.append(DailySummaryItem(section: DailySummarySection(rawValue: change.section) ?? .progress,
-                            title: change.title, detail: change.detail, evidenceIDs: change.sourceIDs))
+                        shouldClearOverview = true
+                        let newItem = DailySummaryItem(section: DailySummarySection(rawValue: change.section) ?? .progress,
+                            title: change.title, detail: change.detail, evidenceIDs: change.sourceIDs)
+                        summary.items.append(newItem)
+                        if !summary.ledger.isEmpty {
+                            let supplementQuote = plan.resolution.supplement?.quote ?? change.title
+                            let ledgerQuote = DailyLedgerQuote(text: supplementQuote, sourceIDs: change.sourceIDs, speaker: "user")
+                            summary.ledger.append(DailyMatterLedgerEntry(
+                                id: newItem.id,
+                                topic: nil,
+                                kind: .matter,
+                                status: plan.resolution.supplement?.status.rawValue ?? "progressed",
+                                section: change.section,
+                                title: change.title,
+                                detail: change.detail,
+                                ownedByUser: true,
+                                quotes: [ledgerQuote],
+                                evidenceIDs: change.sourceIDs,
+                                occurredAt: summary.day,
+                                category: nil
+                            ))
+                        }
                     } else { throw SummaryFeedbackError.changed }
                 }
                 summary.items = summary.modelCoverage == nil ? DailySummaryItemParser.sanitized(summary.items) : DailySummaryItemParser.modelValidated(summary.items)
-                summary.modelOverview = nil
+                if summary.items.isEmpty || shouldClearOverview {
+                    summary.modelOverview = nil
+                }
                 summary.todos = summary.todos.compactMap { old in
                     guard let item = summary.items.first(where: { ($0.actionCandidateID == old.id || $0.title == old.title) && $0.section == .actions }) else { return nil }
                     var todo = old; todo.title = item.title; todo.detail = item.detail; return todo
                 }
                 summary.content = summary.modelCoverage == nil ? DailySummaryItemParser.markdown(from: summary.items) : DailySummaryItemParser.reviewedMarkdown(from: summary.items); summary.briefing = nil
                 summary.sourceCaptureIDs = Array(Set(summary.sourceCaptureIDs + summary.items.flatMap(\.evidenceIDs)))
-                state.dailySummaries.removeAll { $0.id == summary.id }; state.dailySummaries.insert(summary, at: 0)
+                state.dailySummaries.removeAll { $0.id == summary.id }
+                state.dailySummaries.append(summary)
+                state.dailySummaries.sort { $0.day > $1.day }
+                syncTopicRegistry(for: summary)
+                state.memoryKnowledge.ledgerInputStamp = nil
+                state.syncPersonalCandidatesFromDailyReviews(now: now)
+                DailyReviewReminderEngine.reconcile(&state, now: now)
+                projectDayFromMatters(summary.day)
                 entry.resultRevision = SummaryFeedbackLearning.hash(summary)
             }
             if var report = entry.weeklyBefore {
@@ -259,7 +303,14 @@ extension FileMemoryStore {
             state.captures.first { $0.id == id }.map { SummaryFeedbackLearning.rawVersion($0) == version } ?? false
         }
         if restoreDaily, originalsUnchanged, let old = entry.dailyBefore, Set(old.sourceCaptureIDs).isSubset(of: live) {
-            state.dailySummaries.removeAll { $0.id == old.id }; state.dailySummaries.insert(old, at: 0)
+            state.dailySummaries.removeAll { $0.id == old.id }
+            state.dailySummaries.append(old)
+            state.dailySummaries.sort { $0.day > $1.day }
+            syncTopicRegistry(for: old)
+            state.memoryKnowledge.ledgerInputStamp = nil
+            state.syncPersonalCandidatesFromDailyReviews()
+            DailyReviewReminderEngine.reconcile(&state)
+            projectDayFromMatters(old.day)
         }
         if restoreWeekly, originalsUnchanged, var old = entry.weeklyBefore, old.sourceIDs.isSubset(of: live) {
             if let order = entry.weeklyOriginalItemOrder, let currentWeekly {

@@ -1,12 +1,20 @@
 import SwiftUI
 import RecallKit
 
+private struct DailyEvidenceInspection: Identifiable {
+    let id = UUID()
+    let title: String
+    let quotes: [String]
+    let sourceIDs: [UUID]
+}
+
 /// The report is read and corrected as one document. Rows only expose real actions.
 struct DailyReviewContentView: View {
     @EnvironmentObject private var model: RecallAppModel
     let summary: DailySummary
     var snapshot: ReviewPresentationCache.DailyDetailSnapshot? = nil
     @State private var pendingCorrection: (item: DailySummaryItem, kind: MatterCorrectionKind)?
+    @State private var inspectingEvidence: DailyEvidenceInspection?
     /// Long sections show the first few items; the rest stay one click away, never removed.
     @State private var expandedSections: Set<DailySummarySection> = []
     static let visiblePerSection = 3
@@ -14,6 +22,7 @@ struct DailyReviewContentView: View {
     var body: some View {
         let prepared = snapshot ?? model.dailySummaryDetailSnapshot(for: summary)
         let completed = prepared.completedActions
+        let extraLedger = prepared.additionalLedgerEntries
         VStack(alignment: .leading, spacing: 30) {
             if let message = model.dailyReviewActionMessages[summary.id] {
                 Label(message, systemImage: "info.circle").font(.callout).foregroundStyle(RecallPalette.secondary)
@@ -37,7 +46,11 @@ struct DailyReviewContentView: View {
                             // spacing alone made long items run together.
                             ForEach(Array(visible.enumerated()), id: \.element.id) { index, item in
                                 if index > 0 { Divider().opacity(0.55) }
-                                itemRow(item, highlighted: prepared.highlightedDetails[item.id])
+                                itemRow(
+                                    item,
+                                    highlighted: prepared.highlightedDetails[item.id],
+                                    liveSourceCount: prepared.liveEvidenceCounts[item.id] ?? 0
+                                )
                             }
                             if sectionRows.count > Self.visiblePerSection {
                                 Button(expanded ? RecallLocalization.both("收起", "Show less")
@@ -48,6 +61,15 @@ struct DailyReviewContentView: View {
                         }.padding(.leading, 28)
                     }
                 }
+            }
+            if !extraLedger.isEmpty {
+                DisclosureGroup(RecallLocalization.both("当天其余记录事项（\(extraLedger.count)）", "Other recorded items (\(extraLedger.count))")) {
+                    VStack(alignment: .leading, spacing: 14) {
+                        ForEach(extraLedger) { entry in
+                            ledgerRow(entry, highlighted: prepared.highlightedDetails[entry.id])
+                        }
+                    }.padding(.top, 10)
+                }.font(.callout).foregroundStyle(RecallPalette.secondary)
             }
             if !completed.isEmpty {
                 DisclosureGroup(RecallLocalization.both("已完成待办（\(completed.count)）", "Completed actions (\(completed.count))")) {
@@ -81,18 +103,30 @@ struct DailyReviewContentView: View {
                 }.font(.callout).foregroundStyle(RecallPalette.secondary)
             }
         }
+        .sheet(item: $inspectingEvidence) { target in
+            DailyEvidenceSheet(
+                title: target.title,
+                quotes: target.quotes,
+                captures: model.state.captures.filter { target.sourceIDs.contains($0.id) }
+            ) { capture in
+                inspectingEvidence = nil
+                DispatchQueue.main.async { model.sourceToOpen = capture }
+            }
+        }
         .confirmationDialog(
-            RecallLocalization.both("确认纠正这条内容？", "Correct this item?"),
+            RecallLocalization.both("确认排除相关来源记录？", "Exclude source records?"),
             isPresented: Binding(get: { pendingCorrection != nil }, set: { if !$0 { pendingCorrection = nil } }),
             titleVisibility: .visible
         ) {
-            Button(RecallLocalization.both("确认纠正", "Correct"), role: .destructive) {
+            Button(RecallLocalization.both("确认排除", "Exclude"), role: .destructive) {
                 if let pending = pendingCorrection { model.correctMatter(MatterCorrection(evidenceIDs: pending.item.evidenceIDs, kind: pending.kind)) }
                 pendingCorrection = nil
             }
             Button(RecallLocalization.text("取消"), role: .cancel) { pendingCorrection = nil }
         } message: {
-            Text(RecallLocalization.both("该内容的来源记录将不再用于分析，会让相关回顾重新生成。", "The source records will no longer be used, and related reviews will be regenerated."))
+            Text(model.isDailyReviewModelAvailable
+                 ? RecallLocalization.both("该内容的来源记录将不再用于分析；如当天还有其他记录，会自动重新生成这份回顾。原始记录仍保留。", "The source records will be excluded from analysis, and this day's review will regenerate automatically if other records remain. Original records are kept.")
+                 : RecallLocalization.both("该内容的来源记录将不再用于分析；连接模型后可手动重新生成当天回顾。原始记录仍保留。", "The source records will be excluded from analysis. Connect a model to regenerate this day's review. Original records are kept."))
         }
     }
     private func sectionHeading(_ section: DailySummarySection) -> some View {
@@ -106,8 +140,10 @@ struct DailyReviewContentView: View {
     private func statusLabel(_ status: String) -> String? {
         switch status { case "completed": "已完成"; case "inProgress": "进行中"; case "blocked": "受阻"; case "pending": "待处理"; default: nil }
     }
-    private func itemRow(_ item: DailySummaryItem, highlighted: AttributedString?) -> some View {
+    private func itemRow(_ item: DailySummaryItem, highlighted: AttributedString?, liveSourceCount: Int) -> some View {
         let action = DailyReviewPresentation.action(for: item, in: summary)
+        let topicName = item.knowledge?.topic?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let topicFileID = model.resolveTopicFileID(topicID: item.knowledge?.topicID, topicName: topicName)
         return VStack(alignment: .leading, spacing: 8) {
             // The status chip is pinned to the trailing edge so a long title wraps
             // underneath it instead of pushing it onto its own broken line.
@@ -115,7 +151,7 @@ struct DailyReviewContentView: View {
                 itemTitle(item.title)
                 Spacer(minLength: 8)
                 itemStatus(item)
-                correctionMenu(item)
+                correctionMenu(item, liveSourceCount: liveSourceCount)
             }
             if !item.detail.isEmpty {
                 Text(highlighted ?? ReviewTextHighlight.attributed(item.detail)).font(RecallTypography.body).lineSpacing(5)
@@ -138,16 +174,140 @@ struct DailyReviewContentView: View {
                 }.buttonStyle(.bordered).controlSize(.small).font(.caption).padding(.top, 2)
                     .textSelection(.disabled).disabled(model.completingSummaryActionIDs.contains(item.id))
             }
-        }.frame(maxWidth: .infinity, alignment: .leading)
+            HStack(spacing: 12) {
+                if let topicName, !topicName.isEmpty {
+                    if let topicFileID {
+                        Button {
+                            model.destination = .topic(topicFileID)
+                        } label: {
+                            Label(topicName, systemImage: "folder")
+                                .foregroundStyle(RecallPalette.secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .help(RecallLocalization.both("打开所属主题详情", "Open topic details"))
+                    } else {
+                        Label(topicName, systemImage: "folder")
+                            .foregroundStyle(RecallPalette.secondary)
+                    }
+                }
+                if liveSourceCount > 0 {
+                    Button {
+                        inspectingEvidence = DailyEvidenceInspection(
+                            title: item.title,
+                            quotes: item.knowledge?.quotes ?? [],
+                            sourceIDs: item.evidenceIDs
+                        )
+                    } label: {
+                        Text(RecallLocalization.both("\(liveSourceCount) 条来源", "\(liveSourceCount) source\(liveSourceCount == 1 ? "" : "s")"))
+                            .foregroundStyle(RecallPalette.accent)
+                    }
+                    .buttonStyle(.plain)
+                }
+                Button {
+                    model.summaryFeedbackTarget = .daily(summary, item: item)
+                } label: {
+                    Text(RecallLocalization.both("纠偏反馈", "Feedback"))
+                        .foregroundStyle(RecallPalette.secondary)
+                }
+                .buttonStyle(.plain)
+                Spacer(minLength: 0)
+            }
+            .font(RecallTypography.annotation)
+            .textSelection(.disabled)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .contextMenu {
+            Button(RecallLocalization.both("纠偏这条内容…", "Feedback on this item…")) {
+                model.summaryFeedbackTarget = .daily(summary, item: item)
+            }
+            if liveSourceCount > 0 {
+                Button(RecallLocalization.both("查看来源与原话", "View sources and quotes")) {
+                    inspectingEvidence = DailyEvidenceInspection(
+                        title: item.title,
+                        quotes: item.knowledge?.quotes ?? [],
+                        sourceIDs: item.evidenceIDs
+                    )
+                }
+            }
+            if let topicFileID {
+                Button(RecallLocalization.both("打开所属主题", "Open topic")) {
+                    model.destination = .topic(topicFileID)
+                }
+            }
+        }
     }
-    private func correctionMenu(_ item: DailySummaryItem) -> some View {
+    private func ledgerRow(_ entry: DailyMatterLedgerEntry, highlighted: AttributedString?) -> some View {
+        let liveIDs = entry.evidenceIDs.filter { id in model.state.captures.contains(where: { $0.id == id }) }
+        let topicFileID = model.resolveTopicFileID(topicID: nil, topicName: entry.topic)
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .firstTextBaseline, spacing: 10) {
+                itemTitle(entry.title)
+                Spacer(minLength: 8)
+                if let label = statusLabel(entry.status) {
+                    RecallStatusBadge(title: RecallLocalization.text(label), warning: entry.status == "blocked").fixedSize()
+                }
+            }
+            if !entry.detail.isEmpty {
+                Text(highlighted ?? ReviewTextHighlight.attributed(entry.detail))
+                    .font(RecallTypography.body).lineSpacing(5)
+                    .foregroundStyle(RecallPalette.secondary)
+                    .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+            }
+            HStack(spacing: 12) {
+                if let topic = entry.topic, !topic.isEmpty {
+                    if let topicFileID {
+                        Button { model.destination = .topic(topicFileID) } label: {
+                            Label(topic, systemImage: "folder").foregroundStyle(RecallPalette.secondary)
+                        }.buttonStyle(.plain)
+                    } else {
+                        Label(topic, systemImage: "folder").foregroundStyle(RecallPalette.secondary)
+                    }
+                }
+                if !liveIDs.isEmpty {
+                    Button {
+                        inspectingEvidence = DailyEvidenceInspection(
+                            title: entry.title,
+                            quotes: entry.quotes.map(\.text),
+                            sourceIDs: liveIDs
+                        )
+                    } label: {
+                        Text(RecallLocalization.both("\(liveIDs.count) 条来源", "\(liveIDs.count) source\(liveIDs.count == 1 ? "" : "s")"))
+                            .foregroundStyle(RecallPalette.accent)
+                    }
+                    .buttonStyle(.plain)
+                }
+                Spacer(minLength: 0)
+            }
+            .font(RecallTypography.annotation)
+            .textSelection(.disabled)
+        }
+        .padding(.vertical, 2)
+    }
+    private func correctionMenu(_ item: DailySummaryItem, liveSourceCount: Int) -> some View {
         Menu {
-            Button(RecallLocalization.text("不是我说的")) { pendingCorrection = (item, .notMine) }
-            Button(RecallLocalization.text("内容不准确")) { pendingCorrection = (item, .inaccurate) }
+            Button(RecallLocalization.both("纠偏这条内容…", "Feedback on this item…")) {
+                model.summaryFeedbackTarget = .daily(summary, item: item)
+            }
+            if liveSourceCount > 0 {
+                Button(RecallLocalization.both("查看来源与原话", "View sources and quotes")) {
+                    inspectingEvidence = DailyEvidenceInspection(
+                        title: item.title,
+                        quotes: item.knowledge?.quotes ?? [],
+                        sourceIDs: item.evidenceIDs
+                    )
+                }
+            }
+            Divider()
+            Button(RecallLocalization.both("不是我说的（排除来源）", "Not my words (exclude source)"), role: .destructive) {
+                pendingCorrection = (item, .notMine)
+            }
+            Button(RecallLocalization.both("内容不准确（排除来源）", "Inaccurate (exclude source)"), role: .destructive) {
+                pendingCorrection = (item, .inaccurate)
+            }
         } label: { Image(systemName: "ellipsis").foregroundStyle(RecallPalette.secondary) }
             .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
             .accessibilityLabel(RecallLocalization.text("纠正内容"))
-            .help(RecallLocalization.both("不再把相关记录用于回顾和记忆判断，原始记录仍保留。", "Exclude related records from reviews and memory analysis. Original records are kept."))
+            .help(RecallLocalization.both("可对该条提交温和纠偏，或将来源记录排除出后续分析。", "Submit targeted feedback on this item, or exclude its source records from future analysis."))
     }
     private func itemTitle(_ title: String) -> some View {
         Text(title).font(.system(size: 15, weight: .semibold)).lineSpacing(3)
@@ -157,6 +317,123 @@ struct DailyReviewContentView: View {
         if let status = item.knowledge?.status, let label = statusLabel(status) {
             RecallStatusBadge(title: RecallLocalization.text(label), warning: status == "blocked").fixedSize()
         }
+    }
+}
+
+struct DailyEvidenceSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    let title: String
+    let quotes: [String]
+    let captures: [CaptureRecord]
+    let openCapture: (CaptureRecord) -> Void
+
+    private var uniqueQuotes: [String] {
+        var seen = Set<String>()
+        return quotes.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty && seen.insert($0).inserted }
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(alignment: .top, spacing: 12) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(RecallLocalization.both("来源与核对依据", "Sources and quotes")).font(.title2.weight(.semibold))
+                    Text(title).foregroundStyle(RecallPalette.secondary).lineLimit(2)
+                }
+                Spacer()
+                Button(RecallLocalization.text("关闭")) { dismiss() }.buttonStyle(.borderedProminent)
+            }
+            .padding(22)
+            Divider()
+            ScrollView {
+                VStack(alignment: .leading, spacing: 18) {
+                    if !uniqueQuotes.isEmpty {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text(RecallLocalization.both("逐字依据", "Verbatim quotes"))
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(RecallPalette.secondary)
+                            ForEach(uniqueQuotes, id: \.self) { quote in
+                                Text("“\(quote)”")
+                                    .font(RecallTypography.body)
+                                    .foregroundStyle(RecallPalette.text.opacity(0.9))
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .textSelection(.enabled)
+                                    .padding(12)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .background(RecallPalette.selected.opacity(0.6), in: RoundedRectangle(cornerRadius: 10))
+                            }
+                        }
+                    }
+
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text(RecallLocalization.both("原始记录（\(captures.count)）", "Source records (\(captures.count))"))
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(RecallPalette.secondary)
+                        if captures.isEmpty {
+                            ContentUnavailableView(
+                                RecallLocalization.text("来源已不可用"),
+                                systemImage: "link.badge.plus",
+                                description: Text(RecallLocalization.text("这可能是旧总结，或关联记录已经被删除。"))
+                            )
+                        } else {
+                            ForEach(captures.sorted { $0.createdAt > $1.createdAt }) { capture in
+                                Button {
+                                    openCapture(capture)
+                                } label: {
+                                    VStack(alignment: .leading, spacing: 6) {
+                                        HStack {
+                                            Text(capture.sourceAppName ?? capture.eventTemplate.title)
+                                                .font(.headline)
+                                                .foregroundStyle(RecallPalette.text)
+                                            if let window = capture.windowTitle, !window.isEmpty {
+                                                Text("· " + window)
+                                                    .font(.caption)
+                                                    .foregroundStyle(RecallPalette.secondary)
+                                                    .lineLimit(1)
+                                            }
+                                            Spacer()
+                                            Text(capture.createdAt.formatted(date: .abbreviated, time: .shortened))
+                                                .font(.caption)
+                                                .foregroundStyle(RecallPalette.secondary)
+                                            Image(systemName: "chevron.right")
+                                                .font(.caption.weight(.semibold))
+                                                .foregroundStyle(RecallPalette.secondary)
+                                        }
+                                        Text(capturePreviewText(capture))
+                                            .font(.callout)
+                                            .foregroundStyle(RecallPalette.secondary)
+                                            .lineLimit(3)
+                                            .multilineTextAlignment(.leading)
+                                    }
+                                    .padding(14)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .background(RecallPalette.surface, in: RoundedRectangle(cornerRadius: 12))
+                                    .overlay(RoundedRectangle(cornerRadius: 12).stroke(RecallPalette.border, lineWidth: 1))
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+                }
+                .padding(22)
+            }
+        }
+        .frame(width: 680, height: 540)
+        .background(RecallPalette.background)
+    }
+
+    private func capturePreviewText(_ capture: CaptureRecord) -> String {
+        if let summary = capture.summary?.trimmingCharacters(in: .whitespacesAndNewlines), !summary.isEmpty {
+            return summary
+        }
+        if let firstFact = capture.understanding?.facts.first?.statement, !firstFact.isEmpty {
+            return firstFact
+        }
+        if let note = capture.manualMatter {
+            return note.detail.isEmpty ? note.title : "\(note.title)：\(note.detail)"
+        }
+        let cleaned = capture.ocrText.trimmingCharacters(in: .whitespacesAndNewlines)
+        return cleaned.isEmpty ? RecallLocalization.both("查看原始记录详情", "Open source record") : String(cleaned.prefix(160))
     }
 }
 

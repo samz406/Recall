@@ -23,6 +23,9 @@ struct DailySummariesActionBar: View {
         }
         let selected = resolvedID.flatMap { snapshot.byID[$0] }
         let displayDate = (!hasInitializedSelection ? selected?.day : nil) ?? selectedDate
+        let dayKey = Calendar.current.startOfDay(for: displayDate)
+        let dayRecordCount = snapshot.recordCountsByDay[dayKey] ?? 0
+        let modelReady = model.isDailyReviewModelAvailable
 
         HStack(spacing: 10) {
             Button { showsCalendar = true } label: {
@@ -31,7 +34,8 @@ struct DailySummariesActionBar: View {
             .popover(isPresented: $showsCalendar) {
                 TimelineCalendarPopover(
                     selectedDay: displayDate,
-                    reviewDays: model.isLoadingSavedState ? nil : snapshot.reviewDays
+                    reviewDays: model.isLoadingSavedState ? nil : snapshot.reviewDays,
+                    recordedDays: model.isLoadingSavedState ? nil : snapshot.recordedDays
                 ) { day in
                     hasInitializedSelection = true
                     selectedDate = day
@@ -48,11 +52,16 @@ struct DailySummariesActionBar: View {
             if selected == nil {
                 Button(RecallLocalization.text("生成回顾")) { model.generateDailyReview(on: displayDate) }
                     .buttonStyle(.borderedProminent)
-                    .disabled(model.isLoadingSavedState || model.isGeneratingDailySummary)
+                    .disabled(model.isLoadingSavedState || model.isGeneratingDailySummary || dayRecordCount == 0 || !modelReady)
+                    .help(dayRecordCount == 0
+                          ? RecallLocalization.both("这一天暂无可整理的记录", "No records available for this day")
+                          : (!modelReady
+                             ? RecallLocalization.both("请先连接模型并允许发送脱敏文本", "Connect a model and allow redacted text first")
+                             : RecallLocalization.both("整理这一天值得记住的事", "Generate a review for this day")))
             } else {
                 Button(RecallLocalization.text("重新生成")) { isConfirmingRegeneration = true }
                     .buttonStyle(.bordered)
-                    .disabled(model.isLoadingSavedState || model.isGeneratingDailySummary)
+                    .disabled(model.isLoadingSavedState || model.isGeneratingDailySummary || !modelReady)
             }
         }
     }
@@ -150,11 +159,31 @@ struct DailySummariesView: View {
                                     onUpdateRoutine: { model.updateLearnedRoutine($0, status: $1) }
                                 )
                             } else {
+                                let dayRecordCount = snapshot.recordCountsByDay[Calendar.current.startOfDay(for: activeDate)] ?? 0
+                                let modelReady = model.isDailyReviewModelAvailable
                                 VStack(spacing: 14) {
-                                    Image(systemName: "calendar").font(.system(size: 34, weight: .light)).foregroundStyle(RecallPalette.accent)
-                                    Text(snapshot.summaries.isEmpty ? "还没有每日回顾" : "这一天还没有回顾").font(.headline)
-                                    Text(RecallLocalization.text("选择日期，生成这一天值得记住的事。")).foregroundStyle(RecallPalette.secondary)
-                                    Button(RecallLocalization.text("生成回顾")) { model.generateDailyReview(on: activeDate) }.buttonStyle(.borderedProminent).disabled(model.isGeneratingDailySummary)
+                                    Image(systemName: dayRecordCount == 0 ? "calendar.badge.minus" : "calendar")
+                                        .font(.system(size: 34, weight: .light))
+                                        .foregroundStyle(dayRecordCount == 0 ? RecallPalette.secondary : RecallPalette.accent)
+                                    Text(dayRecordCount == 0
+                                         ? RecallLocalization.both("这一天没有记录", "No records on this day")
+                                         : (snapshot.summaries.isEmpty
+                                            ? RecallLocalization.both("还没有每日回顾", "No daily reviews yet")
+                                            : RecallLocalization.both("这一天有 \(dayRecordCount) 条记录可整理", "\(dayRecordCount) records ready for review")))
+                                        .font(.headline)
+                                    Text(dayRecordCount == 0
+                                         ? RecallLocalization.both("当天暂无可整理的本地记录，可从右上角日历切换带标记的日期。", "No local records were saved on this day. Pick a marked day from the calendar.")
+                                         : (!modelReady
+                                            ? RecallLocalization.both("生成每日回顾需先在「设置 → 模型连接」配置模型并允许发送脱敏文本。", "Connect a model and allow redacted text in Settings to generate a daily review.")
+                                            : RecallLocalization.both("整理这一天值得记住的进展、待办和线索。", "Summarize the key progress, actions, and notes from this day.")))
+                                        .foregroundStyle(RecallPalette.secondary)
+                                        .multilineTextAlignment(.center)
+                                        .frame(maxWidth: 420)
+                                    if dayRecordCount > 0 {
+                                        Button(RecallLocalization.text("生成回顾")) { model.generateDailyReview(on: activeDate) }
+                                            .buttonStyle(.borderedProminent)
+                                            .disabled(model.isGeneratingDailySummary || !modelReady)
+                                    }
                                 }.frame(maxWidth: .infinity, minHeight: 360).recallSurface()
                             }
                         }.frame(maxWidth: 720, alignment: .leading)
@@ -292,17 +321,47 @@ private struct DailySummaryCard: View {
                         .font(.caption).foregroundStyle(RecallPalette.secondary)
                 }
                 Spacer(minLength: 8)
+                Button {
+                    copyMarkdown(detail: detail)
+                } label: {
+                    Label(RecallLocalization.both("复制", "Copy"), systemImage: "doc.on.doc")
+                }
+                .help(RecallLocalization.both("复制当天回顾的 Markdown 全文", "Copy this daily review as Markdown"))
                 Button { model.summaryFeedbackTarget = .daily(summary) } label: {
                     Label(RecallLocalization.text("纠正回顾"), systemImage: "square.and.pencil")
                 }.help(RecallLocalization.text("说明遗漏或不准确的地方，对这整篇回顾进行纠正"))
                 Menu {
                     // Regeneration lives in the page action row only; two entry
                     // points for the same replaceable action invited mis-clicks.
+                    Button(RecallLocalization.both("复制 Markdown 全文", "Copy as Markdown")) { copyMarkdown(detail: detail) }
                     Button(RecallLocalization.text("管理这份回顾"), action: onManage)
                 } label: { Image(systemName: "ellipsis") }.menuStyle(.borderlessButton).fixedSize().accessibilityLabel("更多回顾操作")
             }
             if isExpanded {
                 Divider()
+                if let uncovered = detail?.uncoveredCaptureCount, uncovered > 0 {
+                    HStack(spacing: 12) {
+                        Image(systemName: "sparkles.rectangle.stack")
+                            .foregroundStyle(RecallPalette.accent)
+                        Text(RecallLocalization.both(
+                            "当天新增了 \(uncovered) 条记录尚未纳入这份回顾",
+                            "\(uncovered) newer records from this day are not in this review yet"
+                        ))
+                            .font(.callout)
+                            .foregroundStyle(RecallPalette.text.opacity(0.88))
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer(minLength: 8)
+                        Button(RecallLocalization.both("更新回顾", "Update review")) {
+                            model.generateDailyReview(on: summary.day)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(model.isGeneratingDailySummary || !model.isDailyReviewModelAvailable)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+                    .background(RecallPalette.selected.opacity(0.65), in: RoundedRectangle(cornerRadius: 10))
+                }
                 if let overview = detail?.cleanedOverview {
                     VStack(alignment: .leading, spacing: 10) {
                         Text(RecallLocalization.text("当天概览")).font(.caption).foregroundStyle(RecallPalette.secondary)
@@ -360,48 +419,23 @@ private struct DailySummaryCard: View {
     private var activeActionCount: Int {
         summary.todos.filter { $0.status == .pending || $0.status == .inProgress }.count
     }
-}
 
-private struct DailySummaryItemsView: View {
-    let items: [DailySummaryItem]
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            ForEach(DailySummarySection.displaySections) { section in
-                let sectionItems = items.filter { $0.section == section }
-                if !sectionItems.isEmpty {
-                    VStack(alignment: .leading, spacing: 9) {
-                        Label(section.title, systemImage: section.systemImage)
-                            .font(.system(size: 16, weight: .semibold))
-                            .foregroundStyle(color(for: section))
-                        ForEach(sectionItems) { item in
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text(item.title)
-                                    .font(.system(size: 15, weight: .semibold))
-                                    .fixedSize(horizontal: false, vertical: true)
-                                if !item.detail.isEmpty, item.detail != item.title {
-                                    Text(item.detail)
-                                        .font(.system(size: 15))
-                                        .foregroundStyle(RecallPalette.secondary)
-                                        .fixedSize(horizontal: false, vertical: true)
-                                }
-                            }
-                            .padding(.leading, 2)
-                        }
-                    }
-                }
-            }
+    private func copyMarkdown(detail: ReviewPresentationCache.DailyDetailSnapshot?) {
+        let heading = "# " + (detail?.dayTitle ?? summary.day.formatted(.dateTime.month().day().weekday()))
+        let body = summary.modelCoverage == nil
+            ? displayContent
+            : DailySummaryItemParser.reviewedMarkdown(from: summary.items)
+        var parts = [heading]
+        if let overview = detail?.cleanedOverview, !overview.isEmpty {
+            parts.append(overview)
         }
-    }
-
-    private func color(for section: DailySummarySection) -> Color {
-        switch section {
-        case .headline, .nextActions: RecallPalette.accent
-        case .progress: RecallPalette.accent
-        case .openLoops, .todos, .actions: RecallPalette.warning
-        case .insights: RecallPalette.accent
-        case .recent: RecallPalette.accent
+        if !body.isEmpty {
+            parts.append(body)
         }
+        let markdown = parts.joined(separator: "\n\n")
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(markdown, forType: .string)
+        model.noticeMessage = RecallLocalization.both("已复制当天回顾", "Copied daily review")
     }
 }
 
@@ -506,10 +540,15 @@ private struct DailySummaryManagementSheet: View {
         }
         .frame(width: 760, height: 720)
         .sheet(item: $sourceItem) { item in
-            SummaryItemSourceSheet(
-                item: item,
+            DailyEvidenceSheet(
+                title: item.title,
+                quotes: item.knowledge?.quotes ?? [],
                 captures: model.state.captures.filter { item.evidenceIDs.contains($0.id) }
-            )
+            ) { capture in
+                sourceItem = nil
+                dismiss()
+                DispatchQueue.main.async { model.sourceToOpen = capture }
+            }
         }
         .sheet(item: $pendingForgetItem) { item in
             SummarySourceDeletionSheet(
@@ -594,51 +633,6 @@ private struct SummarySourceDeletionSheet: View {
         }
         .padding(26)
         .frame(width: 590)
-    }
-}
-
-private struct SummaryItemSourceSheet: View {
-    @Environment(\.dismiss) private var dismiss
-    let item: DailySummaryItem
-    let captures: [CaptureRecord]
-
-    var body: some View {
-        VStack(spacing: 0) {
-            HStack(alignment: .top) {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(RecallLocalization.text("记忆来源")).font(.title2.weight(.semibold))
-                    Text(item.title).foregroundStyle(RecallPalette.secondary).lineLimit(2)
-                }
-                Spacer()
-                Button(RecallLocalization.text("关闭")) { dismiss() }.buttonStyle(.borderedProminent)
-            }
-            .padding(22)
-            Divider()
-            if captures.isEmpty {
-                ContentUnavailableView(RecallLocalization.text("来源已不可用"), systemImage: "link.badge.plus", description: Text(RecallLocalization.text("这可能是旧总结，或关联记录已经被删除。")))
-            } else {
-                List(captures.sorted { $0.createdAt > $1.createdAt }) { capture in
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack {
-                            Text(capture.sourceAppName ?? capture.eventTemplate.title).font(.headline)
-                            Spacer()
-                            Text(capture.createdAt.formatted(date: .abbreviated, time: .shortened))
-                                .font(.caption).foregroundStyle(RecallPalette.secondary)
-                        }
-                        Text(capture.summary ?? capture.ocrText)
-                            .font(.system(size: 15))
-                            .foregroundStyle(RecallPalette.secondary)
-                            .lineLimit(5)
-                            .textSelection(.enabled)
-                    }
-                    .padding(.vertical, 6)
-                }
-                .listStyle(.inset)
-                .scrollContentBackground(.hidden)
-                .background(RecallPalette.background)
-            }
-        }
-        .frame(width: 680, height: 520)
     }
 }
 

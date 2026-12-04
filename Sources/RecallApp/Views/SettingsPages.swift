@@ -568,7 +568,19 @@ struct PrivacyAndModelView: View {
     }
     private var dailyCard: some View {
         SettingsCard(title: RecallLocalization.text("每日回顾")) {
-            RecallSwitchRow(title: "每天自动汇总前一天", detail: "只回顾已保存的记录，需连接模型并允许发送脱敏文本。", isOn: dailySummaryEnabledBinding)
+            RecallSwitchRow(
+                title: RecallLocalization.both("每天自动生成每日回顾", "Automatically generate daily reviews"),
+                detail: "只回顾已保存的记录，需连接模型并允许发送脱敏文本。",
+                isOn: dailySummaryEnabledBinding
+            )
+            SettingsDivider()
+            SettingsRow(title: RecallLocalization.both("汇总范围", "Summary scope")) {
+                SettingsChoice(label: RecallLocalization.both("汇总范围", "Summary scope"), value: dailySummaryTargetDayBinding, options: DailySummaryTargetDay.allCases) {
+                    $0.title
+                }
+                .disabled(!model.state.dailySummarySettings.isEnabled)
+                .opacity(model.state.dailySummarySettings.isEnabled ? 1 : 0.4)
+            }
             SettingsDivider()
             SettingsRow(title: RecallLocalization.text("生成时间")) {
                 Button { showsTime = true } label: {
@@ -586,7 +598,11 @@ struct PrivacyAndModelView: View {
                 }
             }
             SettingsDivider()
-            RecallSwitchRow(title: "完成后发送系统通知", detail: "主动开启后才请求通知权限。", isOn: dailySummaryNotificationBinding)
+            RecallSwitchRow(
+                title: "完成后发送系统通知",
+                detail: RecallLocalization.both("主动开启后才请求通知权限；通知正文不包含敏感摘要。", "Requests notification permission only when turned on; notification text omits sensitive details."),
+                isOn: dailySummaryNotificationBinding
+            )
                 .disabled(!model.state.dailySummarySettings.isEnabled)
         }
     }
@@ -784,6 +800,17 @@ struct PrivacyAndModelView: View {
                 var settings = model.state.dailySummarySettings
                 settings.hour = components.hour ?? settings.hour
                 settings.minute = components.minute ?? settings.minute
+                model.updateDailySummarySettings(settings)
+            }
+        )
+    }
+
+    private var dailySummaryTargetDayBinding: Binding<DailySummaryTargetDay> {
+        Binding(
+            get: { model.state.dailySummarySettings.resolvedTargetDay },
+            set: { value in
+                var settings = model.state.dailySummarySettings
+                settings.targetDay = value
                 model.updateDailySummarySettings(settings)
             }
         )

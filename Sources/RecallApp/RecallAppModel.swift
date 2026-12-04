@@ -15,6 +15,7 @@ extension Notification.Name {
     static let recallReminderAction = Notification.Name("im.recall.app.reminder-action")
     static let recallOpenReminders = Notification.Name("im.recall.app.open-reminders")
     static let recallOpenWeeklyReview = Notification.Name("im.recall.app.open-weekly-review")
+    static let recallOpenDailyReview = Notification.Name("im.recall.app.open-daily-review")
 }
 
 @MainActor
@@ -222,6 +223,10 @@ final class RecallAppModel: ObservableObject {
     private var dailyReviewBackfillPausedUntil: Date?
     private var isDailyReviewBackfillPaused: Bool { dailyReviewBackfillPausedUntil.map { Date.now < $0 } ?? false }
     private var pendingDailySummaries: [(day: Date, reason: DailySummaryReason)] = []
+    private var wakeRefreshTask: Task<Void, Never>?
+    private var scheduledDailyTransientRetries: [Date: Int] = [:]
+    private var scheduledDailyRetryAfter: [Date: Date] = [:]
+    private var scheduledDailyRetryTimer: Timer?
     /// A period review the user asked for once the listed daily reviews exist.
     struct PendingPeriodReview {
         let period: ReviewPeriod
@@ -309,7 +314,16 @@ final class RecallAppModel: ObservableObject {
                 }
             }
             weeklyWakeObserver = NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
-                Task { @MainActor [weak self] in await self?.refresh() }
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.wakeRefreshTask?.cancel()
+                    // Allow Wi-Fi / VPN a brief settle window after macOS wake before firing scheduled reviews.
+                    self.wakeRefreshTask = Task { @MainActor [weak self] in
+                        try? await Task.sleep(for: .seconds(4))
+                        guard let self, !Task.isCancelled else { return }
+                        await self.refresh()
+                    }
+                }
             }
             Task {
                 state = await store.snapshot()
@@ -1145,6 +1159,10 @@ final class RecallAppModel: ObservableObject {
     }
 
     func correctMatter(_ correction: MatterCorrection) {
+        let calendar = Calendar.current
+        let affectedDays = Set(state.dailySummaries
+            .filter { !Set($0.sourceCaptureIDs).isDisjoint(with: correction.evidenceIDs) }
+            .map { calendar.startOfDay(for: $0.day) })
         Task {
             do {
                 try await store.saveMatterCorrection(correction)
@@ -1154,7 +1172,26 @@ final class RecallAppModel: ObservableObject {
                     }
                 }
                 await refresh()
-                noticeMessage = "已更正；原始记录仍然保留。"
+                if !affectedDays.isEmpty, correction.kind == .notMine || correction.kind == .inaccurate {
+                    let liveByDay = eligibleDailyReviewRecordDays(in: state, calendar: calendar)
+                    let rebuildable = affectedDays.filter { liveByDay.contains($0) }.sorted()
+                    if !rebuildable.isEmpty, isDailyReviewModelAvailable {
+                        enqueueDailyReviews(rebuildable, reason: .rebuildAfterDeletion)
+                        noticeMessage = RecallLocalization.both(
+                            "已排除该来源记录，正在重新生成受影响的每日回顾。",
+                            "Source excluded. Regenerating the affected daily review."
+                        )
+                    } else if !rebuildable.isEmpty {
+                        noticeMessage = RecallLocalization.both(
+                            "已排除该来源记录；连接模型并允许发送脱敏文本后，可重新生成当天回顾。",
+                            "Source excluded. Connect a model and enable redacted text to regenerate the review."
+                        )
+                    } else {
+                        noticeMessage = RecallLocalization.both("已更正；当天暂无其他可整理记录，原始记录仍然保留。", "Corrected. No other records remain for that day; originals are kept.")
+                    }
+                } else {
+                    noticeMessage = "已更正；原始记录仍然保留。"
+                }
             } catch { recordError(error, source: "Memory", message: "保存纠错失败") }
         }
     }
@@ -1559,7 +1596,12 @@ final class RecallAppModel: ObservableObject {
             try? await Task.sleep(for: .seconds(10))
             let current = await store.snapshot()
             guard current.recentlyDeletedMemories.contains(where: { $0.id == transaction.id }) else { return }
-            enqueueDailyReviews(transaction.affectedDays, reason: .rebuildAfterDeletion)
+            guard current.privacy.cloudUseEnabled, dailyReviewResponderOverride != nil || dailySummaryResponder() != nil else { return }
+            let calendar = Calendar.current
+            let liveDays = eligibleDailyReviewRecordDays(in: current, calendar: calendar)
+            let rebuildable = transaction.affectedDays.map { calendar.startOfDay(for: $0) }.filter { liveDays.contains($0) }
+            guard !rebuildable.isEmpty else { return }
+            enqueueDailyReviews(rebuildable, reason: .rebuildAfterDeletion)
         }
     }
 
@@ -2421,7 +2463,8 @@ final class RecallAppModel: ObservableObject {
                 try await store.updateDailySummarySettings(persisted)
                 await refresh()
                 if settings.isEnabled {
-                    noticeMessage = "每日回顾已开启：将在每天 \(dailySummaryTimeText(settings)) 汇总前一天记录。"
+                    let scopeLabel = settings.resolvedTargetDay == .sameDay ? "当天" : "前一天"
+                    noticeMessage = "每日回顾已开启：将在每天 \(dailySummaryTimeText(settings)) 汇总\(scopeLabel)记录。"
                 } else {
                     noticeMessage = "每日回顾已关闭；已有总结会继续保留，直到你手动删除。"
                 }
@@ -2524,6 +2567,8 @@ final class RecallAppModel: ObservableObject {
         pendingPeriodReview = nil
         pauseAutomaticDailyReviews()
         pendingDailySummaries.removeAll()
+        scheduledDailyRetryTimer?.invalidate()
+        scheduledDailyRetryTimer = nil
         dailyReviewTask?.cancel()
     }
     /// Days whose saved daily review predates the structured format. Regenerating them is an explicit,
@@ -2599,10 +2644,15 @@ final class RecallAppModel: ObservableObject {
     }
 
     private func canGenerateDailyReview(on day: Date, reason: DailySummaryReason) -> Bool {
-        if reason.policy != .replaceExisting, state.dailyReview(on: day) != nil { return false }
+        let start = Calendar.current.startOfDay(for: day)
+        if reason.policy != .replaceExisting, state.dailyReview(on: start) != nil { return false }
         guard reason == .scheduled else { return true }
+        if let retryAfter = scheduledDailyRetryAfter[start], Date.now < retryAfter { return false }
+        if (scheduledDailyTransientRetries[start] ?? 0) >= 3 { return false }
+        let existingTask = dailyReviewTask(on: start)
+        let blockedByTask = existingTask.map { $0.isRunning || ($0.state == .failed && scheduledDailyTransientRetries[start] == nil) } ?? false
         return state.dailySummarySettings.isEnabled && !isDailyReviewBackfillPaused
-            && !state.hasAttemptedDailyReview(on: day) && dailyReviewTask(on: day) == nil
+            && !state.hasAttemptedDailyReview(on: start) && !blockedByTask
     }
 
     private func enqueueDailyReviews(_ days: [Date], reason: DailySummaryReason) {
@@ -2662,6 +2712,9 @@ final class RecallAppModel: ObservableObject {
                     })
                 let summary = outcome.summary
                 let partial = (summary.modelCoverage?.uncertainBlockCount ?? 0) > 0
+                let normalizedDay = calendar.startOfDay(for: day)
+                scheduledDailyTransientRetries.removeValue(forKey: normalizedDay)
+                scheduledDailyRetryAfter.removeValue(forKey: normalizedDay)
                 state = await modelStore.snapshot()
                 let reminderNotice = outcome.reminders.added > 0 ? "，新增 \(outcome.reminders.added) 项待确认" : ""
                 finishTask(taskID, state: partial ? .partial : .succeeded,
@@ -2669,8 +2722,9 @@ final class RecallAppModel: ObservableObject {
                 if (reason == .generate || reason == .regenerate), pendingPeriodReview == nil { dailyToOpen = summary.id }
                 // Do not run whole-archive maintenance in the user's completion path.
                 // Pending local derived work is drained on the existing maintenance cycle.
-                if !Task.isCancelled, state.dailySummarySettings.notifyWhenReady == true {
-                    let notice = AttentionNotice(kind: .dailyReview, title: RecallLocalization.both("每日回顾已生成", "Daily review ready"),
+                let shouldDeliverSystemNotice = reason == .scheduled || !NSApp.isActive
+                if !Task.isCancelled, shouldDeliverSystemNotice, state.dailySummarySettings.notifyWhenReady == true {
+                    let notice = AttentionNotice(kind: .dailyReview, title: RecallLocalization.both("每日回顾已整理好", "Daily review ready"),
                                                  body: summary.day.formatted(date: .abbreviated, time: .omitted), dailyReviewID: summary.id)
                     if await admitAttention(notice) {
                         do { try await notificationScheduler.deliverDailyBriefing(summary) }
@@ -2685,6 +2739,16 @@ final class RecallAppModel: ObservableObject {
                 let cancelled = ModelCallCancellation.isCancellation(error)
                 state = await store.snapshot()
                 let saved = state.dailyReview(on: day)
+                let normalizedDay = calendar.startOfDay(for: day)
+                if !cancelled, reason == .scheduled, FileMemoryStore.isTransientNetworkError(error) {
+                    let retries = (scheduledDailyTransientRetries[normalizedDay] ?? 0) + 1
+                    scheduledDailyTransientRetries[normalizedDay] = retries
+                    if retries <= 2 {
+                        let delay: TimeInterval = retries == 1 ? 30 : 120
+                        scheduledDailyRetryAfter[normalizedDay] = Date.now.addingTimeInterval(delay)
+                        scheduleTransientDailyRetry(after: delay)
+                    }
+                }
                 finishTask(taskID, state: cancelled ? .cancelled : .failed,
                     message: dailyReviewFailureMessage(error, cancelled: cancelled, hasSaved: saved != nil),
                     destination: saved.map { .daily($0.id) },
@@ -2879,9 +2943,41 @@ final class RecallAppModel: ObservableObject {
         }
     }
 
+    var isDailyReviewModelAvailable: Bool {
+        dailyReviewResponderOverride != nil || dailySummaryResponder() != nil
+    }
+
     func dailySummaryResponder() -> (any LLMResponding)? {
-        guard state.privacy.cloudUseEnabled, state.llmConfiguration.provider != .localOnly else { return nil }
+        guard state.privacy.cloudUseEnabled, state.llmConfiguration.provider != .localOnly, state.llmConfiguration.hasCredential else { return nil }
         return try? ModelResponderFactory.make(configuration: state.llmConfiguration)
+    }
+
+    private func eligibleDailyReviewRecordDays(in targetState: RecallState, calendar: Calendar = .current) -> Set<Date> {
+        let invalid = Set(targetState.matterCorrections.filter { $0.kind == .notMine || $0.kind == .inaccurate }.flatMap(\.evidenceIDs))
+        let excluded = targetState.privacy.excludedBundleIdentifiers
+        var days = Set<Date>()
+        for capture in targetState.captures {
+            guard !invalid.contains(capture.id),
+                  !excluded.contains(capture.sourceBundleIdentifier ?? ""),
+                  capture.eventTemplate != .dailyReview,
+                  capture.memoryDirective == nil,
+                  capture.isMemoryEvidenceArchive != true else { continue }
+            let body = capture.correctedText ?? capture.ocrText
+            let hasBody = body.unicodeScalars.contains { !CharacterSet.whitespacesAndNewlines.contains($0) }
+            let hasNote = capture.userNote?.unicodeScalars.contains { !CharacterSet.whitespacesAndNewlines.contains($0) } ?? false
+            guard hasBody || hasNote else { continue }
+            days.insert(calendar.startOfDay(for: capture.createdAt))
+        }
+        return days
+    }
+
+    private func scheduleTransientDailyRetry(after delay: TimeInterval) {
+        scheduledDailyRetryTimer?.invalidate()
+        scheduledDailyRetryTimer = Timer.scheduledTimer(withTimeInterval: max(delay, 1), repeats: false) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.generateMissedDailySummaryIfNeeded()
+            }
+        }
     }
 
     private func armDailySummaryTimer() {
@@ -2901,9 +2997,15 @@ final class RecallAppModel: ObservableObject {
         dailySummaryTimer = Timer.scheduledTimer(withTimeInterval: interval, repeats: false) { [weak self] _ in
             Task { @MainActor in
                 guard let self else { return }
-                let previousDay = Calendar.current.date(byAdding: .day, value: -1, to: .now) ?? .now
+                let now = Date.now
+                let targetDay: Date
+                if self.state.dailySummarySettings.resolvedTargetDay == .sameDay {
+                    targetDay = now
+                } else {
+                    targetDay = Calendar.current.date(byAdding: .day, value: -1, to: now) ?? now
+                }
                 self.armDailySummaryTimer()
-                self.generateScheduledDailyReview(on: previousDay)
+                self.generateScheduledDailyReview(on: targetDay)
             }
         }
     }
@@ -2916,14 +3018,15 @@ final class RecallAppModel: ObservableObject {
         let settings = state.dailySummarySettings
         guard settings.isEnabled, !isGeneratingDailySummary, !isDailyReviewBackfillPaused else { return }
         let now = Date.now
-        guard now >= settings.triggerDate(on: now) else { return }
         let calendar = Calendar.current
-        let capturedDays = Set(state.captures
-            .filter { $0.eventTemplate != .dailyReview }
-            .map { calendar.startOfDay(for: $0.createdAt) })
-        let missingDays = (1...DailySummarySettings.automaticLookbackDays).compactMap { offset -> Date? in
+        let capturedDays = eligibleDailyReviewRecordDays(in: state, calendar: calendar)
+        let offsets = settings.resolvedTargetDay == .sameDay
+            ? Array(0...DailySummarySettings.automaticLookbackDays)
+            : Array(1...DailySummarySettings.automaticLookbackDays)
+        let missingDays = offsets.compactMap { offset -> Date? in
             guard let candidate = calendar.date(byAdding: .day, value: -offset, to: now) else { return nil }
             let day = calendar.startOfDay(for: candidate)
+            guard now >= settings.scheduledTriggerDate(forTargetDay: day, calendar: calendar) else { return nil }
             guard capturedDays.contains(day), canGenerateDailyReview(on: day, reason: .scheduled) else { return nil }
             return day
         }
@@ -2939,6 +3042,11 @@ final class RecallAppModel: ObservableObject {
         isClearingAllData = true
         stopChat()
         cancelDailyReview()
+        wakeRefreshTask?.cancel()
+        scheduledDailyRetryTimer?.invalidate()
+        scheduledDailyRetryTimer = nil
+        scheduledDailyTransientRetries.removeAll()
+        scheduledDailyRetryAfter.removeAll()
         cancelWeeklyReview()
         cancelReminderDiscovery()
         captureUnderstandingTask?.cancel()

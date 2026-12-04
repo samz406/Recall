@@ -10,15 +10,19 @@ struct TimelineCalendarPopover: View {
     let latestDay: Date?
     /// Nil leaves shared date pickers unmarked; an empty set means no saved daily reviews.
     private let reviewDays: Set<Date>?
+    /// Optional set of days that have eligible captures. When provided, only unreviewed days
+    /// that actually have records show the warning marker; empty days remain neutral.
+    private let recordedDays: Set<Date>?
     let selectDay: (Date) -> Void
     @State private var displayedMonth: Date
     @Environment(\.dismiss) private var dismiss
 
-    init(selectedDay: Date, earliestDay: Date? = nil, latestDay: Date? = .now, reviewDays: Set<Date>? = nil, selectDay: @escaping (Date) -> Void) {
+    init(selectedDay: Date, earliestDay: Date? = nil, latestDay: Date? = .now, reviewDays: Set<Date>? = nil, recordedDays: Set<Date>? = nil, selectDay: @escaping (Date) -> Void) {
         self.selectedDay = selectedDay
         self.earliestDay = earliestDay.map { Calendar.current.startOfDay(for: $0) }
         self.latestDay = latestDay.map { Calendar.current.startOfDay(for: $0) }
         self.reviewDays = reviewDays.map { Set($0.map { Calendar.current.startOfDay(for: $0) }) }
+        self.recordedDays = recordedDays.map { Set($0.map { Calendar.current.startOfDay(for: $0) }) }
         self.selectDay = selectDay
         _displayedMonth = State(initialValue: Calendar.current.dateInterval(of: .month, for: selectedDay)?.start ?? selectedDay)
     }
@@ -27,14 +31,23 @@ struct TimelineCalendarPopover: View {
     private var today: Date { calendar.startOfDay(for: .now) }
     private enum ReviewStatus: Hashable {
         case saved, missing
-        var title: String { RecallLocalization.both(self == .saved ? "已有回顾" : "暂无回顾", self == .saved ? "Review saved" : "No review") }
+        var title: String {
+            RecallLocalization.both(
+                self == .saved ? "已有回顾" : "有记录待生成",
+                self == .saved ? "Review saved" : "Records awaiting review"
+            )
+        }
         @MainActor var color: Color { self == .saved ? RecallPalette.accent : RecallPalette.warning }
     }
     private func reviewStatus(on day: Date) -> ReviewStatus? {
         let day = calendar.startOfDay(for: day)
         guard let reviewDays, day <= today,
               earliestDay.map({ day >= $0 }) ?? true, latestDay.map({ day <= $0 }) ?? true else { return nil }
-        return reviewDays.contains(day) ? .saved : .missing
+        if reviewDays.contains(day) { return .saved }
+        if let recordedDays {
+            return recordedDays.contains(day) ? .missing : nil
+        }
+        return .missing
     }
     private var monthTitle: String {
         displayedMonth.formatted(.dateTime.locale(RecallLocalization.locale).year().month(.wide))
@@ -91,7 +104,10 @@ struct TimelineCalendarPopover: View {
                     ForEach([ReviewStatus.saved, .missing], id: \.self) { status in
                         HStack(spacing: 6) {
                             reviewMarker(status)
-                            Text(status.title).foregroundStyle(RecallPalette.secondary)
+                            Text(status == .missing && recordedDays == nil
+                                 ? RecallLocalization.both("暂无回顾", "No review")
+                                 : status.title)
+                                .foregroundStyle(RecallPalette.secondary)
                         }
                     }
                 }.font(.caption).frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 8)

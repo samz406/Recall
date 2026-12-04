@@ -831,8 +831,11 @@ public final class LocalNotificationScheduler {
         let center = try notificationCenter()
         try await requireVisibleAlerts(on: center)
         let content = UNMutableNotificationContent()
-        content.title = "Recall 已生成个人简报"
-        content.body = summary.modelOverview ?? summary.briefing?.headline ?? "每日回顾已生成，可以打开查看。"
+        let dayLabel = summary.day.formatted(.dateTime.month().day())
+        content.title = "每日回顾已整理好"
+        content.body = summary.items.isEmpty
+            ? "\(dayLabel) 的回顾已保存，点击打开查看。"
+            : "\(dayLabel) 的回顾已保存，包含 \(summary.items.count) 项重点，点击打开查看。"
         content.sound = .default
         content.userInfo = ["dailySummaryID": summary.id.uuidString]
         let identifier = "im.recall.app.daily-summary.\(Int(summary.day.timeIntervalSince1970))"

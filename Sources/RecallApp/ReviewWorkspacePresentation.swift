@@ -29,6 +29,9 @@ final class ReviewPresentationCache {
         let byID: [UUID: DailySummary]
         let indexByID: [UUID: Int]
         let reviewDays: Set<Date>
+        let recordedDays: Set<Date>
+        let recordCountsByDay: [Date: Int]
+        let eligibleCaptureIDsByDay: [Date: Set<UUID>]
         let rowMeta: [UUID: DailyRowMeta]
         let liveCaptureIDs: Set<UUID>
     }
@@ -40,7 +43,10 @@ final class ReviewPresentationCache {
         let rowsBySection: [DailySummarySection: [DailySummaryItem]]
         let hasRows: Bool
         let completedActions: [DailySummaryItem]
+        let additionalLedgerEntries: [DailyMatterLedgerEntry]
         let highlightedDetails: [UUID: AttributedString]
+        let liveEvidenceCounts: [UUID: Int]
+        let uncoveredCaptureCount: Int
     }
 
     struct WeeklyRowMeta {
@@ -115,11 +121,39 @@ extension RecallAppModel {
         }
 
         let live = DailyReviewPresentation.liveCaptureIDs(in: state)
+        let calendar = Calendar.current
+        let invalid = Set(state.matterCorrections.filter { $0.kind == .notMine || $0.kind == .inaccurate }.flatMap(\.evidenceIDs))
+        var correctedDates: [UUID: Date] = [:]
+        for correction in state.matterCorrections where !correction.isTopicCompletion && correction.kind == .eventDate {
+            if let date = correction.eventAt {
+                for id in correction.evidenceIDs { correctedDates[id] = date }
+            }
+        }
+        var eligibleCaptureIDsByDay: [Date: Set<UUID>] = [:]
+        for capture in state.captures {
+            guard live.contains(capture.id),
+                  !invalid.contains(capture.id),
+                  capture.eventTemplate != .dailyReview,
+                  capture.memoryDirective == nil,
+                  capture.isMemoryEvidenceArchive != true else { continue }
+            let body = capture.correctedText ?? capture.ocrText
+            let hasBody = body.unicodeScalars.contains { !CharacterSet.whitespacesAndNewlines.contains($0) }
+            let hasNote = capture.userNote?.unicodeScalars.contains { !CharacterSet.whitespacesAndNewlines.contains($0) } ?? false
+            guard hasBody || hasNote else { continue }
+            let bucket = calendar.startOfDay(for: correctedDates[capture.id] ?? capture.createdAt)
+            eligibleCaptureIDsByDay[bucket, default: []].insert(capture.id)
+        }
+        let recordedDays = Set(eligibleCaptureIDsByDay.keys)
+        let recordCountsByDay = eligibleCaptureIDsByDay.mapValues(\.count)
+
         let snapshot = ReviewPresentationCache.DailyListSnapshot(
             summaries: sorted,
             byID: byID,
             indexByID: indexByID,
             reviewDays: reviewDays,
+            recordedDays: recordedDays,
+            recordCountsByDay: recordCountsByDay,
+            eligibleCaptureIDsByDay: eligibleCaptureIDsByDay,
             rowMeta: rowMeta,
             liveCaptureIDs: live
         )
@@ -166,13 +200,36 @@ extension RecallAppModel {
         }
 
         var highlighted: [UUID: AttributedString] = [:]
+        var liveEvidenceCounts: [UUID: Int] = [:]
         highlighted.reserveCapacity(rows.count + completed.count)
-        for item in rows where !item.detail.isEmpty {
-            highlighted[item.id] = ReviewTextHighlight.attributed(item.detail)
+        liveEvidenceCounts.reserveCapacity(rows.count + completed.count)
+        for item in rows {
+            if !item.detail.isEmpty { highlighted[item.id] = ReviewTextHighlight.attributed(item.detail) }
+            liveEvidenceCounts[item.id] = Set(item.evidenceIDs.filter(live.contains)).count
         }
-        for item in completed where !item.detail.isEmpty && highlighted[item.id] == nil {
-            highlighted[item.id] = ReviewTextHighlight.attributed(item.detail)
+        for item in completed {
+            if !item.detail.isEmpty && highlighted[item.id] == nil {
+                highlighted[item.id] = ReviewTextHighlight.attributed(item.detail)
+            }
+            if liveEvidenceCounts[item.id] == nil {
+                liveEvidenceCounts[item.id] = Set(item.evidenceIDs.filter(live.contains)).count
+            }
         }
+
+        let shownItems = rows + completed
+        let additionalLedgerEntries = summary.ledger.filter { entry in
+            guard entry.evidenceIDs.contains(where: live.contains),
+                  !DailyReviewPresentation.key(entry.title).isEmpty else { return false }
+            return !shownItems.contains { DailySummary.ledgerEntry(entry, matches: $0) }
+        }
+        for entry in additionalLedgerEntries where !entry.detail.isEmpty && highlighted[entry.id] == nil {
+            highlighted[entry.id] = ReviewTextHighlight.attributed(entry.detail)
+        }
+
+        let summaryDay = Calendar.current.startOfDay(for: summary.day)
+        let eligibleToday = listSnapshot.eligibleCaptureIDsByDay[summaryDay] ?? []
+        let coveredIDs = Set(summary.sourceCaptureIDs)
+        let uncoveredCaptureCount = eligibleToday.subtracting(coveredIDs).count
 
         let cleanedOverview: String?
         if let overview = summary.modelOverview, !overview.isEmpty {
@@ -193,7 +250,10 @@ extension RecallAppModel {
             rowsBySection: rowsBySection,
             hasRows: !rows.isEmpty,
             completedActions: completed,
-            highlightedDetails: highlighted
+            additionalLedgerEntries: additionalLedgerEntries,
+            highlightedDetails: highlighted,
+            liveEvidenceCounts: liveEvidenceCounts,
+            uncoveredCaptureCount: uncoveredCaptureCount
         )
         reviewPresentationCache.dailyDetailsKey = key
         reviewPresentationCache.dailyDetails[summary.id] = detail
@@ -325,5 +385,28 @@ extension RecallAppModel {
             }
         }
         return words.isEmpty ? "查看当天回顾" : words.joined(separator: " · ")
+    }
+
+    func resolveTopicFileID(topicID: UUID?, topicName: String?) -> String? {
+        if let topicID {
+            let directID = "topic:" + topicID.uuidString
+            if matterFiles.contains(where: { $0.id == directID }) { return directID }
+        }
+        if let topicName {
+            let trimmed = topicName.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                if let registered = state.topicRegistry.topic(forName: trimmed) {
+                    let regID = "topic:" + registered.id.uuidString
+                    if matterFiles.contains(where: { $0.id == regID }) { return regID }
+                }
+                let canonical = "topic:" + DailyKnowledgeEngine.canonicalKey(trimmed, aliases: state.topicAliases)
+                if matterFiles.contains(where: { $0.id == canonical }) { return canonical }
+                let targetKey = DailyKnowledgeEngine.topicKey(trimmed)
+                if let match = matterFiles.first(where: { DailyKnowledgeEngine.topicKey($0.title) == targetKey }) {
+                    return match.id
+                }
+            }
+        }
+        return nil
     }
 }

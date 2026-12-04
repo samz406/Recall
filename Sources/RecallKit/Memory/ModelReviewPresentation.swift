@@ -33,6 +33,7 @@ public extension ModelReviewResult {
         report.modelCoverage = coverage; report.modelOverview = overview
         report.items = DailySummaryItemParser.modelValidated(values); report.todos = actions
         let ledgerSource = ledger.isEmpty ? items : ledger
+        var claimedHighlightIDs = Set<UUID>()
         report.ledger = ledgerSource.compactMap { item in
             guard let kind = item.kind.flatMap(DailyItemKind.init(rawValue:)) else { return nil }
             let related = facts.filter { item.factIDs.contains($0.id) }
@@ -44,7 +45,15 @@ public extension ModelReviewResult {
                 return DailyLedgerQuote(text: fact.quotes.first ?? fact.detail, sourceIDs: fact.sourceIDs, speaker: speaker)
             }
             let ids = sourceIDs(for: item)
-            return DailyMatterLedgerEntry(topic: item.topic, kind: kind, status: item.status ?? "unknown", section: item.section,
+            let matchedHighlight = report.items.first { highlight in
+                !claimedHighlightIDs.contains(highlight.id)
+                    && highlight.section.rawValue == item.section
+                    && highlight.title == item.title
+                    && highlight.detail == item.detail
+                    && Set(highlight.evidenceIDs) == Set(ids)
+            }
+            if let matchedHighlight { claimedHighlightIDs.insert(matchedHighlight.id) }
+            return DailyMatterLedgerEntry(id: matchedHighlight?.id ?? UUID(), topic: item.topic, kind: kind, status: item.status ?? "unknown", section: item.section,
                 title: item.title, detail: item.detail, ownedByUser: item.ownedByUser ?? false, quotes: quotes, evidenceIDs: ids,
                 occurredAt: related.map(\.recordedAt).min(), category: item.category)
         }

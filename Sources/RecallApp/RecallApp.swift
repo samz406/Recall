@@ -78,6 +78,7 @@ final class RecallAppDelegate: NSObject, NSApplicationDelegate, UNUserNotificati
     ) {
         let reminderID = response.notification.request.content.userInfo["reminderID"] as? String
         let weeklyReportID = response.notification.request.content.userInfo["weeklyReportID"] as? String
+        let dailySummaryID = response.notification.request.content.userInfo["dailySummaryID"] as? String
         let action = response.actionIdentifier
         completionHandler()
         // Complete and snooze buttons are handled in the background; only opening the notification
@@ -94,6 +95,9 @@ final class RecallAppDelegate: NSObject, NSApplicationDelegate, UNUserNotificati
             }
             if let weeklyReportID {
                 NotificationCenter.default.post(name: .recallOpenWeeklyReview, object: nil, userInfo: ["weeklyReportID": weeklyReportID])
+            }
+            if let dailySummaryID {
+                NotificationCenter.default.post(name: .recallOpenDailyReview, object: nil, userInfo: ["dailySummaryID": dailySummaryID])
             }
             if opensApp { Self.activateMainWindow() }
         }

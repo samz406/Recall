@@ -79,9 +79,17 @@ public struct SummaryFeedbackTarget: Codable, Equatable, Identifiable, Sendable 
     public var length: ReviewLength?
     public static func daily(_ summary: DailySummary, item: DailySummaryItem? = nil) -> Self {
         let day = Calendar.current.startOfDay(for: summary.day)
+        let resolvedTopicID: String? = item.flatMap { value in
+            if let id = value.knowledge?.topicID { return "topic:" + id.uuidString }
+            if let topic = value.knowledge?.topic?.trimmingCharacters(in: .whitespacesAndNewlines), !topic.isEmpty {
+                return "topic:" + DailyKnowledgeEngine.topicKey(topic)
+            }
+            return nil
+        }
         return Self(kind: .daily, reportID: summary.id, itemID: item?.id.uuidString,
             revision: SummaryFeedbackLearning.hash(summary), title: "每日回顾 · " + summary.day.formatted(date: .abbreviated, time: .omitted),
             period: ReviewPeriod(start: day, end: Calendar.current.date(byAdding: .day, value: 1, to: day) ?? day),
+            topicID: resolvedTopicID,
             items: (item.map { [$0] } ?? summary.items).map {
                 SummaryFeedbackItem(id: $0.id.uuidString, title: $0.title, detail: $0.detail,
                     section: $0.section.canonical.rawValue, sourceIDs: $0.evidenceIDs)
@@ -216,21 +224,22 @@ public enum SummaryFeedbackLearning {
         for entry in state.summaryFeedback where entry.state == .applied {
             for rule in entry.resolution?.rules ?? [] {
                 guard !entry.disabledRuleIDs.contains(rule.id), rule.allReviews || (rule.reviewKind == kind && rule.templateID == templateID),
-                      rule.topicID == nil || rule.topicID == topicID else { continue }
+                      rule.topicID == nil || rule.topicID == topicID || (kind == .daily && topicID == nil) else { continue }
+                let key = rule.topicID == nil ? rule.kind.dimension : (rule.kind.dimension + "|" + rule.topicID!)
                 // Narrow context beats global regardless of which feedback was submitted last.
-                if let old = result[rule.kind.dimension], old.topicID != nil && rule.topicID == nil { continue }
-                if let old = result[rule.kind.dimension], !old.allReviews && rule.allReviews { continue }
-                result[rule.kind.dimension] = rule
+                if let old = result[key], old.topicID != nil && rule.topicID == nil { continue }
+                if let old = result[key], !old.allReviews && rule.allReviews { continue }
+                result[key] = rule
             }
         }
-        return result.values.sorted { $0.kind.rawValue < $1.kind.rawValue }
+        return result.values.sorted { ($0.kind.rawValue, $0.topicID ?? "") < ($1.kind.rawValue, $1.topicID ?? "") }
     }
     public static func context(in state: RecallState, kind: SummaryFeedbackKind, templateID: String? = nil, topicID: String? = nil) -> String {
         let policies = rules(in: state, kind: kind, templateID: templateID, topicID: topicID)
         let allowed = Set(state.correctedForAnalysis().captures.map(\.id))
         let cases = state.summaryFeedback.filter { entry in
             entry.state == .applied && entry.target.kind == kind && entry.target.templateID == templateID
-                && (entry.target.topicID == nil || entry.target.topicID == topicID)
+                && (entry.target.topicID == nil || entry.target.topicID == topicID || (kind == .daily && topicID == nil))
                 && entry.resolution?.diagnosis != .expression
                 && Set(entry.sourceVersions.keys).isSubset(of: allowed)
                 && entry.sourceVersions.allSatisfy { id, version in
