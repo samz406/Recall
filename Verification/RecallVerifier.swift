@@ -484,6 +484,33 @@ struct RecallVerifier {
         let linkText = "需要核对设计文档 https://example.com/design 并完成权限校验"
         try expect(LocalSummary.make(from: linkText)?.contains("权限校验") == true, "清理网址误删了同一行的有效内容")
         try expect(LocalSummary.make(from: linkText)?.contains("example.com") == false, "正文中的网址没有清理")
+        let screen = """
+        Orca
+        帮助
+        Gmaker 后台运营
+        功能目录
+        扣费规则
+        moxt/1026/5d7d5332-9df
+        4985b644-c29
+        C TokenHub
+        后续会话多次因模型服务返回 503，无可用账户及代理隧道连接失败而中断
+        """
+        var screenCapture = makeCapture(text: screen, app: "Orca")
+        screenCapture.summary = "Orca：moxt/1026/5d7d5332-9df"
+        let excerpt = SourceEvidenceExcerpt.text(for: screenCapture) ?? ""
+        try expect(excerpt.contains("503") && excerpt.contains("代理隧道"), "来源摘录没有保留支撑进展的正文")
+        try expect(!excerpt.contains("moxt/") && !excerpt.contains("功能目录") && !excerpt.contains("TokenHub"), "来源摘录仍是会话路径或界面菜单")
+        try expect(LocalSummary.make(from: screen)?.contains("moxt/") != true, "摘要仍收进了会话路径")
+        var chromeOnly = makeCapture(text: "Orca\n帮助\n功能目录\nmoxt/1026/5d7d5332-9df\n4985b644-c29", app: "Orca")
+        chromeOnly.summary = "Orca：moxt/1026/5d7d5332-9df"
+        try expect(SourceEvidenceExcerpt.text(for: chromeOnly) == nil, "只有界面和会话路径时仍生成了伪摘录")
+        chromeOnly.manualMatter = ManualMatterNote(
+            title: "套餐档位",
+            detail: "后台改档仍被 503 挡住，功能没有落地。",
+            status: .blocked,
+            eventAt: .now
+        )
+        try expect(SourceEvidenceExcerpt.text(for: chromeOnly)?.contains("功能没有落地") == true, "手写进展没有优先于截图识别文本")
         let longText = "完成验证：" + String(repeating: "事务一致性与权限校验", count: 40)
         let bounded = LocalSummary.make(from: longText) ?? ""
         try expect(bounded.count == 240 && bounded.hasSuffix("…"), "长摘要没有在限制内明确显示省略")

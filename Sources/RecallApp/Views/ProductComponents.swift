@@ -335,21 +335,91 @@ struct RecallSourcesView: View {
                     let sources = model.state.captures.filter { ids.contains($0.id) }
                     if sources.isEmpty { Text(RecallLocalization.text("来源已删除或不再可用。")) }
                     ForEach(sources) { source in
-                        VStack(alignment: .leading, spacing: 10) {
-                            Text((source.sourceAppName ?? "记录") + " · " + source.createdAt.formatted()).font(.caption).foregroundStyle(RecallPalette.secondary)
-                            Text(source.ocrText).font(RecallTypography.body).textSelection(.enabled)
-                            HStack {
-                                Button(RecallLocalization.text("在时间线定位")) { dismiss(); model.destination = .record(source.id) }
-                                Menu(RecallLocalization.text("更正这条记录")) {
-                                    Button(RecallLocalization.text("不是我说的")) { model.correctMatter(MatterCorrection(evidenceIDs: [source.id], kind: .notMine)); dismiss() }
-                                    Button(RecallLocalization.text("内容不准确")) { model.correctMatter(MatterCorrection(evidenceIDs: [source.id], kind: .inaccurate)); dismiss() }
-                                }
-                            }
-                        }.padding(16).frame(maxWidth: .infinity, alignment: .leading)
-                            .background(RecallPalette.surface, in: RoundedRectangle(cornerRadius: 12))
+                        SourceEvidenceCard(source: source) {
+                            dismiss()
+                            model.destination = .record(source.id)
+                        } onCorrect: { kind in
+                            model.correctMatter(MatterCorrection(evidenceIDs: [source.id], kind: kind))
+                            dismiss()
+                        }
                     }
                 }.padding(24)
             }.clipped()
         }.frame(minWidth: 600, idealWidth: 720, minHeight: 430, idealHeight: 650)
+    }
+}
+
+private struct SourceEvidenceCard: View {
+    @EnvironmentObject var model: RecallAppModel
+    let source: CaptureRecord
+    let onOpen: () -> Void
+    let onCorrect: (MatterCorrectionKind) -> Void
+    @State private var thumbnail: NSImage?
+
+    var body: some View {
+        let excerpt = SourceEvidenceExcerpt.text(for: source)
+        VStack(alignment: .leading, spacing: 10) {
+            Text((source.sourceAppName ?? "记录") + " · " + source.createdAt.formatted())
+                .font(.caption).foregroundStyle(RecallPalette.secondary)
+            HStack(alignment: .top, spacing: 12) {
+                if let thumbnail {
+                    Image(nsImage: thumbnail)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: 88, height: 64)
+                        .clipShape(RoundedRectangle(cornerRadius: 6))
+                        .accessibilityLabel(RecallLocalization.both("来源截图", "Source screenshot"))
+                }
+                Group {
+                    if let excerpt {
+                        Text(excerpt)
+                            .font(RecallTypography.body)
+                            .textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
+                    } else {
+                        Text(RecallLocalization.both(
+                            "这条来源没有抽出可核对的正文。",
+                            "Nothing in this source could be checked against the point."
+                        ))
+                        .font(RecallTypography.body)
+                        .foregroundStyle(RecallPalette.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            if !source.ocrText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                DisclosureGroup(RecallLocalization.both("原始记录", "Original text")) {
+                    Text(RecallLocalization.both(
+                        "以下是当时保存的识别文本，可能包含界面文字和识别误差。",
+                        "Saved recognition text. It can include interface labels and recognition errors."
+                    ))
+                    .font(.caption)
+                    .foregroundStyle(RecallPalette.secondary)
+                    Text(source.ocrText)
+                        .font(.caption)
+                        .foregroundStyle(RecallPalette.secondary)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.top, 4)
+                }
+                .font(.caption)
+                .foregroundStyle(RecallPalette.secondary)
+            }
+            HStack {
+                Button(RecallLocalization.both("打开这条记忆", "Open this memory"), action: onOpen)
+                Menu(RecallLocalization.text("更正这条记录")) {
+                    Button(RecallLocalization.text("不是我说的")) { onCorrect(.notMine) }
+                    Button(RecallLocalization.text("内容不准确")) { onCorrect(.inaccurate) }
+                }
+            }
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RecallPalette.surface, in: RoundedRectangle(cornerRadius: 12))
+        .task(id: source.id) {
+            guard let path = source.imageRelativePath else { thumbnail = nil; return }
+            thumbnail = NSImage(contentsOf: model.storage.screenshotURL(relativePath: path))
+        }
     }
 }

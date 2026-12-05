@@ -2106,36 +2106,36 @@ private struct TopicDetailContentView: View {
     }
 
     private func sourcePreviewHelp(_ record: CaptureRecord) -> String {
-        let windowTitle = record.windowTitle?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let name = windowTitle.isEmpty ? (record.sourceAppName ?? t("记录", "Record")) : windowTitle
-        let excerpt = String(record.ocrText.prefix(80)).replacingOccurrences(of: "\n", with: " ")
+        let name = sourcePreviewTitle(record)
+        let excerpt = SourceEvidenceExcerpt.text(for: record)?.replacingOccurrences(of: "\n", with: " ") ?? ""
         return excerpt.isEmpty ? name : name + " — " + excerpt
     }
 
+    private func sourcePreviewTitle(_ record: CaptureRecord) -> String {
+        let app = record.sourceAppName ?? t("记录", "Record")
+        let window = record.windowTitle?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !window.isEmpty, !LocalSummary.containsSessionPath(window) else { return app }
+        return window
+    }
+
     private func sourcePreview(_ record: CaptureRecord) -> some View {
-        let windowTitle = record.windowTitle?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let summary = record.summary?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let title = windowTitle.isEmpty ? (record.sourceAppName ?? t("记录", "Record")) : windowTitle
-        let excerpt = (summary.isEmpty ? String(record.ocrText.prefix(180)) : summary)
-            .replacingOccurrences(of: "\n", with: " ")
+        let excerpt = SourceEvidenceExcerpt.text(for: record)?.replacingOccurrences(of: "\n", with: " ")
         return VStack(alignment: .leading, spacing: 6) {
-            Text(title)
+            Text(sourcePreviewTitle(record))
                 .font(.system(size: 12.5, weight: .semibold))
                 .foregroundStyle(RecallPalette.text)
                 .lineLimit(2)
             Text(record.createdAt.formatted(date: .abbreviated, time: .shortened))
                 .font(RecallTypography.annotation)
                 .foregroundStyle(RecallPalette.secondary)
-            if !excerpt.isEmpty {
-                Text(excerpt)
-                    .font(RecallTypography.annotation)
-                    .foregroundStyle(RecallPalette.secondary)
-                    .lineLimit(4)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
+            Text(excerpt ?? t("这条来源没有可核对的摘录。", "This source has no usable excerpt."))
+                .font(RecallTypography.annotation)
+                .foregroundStyle(RecallPalette.secondary)
+                .lineLimit(4)
+                .fixedSize(horizontal: false, vertical: true)
         }
         .padding(12)
-        .frame(width: 260, alignment: .leading)
+        .frame(width: 280, alignment: .leading)
     }
 
     // MARK: - Minimal Inline Progress Composer & Topic Instructions

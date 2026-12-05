@@ -107,7 +107,7 @@ public enum LocalSummary {
         result = result.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
         let trimmed = result.trimmingCharacters(in: .whitespacesAndNewlines.union(.punctuationCharacters))
         let key = trimmed.lowercased()
-        if interfaceLabels.contains(key) { return "" }
+        if interfaceLabels.contains(key) || containsSessionPath(trimmed) { return "" }
         // OCR often bundles a browser title with its address or an icon character.
         if trimmed.range(of: #"(?i)^[\W\d]*(?:[a-z]\s+)?(?:chatgpt|claude|gemini|new chat|google chrome|safari)[\W\d]*$"#, options: .regularExpression) != nil {
             return ""
@@ -119,6 +119,24 @@ public enum LocalSummary {
         text.count > limit ? String(text.prefix(limit - 1)) + "…" : text
     }
 
+    /// Session ids and capture paths are provenance for the pipeline, not something to read.
+    public static func containsSessionPath(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.range(of: #"(?i)moxt/\d+/"#, options: .regularExpression) != nil { return true }
+        if trimmed.range(of: #"^[0-9a-fA-F]{6,}(?:-[0-9a-fA-F]+)+$"#, options: .regularExpression) != nil { return true }
+        return false
+    }
+
+    /// A sentence that can stand in for a source. Short interface labels and session paths cannot.
+    static func isEvidenceSentence(_ sentence: String) -> Bool {
+        let trimmed = sentence.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count >= 4, trimmed.contains(where: \.isLetter), !containsSessionPath(trimmed) else { return false }
+        if interfaceLabels.contains(trimmed.lowercased()) { return false }
+        if cues.contains(where: { trimmed.lowercased().contains($0) }) { return true }
+        if trimmed.count >= 18 { return true }
+        return trimmed.count >= 12 && trimmed.contains(where: { "，。！？!?；;".contains($0) })
+    }
+
     private static func sentenceScore(_ sentence: String, position: Int) -> Double {
         let normalized = sentence.lowercased()
         var score = max(0, 0.2 - Double(position) * 0.01)
@@ -126,5 +144,47 @@ public enum LocalSummary {
         if (12...180).contains(sentence.count) { score += 0.18 }
         if sentence.count > 300 { score -= 0.25 }
         return score
+    }
+}
+
+/// What a source chip or the 内容依据 sheet should show.
+/// Understood facts and notes the user wrote come first. Screenshot text is reduced
+/// to sentences that read as content. Session paths and interface chrome stay out.
+public enum SourceEvidenceExcerpt {
+    public static func text(for capture: CaptureRecord, limit: Int = 240) -> String? {
+        if let note = capture.manualMatter {
+            let detail = note.detail.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !detail.isEmpty { return LocalSummary.bounded(detail, limit: limit) }
+        }
+        if let note = capture.userNote?.trimmingCharacters(in: .whitespacesAndNewlines), !note.isEmpty {
+            return LocalSummary.bounded(note, limit: limit)
+        }
+        if let facts = capture.understanding?.facts, !facts.isEmpty {
+            let lines = facts.prefix(2).compactMap(factLine)
+            if !lines.isEmpty {
+                return LocalSummary.bounded(lines.joined(separator: "\n"), limit: limit)
+            }
+        }
+        let body = capture.correctedText ?? capture.ocrText
+        if let excerpt = excerpt(from: body, limit: limit) { return excerpt }
+        if let stored = capture.summary, let excerpt = excerpt(from: stored, limit: limit) { return excerpt }
+        return nil
+    }
+
+    private static func factLine(_ fact: UnderstoodFact) -> String? {
+        let subject = fact.subject.trimmingCharacters(in: .whitespacesAndNewlines)
+        let detail = fact.detail.trimmingCharacters(in: .whitespacesAndNewlines)
+        let line = subject.isEmpty ? detail : (detail.isEmpty ? subject : subject + "：" + detail)
+        guard line.count >= 8, line.contains(where: \.isLetter), !LocalSummary.containsSessionPath(line) else { return nil }
+        return line
+    }
+
+    private static func excerpt(from text: String, limit: Int) -> String? {
+        let selected = LocalSummary.rankedSentences(from: text)
+            .filter { LocalSummary.isEvidenceSentence($0.text) }
+            .prefix(2)
+            .sorted { $0.position < $1.position }
+        guard !selected.isEmpty else { return nil }
+        return LocalSummary.bounded(selected.map(\.text).joined(separator: "；"), limit: limit)
     }
 }
