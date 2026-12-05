@@ -1067,6 +1067,8 @@ struct QuickProgressSheet: View {
     @State private var markAsNextStep: Bool
     @State private var isSaving = false
     @State private var saveError: String?
+    /// True while the caret is in the editor, including while an input method is still composing.
+    @State private var detailInputActive = false
 
     init(
         draft: QuickProgressDraft,
@@ -1167,9 +1169,12 @@ struct QuickProgressSheet: View {
                         .frame(height: 112)
                         .padding(8)
                         .background(RecallPalette.surface, in: RoundedRectangle(cornerRadius: 10))
+                        .background(EditorCaretActivity { detailInputActive = $0 })
                         .overlay(RoundedRectangle(cornerRadius: 10).stroke(RecallPalette.border, lineWidth: 1))
 
-                    if detail.isEmpty {
+                    // Marked IME text is drawn before it reaches `detail`. Hide the hint
+                    // once the caret is in the field so it does not sit on the composing text.
+                    if detail.isEmpty && !detailInputActive {
                         Text(status == .completed
                              ? t("写一句最终结果或验收结论…", "Jot down the final outcome or verification result…")
                              : t("写下这次推进了什么、卡在哪，或写一句“下一步：…”留给下次接手…", "Write what moved forward, what blocked you, or “Next step: …” for next time…"))
@@ -1234,6 +1239,66 @@ struct QuickProgressSheet: View {
         .frame(width: 540)
         .disabled(isSaving)
         .interactiveDismissDisabled(isSaving)
+    }
+}
+
+/// Reports when the nearest text view owns the caret or is composing marked text.
+private struct EditorCaretActivity: NSViewRepresentable {
+    var onChange: (Bool) -> Void
+
+    func makeNSView(context: Context) -> Probe {
+        let probe = Probe()
+        probe.onChange = onChange
+        return probe
+    }
+
+    func updateNSView(_ nsView: Probe, context: Context) {
+        nsView.onChange = onChange
+    }
+
+    final class Probe: NSView {
+        var onChange: ((Bool) -> Void)?
+        private var last = false
+        private var observing = false
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            guard window != nil, !observing else { return }
+            observing = true
+            let center = NotificationCenter.default
+            center.addObserver(self, selector: #selector(refresh), name: NSText.didBeginEditingNotification, object: nil)
+            center.addObserver(self, selector: #selector(refresh), name: NSText.didEndEditingNotification, object: nil)
+            center.addObserver(self, selector: #selector(refresh), name: NSText.didChangeNotification, object: nil)
+            center.addObserver(self, selector: #selector(refresh), name: NSTextView.didChangeSelectionNotification, object: nil)
+        }
+
+        @objc private func refresh() {
+            guard let editor = nearestTextView() else { return }
+            let active = editor.window?.firstResponder === editor || editor.hasMarkedText()
+            guard active != last else { return }
+            last = active
+            let report = onChange
+            DispatchQueue.main.async { report?(active) }
+        }
+
+        private func nearestTextView() -> NSTextView? {
+            var ancestor: NSView? = self
+            var depth = 0
+            while let current = ancestor, depth < 8 {
+                if let text = Self.findTextView(in: current, skip: self) { return text }
+                ancestor = current.superview
+                depth += 1
+            }
+            return nil
+        }
+
+        private static func findTextView(in view: NSView, skip: NSView) -> NSTextView? {
+            if view !== skip, let text = view as? NSTextView { return text }
+            for child in view.subviews where child !== skip {
+                if let found = findTextView(in: child, skip: skip) { return found }
+            }
+            return nil
+        }
     }
 }
 

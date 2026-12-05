@@ -33,32 +33,36 @@ struct RecallRootView: View {
             .background(RecallPalette.background)
             .toolbar {
                 activityToolbar
-                // Separate toolbar items so macOS can move what does not fit into
-                // the system overflow menu. A single HStack was clipped at the edge.
-                if let back = returnSection {
-                    ToolbarItem(id: "recall-return", placement: .automatic) {
-                        Button { section = back; returnSection = nil } label: { Label(RecallLocalization.text("返回"), systemImage: "arrow.left") }
-                    }
-                }
-                ToolbarItem(id: "recall-record", placement: .automatic) {
-                    Menu {
-                        if let target = model.lastExternalTarget, let rule = model.state.rules.first(where: { $0.template == .manualMoment && $0.isEnabled }) {
-                            Button(RecallLocalization.both("记录：", "Record: ") + target.appName) { model.record(rule: rule, targetOverride: target) }.disabled(model.isRecording || model.state.privacy.screenCapturePaused)
+                // The topic panel is drawn in the content view, under the AppKit toolbar.
+                // Hide these items while it is open so their pills do not sit on top of the dimming layer.
+                if model.topicToOpen == nil {
+                    // Separate toolbar items so macOS can move what does not fit into
+                    // the system overflow menu. A single HStack was clipped at the edge.
+                    if let back = returnSection {
+                        ToolbarItem(id: "recall-return", placement: .automatic) {
+                            Button { section = back; returnSection = nil } label: { Label(RecallLocalization.text("返回"), systemImage: "arrow.left") }
                         }
-                        Button(RecallLocalization.both("写一条记录", "Write a record")) { model.showsTextEntry = true }
-                        Button(RecallLocalization.both("保存剪贴板文字", "Save clipboard text")) { model.saveClipboard() }
-                        Button(RecallLocalization.both("导入文件…", "Import files…")) { importFilesPanel() }
-                        Button(RecallLocalization.both("会议记录", "Meeting moments")) { model.showsMeetingPanel = true }
-                    } label: { Label(RecallLocalization.text("记录此刻"), systemImage: "plus.square") }
-                }
-                ToolbarItem(id: "recall-search", placement: .automatic) {
-                    Button { model.showsGlobalSearch = true } label: { Label(RecallLocalization.text("搜索记忆"), systemImage: "magnifyingglass") }
-                        .keyboardShortcut("f", modifiers: [.command, .shift])
-                        .labelStyle(.titleAndIcon)
-                }
-                ToolbarItem(id: "recall-tasks", placement: .automatic) {
-                    Button { model.showsTaskHistory.toggle() } label: { Label(RecallLocalization.text("处理任务"), systemImage: model.tasks.contains(where: \.isRunning) ? "clock.badge" : "clock") }
-                        .labelStyle(.titleAndIcon).help(RecallLocalization.text("查看处理进度和结果")).popover(isPresented: $model.showsTaskHistory) { RecallTaskHistory().environmentObject(model) }
+                    }
+                    ToolbarItem(id: "recall-record", placement: .automatic) {
+                        Menu {
+                            if let target = model.lastExternalTarget, let rule = model.state.rules.first(where: { $0.template == .manualMoment && $0.isEnabled }) {
+                                Button(RecallLocalization.both("记录：", "Record: ") + target.appName) { model.record(rule: rule, targetOverride: target) }.disabled(model.isRecording || model.state.privacy.screenCapturePaused)
+                            }
+                            Button(RecallLocalization.both("写一条记录", "Write a record")) { model.showsTextEntry = true }
+                            Button(RecallLocalization.both("保存剪贴板文字", "Save clipboard text")) { model.saveClipboard() }
+                            Button(RecallLocalization.both("导入文件…", "Import files…")) { importFilesPanel() }
+                            Button(RecallLocalization.both("会议记录", "Meeting moments")) { model.showsMeetingPanel = true }
+                        } label: { Label(RecallLocalization.text("记录此刻"), systemImage: "plus.square") }
+                    }
+                    ToolbarItem(id: "recall-search", placement: .automatic) {
+                        Button { model.showsGlobalSearch = true } label: { Label(RecallLocalization.text("搜索记忆"), systemImage: "magnifyingglass") }
+                            .keyboardShortcut("f", modifiers: [.command, .shift])
+                            .labelStyle(.titleAndIcon)
+                    }
+                    ToolbarItem(id: "recall-tasks", placement: .automatic) {
+                        Button { model.showsTaskHistory.toggle() } label: { Label(RecallLocalization.text("处理任务"), systemImage: model.tasks.contains(where: \.isRunning) ? "clock.badge" : "clock") }
+                            .labelStyle(.titleAndIcon).help(RecallLocalization.text("查看处理进度和结果")).popover(isPresented: $model.showsTaskHistory) { RecallTaskHistory().environmentObject(model) }
+                    }
                 }
             }
         }
@@ -178,7 +182,7 @@ struct RecallRootView: View {
 
     @ToolbarContentBuilder
     private var activityToolbar: some ToolbarContent {
-        if model.isRecording {
+        if model.isRecording && model.topicToOpen == nil {
             #if compiler(>=6.2)
             if #available(macOS 26.0, *) {
                 activityToolbarItem.sharedBackgroundVisibility(.hidden)
