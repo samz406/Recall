@@ -79,7 +79,7 @@ public extension ModelReviewResult {
         report.modelCoverage = coverage; report.modelOverview = overview
         report.dailySynthesisVersion = dailySynthesisVersion
         report.digestTopicIDs = rows.map(\.id); report.feedbackRevision = SummaryFeedbackLearning.revision(in: state)
-        report.topicGrouping = state.topicGroups
+        report.topicGrouping = dailySynthesisVersion == nil ? state.topicGroups : nil
         return report
     }
     private static func status(_ value: String) -> WorkEpisodeStatus {

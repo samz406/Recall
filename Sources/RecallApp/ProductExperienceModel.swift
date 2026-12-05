@@ -215,14 +215,21 @@ extension RecallAppModel {
     }
     @discardableResult
     func beginTask(_ kind: String, target: String, phase: String, reviewDay: Date? = nil,
+                   weeklyVersionKey: String? = nil,
                    replacingDailyReviewID: UUID? = nil, retry: (() -> Void)? = nil) -> UUID {
         var task = RecallTaskStatus(kind: kind, target: target, phase: phase, reviewDay: reviewDay)
+        task.weeklyVersionKey = weeklyVersionKey
         task.replacingDailyReviewID = replacingDailyReviewID
         tasks.removeAll { !$0.isRunning && Date.now.timeIntervalSince($0.startedAt) > 86_400 }
         if let reviewDay {
             tasks.removeAll { previous in
                 !previous.isRunning && previous.kind == kind
                     && previous.reviewDay.map { Calendar.current.isDate($0, inSameDayAs: reviewDay) } == true
+            }
+        }
+        if let weeklyVersionKey {
+            tasks.removeAll { previous in
+                !previous.isRunning && previous.kind == kind && previous.weeklyVersionKey == weeklyVersionKey
             }
         }
         if tasks.count >= 20, let index = tasks.lastIndex(where: { !$0.isRunning }) { tasks.remove(at: index) }

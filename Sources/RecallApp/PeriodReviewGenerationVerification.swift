@@ -186,9 +186,10 @@ extension RecallLayoutPreviews {
                       saved.weeklyReports.first?.supplementaryRows.count == 2 else {
                     throw PeriodGenerationFailure(errorDescription: "导出或重启之后再次漏掉第五项之后的内容")
                 }
-                let sourceLabel = RecallLocalization.both("来源记录提到：", "The source record says: ")
+                let sourceTag = RecallLocalization.both("（资料记录）", " (Source record)")
                 let requestLabel = RecallLocalization.both("模型请求 \(expectedCalls) 次", "\(expectedCalls) model requests")
-                guard export?.contains(sourceLabel) == false, report.supplementaryMarkdown.contains(sourceLabel),
+                guard export?.contains(sourceTag) == false, report.supplementaryMarkdown.contains(sourceTag),
+                      report.supplementaryRows.allSatisfy({ $0.isSourceOnly && !$0.title.hasPrefix("相关记录：") && !$0.summary.hasPrefix("来源记录提到：") }),
                       model.tasks.contains(where: { $0.state == .succeeded && $0.detail?.contains(requestLabel) == true }),
                       model.diagnosticEntries.contains(where: { $0.source == "WeeklyReview" && $0.metadata["generation"] == "period-from-daily-v4"
                           && $0.metadata["modelCalls"] == String(expectedCalls) && $0.metadata["sourceNotes"] == "2"
@@ -251,7 +252,7 @@ extension RecallLayoutPreviews {
     @MainActor private static func verifyEmptyBodyAndBackfillChain(state seed: RecallState, period: ReviewPeriod) async throws {
         func wait(_ model: RecallAppModel) async throws {
             for _ in 0..<800 {
-                if !model.isGeneratingWeeklyReview && !model.isGeneratingDailySummary && model.pendingPeriodReview == nil { return }
+                if !model.isGeneratingWeeklyReview && !model.isGeneratingDailySummary && model.pendingPeriodReview == nil && model.queuedWeeklyReviews.isEmpty { return }
                 try await Task.sleep(for: .milliseconds(10))
             }
             throw PeriodGenerationFailure(errorDescription: "补生成与周期回顾没有在时限内结束")
@@ -293,12 +294,32 @@ extension RecallLayoutPreviews {
               let saved = model.state.weeklyReports.first, !saved.hasNoBody, model.weeklyReportToOpen == saved.id else {
             throw PeriodGenerationFailure(errorDescription: "补生成后没有自动生成周期回顾（每日 \(counts.daily) 次，周期 \(counts.period) 次）")
         }
-        // 3. Regenerating the same range adds a version, grouped under one review.
+        // 3. Regenerating the same range adds a version, grouped under one review; concurrent requests queue, deduplicate and support cancellation.
+        let workTemplate = ReviewTemplate(kind: .work)
+        let projectTemplate = ReviewTemplate(kind: .project)
         model.generateWeeklyReview(period: period, template: ReviewTemplate(kind: .personal), scope: ReviewScope())
+        model.generateWeeklyReview(period: period, template: workTemplate, scope: ReviewScope())
+        model.generateWeeklyReview(period: period, template: workTemplate, scope: ReviewScope()) // duplicate ignored
+        model.generateWeeklyReview(period: period, template: projectTemplate, scope: ReviewScope())
+        let workKey = WeeklyReport.versionKey(period: period, template: workTemplate, scope: ReviewScope())
+        let projectKey = WeeklyReport.versionKey(period: period, template: projectTemplate, scope: ReviewScope())
+        guard model.queuedWeeklyReviews.count == 2,
+              model.weeklyQueuePosition(for: workKey) == 1,
+              model.weeklyQueuePosition(for: projectKey) == 2 else {
+            throw PeriodGenerationFailure(errorDescription: "周期回顾连续点击没有正确入队或去重")
+        }
+        model.cancelQueuedWeeklyReview(versionKey: projectKey)
+        guard model.queuedWeeklyReviews.count == 1, model.weeklyQueuePosition(for: projectKey) == nil else {
+            throw PeriodGenerationFailure(errorDescription: "取消排队项失败")
+        }
         try await wait(model)
         let groups = ReviewVersionGroup.groups(model.state.weeklyReports)
-        guard model.state.weeklyReports.count == 2, groups.count == 1, groups[0].versions.count == 2 else {
-            throw PeriodGenerationFailure(errorDescription: "同一时间段重新生成没有归为同一份回顾的新版本")
+        guard model.state.weeklyReports.count == 3,
+              groups.count == 2,
+              groups.contains(where: { $0.latest.template.kind == .personal && $0.versions.count == 2 }),
+              groups.contains(where: { $0.latest.template.kind == .work && $0.versions.count == 1 }),
+              !groups.contains(where: { $0.latest.template.kind == .project }) else {
+            throw PeriodGenerationFailure(errorDescription: "排队串行生成结果不正确，或已取消项仍被生成")
         }
 
         // 4. Today already has a morning review, then afternoon records arrive: backfill refreshes today (preserving old version) before period synthesis.

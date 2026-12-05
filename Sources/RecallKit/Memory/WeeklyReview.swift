@@ -139,6 +139,25 @@ public struct ReviewPeriod: Codable, Equatable, Sendable {
     public var label: String {
         ReviewPeriodFormattingCache.shared.label(start: start, end: end, timeZoneIdentifier: timeZoneIdentifier)
     }
+    /// Collapses progressive snapshots within the same calendar week (or month) into one review group,
+    /// while keeping rolling/custom ranges keyed by their exact boundaries.
+    var versionBucketKey: String {
+        let cal = calendar
+        let startStamp = Int(start.timeIntervalSince1970)
+        if let weekInterval = cal.dateInterval(of: .weekOfYear, for: start),
+           weekInterval.start == start,
+           let weekEnd = cal.date(byAdding: .day, value: 7, to: start),
+           end > start, end <= weekEnd {
+            return "week:\(startStamp)"
+        }
+        if let monthInterval = cal.dateInterval(of: .month, for: start),
+           monthInterval.start == start,
+           let weekAfterStart = cal.date(byAdding: .day, value: 7, to: start),
+           end > weekAfterStart, end <= monthInterval.end {
+            return "month:\(startStamp)"
+        }
+        return "\(startStamp)|\(Int(end.timeIntervalSince1970))"
+    }
     public static func make(_ kind: ReviewPeriodKind, at now: Date = .now, calendar input: Calendar = .current) -> ReviewPeriod {
         var calendar = input; calendar.firstWeekday = 2; calendar.minimumDaysInFirstWeek = 4
         let day = calendar.startOfDay(for: now)
@@ -282,10 +301,13 @@ public struct WeeklyReport: Codable, Identifiable, Equatable, Sendable {
     public var isReadable: Bool { invalidatedAt == nil }
     /// Readable but nothing reaches the body: everything went to related records, or nothing was found.
     public var hasNoBody: Bool { isReadable && editedMarkdown == nil && readingRows.isEmpty }
-    /// Reports of the same period, template and scope are versions of one review.
-    public var versionKey: String {
+    /// Reports of the same calendar week/month (or exact custom range), template and scope are versions of one review.
+    public static func versionKey(period: ReviewPeriod, template: ReviewTemplate, scope: ReviewScope) -> String {
         let topics = scope.topicIDs.sorted().joined(separator: ",")
-        return "\(Int(period.start.timeIntervalSince1970))|\(Int(period.end.timeIntervalSince1970))|\(period.timeZoneIdentifier)|\(template.id)|\(scope.useSelectedTopics)|\(topics)"
+        return "\(period.versionBucketKey)|\(period.timeZoneIdentifier)|\(template.id)|\(scope.useSelectedTopics)|\(topics)"
+    }
+    public var versionKey: String {
+        Self.versionKey(period: period, template: template, scope: scope)
     }
     public var overview: String { isReadable ? (modelOverview ?? (modelCoverage == nil ? digestOverview : "")) : "" }
 
@@ -316,7 +338,8 @@ public struct WeeklyReport: Codable, Identifiable, Equatable, Sendable {
             guard !rows.isEmpty else { continue }
             lines += ["## " + heading(section), ""]
             for row in rows {
-                lines += ["### " + row.title, ""]
+                let suffix = row.isSourceOnly ? RecallLocalization.both("（资料记录）", " (Source record)") : ""
+                lines += ["### " + row.title + suffix, ""]
                 if !row.summary.isEmpty { lines += [row.summary, ""] }
                 if let action = row.action { lines += ["已明确的后续安排：" + action, ""] }
             }
@@ -593,7 +616,6 @@ public struct WeeklyReviewEngine: Sendable {
 
     public static func sourcesUnchanged(_ report: WeeklyReport, in state: RecallState, knowledge: MemoryKnowledge? = nil) -> Bool {
         if report.dailySynthesisVersion != nil, report.sourceVersions.values.allSatisfy({ $0.hasPrefix("memory2:") }) {
-            guard report.topicGrouping == nil || report.topicGrouping == state.topicGroups else { return false }
             let ids = report.sourceIDs
             let sources = Dictionary(uniqueKeysWithValues: state.captures.filter { ids.contains($0.id) }.map { ($0.id, $0) })
             guard report.sourceVersions.allSatisfy({ id, version in
@@ -601,10 +623,28 @@ public struct WeeklyReviewEngine: Sendable {
             }) else { return false }
             return MemoryKnowledgeEngine().dailyReviewSourcesUsable(ids, in: state, knowledge: knowledge)
         }
-        return (report.topicGrouping == nil || report.topicGrouping == state.topicGroups) && report.sourceVersions.allSatisfy { id, version in
+        let groupingMatches: Bool = {
+            guard let saved = report.topicGrouping else { return true }
+            return relevantTopicGroups(saved, for: report) == relevantTopicGroups(state.topicGroups, for: report)
+        }()
+        return groupingMatches && report.sourceVersions.allSatisfy { id, version in
             version.hasPrefix("memory2:") ? sourceVersion(id: id, state: state) == version : legacySourceVersion(id: id, state: state) == version
         } && (knowledge.map { MemoryKnowledgeEngine().sourcesUsable(report.sourceIDs, in: state, knowledge: $0) }
             ?? MemoryKnowledgeEngine().sourcesUsable(report.sourceIDs, in: state))
+    }
+
+    private static func relevantTopicGroups(_ groups: [MemoryTopicGroup], for report: WeeklyReport) -> [MemoryTopicGroup] {
+        let reportSources = report.sourceIDs
+        let reportItemIDs = Set(report.items.map(\.id))
+        return groups.filter { group in
+            if reportItemIDs.contains(group.id) || !reportItemIDs.isDisjoint(with: group.memberIDs) {
+                return true
+            }
+            if let sourceIDs = group.sourceIDs {
+                return !reportSources.isDisjoint(with: sourceIDs)
+            }
+            return true
+        }
     }
 
     private func excerpt(_ event: MatterEvent) -> ReviewExcerpt {

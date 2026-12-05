@@ -164,16 +164,21 @@ extension PeriodReviewFromDaily {
     }
 
     func recordOverview(_ draft: Draft, prepared: Prepared) -> String {
-        var headlines: [String] = []
-        for item in draft.items {
-            let sourceOnly = item.evidence.allSatisfy { evidence in
+        func isSourceOnly(_ item: Draft.Item) -> Bool {
+            item.evidence.allSatisfy { evidence in
                 guard let entry = prepared.entries[evidence.id] else { return true }
                 return !entry.knowledge.ownedByUser || entry.knowledge.kind == .reference
             }
-            let title = (sourceOnly ? RecallLocalization.both("相关记录：", "Source record: ") : "") + item.title
+        }
+        let primaryItems = draft.items.filter { $0.section != "notes" && !isSourceOnly($0) }
+        let selected = primaryItems.isEmpty ? draft.items : primaryItems
+        var headlines: [String] = []
+        for item in selected {
+            let sourceOnly = isSourceOnly(item)
+            let title = sourceOnly ? item.title + RecallLocalization.both("（资料）", " (source)") : item.title
             if (headlines + [title]).joined(separator: "；").count > 140 { break }
             headlines.append(title)
         }
-        return headlines.isEmpty ? "" : RecallLocalization.both("本期记录：", "Period records: ") + headlines.joined(separator: "；") + "。"
+        return headlines.isEmpty ? "" : RecallLocalization.both("本期重点：", "Period highlights: ") + headlines.joined(separator: "；") + "。"
     }
 }

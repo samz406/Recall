@@ -140,6 +140,8 @@ struct RecallListChoice: View {
     let detail: String
     let selected: Bool
     var warning: String? = nil
+    var isRunning = false
+    var isQueued = false
     /// `plain` drops the border and summary line on unselected rows, so a long
     /// list reads as text instead of a wall of boxes. Selection stays visible.
     var plain = false
@@ -149,7 +151,16 @@ struct RecallListChoice: View {
             VStack(alignment: .leading, spacing: 7) {
                 HStack(spacing: 8) {
                     Text(RecallLocalization.text(title)).font(.system(size: 14, weight: .semibold)).lineLimit(2)
-                    if let warning { RecallStatusBadge(title: warning, warning: true) }
+                    if isRunning {
+                        HStack(spacing: 4) {
+                            ProgressView().controlSize(.mini)
+                            RecallStatusBadge(title: RecallLocalization.both("生成中", "Generating"), tone: .accent, compact: true)
+                        }
+                    } else if isQueued {
+                        RecallStatusBadge(title: RecallLocalization.both("排队中", "Queued"), tone: .neutral, compact: true)
+                    } else if let warning {
+                        RecallStatusBadge(title: warning, warning: true)
+                    }
                 }
                 Text(RecallLocalization.text(detail))
                     .font(plain ? RecallTypography.annotation : .caption)

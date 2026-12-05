@@ -406,10 +406,10 @@ enum PeriodReviewCoverageVerification {
             try expect(log.count == 1 && generated.metrics.modelCalls == 1, "来源条目的栏目不一致仍触发整份周报二次生成")
             try expect(sourceItem.section == "notes" && sourceItem.kind == "reference" && sourceItem.ownedByUser == false
                 && note.item.section == .notes && note.action == nil, "来源记录变成了用户成果或个人待办")
-            try expect(note.title.hasPrefix("相关记录：") && note.summary.hasPrefix("来源记录提到：")
-                && report.supplementaryMarkdown.contains("来源记录提到：") && !report.markdown.contains("Cetus")
+            try expect(note.isSourceOnly && !note.title.hasPrefix("相关记录：") && !note.summary.hasPrefix("来源记录提到：")
+                && report.supplementaryMarkdown.contains("（资料记录）") && !report.markdown.contains("Cetus")
                 && !report.overview.contains("用户已完成"),
-                "页面、导出或概览仍无条件声称归属不明的事情由用户完成")
+                "来源记录仍带机械前缀、缺少资料标识，或概览仍声称归属不明的事情由用户完成")
             let facts = result.facts.filter { sourceItem.factIDs.contains($0.id) }
             try expect(!facts.isEmpty && facts.allSatisfy { $0.kind == "reference" && !$0.isAction && $0.attribution == "speaker=unknown" },
                 "底层来源仍被记录为本人行动或确定他人身份")

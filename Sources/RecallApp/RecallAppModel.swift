@@ -148,7 +148,18 @@ final class RecallAppModel: ObservableObject {
     @Published private(set) var memoryWorkspace: MemoryWorkspaceProjection?
     var reviewIndex: ReviewWorkspaceIndex { memoryWorkspace?.review ?? ReviewWorkspaceIndex() }
     private let memoryWorkspaceCache = MemoryWorkspaceCache()
+    struct QueuedWeeklyReview: Identifiable, Equatable {
+        let id = UUID()
+        let versionKey: String
+        let period: ReviewPeriod
+        let template: ReviewTemplate
+        let scope: ReviewScope
+        let replacing: UUID?
+        let isRetry: Bool
+    }
     @Published private(set) var isGeneratingWeeklyReview = false
+    @Published private(set) var runningWeeklyVersionKey: String?
+    @Published private(set) var queuedWeeklyReviews: [QueuedWeeklyReview] = []
     @Published var weeklyReviewMessage: String?
     @Published private(set) var savingReviewScheduleIDs: Set<UUID> = []
     @Published private(set) var deletingWeeklyReportIDs: Set<UUID> = []
@@ -630,23 +641,60 @@ final class RecallAppModel: ObservableObject {
         }
     }
 
+    func weeklyQueuePosition(for versionKey: String) -> Int? {
+        queuedWeeklyReviews.firstIndex(where: { $0.versionKey == versionKey }).map { $0 + 1 }
+    }
+
+    func cancelQueuedWeeklyReview(versionKey: String) {
+        queuedWeeklyReviews.removeAll { $0.versionKey == versionKey }
+    }
+
+    func clearQueuedWeeklyReviews() {
+        queuedWeeklyReviews.removeAll()
+    }
+
     func generateWeeklyReview(period: ReviewPeriod, template: ReviewTemplate, scope: ReviewScope,
                               replacing: UUID? = nil, schedule: ReviewSchedule? = nil, isRetry: Bool = false) {
-        guard !isGeneratingWeeklyReview, !isGeneratingDailySummary, generatingTopicID == nil else {
-            weeklyReviewMessage = "另一份回顾正在生成，完成后可以继续。"; return
+        let versionKey = WeeklyReport.versionKey(period: period, template: template, scope: scope)
+        if isGeneratingWeeklyReview || isGeneratingDailySummary || generatingTopicID != nil {
+            guard schedule == nil else {
+                weeklyReviewMessage = "另一份回顾正在生成，完成后可以继续。"
+                return
+            }
+            if runningWeeklyVersionKey == versionKey || queuedWeeklyReviews.contains(where: { $0.versionKey == versionKey }) {
+                return
+            }
+            queuedWeeklyReviews.append(QueuedWeeklyReview(
+                versionKey: versionKey,
+                period: period,
+                template: template,
+                scope: scope,
+                replacing: replacing,
+                isRetry: isRetry
+            ))
+            return
         }
+        queuedWeeklyReviews.removeAll { $0.versionKey == versionKey }
         isGeneratingWeeklyReview = true
+        runningWeeklyVersionKey = versionKey
         memoryMaintenanceTask?.cancel()
         weeklyReviewMessage = nil
         // Retrying reuses this session's verified synthesis (memory only) and redoes just the failed part.
-        let taskID = beginTask("周期回顾", target: period.label, phase: "准备记录", retry: { [weak self] in
+        let taskID = beginTask("周期回顾", target: period.label, phase: "准备记录", weeklyVersionKey: versionKey, retry: { [weak self] in
             self?.generateWeeklyReview(period: period, template: template, scope: scope, replacing: replacing, isRetry: true)
         })
         let scheduledTrigger = schedule?.effectiveTrigger(at: .now)
         weeklyReviewStatusID = taskID
         weeklyReviewMetrics = nil
         weeklyReviewTask = Task {
-            defer { isGeneratingWeeklyReview = false; weeklyReviewTask = nil; weeklyReviewStatusID = nil; weeklyReviewMetrics = nil; processNextDailySummary() }
+            defer {
+                isGeneratingWeeklyReview = false
+                runningWeeklyVersionKey = nil
+                weeklyReviewTask = nil
+                weeklyReviewStatusID = nil
+                weeklyReviewMetrics = nil
+                processNextDailySummary()
+            }
             let runStarted = Date.now
             do {
                 let modelStore = store
@@ -708,7 +756,10 @@ final class RecallAppModel: ObservableObject {
                 metadata["generation"] = "period-from-daily-v4"
                 metadata["sourceNotes"] = String(result.items.filter { $0.kind == "reference" }.count)
                 recordDiagnostic(.info, source: "WeeklyReview", message: "周期回顾处理统计", metadata: metadata)
-                if schedule == nil { weeklyReportToOpen = saved.id }
+                let openVersionKey = weeklyReportToOpen.flatMap { id in state.weeklyReports.first(where: { $0.id == id })?.versionKey }
+                if schedule == nil, (queuedWeeklyReviews.isEmpty || openVersionKey == nil || openVersionKey == saved.versionKey) {
+                    weeklyReportToOpen = saved.id
+                }
                 let unverified = result.coverage.unverifiedItemCount ?? 0
                 let uncertain = result.coverage.isPartial
                 finishTask(taskID, state: uncertain ? .partial : .succeeded,
@@ -2542,6 +2593,7 @@ final class RecallAppModel: ObservableObject {
 
     func updatePrivacy(_ privacy: PrivacySettings) {
         if !privacy.cloudUseEnabled {
+            clearQueuedWeeklyReviews()
             personaProfileTask?.cancel()
             Task { await PeriodReviewFromDaily.discardRetryCheckpoints() }
         }
@@ -2967,6 +3019,24 @@ final class RecallAppModel: ObservableObject {
         }
         continuePendingPeriodReviewIfReady()
         continuePendingChatIfReady()
+        processNextWeeklyReviewIfReady()
+    }
+
+    private func processNextWeeklyReviewIfReady() {
+        guard !isGeneratingWeeklyReview, !isGeneratingDailySummary, generatingTopicID == nil,
+              pendingPeriodReview == nil, !queuedWeeklyReviews.isEmpty else { return }
+        guard state.privacy.cloudUseEnabled || dailyReviewResponderOverride != nil else {
+            clearQueuedWeeklyReviews()
+            return
+        }
+        let next = queuedWeeklyReviews.removeFirst()
+        generateWeeklyReview(
+            period: next.period,
+            template: next.template,
+            scope: next.scope,
+            replacing: next.replacing,
+            isRetry: next.isRetry
+        )
     }
 
     func reviewInsight(_ insight: PersonalInsight, rating: InsightFeedbackRating) {
@@ -3234,6 +3304,7 @@ final class RecallAppModel: ObservableObject {
         scheduledDailyRetryTimer = nil
         scheduledDailyTransientRetries.removeAll()
         scheduledDailyRetryAfter.removeAll()
+        clearQueuedWeeklyReviews()
         cancelWeeklyReview()
         cancelReminderDiscovery()
         captureUnderstandingTask?.cancel()

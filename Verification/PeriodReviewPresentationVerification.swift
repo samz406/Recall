@@ -133,5 +133,29 @@ enum PeriodReviewPresentationVerification {
         try expect(groups.first?.latest.id == second.id, "列表没有按每组最新版本排序")
         var scoped = second; scoped.id = UUID(); scoped.scope = ReviewScope(topicIDs: ["合成主题"])
         try expect(scoped.versionKey != second.versionKey, "不同范围的回顾被当成同一份的版本")
+
+        // Progressive snapshots within the same Monday-start calendar week fold into one version group.
+        var cal = Calendar(identifier: .gregorian)
+        cal.firstWeekday = 2; cal.minimumDaysInFirstWeek = 4
+        let monday = cal.dateInterval(of: .weekOfYear, for: today)!.start
+        let fridaySnapshot = ReviewPeriod(start: monday, end: monday.addingTimeInterval(4 * 86_400 + 15 * 3_600), timeZoneIdentifier: cal.timeZone.identifier)
+        let sundaySnapshot = ReviewPeriod(start: monday, end: monday.addingTimeInterval(6 * 86_400 + 21 * 3_600), timeZoneIdentifier: cal.timeZone.identifier)
+        let r1 = report(ReviewTemplate(kind: .personal), items: [item(.progress, "周中进展")], period: fridaySnapshot, createdAt: monday.addingTimeInterval(4 * 86_400 + 15 * 3_600))
+        let r2 = report(ReviewTemplate(kind: .personal), items: [item(.progress, "周末汇总")], period: sundaySnapshot, createdAt: monday.addingTimeInterval(6 * 86_400 + 21 * 3_600))
+        let weeklyGroups = ReviewVersionGroup.groups([r1, r2])
+        try expect(weeklyGroups.count == 1 && weeklyGroups[0].versions.count == 2 && weeklyGroups[0].latest.id == r2.id,
+                   "同一自然周内不同截止时间的回顾没有聚合进同一版本组")
+
+        // Unrelated global topic grouping changes must not invalidate saved daily-synthesized weekly reports.
+        var state = RecallState()
+        let cap = CaptureRecord(eventTemplate: .manualMoment, createdAt: monday.addingTimeInterval(3_600), contentHash: UUID().uuidString, ocrText: "合成主题进展已完成。", textOrigin: .userInput)
+        state.captures = [cap]
+        var dailyReport = r2
+        dailyReport.sourceVersions = [cap.id: WeeklyReviewEngine.sourceVersion(id: cap.id, state: state)!]
+        dailyReport.topicGrouping = []
+        var unrelatedGroup = MemoryTopicGroup(title: "无关分组", memberIDs: ["topic:a", "topic:b"])
+        unrelatedGroup.sourceIDs = [UUID()]
+        state.topicGroups = [unrelatedGroup]
+        try expect(WeeklyReviewEngine.sourcesUnchanged(dailyReport, in: state), "无关的全局主题分组变更误伤了已保存的周期回顾")
     }
 }

@@ -73,6 +73,7 @@ final class ReviewPresentationCache {
         let readingOverview: String
         let readingRows: [ReviewDigestRow]
         let rowsBySection: [ReviewSection: [ReviewDigestRow]]
+        let collapsedReferenceRows: [ReviewDigestRow]
         let supplementaryCount: Int
         let coveredDayCount: Int
     }
@@ -341,10 +342,18 @@ extension RecallAppModel {
         let hasNoBody = report.isReadable && report.editedMarkdown == nil && readingRows.isEmpty
 
         let readingOverview = report.readingOverview
+        let hasCustomNotesHeading = report.template.headings[ReviewSection.notes.rawValue]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+        let primaryRows = readingRows.filter { !($0.item.section == .notes && $0.isSourceOnly) }
+        let shouldCollapseReferences = !separatesSupplementary && !hasCustomNotesHeading && !primaryRows.isEmpty
+        let collapsedReferenceRows = shouldCollapseReferences
+            ? readingRows.filter { $0.item.section == .notes && $0.isSourceOnly }
+            : []
+        let mainRows = shouldCollapseReferences ? primaryRows : readingRows
 
         var rowsBySection: [ReviewSection: [ReviewDigestRow]] = [:]
         for section in report.template.sections {
-            let items = readingRows.filter { $0.item.section == section }
+            let items = mainRows.filter { $0.item.section == section }
             if !items.isEmpty {
                 rowsBySection[section] = items
             }
@@ -360,6 +369,7 @@ extension RecallAppModel {
             readingOverview: readingOverview,
             readingRows: readingRows,
             rowsBySection: rowsBySection,
+            collapsedReferenceRows: collapsedReferenceRows,
             supplementaryCount: supplementaryCount,
             coveredDayCount: report.coveredDayCount
         )

@@ -14,6 +14,7 @@ public struct ReviewDigestRow: Identifiable, Sendable {
     public var summary: String
     public var action: String?
     public var isExtractive: Bool
+    public var isSourceOnly: Bool = false
     public var id: String { item.id }
     public var characterCount: Int { title.count + summary.count + (action?.count ?? 0) }
 }
@@ -151,22 +152,23 @@ public enum ReviewDigest {
         let finalSummary: String
         if sourceOnly {
             var strippedTitle = title
-            for prefix in ["相关记录：", "Source record: "] where strippedTitle.hasPrefix(prefix) {
+            for prefix in ["相关记录：", "资料记录：", "Source record: "] where strippedTitle.hasPrefix(prefix) {
                 strippedTitle.removeFirst(prefix.count)
+                strippedTitle = strippedTitle.trimmingCharacters(in: .whitespacesAndNewlines)
             }
             var strippedSummary = summary
             for prefix in ["来源记录提到：", "记录谈及：", "记录谈及", "The source record says: "] where strippedSummary.hasPrefix(prefix) {
                 strippedSummary.removeFirst(prefix.count)
                 strippedSummary = strippedSummary.trimmingCharacters(in: .whitespacesAndNewlines)
             }
-            finalTitle = RecallLocalization.both("相关记录：", "Source record: ") + strippedTitle
-            finalSummary = RecallLocalization.both("来源记录提到：", "The source record says: ") + strippedSummary
+            finalTitle = strippedTitle.isEmpty ? title : strippedTitle
+            finalSummary = strippedSummary.isEmpty ? summary : strippedSummary
         } else {
             finalTitle = title
             finalSummary = summary
         }
         return ReviewDigestRow(item: item, title: finalTitle, summary: finalSummary,
-            action: sourceOnly ? nil : action, isExtractive: extractive)
+            action: sourceOnly ? nil : action, isExtractive: extractive, isSourceOnly: sourceOnly)
     }
 
     private static let disallowedTitlePrefixRegex = try! NSRegularExpression(
@@ -254,7 +256,10 @@ public extension WeeklyReport {
         return titles.isEmpty ? "" : RecallLocalization.both("本期重点：", "Period highlights: ") + titles.joined(separator: "；") + "。"
     }
     var supplementaryMarkdown: String {
-        supplementaryRows.map { "### " + $0.title + "\n\n" + $0.summary }.joined(separator: "\n\n")
+        supplementaryRows.map { row in
+            let suffix = row.isSourceOnly ? RecallLocalization.both("（资料记录）", " (Source record)") : ""
+            return "### " + row.title + suffix + "\n\n" + row.summary
+        }.joined(separator: "\n\n")
     }
     var digestOverview: String {
         let titles = digestRows.prefix(3).map(\.title)
