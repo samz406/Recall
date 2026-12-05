@@ -17,10 +17,11 @@ public struct TopicTimelineEntry: Identifiable, Equatable, Sendable {
             self.headline = explicit
             let stripped = Self.strippingPrefix(raw, prefix: explicit)
             let furtherStripped = Self.strippingTopicPrefix(stripped, topicTitle: event.title)
-            if DailyKnowledgeEngine.topicKey(furtherStripped) == DailyKnowledgeEngine.topicKey(explicit) {
+            let cleanedBody = Self.strippingRedundantLeadingSentence(furtherStripped, matching: explicit)
+            if DailyKnowledgeEngine.topicKey(cleanedBody) == DailyKnowledgeEngine.topicKey(explicit) {
                 self.body = ""
             } else {
-                self.body = furtherStripped
+                self.body = cleanedBody
             }
             return
         }
@@ -66,6 +67,25 @@ public struct TopicTimelineEntry: Identifiable, Equatable, Sendable {
             if !remainder.isEmpty { return remainder }
         }
         return text
+    }
+
+    /// Removes the opening sentence of `body` only when it virtually duplicates `headline`
+    /// and there is additional body content after it.
+    private static func strippingRedundantLeadingSentence(_ body: String, matching headline: String) -> String {
+        let trimmed = body.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let boundary = trimmed.firstIndex(where: { "。！？\n".contains($0) }) else {
+            return trimmed
+        }
+        let firstSentence = String(trimmed[..<boundary]).trimmingCharacters(in: .whitespacesAndNewlines)
+        let remainder = String(trimmed[trimmed.index(after: boundary)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !remainder.isEmpty else { return trimmed }
+        let headKey = DailyKnowledgeEngine.topicKey(headline)
+        let firstKey = DailyKnowledgeEngine.topicKey(firstSentence)
+        guard !headKey.isEmpty, !firstKey.isEmpty else { return trimmed }
+        if firstKey == headKey || firstKey.hasPrefix(headKey) || headKey.hasPrefix(firstKey) {
+            return remainder
+        }
+        return trimmed
     }
 }
 
@@ -115,6 +135,10 @@ public struct TopicReading: Sendable {
     public let lastConfirmedDate: Date
     /// 「现在」段落去重前缀后的可读正文：有最新跨日小结时用小结，否则用最后确认事项的去重事实。
     public let currentStatusSummary: String
+    /// 详情页顶部摘要卡使用的一句话现状（完整句，不拦腰截断）。
+    public let conciseStatusLine: String
+    /// 当主题处于「卡住了」状态时，从已有记录提取的阻碍说明；无证据时为 nil。
+    public let blockerReason: String?
     /// 「现在」段落对应的来源记录 ID。
     public let latestSourceIDs: [UUID]
     public let records: [MatterEvent]
@@ -171,6 +195,12 @@ public struct TopicReading: Sendable {
             }
         }
 
+        conciseStatusLine = Self.resolveConciseStatusLine(
+            currentStatusSummary: currentStatusSummary,
+            latestEntry: TopicTimelineEntry(event: anchorEvent)
+        )
+        blockerReason = Self.resolveBlockerReason(for: file, latestEntry: TopicTimelineEntry(event: anchorEvent))
+
         let summarySentence = (current ? usable?.overview : nil)?
             .split(whereSeparator: { "。！？!?\n".contains($0) }).first.map(String.init)
         let eventHeadline = file.latest.headline?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
@@ -210,21 +240,44 @@ public struct TopicReading: Sendable {
     public func suggestedPrompts(for file: MatterFile) -> [String] {
         var prompts: [String] = []
         if file.latest.status == .blocked {
-            prompts.append(RecallLocalization.both("卡住的具体原因和上下文是什么？", "What caused the blocker and what is the context?"))
+            prompts.append(RecallLocalization.both("这件事卡在哪？", "What's blocking this?"))
+        }
+        if openNextAction != nil || file.latest.status.isOpenMatter {
+            prompts.append(RecallLocalization.both("下一步做什么？", "What's the next step?"))
         }
         let combined = file.latest.detail + " " + file.title
         if combined.contains("合入") || combined.contains("PR") || combined.contains("提交") || combined.contains("改动") {
-            prompts.append(RecallLocalization.both("这次改动包含哪些具体内容？", "What specific changes were included?"))
+            prompts.append(RecallLocalization.both("改动了哪些内容？", "What changed?"))
         }
         if timelineEntries.count >= 2 {
-            prompts.append(RecallLocalization.both("按时间梳理这件事的关键决定与变化", "Trace key decisions and changes over time"))
+            prompts.append(RecallLocalization.both("梳理关键决定与变化", "Summarize key decisions"))
         } else {
-            prompts.append(RecallLocalization.both("围绕这件事记录了哪些具体细节与安排？", "What specific details and plans were recorded for this?"))
-        }
-        if openNextAction != nil || file.latest.status.isOpenMatter {
-            prompts.append(RecallLocalization.both("围绕接下来要做的事，之前有哪些相关依据？", "What prior context relates to the next step?"))
+            prompts.append(RecallLocalization.both("查一下相关记录细节", "Show recorded details"))
         }
         return Array(prompts.prefix(3))
+    }
+
+    private static func resolveConciseStatusLine(currentStatusSummary: String, latestEntry: TopicTimelineEntry) -> String {
+        let shortened = ReviewContentQuality.shortDetail(currentStatusSummary)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if !shortened.isEmpty { return shortened }
+        return latestEntry.headline.nilIfEmpty ?? latestEntry.body
+    }
+
+    private static func resolveBlockerReason(for file: MatterFile, latestEntry: TopicTimelineEntry) -> String? {
+        guard file.latest.status == .blocked else { return nil }
+        let markers = ["受", "阻碍", "阻塞", "卡住", "失败", "中断", "503", "500", "403", "404", "报错", "异常", "缺少", "尚未", "未见", "仍未", "无法", "无可用", "超时", "权限"]
+        let sentences = latestEntry.body
+            .components(separatedBy: CharacterSet(charactersIn: "。！？\n"))
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        if let hit = sentences.first(where: { sentence in markers.contains(where: { sentence.localizedCaseInsensitiveContains($0) }) }) {
+            return hit
+        }
+        if !latestEntry.headline.isEmpty {
+            return latestEntry.headline
+        }
+        return sentences.first
     }
 
     /// Only surface a "next step" when backed by user notes or explicit open action evidence; never invent filler.

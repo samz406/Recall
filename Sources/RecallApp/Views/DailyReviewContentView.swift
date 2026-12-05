@@ -440,11 +440,17 @@ struct DailyEvidenceSheet: View {
 struct TopicMergeSheet: View {
     @EnvironmentObject var model: RecallAppModel
     @Environment(\.dismiss) var dismiss
+    let initialMemberID: String?
     @State private var selected: Set<String> = []
     @State private var title = ""
     @State private var search = ""
     @State private var saving = false
     @State private var error: String?
+
+    init(initialMemberID: String? = nil) {
+        self.initialMemberID = initialMemberID
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
             Text(RecallLocalization.text("合并为同一个主题")).font(.title2.bold())
@@ -454,7 +460,7 @@ struct TopicMergeSheet: View {
             TextField(RecallLocalization.text("筛选主题"), text: $search).textFieldStyle(.roundedBorder)
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 14) {
-                    ForEach(model.matterFiles.filter { !$0.id.hasPrefix("group:") && (search.isEmpty || $0.title.localizedCaseInsensitiveContains(search)) }) { file in
+                    ForEach(model.matterFiles.filter { search.isEmpty || $0.title.localizedCaseInsensitiveContains(search) }) { file in
                         Toggle(file.title, isOn: Binding(get: { selected.contains(file.id) }, set: { value in
                             if value { selected.insert(file.id); if title.isEmpty { title = file.title } } else { selected.remove(file.id) }
                         }))
@@ -467,10 +473,17 @@ struct TopicMergeSheet: View {
                 Spacer(); Button(RecallLocalization.text("取消")) { dismiss() }.disabled(saving)
                 Button(RecallLocalization.text("合并主题")) {
                     saving = true
-                    Task { if await model.mergeTopics(title: title, members: selected) { dismiss() } else { error = "未能合并，主题或分类可能已经变化。" }; saving = false }
+                    Task { if await model.mergeTopics(title: title, members: selected) { dismiss() } else { error = "未能合并：工作与个人生活主题不能混并，或列表已更新。"; }; saving = false }
                 }.buttonStyle(.borderedProminent).disabled(saving || selected.count < 2 || title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
         }.padding(24).frame(width: 640, height: 560).interactiveDismissDisabled(saving)
+        .onAppear {
+            if let initialMemberID, selected.isEmpty,
+               let file = model.matterFiles.first(where: { $0.id == initialMemberID }) {
+                selected.insert(file.id)
+                if title.isEmpty { title = file.title }
+            }
+        }
     }
 }
 

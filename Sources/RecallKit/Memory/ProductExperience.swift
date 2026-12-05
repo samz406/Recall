@@ -6,6 +6,10 @@ public struct MemoryTopicGroup: Codable, Equatable, Identifiable, Sendable {
     public var title: String
     public var memberIDs: [String]
     public var sourceIDs: [UUID]? = nil
+    /// Exact normalized keys added to `RecallState.topicAliases` by this merge so undo can cleanly reverse them.
+    public var addedAliasKeys: [String]? = nil
+    /// Exact aliases added to `TopicRegistry` topics by this merge so undo can cleanly reverse them.
+    public var mergedRegistryAliases: [UUID: [String]]? = nil
     public var createdAt: Date
     public init(title: String, memberIDs: [String]) {
         id = "group:" + UUID().uuidString; self.title = title

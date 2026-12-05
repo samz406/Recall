@@ -18,7 +18,8 @@ enum TopicRegistryVerification {
         try await deletingTopicKeepsRecords()
         try await projectGrouping()
         try await renameShelveAndAutoWake()
-        print("PASS: 9 topic registry scenarios (alias mapping, renamed topic stays one, stable identity, idempotent migration, review sync, lifecycle, deletion keeps records, project grouping, rename/shelve/auto-wake)")
+        try await promotionGateDemotesEphemeralBrowsingAndAutoPromotes()
+        print("PASS: 10 topic registry scenarios (alias mapping, renamed topic stays one, stable identity, idempotent migration, review sync, lifecycle, deletion keeps records, project grouping, rename/shelve/auto-wake, promotion gate)")
     }
 
     private static func aliasesMapToCanonicalKey() throws {
@@ -134,8 +135,21 @@ enum TopicRegistryVerification {
             return MatterFile(id: "topic:x", title: "x", events: [event])
         }
         try expect(TopicRegistry.lifecycle(for: file(daysAgo: 2, status: .progressed), topic: nil, now: now, calendar: calendar) == .active, "近期未完成应为进行中")
+        try expect(TopicRegistry.lifecycle(for: file(daysAgo: 13, status: .progressed), topic: nil, now: now, calendar: calendar) == .active, "不足 14 天仍应保持进行中")
+        try expect(TopicRegistry.lifecycle(for: file(daysAgo: 14, status: .progressed), topic: nil, now: now, calendar: calendar) == .dormant, "满 14 天无新记录应转入已搁置")
         try expect(TopicRegistry.lifecycle(for: file(daysAgo: 30, status: .progressed), topic: nil, now: now, calendar: calendar) == .dormant, "超过 14 天没有动静应为搁置")
         try expect(TopicRegistry.lifecycle(for: file(daysAgo: 2, status: .completed), topic: nil, now: now, calendar: calendar) == .done, "最近事件完成应为已完成")
+        try expect(TopicRegistry.lifecycle(for: file(daysAgo: 2, status: .explored), topic: nil, now: now, calendar: calendar) == .dormant, "仅有 explored 观察记录的主题不应占用进行中")
+        try expect(TopicRegistry.lifecycle(for: file(daysAgo: 23, status: .explored), topic: nil, now: now, calendar: calendar) == .dormant, "旧 explored 记录不应永久卡在进行中")
+        let completedThenExplored = MatterFile(
+            id: "topic:done-then-view",
+            title: "已完成再回看",
+            events: [
+                MatterEvent(id: UUID(), title: "已完成再回看", detail: "已验收", recordedAt: calendar.date(byAdding: .day, value: -3, to: now)!, status: .completed, evidenceIDs: [UUID()]),
+                MatterEvent(id: UUID(), title: "已完成再回看", detail: "再次查看旧页面", recordedAt: calendar.date(byAdding: .day, value: -1, to: now)!, status: .explored, evidenceIDs: [UUID()])
+            ]
+        )
+        try expect(TopicRegistry.lifecycle(for: completedThenExplored, topic: nil, now: now, calendar: calendar) == .done, "完成后再出现 explored 观察不应重新拉回进行中")
         var topic = Topic(title: "x")
         topic.manualLifecycle = .done
         try expect(TopicRegistry.lifecycle(for: file(daysAgo: 1, status: .progressed), topic: topic, now: now, calendar: calendar) == .done, "用户手动标记应优先")
@@ -268,6 +282,89 @@ enum TopicRegistryVerification {
         let afterDoneSections = TopicListPresentation.sections(files, registry: state.topicRegistry)
         try expect(afterDoneSections.done.contains { $0.title == "未迁移手动事项" } && !afterDoneSections.dormant.contains { $0.title == "未迁移手动事项" },
                    "已搁置主题记下做完了结果后应进入已做完分组")
+    }
+
+    /// 主题晋升门（方案 A）：单日路过式浏览、纯 explored 观察与容器型元活动下沉到「资料与线索」，
+    /// 不污染主列表与登记表；同一浏览话题跨天再次出现时自动晋升回主列表；实质工作始终保留。
+    private static func promotionGateDemotesEphemeralBrowsingAndAutoPromotes() async throws {
+        let storage = try RecallStorage(rootURL: FileManager.default.temporaryDirectory.appendingPathComponent("recall-topic-gate-" + UUID().uuidString))
+        defer { try? FileManager.default.removeItem(at: storage.rootURL) }
+        let store = try verificationStore(storage: storage)
+        let calendar = Calendar.current
+        let day1 = calendar.date(byAdding: .day, value: -3, to: .now)!
+        let day2 = calendar.date(byAdding: .day, value: -1, to: .now)!
+
+        let browsingShot = CaptureRecord(eventTemplate: .manualMoment, createdAt: day1, sourceAppName: "Browser",
+            sourceBundleIdentifier: "example.browser", contentHash: UUID().uuidString, ocrText: "合成：浏览商城户外鞋服搜索结果，未见下单或购买记录", textOrigin: .screenOCR)
+        let trialShot = CaptureRecord(eventTemplate: .manualMoment, createdAt: day1, sourceAppName: "Browser",
+            sourceBundleIdentifier: "example.browser", contentHash: UUID().uuidString, ocrText: "合成：在演示站试用小游戏生成页面", textOrigin: .screenOCR)
+        let metaShot = CaptureRecord(eventTemplate: .manualMoment, createdAt: day1, sourceAppName: "Notes",
+            sourceBundleIdentifier: "example.notes", contentHash: UUID().uuidString, ocrText: "合成：笔记软件记录当天工作与学习条目", textOrigin: .screenOCR)
+        let realWorkShot = CaptureRecord(eventTemplate: .manualMoment, createdAt: day1, sourceAppName: "IDE",
+            sourceBundleIdentifier: "example.ide", contentHash: UUID().uuidString, ocrText: "合成：提交 PR #214 移除引擎选择器并验证构建通过", textOrigin: .screenOCR)
+        for shot in [browsingShot, trialShot, metaShot, realWorkShot] { try await store.addCapture(shot) }
+
+        var firstSummary = DailySummary(day: day1, content: "合成首日回顾",
+            sourceCaptureIDs: [browsingShot.id, trialShot.id, metaShot.id, realWorkShot.id],
+            todos: [], generationKind: .cloud, items: [
+                DailySummaryItem(section: .progress, title: "提交引擎选择器清理 PR #214", detail: "已提交 PR #214 并通过本地构建",
+                    evidenceIDs: [realWorkShot.id],
+                    knowledge: DailyItemKnowledge(topic: "引擎创建流程改造", kind: .matter, status: "inProgress", ownedByUser: true, quotes: [realWorkShot.ocrText]))
+            ])
+        firstSummary.ledger = [
+            DailyMatterLedgerEntry(topic: "引擎创建流程改造", kind: .matter, status: "inProgress", section: "progress",
+                title: "提交引擎选择器清理 PR #214", detail: "已提交 PR #214 并通过本地构建", ownedByUser: true,
+                quotes: [DailyLedgerQuote(text: realWorkShot.ocrText, sourceIDs: [realWorkShot.id], speaker: "user")],
+                evidenceIDs: [realWorkShot.id], occurredAt: day1),
+            DailyMatterLedgerEntry(topic: "户外装备浏览", kind: .matter, status: "unknown", section: "progress",
+                title: "查看商城户外装备", detail: "浏览了商城户外鞋服搜索结果，未见下单或购买记录", ownedByUser: true,
+                quotes: [DailyLedgerQuote(text: browsingShot.ocrText, sourceIDs: [browsingShot.id], speaker: "user")],
+                evidenceIDs: [browsingShot.id], occurredAt: day1),
+            DailyMatterLedgerEntry(topic: "演示站小游戏试用", kind: .matter, status: "inProgress", section: "progress",
+                title: "在演示站试用小游戏生成", detail: "在演示站试用小游戏生成页面", ownedByUser: true,
+                quotes: [DailyLedgerQuote(text: trialShot.ocrText, sourceIDs: [trialShot.id], speaker: "user")],
+                evidenceIDs: [trialShot.id], occurredAt: day1),
+            DailyMatterLedgerEntry(topic: "当日工作学习记录", kind: .matter, status: "inProgress", section: "progress",
+                title: "笔记记录当天工作与学习条目", detail: "在笔记软件记录当天工作与学习条目", ownedByUser: true,
+                quotes: [DailyLedgerQuote(text: metaShot.ocrText, sourceIDs: [metaShot.id], speaker: "user")],
+                evidenceIDs: [metaShot.id], occurredAt: day1)
+        ]
+        try await store.upsertDailySummary(firstSummary)
+
+        let afterDay1 = await store.snapshot()
+        let day1Topics = Set(MatterMemoryEngine().files(in: afterDay1).map(\.title))
+        let day1Refs = Set(DailyKnowledgeEngine().referenceFiles(in: afterDay1).map(\.title))
+        try expect(day1Topics == ["引擎创建流程改造"], "首日只有实质推进事项应进入主主题列表，实际：\(day1Topics)")
+        try expect(day1Refs.isSuperset(of: ["户外装备浏览", "演示站小游戏试用", "当日工作学习记录"]),
+                   "被降级的单日浏览、试玩与容器记录应下沉到资料与线索，实际：\(day1Refs)")
+        try expect(afterDay1.topicRegistry.topics.map(\.title) == ["引擎创建流程改造"],
+                   "未通过晋升门的噪音不应写入主题登记表")
+        try expect(DirectDailyReviewEngine.cleanTopic("当日工作学习记录") == nil,
+                   "cleanTopic 应直接拦截容器型元活动名称")
+        try expect(DirectDailyReviewEngine.cleanTopic("每周阅读笔记") == "每周阅读笔记",
+                   "cleanTopic 不应误伤真实的周期阅读主题")
+
+        // 第二天再次浏览「户外装备浏览」→ 跨日印证后自动晋升回主主题列表并写入登记表。
+        let secondBrowsingShot = CaptureRecord(eventTemplate: .manualMoment, createdAt: day2, sourceAppName: "Browser",
+            sourceBundleIdentifier: "example.browser", contentHash: UUID().uuidString, ocrText: "合成：再次对比两款户外跑鞋尺码与评价", textOrigin: .screenOCR)
+        try await store.addCapture(secondBrowsingShot)
+        var secondSummary = DailySummary(day: day2, content: "合成次日回顾",
+            sourceCaptureIDs: [secondBrowsingShot.id], todos: [], generationKind: .cloud, items: [])
+        secondSummary.ledger = [
+            DailyMatterLedgerEntry(topic: "户外装备浏览", kind: .matter, status: "unknown", section: "progress",
+                title: "对比户外跑鞋尺码与评价", detail: "再次查看户外装备页面并对比两款跑鞋尺码", ownedByUser: true,
+                quotes: [DailyLedgerQuote(text: secondBrowsingShot.ocrText, sourceIDs: [secondBrowsingShot.id], speaker: "user")],
+                evidenceIDs: [secondBrowsingShot.id], occurredAt: day2)
+        ]
+        try await store.upsertDailySummary(secondSummary)
+
+        let afterDay2 = await store.snapshot()
+        let day2Topics = Set(MatterMemoryEngine().files(in: afterDay2).map(\.title))
+        try expect(day2Topics.contains("户外装备浏览"), "跨天再次出现的事项应自动晋升回主主题列表")
+        try expect(afterDay2.topicRegistry.topic(forName: "户外装备浏览") != nil, "跨日自动晋升后应同步写入主题登记表")
+        let sections = TopicListPresentation.sections(MatterMemoryEngine().files(in: afterDay2), registry: afterDay2.topicRegistry)
+        try expect(sections.dormant.contains { $0.title == "户外装备浏览" } && !sections.active.contains { $0.title == "户外装备浏览" },
+                   "仅包含 explored 观察事件的跨日主题应归入已搁置，不占用进行中")
     }
 
     private static func summary(day: Date, topic: String, source: CaptureRecord, title: String) -> DailySummary {

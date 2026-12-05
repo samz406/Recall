@@ -992,7 +992,18 @@ struct MemoryReferenceBrowser: View {
                         VStack(alignment: .leading, spacing: 8) {
                             Text(claim.title).font(.headline)
                             if claim.title != claim.content { Text(claim.content).lineLimit(5) }
-                            Button(RecallLocalization.text("查看原始来源")) { selected = claim }
+                            HStack(spacing: 10) {
+                                Button(RecallLocalization.text("查看原始来源")) { selected = claim }
+                                Button(RecallLocalization.both("转为跟进主题", "Track as topic")) {
+                                    Task {
+                                        if await model.promoteReferenceToTopic(claim) {
+                                            dismiss()
+                                        }
+                                    }
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                            }
                         }.padding(18).frame(maxWidth: .infinity, alignment: .leading)
                             .background(RecallPalette.surface, in: RoundedRectangle(cornerRadius: 12))
                     }

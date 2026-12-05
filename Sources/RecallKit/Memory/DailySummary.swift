@@ -420,6 +420,7 @@ public struct DailyLedgerQuote: Codable, Hashable, Sendable {
 public struct DailyMatterLedgerEntry: Identifiable, Codable, Hashable, Sendable {
     public var id: UUID
     public var topic: String?
+    public var topicID: UUID?
     public var kind: DailyItemKind
     public var status: String
     public var section: String
@@ -430,9 +431,10 @@ public struct DailyMatterLedgerEntry: Identifiable, Codable, Hashable, Sendable 
     public var evidenceIDs: [UUID]
     public var occurredAt: Date?
     public var category: String?
-    public init(id: UUID = UUID(), topic: String?, kind: DailyItemKind, status: String, section: String, title: String, detail: String, ownedByUser: Bool, quotes: [DailyLedgerQuote], evidenceIDs: [UUID], occurredAt: Date?, category: String? = nil) {
+    public init(id: UUID = UUID(), topic: String?, topicID: UUID? = nil, kind: DailyItemKind, status: String, section: String, title: String, detail: String, ownedByUser: Bool, quotes: [DailyLedgerQuote], evidenceIDs: [UUID], occurredAt: Date?, category: String? = nil) {
         self.id = id
         self.topic = topic
+        self.topicID = topicID
         self.kind = kind
         self.status = status
         self.section = section

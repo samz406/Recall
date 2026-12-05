@@ -172,8 +172,8 @@ public struct TopicRegistry: Codable, Equatable, Sendable {
         return true
     }
 
-    /// 状态推断：用户手动标记优先；最近事件已完成算完成；14 天没有动静算搁置；
-    /// 手动「先放下（dormant）」后若出现更新的未完进展自动唤醒，若出现完成事件则归入已完成。
+    /// 状态推断：用户手动标记优先；最近事件已完成算完成；仅观察（`.explored`）且从未有实质推进/待办的不占「进行中」；
+    /// 满 14 天没有动静算搁置；手动「先放下（dormant）」后若出现更新的未完进展自动唤醒，若出现完成事件则归入已完成。
     public static func lifecycle(for file: MatterFile, topic: Topic?, now: Date = .now,
                                  calendar: Calendar = .current) -> Topic.Lifecycle {
         if let manual = topic?.manualLifecycle {
@@ -186,6 +186,13 @@ public struct TopicRegistry: Codable, Equatable, Sendable {
             return manual
         }
         if file.latest.status == .completed { return .done }
+        if file.latest.status == .explored {
+            if let meaningful = file.events.last(where: { $0.status != .explored }) {
+                if meaningful.status == .completed { return .done }
+            } else {
+                return .dormant
+            }
+        }
         if file.needsStatusUpdate(at: now, calendar: calendar) { return .dormant }
         return .active
     }

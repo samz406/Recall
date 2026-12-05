@@ -292,6 +292,57 @@ extension RecallAppModel {
             catch { recordError(error, source: "Memory", message: "撤销合并失败") }
         }
     }
+
+    /// 将「资料与线索」里的某条记录手动提升为正式跟进主题（不改写原始截图/回顾，随时可删除或搁置）。
+    @discardableResult
+    func promoteReferenceToTopic(_ claim: MemoryClaim) async -> Bool {
+        let rawTitle = claim.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let title = String(rawTitle.prefix(80))
+        guard !title.isEmpty else { return false }
+        let titleKey = DailyKnowledgeEngine.topicKey(title)
+        let candidateID = "topic:" + titleKey
+        do {
+            try await store.setTopicLifecycle(id: candidateID, fallbackTitle: title, lifecycle: .active)
+            try await store.organizeMemory(force: true)
+            state = await store.snapshot()
+            rebuildMatterFiles()
+            if let promoted = matterFiles.first(where: {
+                DailyKnowledgeEngine.topicKey($0.title) == titleKey
+                    || state.canonicalTopicID($0.id) == state.canonicalTopicID(candidateID)
+            }) {
+                openTopicInWorkspace(promoted.id)
+                noticeMessage = RecallLocalization.both("已转为跟进主题：\(promoted.title)", "Promoted to topic: \(promoted.title)")
+                return true
+            }
+            // Originally a pure `kind == .reference` item (no daily `matter` row): create a deletable manual note to track it.
+            let paddedTitle = title.count >= 3 ? title : title + " 跟进"
+            let detail = claim.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? paddedTitle : claim.content
+            let note = ManualMatterNote(title: paddedTitle, detail: String(detail.prefix(4000)), status: .progressed, eventAt: .now)
+            guard note.isValid, await saveManualMatter(note) else { return false }
+            if let created = matterFiles.first(where: { DailyKnowledgeEngine.topicKey($0.title) == DailyKnowledgeEngine.topicKey(note.title) }) {
+                openTopicInWorkspace(created.id)
+            }
+            return true
+        } catch {
+            recordError(error, source: "Memory", message: "转为跟进主题失败")
+            noticeMessage = RecallLocalization.both("未能转为主题，请重试。", "Could not promote to topic. Please retry.")
+            return false
+        }
+    }
+    func relatedReminders(for file: MatterFile) -> [ReminderCandidate] {
+        let evidence = Set(file.evidenceIDs)
+        guard !evidence.isEmpty else { return [] }
+        let eligibleStatuses: Set<ReminderStatus> = [.scheduled, .snoozed, .proposed]
+        return state.reminders
+            .filter { eligibleStatuses.contains($0.status) && !Set($0.sourceCaptureIDs).isDisjoint(with: evidence) }
+            .sorted { lhs, rhs in
+                let lhsActive = lhs.status != .proposed
+                let rhsActive = rhs.status != .proposed
+                if lhsActive != rhsActive { return lhsActive }
+                return (ReminderTimeline.effectiveDueAt(lhs) ?? lhs.createdAt) < (ReminderTimeline.effectiveDueAt(rhs) ?? rhs.createdAt)
+            }
+    }
+
     func reminder(for title: String, sourceIDs: [UUID], candidateID: UUID? = nil) -> ReminderCandidate? {
         let key = title.filter { $0.isLetter || $0.isNumber }.lowercased()
         return state.reminders.first {

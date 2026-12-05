@@ -4,30 +4,19 @@ import Foundation
 public enum TopicListPresentation {
     public static func lifecycle(for file: MatterFile, now: Date = .now, calendar: Calendar = .current,
                                  registry: TopicRegistry = TopicRegistry()) -> Topic.Lifecycle {
-        guard !registry.topics.isEmpty else {
-            if file.latest.status == .completed { return .done }
-            if file.latest.status.isOpenMatter && !file.needsStatusUpdate(at: now, calendar: calendar) { return .active }
-            return file.latest.status.isOpenMatter ? .dormant : .done
-        }
-        return TopicRegistry.lifecycle(for: file, topic: registry.resolvedTopic(for: file), now: now, calendar: calendar)
+        let resolvedTopic = registry.topics.isEmpty ? nil : registry.resolvedTopic(for: file)
+        return TopicRegistry.lifecycle(for: file, topic: resolvedTopic, now: now, calendar: calendar)
     }
 
-    /// 细分三态：进行中、已搁置（手动放一放或超 14 天无动静）、已完成/归档。
+    /// 细分三态：进行中、已搁置（手动放一放、仅观察记录或满 14 天无动静）、已完成/归档。
     public static func sections(_ files: [MatterFile], now: Date = .now, calendar: Calendar = .current,
                                 registry: TopicRegistry = TopicRegistry()) -> (active: [MatterFile], dormant: [MatterFile], done: [MatterFile]) {
         guard !files.isEmpty else { return ([], [], []) }
-        let lookup = TopicLookup(registry: registry)
+        let lookup = registry.topics.isEmpty ? nil : TopicLookup(registry: registry)
         var active: [MatterFile] = [], dormant: [MatterFile] = [], done: [MatterFile] = []
         active.reserveCapacity(files.count)
         for file in files {
-            let resolvedLifecycle: Topic.Lifecycle
-            if registry.topics.isEmpty {
-                if file.latest.status == .completed { resolvedLifecycle = .done }
-                else if file.latest.status.isOpenMatter && !file.needsStatusUpdate(at: now, calendar: calendar) { resolvedLifecycle = .active }
-                else { resolvedLifecycle = file.latest.status.isOpenMatter ? .dormant : .done }
-            } else {
-                resolvedLifecycle = TopicRegistry.lifecycle(for: file, topic: lookup.resolve(file), now: now, calendar: calendar)
-            }
+            let resolvedLifecycle = TopicRegistry.lifecycle(for: file, topic: lookup?.resolve(file), now: now, calendar: calendar)
             switch resolvedLifecycle {
             case .active: active.append(file)
             case .dormant: dormant.append(file)
@@ -123,5 +112,278 @@ public enum TopicListPresentation {
         case 2...30: return RecallLocalization.both("\(days) 天前", "\(days) days ago")
         default: return date.formatted(date: .abbreviated, time: .omitted)
         }
+    }
+
+    public static func daysSince(_ date: Date, now: Date = .now, calendar: Calendar = .current) -> Int {
+        max(0, calendar.dateComponents([.day], from: calendar.startOfDay(for: date), to: calendar.startOfDay(for: now)).day ?? 0)
+    }
+
+    /// Objective quiet-period indicator for active topics without recent records (7–13 days).
+    /// Reports only the recorded gap, never inferring procrastination or stagnation.
+    public static func quietActiveLabel(
+        for file: MatterFile,
+        lifecycle: Topic.Lifecycle,
+        now: Date = .now,
+        calendar: Calendar = .current
+    ) -> String? {
+        guard lifecycle == .active else { return nil }
+        let days = daysSince(file.latest.date, now: now, calendar: calendar)
+        guard days >= 7 else { return nil }
+        return RecallLocalization.both("\(days) 天无新记录", "No updates for \(days)d")
+    }
+
+    /// Pure local detector for handed-off / PR-submitted topics (e.g. "提交 PR #214", "等待评审/合入/上线")
+    /// that have no local next action or blocker, so the list can distinguish them from hands-on active work.
+    public static func isSubmittedWaiting(_ file: MatterFile) -> Bool {
+        guard file.latest.status == .progressed,
+              file.latest.nextAction == nil,
+              ManualMatterNote.extractedNextAction(from: file.latest.detail) == nil else {
+            return false
+        }
+        let text = [file.latest.headline ?? "", file.latest.detail].joined(separator: " ")
+        let lower = text.lowercased()
+        let activeHandsonCues = ["卡住", "受阻", "报错", "异常", "失败", "需要我", "待我", "还没做", "尚未修复", "继续开发", "待修复"]
+        if activeHandsonCues.contains(where: { lower.contains($0) }) { return false }
+        let submittedCues = [
+            "已提交", "提交了", "提交移除", "提交 pr", "pr #", "pr#", "发起了 pr", "发起评审",
+            "待合入", "等待评审", "等待合入", "已合入 main", "已合入主干", "等待上线", "等待发版",
+            "等待部署", "等待对方", "等对方反馈", "待对方确认", "等待运维"
+        ]
+        return submittedCues.contains(where: { lower.contains($0) })
+    }
+
+    /// Orders active topics by actionable priority rather than raw chronology, and separates
+    /// recent/urgent items (`focused`) from 7–13 day quiet items (`quiet`).
+    public static func orderedActive(
+        _ files: [MatterFile],
+        now: Date = .now,
+        calendar: Calendar = .current
+    ) -> (focused: [MatterFile], quiet: [MatterFile]) {
+        guard !files.isEmpty else { return ([], []) }
+        func priorityRank(_ file: MatterFile) -> Int {
+            if file.latest.status == .blocked || file.latest.nextAction != nil { return 0 }
+            if file.latest.status == .pending { return 1 }
+            if isSubmittedWaiting(file) { return 3 }
+            return 2
+        }
+        var focused: [MatterFile] = []
+        var quiet: [MatterFile] = []
+        focused.reserveCapacity(files.count)
+        for file in files {
+            let days = daysSince(file.latest.date, now: now, calendar: calendar)
+            let isUrgent = file.latest.status == .blocked || file.latest.nextAction != nil
+            if days >= 7 && !isUrgent {
+                quiet.append(file)
+            } else {
+                focused.append(file)
+            }
+        }
+        focused.sort { lhs, rhs in
+            let leftRank = priorityRank(lhs), rightRank = priorityRank(rhs)
+            if leftRank != rightRank { return leftRank < rightRank }
+            return lhs.latest.date == rhs.latest.date ? lhs.id < rhs.id : lhs.latest.date > rhs.latest.date
+        }
+        quiet.sort { lhs, rhs in
+            lhs.latest.date == rhs.latest.date ? lhs.id < rhs.id : lhs.latest.date > rhs.latest.date
+        }
+        return (focused, quiet)
+    }
+
+    public struct TopicMergeSuggestion: Identifiable, Equatable, Sendable {
+        public let id: String
+        public let partner: MatterFile
+        public let sharedTerms: [String]
+
+        public init(id: String, partner: MatterFile, sharedTerms: [String]) {
+            self.id = id
+            self.partner = partner
+            self.sharedTerms = sharedTerms
+        }
+    }
+
+    /// Purely local, deterministic near-duplicate topic suggestion based on shared subject terms
+    /// and time proximity. Respects work/personal privacy boundaries and never calls a model.
+    public static func suggestedMergePartner(
+        for file: MatterFile,
+        in files: [MatterFile],
+        state: RecallState
+    ) -> TopicMergeSuggestion? {
+        let sourceKey = DailyKnowledgeEngine.topicKey(file.title)
+        let sourceTerms = MatterMemoryEngine.subjectTerms(file.title)
+        guard !sourceKey.isEmpty, sourceTerms.count >= 2 || sourceKey.count >= 4 else { return nil }
+
+        let categoryIndex = ReviewCategoryIndex(state: state)
+        let sourceCategory = categoryIndex.category(for: file)
+
+        var best: (partner: MatterFile, score: Double, shared: [String])?
+        for candidate in files where candidate.id != file.id {
+            let candidateCategory = categoryIndex.category(for: candidate)
+            if (sourceCategory == .personal && candidateCategory == .work)
+                || (sourceCategory == .work && candidateCategory == .personal) {
+                continue
+            }
+            if abs(candidate.latest.date.timeIntervalSince(file.latest.date)) > 45 * 86_400 {
+                continue
+            }
+            let candidateKey = DailyKnowledgeEngine.topicKey(candidate.title)
+            let candidateTerms = MatterMemoryEngine.subjectTerms(candidate.title)
+            let shared = Array(sourceTerms.intersection(candidateTerms)).sorted()
+            let smallerCount = max(1, min(sourceTerms.count, candidateTerms.count))
+            let overlap = Double(shared.count) / Double(smallerCount)
+            let substringMatch = min(sourceKey.count, candidateKey.count) >= 4
+                && (sourceKey.contains(candidateKey) || candidateKey.contains(sourceKey))
+
+            guard substringMatch || (shared.count >= 2 && overlap >= 0.5) || (shared.count >= 3 && overlap >= 0.4) else {
+                continue
+            }
+            let score = Double(shared.count) * 2.0 + overlap * 4.0 + (substringMatch ? 3.0 : 0.0)
+            if let current = best {
+                if score > current.score || (score == current.score && candidate.latest.date > current.partner.latest.date) {
+                    best = (candidate, score, shared)
+                }
+            } else {
+                best = (candidate, score, shared)
+            }
+        }
+        guard let best else { return nil }
+        let pairID = [file.id, best.partner.id].sorted().joined(separator: "|")
+        return TopicMergeSuggestion(id: pairID, partner: best.partner, sharedTerms: Array(best.shared.prefix(4)))
+    }
+
+    public struct ProjectClusterSuggestion: Identifiable, Equatable, Sendable {
+        public let id: String
+        public let suggestedProjectTitle: String
+        public let existingProjectID: UUID?
+        public let files: [MatterFile]
+
+        public init(id: String, suggestedProjectTitle: String, existingProjectID: UUID?, files: [MatterFile]) {
+            self.id = id
+            self.suggestedProjectTitle = suggestedProjectTitle
+            self.existingProjectID = existingProjectID
+            self.files = files
+        }
+    }
+
+    /// Purely local, deterministic grouping suggestions for ungrouped topics based on shared
+    /// leading subject/product prefixes or existing project names. Never calls a model.
+    public static func suggestedProjectClusters(
+        from files: [MatterFile],
+        registry: TopicRegistry
+    ) -> [ProjectClusterSuggestion] {
+        guard !files.isEmpty else { return [] }
+        let lookup = TopicLookup(registry: registry)
+        let existingProjects = registry.topics.filter(\.isProject)
+        let ungrouped = files.filter { file in
+            guard let topic = lookup.resolve(file), let parentID = topic.parentID else { return true }
+            return lookup.project(id: parentID) == nil
+        }
+        guard !ungrouped.isEmpty else { return [] }
+
+        var matchedToExisting: [UUID: [MatterFile]] = [:]
+        var remaining: [MatterFile] = []
+
+        for file in ungrouped {
+            if let project = matchingExistingProject(for: file.title, projects: existingProjects) {
+                matchedToExisting[project.id, default: []].append(file)
+            } else {
+                remaining.append(file)
+            }
+        }
+
+        var suggestions: [ProjectClusterSuggestion] = []
+        for project in existingProjects {
+            if let matches = matchedToExisting[project.id], !matches.isEmpty {
+                suggestions.append(ProjectClusterSuggestion(
+                    id: "existing:\(project.id.uuidString)",
+                    suggestedProjectTitle: project.title,
+                    existingProjectID: project.id,
+                    files: matches
+                ))
+            }
+        }
+
+        var buckets: [String: (display: String, files: [MatterFile])] = [:]
+        for file in remaining {
+            guard let prefix = leadingClusterPrefix(from: file.title) else { continue }
+            let key = prefix.lowercased()
+            var entry = buckets[key] ?? (display: prefix, files: [])
+            if entry.display.first?.isLowercase == true && prefix.first?.isUppercase == true {
+                entry.display = prefix
+            }
+            entry.files.append(file)
+            buckets[key] = entry
+        }
+
+        let newSuggestions = buckets
+            .filter { $0.value.files.count >= 2 }
+            .sorted {
+                if $0.value.files.count != $1.value.files.count {
+                    return $0.value.files.count > $1.value.files.count
+                }
+                return $0.key < $1.key
+            }
+            .map { key, value in
+                ProjectClusterSuggestion(
+                    id: "prefix:\(key)",
+                    suggestedProjectTitle: value.display,
+                    existingProjectID: nil,
+                    files: value.files
+                )
+            }
+
+        suggestions.append(contentsOf: newSuggestions)
+        return Array(suggestions.prefix(3))
+    }
+
+    private static func matchingExistingProject(for title: String, projects: [Topic]) -> Topic? {
+        let lowerTitle = title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !lowerTitle.isEmpty else { return nil }
+        for project in projects {
+            let trimmed = project.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard trimmed.count >= 2 else { continue }
+            if lowerTitle.hasPrefix(trimmed.lowercased()) { return project }
+            if let prefix = leadingClusterPrefix(from: trimmed),
+               prefix.count >= 3,
+               let titlePrefix = leadingClusterPrefix(from: title),
+               titlePrefix.lowercased() == prefix.lowercased() {
+                return project
+            }
+        }
+        return nil
+    }
+
+    private static func leadingClusterPrefix(from title: String) -> String? {
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+
+        // 1. Leading ASCII identifier/brand (e.g. "Gmaker 桌面端本地预览" -> "Gmaker", "Recall 概览明细" -> "Recall")
+        var asciiEnd = trimmed.startIndex
+        while asciiEnd < trimmed.endIndex {
+            let scalar = trimmed[asciiEnd]
+            if scalar.isASCII && (scalar.isLetter || scalar.isNumber || scalar == "-" || scalar == "_") {
+                asciiEnd = trimmed.index(after: asciiEnd)
+            } else {
+                break
+            }
+        }
+        if asciiEnd > trimmed.startIndex {
+            let token = String(trimmed[..<asciiEnd])
+            let remainder = trimmed[asciiEnd...].trimmingCharacters(in: .whitespacesAndNewlines)
+            if token.count >= 3, token.contains(where: \.isLetter), !remainder.isEmpty {
+                return token
+            }
+        }
+
+        // 2. Leading segment before space or colon/dash separator (2–8 chars)
+        let separators = CharacterSet(charactersIn: " ：:-—/·")
+        if let range = trimmed.rangeOfCharacter(from: separators) {
+            let head = String(trimmed[..<range.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let tail = String(trimmed[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let generic: Set<String> = ["关于", "问题", "修复", "优化", "检查", "支持", "实现", "新增", "调整", "处理", "排查", "讨论", "需求", "测试"]
+            if (2...8).contains(head.count), !tail.isEmpty, !generic.contains(head) {
+                return head
+            }
+        }
+        return nil
     }
 }

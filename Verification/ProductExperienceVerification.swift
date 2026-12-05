@@ -116,6 +116,25 @@ enum ProductExperienceVerification {
         let mixed = await mixedStore.snapshot(), ids = MatterMemoryEngine().files(in: mixed).map(\.id)
         do { try await mixedStore.saveTopicGroup(.init(title: "混合主题", memberIDs: ids)); throw Failure(errorDescription: "工作与生活被合并进入工作模板") }
         catch WeeklyReviewError.noWorkScope { }
+
+        // Allow merging a third topic into an already-merged group, allow work + learning merge, and keep real title aliases synced.
+        let c = try note("Atlas 接口文档学习", category: .learning)
+        try await store.addCapture(c)
+        let beforeChain = await store.snapshot()
+        let chainFiles = MatterMemoryEngine().files(in: beforeChain)
+        try expect(chainFiles.count == 2 && chainFiles.contains { $0.id.hasPrefix("group:") }, "应包含已合并组与新增学习主题")
+        let chained = MemoryTopicGroup(title: "Atlas 接口全流程", memberIDs: chainFiles.map(\.id))
+        try await store.saveTopicGroup(chained)
+        let afterChain = await store.snapshot()
+        try expect(afterChain.topicGroups.count == 1 && MatterMemoryEngine().files(in: afterChain).count == 1,
+                   "应支持向已合并主题继续追加合并，且允许工作与学习主题合并")
+        try expect(afterChain.topicAliases[DailyKnowledgeEngine.topicKey("Atlas 接口文档学习")] != nil
+                   && !afterChain.topicAliases.keys.contains(where: { UUID(uuidString: $0) != nil }),
+                   "合并别名应记录真实标题规范键而非 UUID 字符串")
+        try await store.undoTopicGroup(chained.id)
+        let afterUndoChain = await store.snapshot()
+        try expect(afterUndoChain.topicGroups.isEmpty && MatterMemoryEngine().files(in: afterUndoChain).count == 3,
+                   "拆分追加合并后的主题应完整恢复 3 个独立主题并清理对应别名")
     }
     static func searchLifecycle() async throws {
         let source = try note("Atlas 账单验收")

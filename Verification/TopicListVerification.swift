@@ -64,8 +64,10 @@ enum TopicListVerification {
 
         try verifyTodayPriorityAndSeparation(now: now, calendar: calendar)
         try verifyTopicReadingAnchorsAndAdaptiveFolding(now: now, calendar: calendar)
+        try verifyQuietLabelsClustersAndSummaryCard(now: now, calendar: calendar)
+        try verifySubmittedOrderingAndMergeSuggestions(now: now, calendar: calendar)
 
-        print("PASS: topic list presentation, Today urgency ordering/separation, and TopicReading date anchors/adaptive folding")
+        print("PASS: topic list presentation, Today urgency ordering/separation, TopicReading anchors/folding, submitted-state ordering and merge suggestions")
     }
 
     private static func verifyTodayPriorityAndSeparation(now: Date, calendar: Calendar) throws {
@@ -226,5 +228,99 @@ enum TopicListVerification {
         let readingFour = TopicReading(file: fourEvents)
         try expect(readingFour.collapsesHistoryByDefault, "记录超过 3 条时应默认折叠更早记录")
         try expect(readingFour.openNextAction == "确认生产环境部署结果", "记录中明确写出的下一步应被准确提取")
+    }
+
+    private static func verifyQuietLabelsClustersAndSummaryCard(now: Date, calendar: Calendar) throws {
+        func makeFile(_ id: String, title: String, daysAgo: Int, status: WorkEpisodeStatus, headline: String? = nil, detail: String = "常规推进记录") -> MatterFile {
+            let d = calendar.date(byAdding: .day, value: -daysAgo, to: now)!
+            var e = MatterEvent(id: UUID(), title: title, detail: detail, recordedAt: d, eventAt: d, status: status, evidenceIDs: [UUID()])
+            e.headline = headline
+            return MatterFile(id: id, title: title, events: [e])
+        }
+
+        // 1. Objective quiet-period indicator: active >= 7 days shows label; < 7 days or non-active stays nil.
+        let quietActive = makeFile("topic:q1", title: "提醒弹框修复与真实验收", daysAgo: 7, status: .progressed)
+        let recentActive = makeFile("topic:q2", title: "概览明细弹框", daysAgo: 2, status: .progressed)
+        try expect(TopicListPresentation.quietActiveLabel(for: quietActive, lifecycle: .active, now: now, calendar: calendar) == "7 天无新记录",
+                   "满 7 天无新记录的进行中主题应给出客观提示")
+        try expect(TopicListPresentation.quietActiveLabel(for: recentActive, lifecycle: .active, now: now, calendar: calendar) == nil,
+                   "不足 7 天的进行中主题不应触发无新记录提示")
+        try expect(TopicListPresentation.quietActiveLabel(for: quietActive, lifecycle: .dormant, now: now, calendar: calendar) == nil,
+                   "已搁置主题不应重复触发无新记录提示")
+
+        // 2. Local project cluster suggestions: groups shared prefix & matches existing project.
+        let existingProject = Topic(title: "Recall 优化", isProject: true)
+        let registry = TopicRegistry(topics: [existingProject])
+        let files = [
+            makeFile("topic:g1", title: "Gmaker 交付体验走查", daysAgo: 1, status: .progressed),
+            makeFile("topic:g2", title: "Gmaker 桌面端本地预览", daysAgo: 1, status: .pending),
+            makeFile("topic:g3", title: "Gmaker 桌面系统能力", daysAgo: 1, status: .progressed),
+            makeFile("topic:r1", title: "Recall 概览明细弹框模糊", daysAgo: 0, status: .progressed)
+        ]
+        let clusters = TopicListPresentation.suggestedProjectClusters(from: files, registry: registry)
+        try expect(clusters.contains(where: { $0.existingProjectID == existingProject.id && $0.files.count == 1 }),
+                   "应识别出未归入但与已有项目同前缀的主题")
+        try expect(clusters.contains(where: { $0.existingProjectID == nil && $0.suggestedProjectTitle == "Gmaker" && $0.files.count == 3 }),
+                   "应将共享 Gmaker 前缀的多个未归入主题聚为候选项目")
+
+        // 3. Summary card conciseStatusLine, blockerReason, and redundant first-sentence dedup.
+        let blockedFile = makeFile(
+            "topic:b1",
+            title: "套餐模型档位限制",
+            daysAgo: 0,
+            status: .blocked,
+            headline: "后台人工调整用户套餐的诉求仍受服务故障阻碍",
+            detail: "后台人工调整用户套餐的诉求仍受服务故障阻碍。需求是在后台用户详情中增加人工修改套餐能力。后续会话多次因模型服务返回 503 而中断，未见功能实现。"
+        )
+        let blockedReading = TopicReading(file: blockedFile)
+        try expect(!blockedReading.conciseStatusLine.isEmpty, "摘要卡现状不能为空")
+        try expect(blockedReading.blockerReason?.contains("503") == true, "卡住主题应提取包含具体阻碍原因的句子")
+        try expect(blockedReading.timelineEntries.first?.body.hasPrefix("需求是在后台用户详情中") == true,
+                   "时间线正文应去除与标题重复的首句")
+        try expect(blockedReading.suggestedPrompts(for: blockedFile).first == "这件事卡在哪？",
+                   "卡住主题的首条建议问题应简洁直指卡点")
+    }
+
+    private static func verifySubmittedOrderingAndMergeSuggestions(now: Date, calendar: Calendar) throws {
+        func makeFile(_ id: String, title: String, daysAgo: Int, status: WorkEpisodeStatus, headline: String, detail: String, nextAction: String? = nil) -> MatterFile {
+            let d = calendar.date(byAdding: .day, value: -daysAgo, to: now)!
+            var e = MatterEvent(id: UUID(), title: title, detail: detail, recordedAt: d, eventAt: d, status: status, evidenceIDs: [UUID()], nextAction: nextAction)
+            e.headline = headline
+            return MatterFile(id: id, title: title, events: [e])
+        }
+
+        // 1. Submitted/handed-off detection vs active hands-on work.
+        let submittedPR = makeFile("topic:pr", title: "引擎选择移除", daysAgo: 1, status: .progressed,
+            headline: "提交移除创建游戏引擎选择的 PR #214", detail: "已提交 PR #214，等待评审合入")
+        let handsOn = makeFile("topic:work", title: "检索索引优化", daysAgo: 2, status: .progressed,
+            headline: "正在重构倒排索引写入链路", detail: "已完成第一阶段拆分，继续推进批量写入")
+        let blockedOld = makeFile("topic:blocked", title: "网关超时排查", daysAgo: 9, status: .blocked,
+            headline: "下游依赖权限仍受阻", detail: "等待网关权限修复，服务持续报错")
+        let pendingRecent = makeFile("topic:pending", title: "补齐边界单测", daysAgo: 3, status: .pending,
+            headline: "还没补齐空值边界单测", detail: "本周补齐边界用例")
+        let quietItem = makeFile("topic:quiet", title: "旧文档整理", daysAgo: 10, status: .progressed,
+            headline: "整理了前两章目录", detail: "目录结构已草拟")
+
+        try expect(TopicListPresentation.isSubmittedWaiting(submittedPR), "已提交 PR 且无本地待办的主题应识别为已提交态")
+        try expect(!TopicListPresentation.isSubmittedWaiting(handsOn), "正在推进的手头开发不应误判为已提交态")
+        try expect(!TopicListPresentation.isSubmittedWaiting(blockedOld), "卡住的主题不应误判为已提交态")
+
+        // 2. Active priority ordering + 7+ day quiet split (blocked stays in focused even if >= 7d).
+        let ordered = TopicListPresentation.orderedActive([submittedPR, quietItem, handsOn, pendingRecent, blockedOld], now: now, calendar: calendar)
+        try expect(ordered.focused.map(\.id) == ["topic:blocked", "topic:pending", "topic:work", "topic:pr"],
+                   "进行中聚焦段排序应遵循：卡住/下一步 > 还没做 > 推进中 > 已提交，实际：\(ordered.focused.map(\.id))")
+        try expect(ordered.quiet.map(\.id) == ["topic:quiet"],
+                   "7–13 天无新记录且无卡点/下一步的活跃主题应分入 quiet 段")
+
+        // 3. Local similar-topic merge suggestions (shared terms suggest merge; project-prefix-only or work/personal mismatch does not).
+        let simA = makeFile("topic:sim-a", title: "半马比赛配速方案", daysAgo: 2, status: .progressed, headline: "整理半马配速", detail: "半马比赛配速计划")
+        let simB = makeFile("topic:sim-b", title: "半马比赛配速与赛前训练", daysAgo: 4, status: .progressed, headline: "补充训练", detail: "赛前训练安排")
+        let prefixOnly = makeFile("topic:gmaker-1", title: "Gmaker 桌面端本地预览", daysAgo: 1, status: .progressed, headline: "预览", detail: "本地预览")
+        let prefixOther = makeFile("topic:gmaker-2", title: "Gmaker 交付体验走查", daysAgo: 1, status: .progressed, headline: "走查", detail: "体验走查")
+        let emptyState = RecallState()
+        let suggestion = TopicListPresentation.suggestedMergePartner(for: simA, in: [simA, simB, prefixOnly, prefixOther], state: emptyState)
+        try expect(suggestion?.partner.id == "topic:sim-b", "高相似标题应触发本地合并建议")
+        let noPrefixMerge = TopicListPresentation.suggestedMergePartner(for: prefixOnly, in: [prefixOnly, prefixOther], state: emptyState)
+        try expect(noPrefixMerge == nil, "仅共享项目前缀的不同模块主题不应误推为重复合并")
     }
 }

@@ -615,8 +615,7 @@ private struct TimelineContentView: View {
 
     private var timeline: some View {
         VStack(spacing: 0) {
-            timelineHeader
-            toolbar.padding(.horizontal, 24).padding(.bottom, 16)
+            toolbar.padding(.horizontal, 24).padding(.top, 14).padding(.bottom, 14)
             if model.isLoadingSavedState {
                 ProgressView("正在读取记录…").frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if model.state.captures.isEmpty { timelineEmptyState }
@@ -645,6 +644,7 @@ private struct TimelineContentView: View {
                                         }
                                     }
                                 }.padding(.bottom, 24)
+                                    .background(RecallThinScrollerConfigurator())
                             }
                             .clipped()
                             .onAppear { scrollToRequestedRecord(proxy: proxy) }
@@ -678,9 +678,6 @@ private struct TimelineContentView: View {
         guard let id = recordToScroll, captures.contains(where: { $0.id == id }) else { return }
         recordToScroll = nil
         DispatchQueue.main.async { proxy.scrollTo(id, anchor: .center) }
-    }
-    private var timelineHeader: some View {
-        RecallPageHeader(title: "时间线", subtitle: "按日期回看原始记录，随时追溯和管理") { EmptyView() }
     }
     private var toolbar: some View {
         HStack(spacing: 10) {
@@ -723,6 +720,7 @@ private struct TimelineContentView: View {
                 if availableDayOptions.count > visibleDayCount { Button(RecallLocalization.text("更早")) { visibleDayCount += 30 }.padding(10) }
                 Text(RecallLocalization.text("仅显示有记录的日期")).font(.caption2).foregroundStyle(RecallPalette.secondary).padding(.top, 8)
             }
+            .background(RecallThinScrollerConfigurator())
         }.clipped()
     }
     private var resultsHeading: some View {

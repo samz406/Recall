@@ -171,11 +171,11 @@ public struct MatterFile: Identifiable, Equatable, Sendable {
     public var resumeText: String {
         resumeProgress.detail
     }
-    /// An old open record is not evidence that the user is still working on it today.
-    /// Retain its history while moving it out of the default recent-progress list.
+    /// An old open or unresolved record is not evidence that the user is still working on it today.
+    /// Retain its history while moving it out of the default recent-progress list after 14 days.
     public func needsStatusUpdate(at now: Date = .now, calendar: Calendar = .current) -> Bool {
         let cutoff = calendar.date(byAdding: .day, value: -14, to: calendar.startOfDay(for: now)) ?? now
-        return latest.status.isOpenMatter && latest.date < cutoff
+        return latest.status != .completed && calendar.startOfDay(for: latest.date) <= cutoff
     }
 }
 
@@ -343,6 +343,9 @@ public struct MatterMemoryEngine: Sendable {
                 if let understood = record.understanding {
                     for fact in understood.facts where fact.isPersonalEvent {
                         let title = separated?.text ?? fact.subject
+                        if separated == nil && (fact.eventStatus == .explored || DailyKnowledgeEngine.isMetaActivityTopic(title)) {
+                            continue
+                        }
                         let key = (separated == nil ? "topic:" : "user:") + MatterEvidence.key(title)
                         var event = MatterEvent(id: fact.eventID, title: title, detail: fact.readableDetail,
                             recordedAt: captured[id]?.createdAt ?? record.createdAt,

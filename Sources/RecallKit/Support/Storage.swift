@@ -929,28 +929,98 @@ public actor FileMemoryStore {
     }
 
     public func saveTopicGroup(_ group: MemoryTopicGroup) throws {
-        guard group.memberIDs.count >= 2, !group.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-              !state.topicGroups.contains(where: { !Set($0.memberIDs).isDisjoint(with: group.memberIDs) }) else { throw WeeklyReviewError.changedSources }
-        let files = MatterMemoryEngine().files(in: state)
-        guard Set(group.memberIDs).isSubset(of: Set(files.map(\.id))) else { throw WeeklyReviewError.changedSources }
-        let index = ReviewCategoryIndex(state: state)
-        let categories = Set(files.filter { group.memberIDs.contains($0.id) }.map { index.category(for: $0) }.filter { $0 != .unclassified })
-        guard categories.count <= 1 else { throw WeeklyReviewError.noWorkScope }
-        let before = state
-        var group = group
-        group.sourceIDs = files.filter { group.memberIDs.contains($0.id) }.flatMap(\.evidenceIDs)
-        // 合并后把成员旧键写成别名：以后模型换个叫法，新记录仍归到同一主题。
-        let canonical = files.filter { group.memberIDs.contains($0.id) }
-            .max { $0.evidenceIDs.count == $1.evidenceIDs.count ? $0.id > $1.id : $0.evidenceIDs.count < $1.evidenceIDs.count }
-            .map { DailyKnowledgeEngine.topicKey($0.title) }
-        if let canonical {
-            for member in group.memberIDs where member.hasPrefix("topic:") {
-                let key = String(member.dropFirst("topic:".count))
-                if key != canonical { state.topicAliases[key] = canonical }
+        let trimmedTitle = group.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard group.memberIDs.count >= 2, !trimmedTitle.isEmpty else { throw WeeklyReviewError.changedSources }
+        let currentFiles = MatterMemoryEngine().files(in: state)
+        guard Set(group.memberIDs).isSubset(of: Set(currentFiles.map(\.id))) else { throw WeeklyReviewError.changedSources }
+
+        // Allow merging an already-merged `group:` topic with additional topics by flattening its underlying members.
+        let supersededGroups = state.topicGroups.filter { group.memberIDs.contains($0.id) }
+        let supersededIDs = Set(supersededGroups.map(\.id))
+        var flattenedMembers: [String] = []
+        for id in group.memberIDs {
+            if let existing = supersededGroups.first(where: { $0.id == id }) {
+                flattenedMembers.append(contentsOf: existing.memberIDs)
+            } else {
+                flattenedMembers.append(id)
             }
         }
-        state.topicGroups.append(group)
-        invalidateGroupedReports(Set(group.memberIDs))
+        let uniqueMembers = Array(Set(flattenedMembers)).sorted()
+        guard uniqueMembers.count >= 2 else { throw WeeklyReviewError.changedSources }
+        let remainingGroups = state.topicGroups.filter { !supersededIDs.contains($0.id) }
+        guard !remainingGroups.contains(where: { !Set($0.memberIDs).isDisjoint(with: uniqueMembers) }) else {
+            throw WeeklyReviewError.changedSources
+        }
+
+        // Preserve work/personal privacy isolation (personal records must never leak into work reports),
+        // while allowing work + learning topics (which models frequently alternate on technical work) to merge.
+        let selectedFiles = currentFiles.filter { group.memberIDs.contains($0.id) }
+        let index = ReviewCategoryIndex(state: state)
+        let categories = Set(selectedFiles.map { index.category(for: $0) }.filter { $0 != .unclassified })
+        guard !(categories.contains(.personal) && categories.contains(.work)) else { throw WeeklyReviewError.noWorkScope }
+
+        let before = state
+        var resolvedGroup = group
+        resolvedGroup.title = trimmedTitle
+        resolvedGroup.memberIDs = uniqueMembers
+        resolvedGroup.sourceIDs = Array(Set(selectedFiles.flatMap(\.evidenceIDs))).sorted { $0.uuidString < $1.uuidString }
+
+        // Resolve real title keys (never raw UUID strings!) so future daily reviews map old names to the merged topic.
+        let baseFiles = MemoryKnowledgeEngine().files(in: state) ?? MatterMemoryEngine().sourceFiles(in: state)
+        let memberFiles = baseFiles.filter { uniqueMembers.contains($0.id) }
+        let primaryFile = memberFiles.max {
+            $0.evidenceIDs.count == $1.evidenceIDs.count ? $0.id > $1.id : $0.evidenceIDs.count < $1.evidenceIDs.count
+        }
+        let canonical = primaryFile.map { DailyKnowledgeEngine.topicKey($0.title) }
+            ?? DailyKnowledgeEngine.topicKey(trimmedTitle)
+
+        var addedAliases = Set(supersededGroups.flatMap { $0.addedAliasKeys ?? [] })
+        var allTitleCandidates: [String] = [trimmedTitle] + supersededGroups.map(\.title)
+        for file in memberFiles {
+            allTitleCandidates.append(file.title)
+            if let registered = state.topicRegistry.resolvedTopic(for: file) {
+                allTitleCandidates.append(registered.title)
+                allTitleCandidates.append(contentsOf: registered.aliases)
+            }
+        }
+        for name in allTitleCandidates {
+            let key = DailyKnowledgeEngine.topicKey(name)
+            if !key.isEmpty, key != canonical, state.topicAliases[key] == nil {
+                state.topicAliases[key] = canonical
+                addedAliases.insert(key)
+            }
+        }
+        resolvedGroup.addedAliasKeys = addedAliases.isEmpty ? nil : Array(addedAliases).sorted()
+
+        // Also record merged member names on the primary TopicRegistry entry so `knownTopics` & alias lookups stay in sync.
+        var mergedRegAliases = supersededGroups.reduce(into: [UUID: [String]]()) { acc, old in
+            for (id, names) in old.mergedRegistryAliases ?? [:] {
+                acc[id, default: []].append(contentsOf: names)
+            }
+        }
+        if let primaryFile, !state.topicRegistry.topics.isEmpty,
+           var primaryTopic = state.topicRegistry.resolvedTopic(for: primaryFile) {
+            var registry = state.topicRegistry
+            let primaryKey = DailyKnowledgeEngine.topicKey(primaryTopic.title)
+            var existingKeys = Set(([primaryTopic.title] + primaryTopic.aliases).map(DailyKnowledgeEngine.topicKey))
+            var newlyAdded: [String] = []
+            for name in allTitleCandidates {
+                let clean = name.trimmingCharacters(in: .whitespacesAndNewlines)
+                let key = DailyKnowledgeEngine.topicKey(clean)
+                guard !clean.isEmpty, key != primaryKey, existingKeys.insert(key).inserted else { continue }
+                primaryTopic.aliases.append(clean)
+                newlyAdded.append(clean)
+            }
+            if !newlyAdded.isEmpty {
+                registry.upsert(primaryTopic)
+                state.topicRegistry = registry
+                mergedRegAliases[primaryTopic.id, default: []].append(contentsOf: newlyAdded)
+            }
+        }
+        resolvedGroup.mergedRegistryAliases = mergedRegAliases.isEmpty ? nil : mergedRegAliases
+
+        state.topicGroups = remainingGroups + [resolvedGroup]
+        invalidateGroupedReports(Set(uniqueMembers + Array(supersededIDs) + [resolvedGroup.id]))
         do { try persist() } catch { state = before; throw error }
     }
     /// 写入主题别名（旧键 → 规范键）。合并主题时自动调用，也用于迁移。
@@ -1062,6 +1132,14 @@ public actor FileMemoryStore {
             let canonical = registry.canonicalID(id)
             state.matterCorrections.removeAll { $0.isTopicCompletion && registry.canonicalID($0.topicID ?? "") == canonical }
         }
+        // If promoting a previously demoted reference topic to `.active`, invalidate cached ledger fingerprint
+        // so `MatterMemoryEngine.files` and `MemoryReferenceBrowser` immediately reflect the promotion.
+        if lifecycle == .active {
+            let targetKey = DailyKnowledgeEngine.topicKey(target.title)
+            if state.memoryKnowledge.claims.contains(where: { $0.kind == .reference && DailyKnowledgeEngine.topicKey($0.title) == targetKey }) {
+                state.memoryKnowledge.dailyFingerprint = nil
+            }
+        }
         do { try persistReviewState() } catch { state = before; throw error }
     }
 
@@ -1118,9 +1196,22 @@ public actor FileMemoryStore {
         guard let group = state.topicGroups.first(where: { $0.id == id }) else { return }
         let before = state
         state.topicGroups.removeAll { $0.id == id }
+        for key in group.addedAliasKeys ?? [] {
+            state.topicAliases.removeValue(forKey: key)
+        }
         let keys = Set(group.memberIDs.map { $0.hasPrefix("topic:") ? String($0.dropFirst("topic:".count)) : $0 })
         let staleAliases = state.topicAliases.filter { keys.contains($0.key) && keys.contains($0.value) }.map(\.key)
         for key in staleAliases { state.topicAliases.removeValue(forKey: key) }
+        if let regAliases = group.mergedRegistryAliases, !regAliases.isEmpty {
+            var registry = state.topicRegistry
+            for (topicID, added) in regAliases {
+                guard var topic = registry.topic(id: topicID) else { continue }
+                let addedKeys = Set(added.map(DailyKnowledgeEngine.topicKey))
+                topic.aliases.removeAll { addedKeys.contains(DailyKnowledgeEngine.topicKey($0)) }
+                registry.upsert(topic)
+            }
+            state.topicRegistry = registry
+        }
         invalidateGroupedReports(Set(group.memberIDs + [id]))
         do { try persist() } catch { state = before; throw error }
     }
@@ -1304,13 +1395,31 @@ public actor FileMemoryStore {
         try persist()
     }
 
-    /// 每日回顾写入后补齐登记表：新主题登记、已有主题刷新最近活动时间。
-    /// 只记录名字与时间，不含原文。
+    /// 每日回顾写入后补齐登记表：仅对通过主题晋升门的事项登记或刷新最近活动时间，
+    /// 避免单日一次性浏览噪音污染登记表与后续提示词名额。只记录名字与时间，不含原文。
     func syncTopicRegistry(for summary: DailySummary) {
         var registry = state.topicRegistry
+        let promotedFiles = DailyKnowledgeEngine().matterFiles(in: state)
+        var promotedUUIDs = Set<UUID>()
+        var promotedNameKeys = Set<String>()
+        for file in promotedFiles {
+            let canonical = state.canonicalTopicID(file.id)
+            if canonical.hasPrefix("topic:"), let uuid = UUID(uuidString: String(canonical.dropFirst("topic:".count))) {
+                promotedUUIDs.insert(uuid)
+            }
+            promotedNameKeys.insert(DailyKnowledgeEngine.topicKey(file.title))
+            if let existing = registry.resolvedTopic(for: file) {
+                promotedUUIDs.insert(existing.id)
+                promotedNameKeys.insert(DailyKnowledgeEngine.topicKey(existing.title))
+                for alias in existing.aliases { promotedNameKeys.insert(DailyKnowledgeEngine.topicKey(alias)) }
+            }
+        }
         func recordTopic(name: String, topicID: UUID?, status: String, occurredAt: Date) {
             let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else { return }
+            let nameKey = DailyKnowledgeEngine.topicKey(trimmed)
+            let isPromoted = (topicID.map(promotedUUIDs.contains) == true) || promotedNameKeys.contains(nameKey)
+            guard isPromoted else { return }
             var topic: Topic
             if let id = topicID, let existing = registry.topic(id: id) { topic = existing }
             else { topic = registry.resolveOrCreate(name: trimmed, at: occurredAt) }
@@ -1331,7 +1440,7 @@ public actor FileMemoryStore {
         }
         for entry in summary.ledger where entry.kind == .matter && entry.ownedByUser {
             guard let name = entry.topic else { continue }
-            recordTopic(name: name, topicID: nil, status: entry.status, occurredAt: entry.occurredAt ?? summary.day)
+            recordTopic(name: name, topicID: entry.topicID, status: entry.status, occurredAt: entry.occurredAt ?? summary.day)
         }
         state.topicRegistry = registry
     }

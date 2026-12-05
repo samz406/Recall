@@ -1,5 +1,34 @@
+import AppKit
 import SwiftUI
 import RecallKit
+
+/// Semantic status tone shared across Memory, Today, and Reminders.
+enum RecallStatusTone {
+    case accent
+    case warning
+    case neutral
+    case danger
+
+    @MainActor
+    var foreground: Color {
+        switch self {
+        case .accent: RecallPalette.accent
+        case .warning: RecallPalette.warning
+        case .neutral: RecallPalette.secondary
+        case .danger: RecallPalette.danger
+        }
+    }
+
+    @MainActor
+    var background: Color {
+        switch self {
+        case .accent: RecallPalette.accent.opacity(0.12)
+        case .warning: RecallPalette.warning.opacity(0.14)
+        case .neutral: RecallPalette.border.opacity(0.45)
+        case .danger: RecallPalette.danger.opacity(0.14)
+        }
+    }
+}
 
 /// Four display steps plus two supporting sizes. Use these instead of ad-hoc
 /// `.system(size:)` literals so page, section and body text stay in scale.
@@ -15,25 +44,94 @@ enum RecallTypography {
 struct RecallFilterChip: View {
     let title: String
     let selected: Bool
+    var capsule = false
     let action: () -> Void
     var body: some View {
         Button(action: action) {
-            Text(RecallLocalization.text(title)).font(.system(size: 13, weight: selected ? .semibold : .regular))
-                .padding(.horizontal, 11).padding(.vertical, 7)
+            Text(RecallLocalization.text(title))
+                .font(.system(size: 12.5, weight: selected ? .semibold : .regular))
+                .padding(.horizontal, capsule ? 10 : 11)
+                .padding(.vertical, capsule ? 5 : 7)
                 .foregroundStyle(selected ? RecallPalette.accent : RecallPalette.secondary)
-                .background(selected ? RecallPalette.selected : RecallPalette.border.opacity(0.25), in: RoundedRectangle(cornerRadius: 8))
+                .background {
+                    if capsule {
+                        Capsule().fill(selected ? RecallPalette.selected : RecallPalette.border.opacity(0.32))
+                    } else {
+                        RoundedRectangle(cornerRadius: 8).fill(selected ? RecallPalette.selected : RecallPalette.border.opacity(0.28))
+                    }
+                }
+                .overlay {
+                    if capsule && selected {
+                        Capsule().stroke(RecallPalette.accent.opacity(0.35), lineWidth: 1)
+                    }
+                }
         }.buttonStyle(.plain).accessibilityAddTraits(selected ? .isSelected : [])
     }
 }
 
 struct RecallStatusBadge: View {
     let title: String
-    var warning = false
+    let tone: RecallStatusTone
+    var compact = false
+
+    init(title: String, warning: Bool = false) {
+        self.title = title
+        self.tone = warning ? .warning : .accent
+        self.compact = false
+    }
+
+    init(title: String, tone: RecallStatusTone, compact: Bool = false) {
+        self.title = title
+        self.tone = tone
+        self.compact = compact
+    }
+
     var body: some View {
-        Text(RecallLocalization.text(title)).font(.system(size: 12, weight: .medium))
-            .padding(.horizontal, 8).padding(.vertical, 3)
-            .foregroundStyle(warning ? RecallPalette.warning : RecallPalette.accent)
-            .background((warning ? RecallPalette.warning : RecallPalette.accent).opacity(0.10), in: Capsule())
+        Text(RecallLocalization.text(title))
+            .font(.system(size: 12, weight: .medium))
+            .padding(.horizontal, compact ? 7 : 8)
+            .padding(.vertical, compact ? 2 : 3)
+            .foregroundStyle(tone.foreground)
+            .background(tone.background, in: Capsule())
+    }
+}
+
+struct RecallThinScrollerConfigurator: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView(frame: .zero)
+        view.translatesAutoresizingMaskIntoConstraints = false
+        return view
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        DispatchQueue.main.async {
+            guard let scroll = nsView.enclosingScrollView else { return }
+            scroll.scrollerStyle = .overlay
+            scroll.autohidesScrollers = true
+            if !(scroll.verticalScroller is RecallThinScroller) {
+                let scroller = RecallThinScroller()
+                scroller.scrollerStyle = .overlay
+                scroll.verticalScroller = scroller
+            }
+            scroll.hasVerticalScroller = true
+        }
+    }
+}
+
+private final class RecallThinScroller: NSScroller {
+    override class var isCompatibleWithOverlayScrollers: Bool { true }
+
+    override class func scrollerWidth(for controlSize: NSControl.ControlSize, scrollerStyle: NSScroller.Style) -> CGFloat {
+        6
+    }
+
+    override func drawKnobSlot(in slotRect: NSRect, highlight: Bool) {}
+
+    override func drawKnob() {
+        let knob = rect(for: .knob).insetBy(dx: 1, dy: 1)
+        guard knob.width > 1, knob.height > 1 else { return }
+        NSColor.labelColor.withAlphaComponent(0.28).setFill()
+        NSBezierPath(roundedRect: knob, xRadius: 3, yRadius: 3).fill()
     }
 }
 

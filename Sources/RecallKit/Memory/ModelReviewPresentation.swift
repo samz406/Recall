@@ -53,7 +53,7 @@ public extension ModelReviewResult {
                     && Set(highlight.evidenceIDs) == Set(ids)
             }
             if let matchedHighlight { claimedHighlightIDs.insert(matchedHighlight.id) }
-            return DailyMatterLedgerEntry(id: matchedHighlight?.id ?? UUID(), topic: item.topic, kind: kind, status: item.status ?? "unknown", section: item.section,
+            return DailyMatterLedgerEntry(id: matchedHighlight?.id ?? UUID(), topic: item.topic, topicID: item.topicID, kind: kind, status: item.status ?? "unknown", section: item.section,
                 title: item.title, detail: item.detail, ownedByUser: item.ownedByUser ?? false, quotes: quotes, evidenceIDs: ids,
                 occurredAt: related.map(\.recordedAt).min(), category: item.category)
         }

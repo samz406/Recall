@@ -258,10 +258,12 @@ public struct MemoryKnowledgeSettings: Codable, Hashable, Sendable {
 }
 
 public struct MemoryKnowledgeEngine: Sendable {
+    /// 8: single-day ephemeral browsing/exploration and meta-activity container topics sink to references
+    /// unless corroborated across days or backed by explicit user intent.
     /// 7: topic completion preserves original content; personal updates retain factual history.
     /// 6: one activation rule at merge time. Durable wording only shortens the day requirement,
     /// people expire, and days without a structured review stay in the topic list.
-    public static let organizationVersion = 7
+    public static let organizationVersion = 8
     static func withdrawnSourceIDs(from previous: MemoryKnowledge, to current: MemoryKnowledge) -> Set<UUID> {
         let states = Dictionary(uniqueKeysWithValues: current.claims.map { ($0.id, $0.state) })
         return Set(previous.claims.filter { $0.state == .active && !$0.kind.isPersonal && states[$0.id] != .active }.flatMap(\.sourceIDs))

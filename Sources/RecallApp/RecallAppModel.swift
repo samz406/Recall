@@ -940,12 +940,16 @@ final class RecallAppModel: ObservableObject {
             try await store.addManualMatter(note)
             state = await store.snapshot()
             rebuildMatterFiles()
-            matterBuildMessage = "记录已保存，同名主题的相关内容会串联在一起。"
+            noticeMessage = RecallLocalization.both("记录已保存，同名主题的相关内容会串联在一起。", "Progress saved and linked to matching topics.")
             return true
         } catch {
             recordError(error, source: "Memory", message: "手动记录事情失败")
             return false
         }
+    }
+
+    func clearMatterBuildMessage() {
+        matterBuildMessage = nil
     }
 
     func rebuildMatterFiles(announce: Bool = false, reorganize: Bool = false) {
@@ -1086,26 +1090,65 @@ final class RecallAppModel: ObservableObject {
         return resolved
     }
 
-    /// 新建项目并可同时把当前主题移入。
+    /// 新建项目并可同时把单个或多个主题移入。
     func createProject(named name: String, moving file: MatterFile?) async {
+        await createProject(named: name, moving: file.map { [$0] } ?? [])
+    }
+
+    func createProject(named name: String, moving files: [MatterFile]) async {
         do {
             guard let project = try await store.createProject(title: name) else { return }
-            if let file { try await store.setTopicParent(topicID: file.id, parentID: "topic:" + project.id.uuidString) }
+            let projectID = "topic:" + project.id.uuidString
+            for file in files {
+                try await store.setTopicParent(topicID: file.id, parentID: projectID)
+            }
             state = await store.snapshot()
             applyTopicOverlayInPlace()
-            noticeMessage = RecallLocalization.both("已归入项目“\(project.title)”。", "Moved to project “\(project.title)”.")
+            noticeMessage = files.isEmpty
+                ? RecallLocalization.both("已创建项目“\(project.title)”。", "Created project “\(project.title)”.")
+                : RecallLocalization.both("已归入项目“\(project.title)”。", "Moved to project “\(project.title)”.")
         } catch { recordError(error, source: "Memory", message: "新建项目失败") }
     }
 
     func assignProject(_ projectID: String?, to file: MatterFile) async {
+        await assignProject(projectID, to: [file])
+    }
+
+    func assignProject(_ projectID: String?, to files: [MatterFile]) async {
+        guard !files.isEmpty else { return }
         do {
-            try await store.setTopicParent(topicID: file.id, parentID: projectID)
+            for file in files {
+                try await store.setTopicParent(topicID: file.id, parentID: projectID)
+            }
             state = await store.snapshot()
             applyTopicOverlayInPlace()
             noticeMessage = projectID == nil
                 ? RecallLocalization.both("已从项目中移出。", "Removed from project.")
                 : RecallLocalization.both("已更新所属项目。", "Updated project.")
         } catch { recordError(error, source: "Memory", message: "设置所属项目失败") }
+    }
+
+    @discardableResult
+    func renameProject(_ project: Topic, to newTitle: String) async -> Bool {
+        let trimmed = newTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard (2...80).contains(trimmed.count) else {
+            noticeMessage = RecallLocalization.both("项目名称需为 2–80 字。", "Project name must be 2–80 characters.")
+            return false
+        }
+        do {
+            guard try await store.renameTopic(id: "topic:" + project.id.uuidString, fallbackTitle: project.title, to: trimmed) else {
+                noticeMessage = RecallLocalization.both("已存在同名项目或主题。", "A project or topic with that name already exists.")
+                return false
+            }
+            state = await store.snapshot()
+            applyTopicOverlayInPlace()
+            noticeMessage = RecallLocalization.both("已重命名为“\(trimmed)”。", "Renamed to “\(trimmed)”.")
+            return true
+        } catch {
+            recordError(error, source: "Memory", message: "重命名项目失败")
+            noticeMessage = RecallLocalization.both("未能重命名项目，请重试。", "Could not rename project. Please retry.")
+            return false
+        }
     }
 
     func deleteProject(_ project: Topic) async {
@@ -1156,12 +1199,10 @@ final class RecallAppModel: ObservableObject {
                 correctionID: savedCorrectionID,
                 previousLifecycle: previousLifecycle
             )
-            matterBuildMessage = RecallLocalization.both("已标为做完，可在“已做完”中查看。", "Marked done. Find it in Done.")
-            noticeMessage = matterBuildMessage
+            noticeMessage = RecallLocalization.both("已标为做完，可在“已做完”中查看。", "Marked done. Find it in Done.")
             return true
         } catch {
-            matterBuildMessage = RecallLocalization.both("未能保存完成状态，请重试。", "Unable to save completion. Please retry.")
-            noticeMessage = matterBuildMessage
+            noticeMessage = RecallLocalization.both("未能保存完成状态，请重试。", "Unable to save completion. Please retry.")
             recordError(error, source: "Memory", message: "保存主题完成状态失败")
             return false
         }
@@ -1214,7 +1255,7 @@ final class RecallAppModel: ObservableObject {
                     state = await store.snapshot()
                     rebuildMatterFiles()
                     await matterBuildTask?.value
-                    matterBuildMessage = RecallLocalization.both("已撤销完成标记。", "Completion undone.")
+                    noticeMessage = RecallLocalization.both("已撤销完成标记。", "Completion undone.")
                 } else { await refresh() }
             }
             catch { recordError(error, source: "Memory", message: "删除纠错失败") }
