@@ -35,35 +35,7 @@ struct TodayWorkspaceView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            RecallPageHeader(
-                title: t("今天", "Today"),
-                subtitle: headerSubtitle
-            ) {
-                if (TodayTab(rawValue: tab) ?? .overview) == .overview {
-                    HStack(spacing: 10) {
-                        Button {
-                            quickProgressDraft = QuickProgressDraft(topicTitle: "", lockedTopic: false)
-                        } label: {
-                            Label(t("记下进展", "Log progress"), systemImage: "plus")
-                        }
-                        .buttonStyle(.borderedProminent)
-                        Button {
-                            model.openAskRequested = true
-                        } label: {
-                            Label(t("问一问", "Ask"), systemImage: "bubble.left.and.bubble.right")
-                        }
-                        .buttonStyle(.bordered)
-                    }
-                }
-            }
-            HStack(spacing: 24) {
-                tabButton(t("概览", "Overview"), .overview)
-                tabButton(t("回顾", "Reviews"), .reviews)
-                tabButton(t("提醒", "Reminders"), .reminders, badge: proposedReminderCount)
-                Spacer()
-            }
-            .padding(.horizontal, 24)
-            .padding(.bottom, 14)
+            todayHeader
             Divider()
             switch TodayTab(rawValue: tab) ?? .overview {
             case .overview:
@@ -98,13 +70,82 @@ struct TodayWorkspaceView: View {
         }
     }
 
+    private var selectedTab: TodayTab { TodayTab(rawValue: tab) ?? .overview }
+
+    private var todayHeader: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            ViewThatFits(in: .horizontal) {
+                HStack(alignment: .center, spacing: 22) {
+                    titleAndTabs
+                    Spacer(minLength: 12)
+                    overviewActions
+                }
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(alignment: .center, spacing: 12) {
+                        Text(t("今天", "Today")).font(RecallTypography.page)
+                        Spacer(minLength: 8)
+                        overviewActions
+                    }
+                    tabRow
+                }
+            }
+            if !headerSubtitle.isEmpty {
+                Text(headerSubtitle)
+                    .font(.subheadline)
+                    .foregroundStyle(RecallPalette.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(.horizontal, 24)
+        .padding(.top, 16)
+        .padding(.bottom, headerSubtitle.isEmpty ? 8 : 12)
+    }
+
+    private var titleAndTabs: some View {
+        HStack(alignment: .center, spacing: 22) {
+            Text(t("今天", "Today")).font(RecallTypography.page)
+            tabRow
+        }
+    }
+
+    private var tabRow: some View {
+        HStack(spacing: 18) {
+            tabButton(t("概览", "Overview"), .overview)
+            tabButton(t("回顾", "Reviews"), .reviews)
+            tabButton(t("提醒", "Reminders"), .reminders, badge: proposedReminderCount)
+        }
+    }
+
+    @ViewBuilder private var overviewActions: some View {
+        if selectedTab == .overview {
+            HStack(spacing: 10) {
+                Button {
+                    quickProgressDraft = QuickProgressDraft(topicTitle: "", lockedTopic: false)
+                } label: {
+                    Label(t("记下进展", "Log progress"), systemImage: "plus")
+                }
+                .buttonStyle(.borderedProminent)
+                Button {
+                    model.openAskRequested = true
+                } label: {
+                    Label(t("问一问", "Ask"), systemImage: "bubble.left.and.bubble.right")
+                }
+                .buttonStyle(.bordered)
+            }
+        }
+    }
+
     private var headerSubtitle: String {
-        if (TodayTab(rawValue: tab) ?? .overview) == .reminders {
+        switch selectedTab {
+        case .overview:
+            return t("十秒看清上次停在哪，先做最要紧的一件", "See where you stopped in seconds and tackle what matters first")
+        case .reviews:
+            return ""
+        case .reminders:
             return reminderSubtitle.isEmpty
                 ? t("管理你要处理的事项", "Manage what you want to handle")
                 : reminderSubtitle
         }
-        return t("十秒看清上次停在哪，先做最要紧的一件", "See where you stopped in seconds and tackle what matters first")
     }
 
     private func followDestination() {
@@ -118,7 +159,7 @@ struct TodayWorkspaceView: View {
     private func tabButton(_ title: String, _ value: TodayTab, badge: Int = 0) -> some View {
         Button { tab = value.rawValue } label: {
             HStack(spacing: 6) {
-                Text(title).font(.headline)
+                Text(title).font(.system(size: 15, weight: tab == value.rawValue ? .semibold : .regular))
                 if badge > 0 {
                     Text("\(badge)")
                         .font(.caption.weight(.medium))

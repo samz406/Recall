@@ -122,10 +122,7 @@ private struct ReviewWorkspaceToolbar: View {
         HStack(spacing: 16) {
             ReviewPeriodPicker(isPeriod: $period)
             Spacer()
-            if period {
-                Button(RecallLocalization.both("写一份回顾", "Create a review")) { bridge.composing = true }
-                    .buttonStyle(.bordered)
-            } else {
+            if !period {
                 DailySummariesActionBar(
                     selectedID: $bridge.dailySelectedID,
                     selectedDate: $bridge.dailySelectedDate,
@@ -305,7 +302,6 @@ private struct WeeklyHostedRoot: View {
     var body: some View {
         let _ = revision
         VStack(alignment: .leading, spacing: 0) {
-            Divider()
             WeeklyReviewView(
                 showsComposer: $bridge.composing,
                 activationRevision: bridge.weeklyActivationRevision,
@@ -328,13 +324,25 @@ private struct WeeklyHostedRoot: View {
 struct ReviewPeriodPicker: View {
     @Binding var isPeriod: Bool
     var body: some View {
-        Picker("", selection: $isPeriod) {
-            Text(RecallLocalization.both("按天", "Daily")).tag(false)
-            Text(RecallLocalization.both("按周", "Weekly")).tag(true)
+        HStack(spacing: 2) {
+            segment(RecallLocalization.both("按天", "Daily"), selected: !isPeriod) { isPeriod = false }
+            segment(RecallLocalization.both("按周", "Weekly"), selected: isPeriod) { isPeriod = true }
         }
-        .pickerStyle(.segmented)
-        .labelsHidden()
-        .frame(width: 148)
+        .padding(2)
+        .background(RecallPalette.selected, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .accessibilityElement(children: .contain)
         .accessibilityLabel(RecallLocalization.both("回顾范围", "Review range"))
+    }
+
+    private func segment(_ title: String, selected: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 12, weight: .medium))
+                .frame(width: 64, height: 22)
+                .foregroundStyle(selected ? RecallPalette.onAccent : RecallPalette.text)
+                .background(selected ? RecallPalette.accent : Color.clear, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 }

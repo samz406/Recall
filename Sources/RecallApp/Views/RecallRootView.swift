@@ -63,6 +63,9 @@ struct RecallRootView: View {
                         Button { model.showsTaskHistory.toggle() } label: { Label(RecallLocalization.text("处理任务"), systemImage: model.tasks.contains(where: \.isRunning) ? "clock.badge" : "clock") }
                             .labelStyle(.titleAndIcon).help(RecallLocalization.text("查看处理进度和结果")).popover(isPresented: $model.showsTaskHistory) { RecallTaskHistory().environmentObject(model) }
                     }
+                    ToolbarItem(id: "recall-trailing-inset", placement: .automatic) {
+                        Color.clear.frame(width: 16, height: 12).accessibilityHidden(true)
+                    }
                 }
             }
         }
@@ -218,11 +221,13 @@ private struct RecallSidebarView: View {
     var body: some View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 25) {
-                    Text("Recall").font(.system(size: 18, weight: .bold)).padding(.horizontal, 12).padding(.top, 14)
                     sidebarGroup("", entries: [(.today, "今天", "sun.max"), (.matters, "记忆", "square.stack.3d.up"),
                                                (.chat, "问一问", "bubble.left.and.bubble.right"), (.privacy, "设置", "gearshape")])
                     Spacer(minLength: 24)
-                }.padding(12)
+                }
+                .padding(.horizontal, 12)
+                .padding(.top, 40)
+                .padding(.bottom, 12)
             }.background(RecallPalette.sidebar)
     }
     private func sidebarGroup(_ title: String, entries: [(SidebarSection, String, String)]) -> some View {

@@ -299,8 +299,8 @@ extension RecallAppModel {
                 warning = nil
             }
             rowMeta[latest.id] = ReviewPresentationCache.WeeklyRowMeta(
-                title: latest.displayName,
-                detail: latest.period.label + versionSuffix,
+                title: latest.period.compactLabel,
+                detail: latest.displayName + versionSuffix,
                 warning: warning
             )
         }

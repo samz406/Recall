@@ -139,6 +139,10 @@ public struct ReviewPeriod: Codable, Equatable, Sendable {
     public var label: String {
         ReviewPeriodFormattingCache.shared.label(start: start, end: end, timeZoneIdentifier: timeZoneIdentifier)
     }
+    /// Month and day only, for narrow lists. A boundary that lands on midnight belongs to the previous day.
+    public var compactLabel: String {
+        ReviewPeriodFormattingCache.shared.compactRangeLabel(start: start, end: end, timeZoneIdentifier: timeZoneIdentifier)
+    }
     /// Collapses progressive snapshots within the same calendar week (or month) into one review group,
     /// while keeping rolling/custom ranges keyed by their exact boundaries.
     var versionBucketKey: String {
@@ -700,6 +704,8 @@ final class ReviewPeriodFormattingCache: @unchecked Sendable {
     private var calendars: [String: Calendar] = [:]
     private var labelFormatters: [String: DateFormatter] = [:]
     private var shortDayFormatters: [String: DateFormatter] = [:]
+    private var compactDayFormatters: [String: DateFormatter] = [:]
+    private var compactYearFormatters: [String: DateFormatter] = [:]
 
     private func makeCalendar(for timeZoneIdentifier: String) -> Calendar {
         var value = Calendar(identifier: .gregorian)
@@ -735,6 +741,40 @@ final class ReviewPeriodFormattingCache: @unchecked Sendable {
             formatter = created
         }
         return formatter.string(from: start) + " — " + formatter.string(from: end)
+    }
+
+    func compactRangeLabel(start: Date, end: Date, timeZoneIdentifier: String) -> String {
+        let key = TimeZone(identifier: timeZoneIdentifier)?.identifier ?? TimeZone.current.identifier
+        lock.lock()
+        defer { lock.unlock() }
+        let zone = TimeZone(identifier: key) ?? .current
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = zone
+        let inclusiveEnd: Date
+        if end > start, calendar.startOfDay(for: end) == end, let previous = calendar.date(byAdding: .second, value: -1, to: end) {
+            inclusiveEnd = previous
+        } else {
+            inclusiveEnd = end
+        }
+        let dayFormatter = compactFormatter(key: key, zone: zone, year: false)
+        let startYear = calendar.component(.year, from: start)
+        let endYear = calendar.component(.year, from: inclusiveEnd)
+        let startText = startYear == endYear
+            ? dayFormatter.string(from: start)
+            : compactFormatter(key: key, zone: zone, year: true).string(from: start)
+        if calendar.isDate(start, inSameDayAs: inclusiveEnd) { return startText }
+        return startText + " – " + dayFormatter.string(from: inclusiveEnd)
+    }
+
+    private func compactFormatter(key: String, zone: TimeZone, year: Bool) -> DateFormatter {
+        let store = year ? compactYearFormatters : compactDayFormatters
+        if let existing = store[key] { return existing }
+        let created = DateFormatter()
+        created.locale = Locale(identifier: "zh_CN")
+        created.timeZone = zone
+        created.dateFormat = year ? "yyyy.M.d" : "M.d"
+        if year { compactYearFormatters[key] = created } else { compactDayFormatters[key] = created }
+        return created
     }
 
     func shortMonthDayStrings(for days: [Date], timeZone: TimeZone) -> [String] {

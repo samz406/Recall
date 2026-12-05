@@ -188,7 +188,10 @@ struct DailySummariesView: View {
                             }
                         }.frame(maxWidth: 720, alignment: .leading)
                             .frame(maxWidth: .infinity, alignment: .leading).padding(.bottom, 24)
-                    }.clipped().id(resolved.id)
+                    }
+                    .clipped()
+                    .background(RecallThinScrollerConfigurator())
+                    .id(resolved.id)
                 }.padding(.horizontal, 24).padding(.bottom, 16)
             }
         }
@@ -234,7 +237,9 @@ struct DailySummariesView: View {
                 }
                 if summaries.count > visibleCount { Button(RecallLocalization.text("更早的回顾")) { visibleCount += 30 }.padding(.vertical, 8) }
             }
-        }.clipped()
+        }
+        .clipped()
+        .background(RecallThinScrollerConfigurator())
     }
 
     private func select(_ id: UUID, in snapshot: ReviewPresentationCache.DailyListSnapshot) {
