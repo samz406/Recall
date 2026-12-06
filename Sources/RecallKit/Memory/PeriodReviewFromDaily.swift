@@ -274,7 +274,7 @@ public struct PeriodReviewFromDaily: Sendable {
         先逐日核对全部条目，再按项目或独立事项成文。覆盖每条符合模板用途的主线及只有一天出现的重要事项，不能让频繁出现的同一项目或主题挤掉其他事项；overview 也须兼顾各条主线。
         同一主题跨日出现时合并，写清变化并以最后一天的状态为准（已完成就不再写成待办）。同一明确项目下的相关子主题可合并表达，但各个实际结果、限制及来源都保留；严禁把互不相关的零散事项或外部资料硬拼成同一条（例如把阅读文章与商品比价、或无关工单与配置规则混写成“A 与 B 已有记录”），不同主题的零散记录宁可各自独立成简短条目也不要混写。栏目内按重要度排序：跨多日持续推进的核心主线、已完成的关键交付和主要阻碍排在前面，单日零星事项排在后面。kind 带“非本人”或为 reference 的内容须用客观陈述语气，不能写成用户本人做了什么或个人计划；只有这类依据的条目放 notes，不与本人行动合并成成果或安排。
         不要重复每日回顾已有的流水账，要写这段时间的整体进展、变化、仍未解决的事和已明确的后续安排。没有依据的内容不要写，不凑条目，不据缺少记录推断停滞。
-        所有模板都禁止在标题和正文里使用“相关记录：、来源记录提到：、记录谈及、已有记录、已有资料性结论、另有状态记录”等机械套话；标题直接写具体对象与结论，正文直接陈述事实、结果或限制。notes 保持简洁（工作/项目模板 detail 12–60 字，其他模板 12–80 字）；overview 只概括主线成果、问题和已明确的安排，不罗列 notes。引用选能标识结论的短片段，保留全部被合并的 id，不为缩短输出漏掉覆盖。
+        所有模板都禁止在标题和正文里使用“相关记录：、来源记录提到：、记录谈及、已有记录、已有资料性结论、另有状态记录”等机械套话；标题直接写具体对象与结论，正文直接陈述事实、结果或限制。行文涉及当前用户自身时统一使用第一人称“我”（或自然省略主语），不要自称“本人”“用户”或“用户本人”；客观资料与他人的事保持客观陈述，不冒充“我”的行动。notes 保持简洁（工作/项目模板 detail 12–60 字，其他模板 12–80 字）；overview 只概括主线成果、问题和已明确的安排，不罗列 notes。引用选能标识结论的短片段，保留全部被合并的 id，不为缩短输出漏掉覆盖。
         section 只能是 progress（成果与进展）、open（未解决问题）、plans（已明确的后续，必须是本人仍未完成的安排）、notes（值得保留的记录）。
         status 为 completed 或 cancelled 的输入不得放入 plans，kind 带“非本人”或为 reference 的输入也不得放入 plans；已完成的事写进 progress，资料与他人的安排写进 notes。
         标题为独立完整短句（3–70字）；detail 12–\(detailLimit) 字，补充变化、结果或限制，不重复标题。overview 不超过160字。最多 \(itemLimit) 项；优先归并重复进展，不为了凑少数几项漏掉独立事项。
@@ -295,8 +295,8 @@ public struct PeriodReviewFromDaily: Sendable {
         let rowByID = Dictionary(prepared.rows.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         for i in result.items.indices {
             var item = result.items[i]
-            item.title = DailySummaryContentFormatter.removingMarkdownEmphasisMarkers(from: DailySummaryContentFormatter.removingCitationMarkers(from: item.title)).trimmingCharacters(in: .whitespacesAndNewlines)
-            item.detail = DailySummaryContentFormatter.removingMarkdownEmphasisMarkers(from: DailySummaryContentFormatter.removingCitationMarkers(from: item.detail)).trimmingCharacters(in: .whitespacesAndNewlines)
+            item.title = DailySummaryContentFormatter.cleanDisplayText(item.title).trimmingCharacters(in: .whitespacesAndNewlines)
+            item.detail = DailySummaryContentFormatter.cleanDisplayText(item.detail).trimmingCharacters(in: .whitespacesAndNewlines)
             guard allowed.contains(item.section), ReviewDigest.meaningfulTitle(item.title), (12...detailLimit).contains(item.detail.count),
                   ReviewDigest.readable(item.detail),
                   item.title != item.detail else { throw ModelReviewError.validation(.narrative) }
@@ -336,7 +336,7 @@ public struct PeriodReviewFromDaily: Sendable {
             }
             result.items[i] = item
         }
-        result.overview = DailySummaryContentFormatter.removingMarkdownEmphasisMarkers(from: DailySummaryContentFormatter.removingCitationMarkers(from: draft.overview)).trimmingCharacters(in: .whitespacesAndNewlines)
+        result.overview = DailySummaryContentFormatter.cleanDisplayText(draft.overview).trimmingCharacters(in: .whitespacesAndNewlines)
         if recoveredUnsafeAttribution {
             // The original overview may repeat an unsafe ownership claim. Reuse verified primary
             // headlines first instead of filling the overview with reference-only notes.

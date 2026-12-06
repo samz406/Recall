@@ -337,7 +337,7 @@ public struct ModelReviewEngine: Sendable {
         return result
     }
     private func clean(_ text: String) -> String {
-        DailySummaryContentFormatter.removingMarkdownEmphasisMarkers(from: DailySummaryContentFormatter.removingCitationMarkers(from: text))
+        DailySummaryContentFormatter.cleanDisplayText(text)
             .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 }

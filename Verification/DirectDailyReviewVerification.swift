@@ -84,6 +84,7 @@ enum DirectDailyReviewVerification {
         try await maintenanceAndMigration()
         try await ledgerSyncAndTopicScopedFeedback()
         try await transientNetworkAndCorrectionReleaseAttempt()
+        try await scheduledRefreshUpdatesOnceWhenNewRecordsArrive()
         try await scheduleTargetDayCalculation()
         print("PASS: direct daily reviews recover same-day progress in one call, preserve current evidence and actions, and retain group provenance")
     }
@@ -603,9 +604,10 @@ enum DirectDailyReviewVerification {
         var object = try JSONSerialization.jsonObject(with: JSONEncoder().encode(RecallState())) as! [String: Any]
         object.removeValue(forKey: "dailyReviewCheckpoints"); object.removeValue(forKey: "pendingDailyReviewMaintenance")
         object.removeValue(forKey: "dailyReviewAttemptedDays")
+        object.removeValue(forKey: "dailyReviewScheduledRefreshTriggers")
         let restored = try JSONDecoder().decode(RecallState.self, from: JSONSerialization.data(withJSONObject: object))
         try expect(restored.dailyReviewCheckpoints.isEmpty && restored.pendingDailyReviewMaintenance.isEmpty
-            && restored.dailyReviewAttemptedDays.isEmpty, "旧数据无法兼容新链路")
+            && restored.dailyReviewAttemptedDays.isEmpty && restored.dailyReviewScheduledRefreshTriggers.isEmpty, "旧数据无法兼容新链路")
     }
 
     static func ledgerSyncAndTopicScopedFeedback() async throws {
@@ -755,6 +757,112 @@ enum DirectDailyReviewVerification {
 
         let legacy = try JSONDecoder().decode(DailySummarySettings.self, from: Data("{\"isEnabled\":true,\"hour\":0,\"minute\":5}".utf8))
         try expect(legacy.resolvedTargetDay == .previousDay, "旧配置缺少 targetDay 时应安全回退为前一天")
+    }
+
+    static func scheduledRefreshUpdatesOnceWhenNewRecordsArrive() async throws {
+        let storage = try RecallStorage(rootURL: FileManager.default.temporaryDirectory.appendingPathComponent("recall-scheduled-refresh-" + UUID().uuidString))
+        defer { try? FileManager.default.removeItem(at: storage.rootURL) }
+        let calendar = Calendar.current
+        let today = calendar.startOfDay(for: .now)
+        let yesterday = calendar.date(byAdding: .day, value: -1, to: today)!
+        let period = ReviewPeriod(start: yesterday, end: today, timeZoneIdentifier: calendar.timeZone.identifier)
+
+        let morningCapture = CaptureRecord(
+            eventTemplate: .workCheckpoint,
+            createdAt: yesterday.addingTimeInterval(10 * 3600),
+            sourceAppName: "Synthetic Notes",
+            sourceBundleIdentifier: "example.notes",
+            contentHash: UUID().uuidString,
+            ocrText: "[聊天·自己] 上午完成了 Atlas 分页边界用例整理并提交记录。",
+            textOrigin: .userInput
+        )
+        let afternoonCapture = CaptureRecord(
+            eventTemplate: .workCheckpoint,
+            createdAt: yesterday.addingTimeInterval(16 * 3600),
+            sourceAppName: "Synthetic Notes",
+            sourceBundleIdentifier: "example.notes",
+            contentHash: UUID().uuidString,
+            ocrText: "[聊天·自己] 下午补充了 Atlas 导出回归验证，确认边界条件全部通过。",
+            textOrigin: .userInput
+        )
+        let earlySummary = DailySummary(
+            day: yesterday,
+            createdAt: yesterday.addingTimeInterval(10 * 3600 + 17 * 60),
+            content: "上午手动生成的合成回顾",
+            sourceCaptureIDs: [morningCapture.id],
+            todos: [],
+            generationKind: .cloud
+        )
+
+        var initial = RecallState()
+        initial.privacy.cloudUseEnabled = true
+        initial.llmConfiguration = LLMConfiguration(provider: .openAICompatible, baseURLString: "https://synthetic.invalid/v1", model: "synthetic")
+        initial.llmConfiguration.credentialReference = UUID().uuidString
+        initial.dailySummarySettings = DailySummarySettings(isEnabled: true, hour: 0, minute: 0, targetDay: .previousDay)
+        initial.captures = [morningCapture]
+        initial.dailySummaries = [earlySummary]
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        try encoder.encode(initial).write(to: storage.stateURL)
+
+        let store = try verificationStore(storage: storage, deferMaintenance: true)
+        // 1. 没有新增记录时，定时总结不重复执行。
+        do {
+            _ = try await store.generateDirectDailyReview(day: yesterday, period: period, responder: Model(), policy: .scheduled)
+            throw ModelReviewVerification.Failure(message: "没有新增记录时，定时总结错误地重跑了已有回顾")
+        } catch DailyReviewSkipped.alreadySaved { }
+
+        // 2. 下午新增了一条未纳入记录：瞬态断网应释放刷新尝试，联网后自动更新一次并保留旧版本。
+        try await store.addCapture(afternoonCapture)
+        do {
+            _ = try await store.generateDirectDailyReview(day: yesterday, period: period, responder: Model("offline"), policy: .scheduled)
+            throw ModelReviewVerification.Failure(message: "断网时不应保存刷新回顾")
+        } catch is URLError { }
+
+        let refreshed = try await store.generateDirectDailyReview(day: yesterday, period: period, responder: Model(), policy: .scheduled)
+        try expect(
+            Set(refreshed.summary.sourceCaptureIDs).isSuperset(of: [morningCapture.id, afternoonCapture.id]),
+            "定时刷新后的回顾未纳入新增记录"
+        )
+        try expect(refreshed.summary.versions?.first?.id == earlySummary.id, "定时刷新未保留之前的历史版本")
+
+        // 3. 更新完成后（哪怕随后又新增记录），同一触发点不再重复自动更新。
+        let lateCapture = CaptureRecord(
+            eventTemplate: .workCheckpoint,
+            createdAt: yesterday.addingTimeInterval(23 * 3600),
+            sourceAppName: "Synthetic Notes",
+            sourceBundleIdentifier: "example.notes",
+            contentHash: UUID().uuidString,
+            ocrText: "[聊天·自己] 深夜补充记录，同一触发点不应反复自动刷新。",
+            textOrigin: .userInput
+        )
+        try await store.addCapture(lateCapture)
+        do {
+            _ = try await store.generateDirectDailyReview(day: yesterday, period: period, responder: Model(), policy: .scheduled)
+            throw ModelReviewVerification.Failure(message: "同一触发点自动更新一次后仍反复重跑")
+        } catch is DailyReviewSkipped { }
+
+        // 4. 若定时刷新遇到非瞬态失败（坏 JSON），保留旧回顾且重启后不自动无限重试。
+        let failStorage = try RecallStorage(rootURL: FileManager.default.temporaryDirectory.appendingPathComponent("recall-scheduled-refresh-fail-" + UUID().uuidString))
+        defer { try? FileManager.default.removeItem(at: failStorage.rootURL) }
+        var failState = initial
+        failState.captures = [morningCapture, afternoonCapture]
+        try encoder.encode(failState).write(to: failStorage.stateURL)
+        let failStore = try verificationStore(storage: failStorage, deferMaintenance: true)
+        do {
+            _ = try await failStore.generateDirectDailyReview(day: yesterday, period: period, responder: Model("bad-json"), policy: .scheduled)
+            throw ModelReviewVerification.Failure(message: "坏 JSON 刷新不应成功")
+        } catch let error as ModelReviewError {
+            guard case .validation = error else { throw error }
+        }
+        let reopened = try verificationStore(storage: failStorage, deferMaintenance: true)
+        let reopenedState = await reopened.snapshot()
+        try expect(reopenedState.dailyReview(on: yesterday)?.id == earlySummary.id, "刷新失败时未保留原回顾")
+        do {
+            _ = try await reopened.generateDirectDailyReview(day: yesterday, period: period, responder: Model(), policy: .scheduled)
+            throw ModelReviewVerification.Failure(message: "非瞬态失败的定时刷新在重启后又自动重跑")
+        } catch DailyReviewSkipped.alreadyAttempted { }
+        print("PASS: scheduled daily review refreshes once when newer uncovered records arrive, preserves old versions, retries transient network errors and avoids infinite retries")
     }
 }
 

@@ -290,21 +290,29 @@ private struct DailySummaryCard: View {
             return DailySummaryItemParser.markdown(from: summary.items)
         }
         guard summary.generationKind == .cloud else {
-            return DailySummaryContentFormatter.removingCitationMarkers(from: summary.content)
+            return DailySummaryContentFormatter.normalizingSelfReference(
+                in: DailySummaryContentFormatter.removingCitationMarkers(from: summary.content)
+            )
         }
         let todoActions = summary.todos.map(\.title)
         let briefingActions = summary.briefing?.nextActions.map { "\($0.title)：\($0.detail)" } ?? []
-        return DailySummaryContentFormatter.normalizingNextActionSection(
-            in: summary.content,
-            fallbackActions: todoActions + briefingActions
+        return DailySummaryContentFormatter.normalizingSelfReference(
+            in: DailySummaryContentFormatter.normalizingNextActionSection(
+                in: summary.content,
+                fallbackActions: todoActions + briefingActions
+            )
         )
     }
 
     private var preview: String {
         if summary.generationKind == .localFallback, let briefing = summary.briefing {
-            return DailySummaryContentFormatter.removingCitationMarkers(from: briefing.headline)
+            return DailySummaryContentFormatter.normalizingSelfReference(
+                in: DailySummaryContentFormatter.removingCitationMarkers(from: briefing.headline)
+            )
         }
-        if let overview = summary.modelOverview, !overview.isEmpty { return overview }
+        if let overview = summary.modelOverview, !overview.isEmpty {
+            return DailySummaryContentFormatter.cleanDisplayText(overview)
+        }
         let text = displayContent
             .components(separatedBy: .newlines)
             .map { $0.trimmingCharacters(in: .whitespaces) }
@@ -780,7 +788,9 @@ private struct DailyBriefingView: View {
     }
 
     private func clean(_ text: String) -> String {
-        DailySummaryContentFormatter.removingCitationMarkers(from: text)
+        DailySummaryContentFormatter.normalizingSelfReference(
+            in: DailySummaryContentFormatter.removingCitationMarkers(from: text)
+        )
     }
 }
 

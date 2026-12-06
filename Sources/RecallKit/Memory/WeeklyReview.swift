@@ -657,7 +657,7 @@ public struct WeeklyReviewEngine: Sendable {
             sourceIDs: event.evidenceIDs, eventTimeKnown: event.eventAt != nil)
     }
     private func clean(_ text: String) -> String {
-        DailySummaryContentFormatter.removingMarkdownEmphasisMarkers(from: DailySummaryContentFormatter.removingCitationMarkers(from: text))
+        DailySummaryContentFormatter.cleanDisplayText(text)
             .trimmingCharacters(in: .whitespacesAndNewlines)
     }
     private func personalSubject(_ text: String) -> (String, ReviewCategory)? {

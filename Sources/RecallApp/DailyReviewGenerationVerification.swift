@@ -79,8 +79,9 @@ extension RecallLayoutPreviews {
         try await verifyFailedRegenerationCanBeRetried()
         try await verifyExplicitDailyBatch()
         try await verifyDailyBatchCancellation()
+        try await verifyScheduledRefreshWhenNewRecordsArrive()
         try await verifyBackfillReviewsAndContinueChat()
-        print("PASS: native daily generation saved-date skip, manual isolation, deduplication, failed-task supersession, regeneration retry, date-scoped status, batch, cancellation, and chat backfill auto-continue")
+        print("PASS: native daily generation saved-date skip, scheduled incremental refresh, manual isolation, deduplication, failed-task supersession, regeneration retry, date-scoped status, batch, cancellation, and chat backfill auto-continue")
     }
     @MainActor private static func verifySingleDayIsolation() async throws {
         let responder = DailyGenerationModel(pauseFirst: true)
@@ -207,6 +208,61 @@ extension RecallLayoutPreviews {
         if let id = model.tasks.first?.id { model.retryTask(id) }
         try await waitForDailyGeneration(model)
         guard model.state.dailySummaries.count == 1 else { throw DailyGenerationFailure.failed("取消后无法手动重试") }
+    }
+
+    @MainActor private static func verifyScheduledRefreshWhenNewRecordsArrive() async throws {
+        let calendar = Calendar.current, today = calendar.startOfDay(for: .now)
+        let yesterday = calendar.date(byAdding: .day, value: -1, to: today)!
+        let morning = CaptureRecord(eventTemplate: .manualMoment, createdAt: yesterday.addingTimeInterval(10 * 3600),
+            sourceAppName: "Synthetic Notes", contentHash: "refresh-morning",
+            ocrText: "Atlas 上午完成了第一轮合成分页验证，原始来源保留。", textOrigin: .userInput)
+        let afternoon = CaptureRecord(eventTemplate: .manualMoment, createdAt: yesterday.addingTimeInterval(16 * 3600),
+            sourceAppName: "Synthetic Notes", contentHash: "refresh-afternoon",
+            ocrText: "Atlas 下午新增了边界回归验证并全部通过，原始来源保留。", textOrigin: .userInput)
+        let old = DailySummary(day: yesterday, createdAt: yesterday.addingTimeInterval(10 * 3600 + 17 * 60),
+            content: "上午手动生成的合成回顾", sourceCaptureIDs: [morning.id], todos: [], generationKind: .cloud)
+
+        var state = RecallState()
+        state.privacy.cloudUseEnabled = true
+        state.llmConfiguration = LLMConfiguration(provider: .openAICompatible, baseURLString: "https://synthetic.invalid/v1", model: "synthetic")
+        state.llmConfiguration.credentialReference = UUID().uuidString
+        state.dailySummarySettings = DailySummarySettings(isEnabled: true, hour: 0, minute: 0, targetDay: .previousDay)
+        state.captures = [morning, afternoon]
+        state.dailySummaries = [old]
+
+        // 1. 定时刷新成功纳入新增记录，保留旧版本，且不会再次自动重跑。
+        let responder = DailyGenerationModel()
+        let model = try RecallAppModel(previewState: state, dailyReviewResponder: responder)
+        defer { try? FileManager.default.removeItem(at: model.storage.rootURL) }
+        model.generateScheduledDailyReview(on: yesterday)
+        try await waitForDailyGeneration(model)
+        let firstCalls = await responder.count()
+        guard firstCalls == 1,
+              let updated = model.state.dailyReview(on: yesterday),
+              updated.id != old.id,
+              updated.versions?.first?.id == old.id,
+              Set(updated.sourceCaptureIDs).isSuperset(of: [morning.id, afternoon.id]) else {
+            throw DailyGenerationFailure.failed("定时总结到点未自动更新含新增记录的已有回顾")
+        }
+        model.generateScheduledDailyReview(on: yesterday)
+        model.generateMissedDailySummaryIfNeeded()
+        try await waitForDailyGeneration(model)
+        guard await responder.count() == 1 else {
+            throw DailyGenerationFailure.failed("定时刷新完成后又重复自动触发了生成")
+        }
+
+        // 2. 定时刷新失败时，保留原回顾且任务卡片支持手动重试（replacingDailyReviewID 正确匹配旧回顾）。
+        let failingResponder = DailyGenerationModel(invalidResponses: 2)
+        let failingModel = try RecallAppModel(previewState: state, dailyReviewResponder: failingResponder)
+        defer { try? FileManager.default.removeItem(at: failingModel.storage.rootURL) }
+        failingModel.generateScheduledDailyReview(on: yesterday)
+        try await waitForDailyGeneration(failingModel)
+        guard let failedTask = failingModel.dailyReviewTask(on: yesterday),
+              failedTask.state == .failed,
+              failingModel.state.dailyReview(on: yesterday)?.id == old.id,
+              failingModel.canRetryTask(failedTask) else {
+            throw DailyGenerationFailure.failed("定时刷新失败后未保留原回顾或任务不可手动重试")
+        }
     }
 
     @MainActor private static func verifyBackfillReviewsAndContinueChat() async throws {

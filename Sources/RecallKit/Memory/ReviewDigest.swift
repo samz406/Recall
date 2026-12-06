@@ -196,7 +196,7 @@ public enum ReviewDigest {
             && unreadableNoiseRegex.firstMatch(in: text, range: NSRange(location: 0, length: (text as NSString).length)) == nil
     }
     static func clean(_ text: String) -> String {
-        DailySummaryContentFormatter.removingMarkdownEmphasisMarkers(from: DailySummaryContentFormatter.removingCitationMarkers(from: text))
+        DailySummaryContentFormatter.cleanDisplayText(text)
             .trimmingCharacters(in: .whitespacesAndNewlines)
     }
     private static func duplicateKey(_ item: ReviewItem) -> String {
@@ -245,12 +245,14 @@ public extension WeeklyReport {
     /// Preserves the model's coherent overview unless it is absent or leaks a separated supplementary note.
     var readingOverview: String {
         guard isReadable else { return "" }
-        guard !supplementaryRows.isEmpty else { return overview }
+        guard !supplementaryRows.isEmpty else {
+            return DailySummaryContentFormatter.cleanDisplayText(overview)
+        }
         guard !readingRows.isEmpty else { return "" }
         if let modelText = modelOverview?.trimmingCharacters(in: .whitespacesAndNewlines),
            !modelText.isEmpty,
            !supplementaryRows.contains(where: { !$0.item.title.isEmpty && modelText.contains($0.item.title) }) {
-            return modelText
+            return DailySummaryContentFormatter.cleanDisplayText(modelText)
         }
         let titles = readingRows.prefix(3).map(\.title)
         return titles.isEmpty ? "" : RecallLocalization.both("本期重点：", "Period highlights: ") + titles.joined(separator: "；") + "。"

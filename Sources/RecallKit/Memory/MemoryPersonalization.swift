@@ -268,7 +268,7 @@ public enum AboutMeStatementNormalizer {
             text.removeLast()
             text = text.trimmingCharacters(in: .whitespacesAndNewlines)
         }
-        return text
+        return DailySummaryContentFormatter.normalizingSelfReference(in: text)
     }
 
     /// True when the input field contains real content beyond a bare starter prompt prefix.

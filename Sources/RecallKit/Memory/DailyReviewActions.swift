@@ -3,7 +3,7 @@ import Foundation
 /// One presentation pass: model-validated rows must not be erased by legacy action heuristics.
 public enum DailyReviewPresentation {
     public static func key(_ text: String) -> String {
-        DailySummaryContentFormatter.removingMarkdownEmphasisMarkers(from: DailySummaryContentFormatter.removingCitationMarkers(from: text))
+        DailySummaryContentFormatter.cleanDisplayText(text)
             .folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
             .filter { $0.isLetter || $0.isNumber }
     }

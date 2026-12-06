@@ -40,6 +40,7 @@ enum SummaryAccuracyVerification {
         try await ledgerCurrencyCheckIsCheap()
         try await questionTermsAndTopicRetrieval()
         try await regeneratingEveryDayKeepsOldVersions()
+        try selfReferenceNormalizationPreservesThirdPartiesAndQuotes()
         print("PASS: summary accuracy covers near-duplicate captures, fast writes, chat markers, quote repair and repeated lines")
     }
 
@@ -467,5 +468,81 @@ extension SummaryAccuracyVerification {
         try expect(state.dailySummaries.allSatisfy { ($0.versions ?? []).count == 1 }, "重新生成没有保留上一版")
         try expect(state.dailySummaries.allSatisfy { $0.items.first?.knowledge?.topic == "发布流程页面改版" }, "重新生成的回顾不是结构化格式")
         print("PASS: regenerating every day replaces each review, keeps the previous version and writes structured items")
+    }
+
+    static func selfReferenceNormalizationPreservesThirdPartiesAndQuotes() throws {
+        // 正向：总结正文里指代当前用户的“本人”转为更亲切的“我”
+        try expect(
+            DailySummaryContentFormatter.normalizingSelfReference(in: "本人提出定时总结应提炼对个人的一般评价，而非手动输入。")
+                == "我提出定时总结应提炼对个人的一般评价，而非手动输入。",
+            "句首“本人”未转为“我”"
+        )
+        try expect(
+            DailySummaryContentFormatter.normalizingSelfReference(in: "· 本人已确认方案，后续由本人跟进，并保留本人明确的未完成承诺。")
+                == "· 我已确认方案，后续由我跟进，并保留我明确的未完成承诺。",
+            "项目符号、介词或动词后的“本人”未转为“我”"
+        )
+        try expect(
+            DailySummaryContentFormatter.normalizingSelfReference(in: "并非本人提出的新增需求，而是结合本人记录整理。")
+                == "并非我提出的新增需求，而是结合我记录整理。",
+            "“并非本人/结合本人”未转为“我”"
+        )
+
+        // 反向：他人同位语、我本人/你本人/非本人、业务身份核验术语不能误改
+        let preservedCases = [
+            "对方本人已确认该方案。",
+            "张三本人出席了评审会。",
+            "Alex 本人负责最终签字确认。",
+            "我本人更倾向于精简页面。",
+            "请确认你本人是否同意。",
+            "业务规则要求支持非本人代领，且需用户本人实名认证与本人身份证核验。"
+        ]
+        for text in preservedCases {
+            try expect(
+                DailySummaryContentFormatter.normalizingSelfReference(in: text) == text,
+                "不该替换的语境被误改：\(text) -> \(DailySummaryContentFormatter.normalizingSelfReference(in: text))"
+            )
+        }
+
+        // 历史主题记录：TopicTimelineEntry / TopicReading 展示为“我”，且不改变底层事件与 fingerprint
+        let sourceID = UUID()
+        var event = MatterEvent(
+            id: UUID(),
+            title: "关于我模块自动总结",
+            detail: "关于我模块拟改为每日回顾后自动刷新个人认识：本人提出定时总结应提炼对个人的一般评价；对方本人同意推进。",
+            recordedAt: .now,
+            status: .progressed,
+            evidenceIDs: [sourceID],
+            nextAction: "由本人确认提示词细节"
+        )
+        event.headline = "本人拟改为每日回顾后自动刷新个人认识"
+        event.quotes = ["本人提出定时总结应提炼对个人的一般评价"]
+        let file = MatterFile(
+            id: "topic:self-ref",
+            title: "关于我模块自动总结",
+            events: [event]
+        )
+        let reading = TopicReading(file: file)
+        try expect(reading.timelineEntries.first?.headline == "我拟改为每日回顾后自动刷新个人认识", "主题经过标题未规范化为“我”")
+        try expect(reading.timelineEntries.first?.body.contains("我提出定时总结应提炼对个人的一般评价") == true, "主题经过正文未规范化为“我”")
+        try expect(reading.timelineEntries.first?.body.contains("对方本人同意推进") == true, "主题经过正文误改了“对方本人”")
+        try expect(reading.openNextAction == "由我确认提示词细节", "主题下一步未规范化为“我”")
+        try expect(file.events[0].quotes == ["本人提出定时总结应提炼对个人的一般评价"], "逐字原文引用被篡改")
+
+        // 每日回顾展示清洗与动作键匹配一致
+        let legacyItem = DailySummaryItem(
+            section: .actions,
+            title: "本人明天确认验收结果",
+            detail: "由本人补充边界用例。",
+            evidenceIDs: [sourceID]
+        )
+        let validated = DailySummaryItemParser.modelValidated([legacyItem])
+        try expect(validated.first?.title == "我明天确认验收结果", "每日回顾条目 title 未转为“我”")
+        try expect(validated.first?.detail == "由我补充边界用例。", "每日回顾条目 detail 未转为“我”")
+        try expect(
+            DailyReviewPresentation.key("本人明天确认验收结果") == DailyReviewPresentation.key("我明天确认验收结果"),
+            "旧待办与规范化标题的匹配键不一致"
+        )
+        print("PASS: self-reference normalization turns user-referring 本人 into 我 while preserving third parties, compliance terms and verbatim quotes")
     }
 }

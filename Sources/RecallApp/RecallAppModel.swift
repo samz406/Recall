@@ -2883,14 +2883,21 @@ final class RecallAppModel: ObservableObject {
 
     private func canGenerateDailyReview(on day: Date, reason: DailySummaryReason) -> Bool {
         let start = Calendar.current.startOfDay(for: day)
-        if reason.policy != .replaceExisting, state.dailyReview(on: start) != nil { return false }
-        guard reason == .scheduled else { return true }
+        let existing = state.dailyReview(on: start)
+        guard reason == .scheduled else {
+            if reason.policy != .replaceExisting, existing != nil { return false }
+            return true
+        }
+        guard state.dailySummarySettings.isEnabled && !isDailyReviewBackfillPaused else { return false }
         if let retryAfter = scheduledDailyRetryAfter[start], Date.now < retryAfter { return false }
         if (scheduledDailyTransientRetries[start] ?? 0) >= 3 { return false }
         let existingTask = dailyReviewTask(on: start)
         let blockedByTask = existingTask.map { $0.isRunning || ($0.state == .failed && scheduledDailyTransientRetries[start] == nil) } ?? false
-        return state.dailySummarySettings.isEnabled && !isDailyReviewBackfillPaused
-            && !state.hasAttemptedDailyReview(on: start) && !blockedByTask
+        guard !blockedByTask else { return false }
+        if existing != nil {
+            return state.canRunScheduledDailyReviewRefresh(on: start, now: .now)
+        }
+        return !state.hasAttemptedDailyReview(on: start)
     }
 
     private func enqueueDailyReviews(_ days: [Date], reason: DailySummaryReason) {
@@ -2918,7 +2925,7 @@ final class RecallAppModel: ObservableObject {
                 $0.eventTemplate != .dailyReview && calendar.isDate($0.createdAt, inSameDayAs: day)
             }) else { return }
         }
-        let replacingID = reason == .regenerate ? state.dailyReview(on: day)?.id : nil
+        let replacingID = (reason == .regenerate || reason == .scheduled) ? state.dailyReview(on: day)?.id : nil
         let taskID = beginTask("每日回顾", target: day.formatted(date: .abbreviated, time: .omitted), phase: "准备记录",
                                reviewDay: day, replacingDailyReviewID: replacingID) { [weak self] in
             self?.generateDailyReview(on: day)
@@ -3250,7 +3257,8 @@ final class RecallAppModel: ObservableObject {
             let tomorrow = calendar.date(byAdding: .day, value: 1, to: now) ?? now.addingTimeInterval(86_400)
             nextTrigger = settings.triggerDate(on: tomorrow, calendar: calendar)
         }
-        let interval = max(nextTrigger.timeIntervalSince(now), 1)
+        // +0.25s ensures wall-clock time has crossed `nextTrigger` when Timer fires slightly early.
+        let interval = max(nextTrigger.timeIntervalSince(now) + 0.25, 1)
         dailySummaryTimer = Timer.scheduledTimer(withTimeInterval: interval, repeats: false) { [weak self] _ in
             Task { @MainActor in
                 guard let self else { return }
@@ -3277,17 +3285,21 @@ final class RecallAppModel: ObservableObject {
         let now = Date.now
         let calendar = Calendar.current
         let capturedDays = eligibleDailyReviewRecordDays(in: state, calendar: calendar)
-        let offsets = settings.resolvedTargetDay == .sameDay
-            ? Array(0...DailySummarySettings.automaticLookbackDays)
-            : Array(1...DailySummarySettings.automaticLookbackDays)
-        let missingDays = offsets.compactMap { offset -> Date? in
+        let startOffset = settings.resolvedTargetDay == .sameDay ? 0 : 1
+        let refreshMaxOffset = startOffset + DailySummarySettings.automaticRefreshLookbackDays - 1
+        let offsets = Array(startOffset...DailySummarySettings.automaticLookbackDays)
+        let dueDays = offsets.compactMap { offset -> Date? in
             guard let candidate = calendar.date(byAdding: .day, value: -offset, to: now) else { return nil }
             let day = calendar.startOfDay(for: candidate)
             guard now >= settings.scheduledTriggerDate(forTargetDay: day, calendar: calendar) else { return nil }
-            guard capturedDays.contains(day), canGenerateDailyReview(on: day, reason: .scheduled) else { return nil }
+            guard capturedDays.contains(day) else { return nil }
+            if state.dailyReview(on: day, calendar: calendar) != nil, offset > refreshMaxOffset {
+                return nil
+            }
+            guard canGenerateDailyReview(on: day, reason: .scheduled) else { return nil }
             return day
         }
-        enqueueDailyReviews(missingDays, reason: .scheduled)
+        enqueueDailyReviews(dueDays, reason: .scheduled)
     }
 
     private func dailySummaryTimeText(_ settings: DailySummarySettings) -> String {

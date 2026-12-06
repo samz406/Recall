@@ -24,6 +24,83 @@ public enum DailySummaryContentFormatter {
         return content.replacingOccurrences(of: "**", with: "")
     }
 
+    private static let selfReferenceAllowedSinglePrefixes: Set<Character> = Set(
+        "由为向对给经从自跟和与同把将被让请替帮代供在于以按据依凭因若如但而且并即仍均亦也又再先后已未不仅只须需待要应可能会想愿是系属获归交找问等含及或则故遂便就才都全更最较很暂尚正刚曾另除"
+    )
+
+    private static let selfReferenceAllowedDoublePrefixes: [String] = [
+        "并非", "不是", "没有", "需要", "等待", "确认", "通知", "提醒", "告知", "建议", "要求",
+        "询问", "反馈", "回复", "涉及", "围绕", "结合", "按照", "根据", "依赖", "代表", "体现",
+        "反映", "符合", "适合", "满足", "影响", "帮助", "协助", "支持", "方便", "保留", "记录",
+        "包含", "包括", "超出", "联系", "沟通", "征求", "经过", "触发", "推进", "关于", "对于",
+        "针对", "属于", "来自", "发给", "交给", "转给", "留给", "带给", "用于"
+    ]
+
+    private static let selfReferenceBlockedSuffixPrefixes: [String] = [
+        "身份证", "证件", "实名", "人脸", "活体", "签收", "代领", "办理", "到场", "名下",
+        "手机号", "银行卡", "账户", "账号", "持证", "授权书", "签字", "签名", "亲笔",
+        "操作校验", "操作验证"
+    ]
+
+    /// 将总结正文里指代当前用户的第三人称“本人”转为更亲切的第一人称“我”。
+    /// 仅在安全语境替换：保留他人同位语（如“对方本人”“张三本人”“Alex 本人”）、“我本人/你本人/非本人”
+    /// 以及业务身份核验术语（如“本人实名”“本人身份证”）；不应用于逐字原文引用（quote）。
+    public static func normalizingSelfReference(in content: String) -> String {
+        guard content.contains("本人") else { return content }
+        var output = ""
+        output.reserveCapacity(content.count)
+        var cursor = content.startIndex
+
+        while let range = content.range(of: "本人", range: cursor..<content.endIndex) {
+            output.append(contentsOf: content[cursor..<range.lowerBound])
+            let prefix = content[..<range.lowerBound]
+            let suffix = content[range.upperBound...]
+
+            let blockedSuffix = selfReferenceBlockedSuffixPrefixes.contains { suffix.hasPrefix($0) }
+            let allowedPrefix: Bool
+            if let prev = prefix.last {
+                if prev.isNewline || prev.isPunctuation || prev.isSymbol {
+                    allowedPrefix = true
+                } else if prev.isWhitespace {
+                    // 空白前若是行首、标点或符号（如“· 本人提出”），可安全替换；
+                    // 若是英文名/词尾（如“Alex 本人”），保留原样。
+                    let trimmedBeforeSpace = prefix.drop { _ in false }
+                    if let lastNonSpace = trimmedBeforeSpace.last(where: { !$0.isWhitespace || $0.isNewline }) {
+                        allowedPrefix = lastNonSpace.isNewline || lastNonSpace.isPunctuation || lastNonSpace.isSymbol
+                    } else {
+                        allowedPrefix = true
+                    }
+                } else if selfReferenceAllowedDoublePrefixes.contains(where: { prefix.hasSuffix($0) }) {
+                    allowedPrefix = true
+                } else if prev == "非" {
+                    // 单独的“非本人”（如“非本人代领/非本人操作”）多为业务或归属标签，保留；“并非本人”已由上面双字前缀匹配。
+                    allowedPrefix = false
+                } else {
+                    allowedPrefix = selfReferenceAllowedSinglePrefixes.contains(prev)
+                }
+            } else {
+                allowedPrefix = true
+            }
+
+            if allowedPrefix && !blockedSuffix {
+                output.append("我")
+            } else {
+                output.append("本人")
+            }
+            cursor = range.upperBound
+        }
+
+        output.append(contentsOf: content[cursor..<content.endIndex])
+        return output
+    }
+
+    /// 总结正文统一展示清理：移除引用编号、移除 Markdown 强调标记、将指代自己的“本人”转为“我”。
+    public static func cleanDisplayText(_ content: String) -> String {
+        normalizingSelfReference(
+            in: removingMarkdownEmphasisMarkers(from: removingCitationMarkers(from: content))
+        )
+    }
+
     /// 兼容旧版 Markdown：把“未闭环/待办/近 14 天/下一步”统一归入行动事项，
     /// 并过滤“今天”“继续”这类无法执行的占位词。
     public static func normalizingNextActionSection(
@@ -667,11 +744,9 @@ public enum DailySummaryItemParser {
     }
 
     /// 模型 JSON、旧版 Markdown 和本地简报最终都会进入结构化条目；
-    /// 在这一层统一清理展示标记，避免某条生成路径遗漏引用编号或 Markdown 符号。
+    /// 在这一层统一清理展示标记，避免某条生成路径遗漏引用编号、Markdown 符号或第三人称“本人”。
     private static func sanitizedText(_ text: String) -> String {
-        DailySummaryContentFormatter.removingMarkdownEmphasisMarkers(
-            from: DailySummaryContentFormatter.removingCitationMarkers(from: text)
-        )
+        DailySummaryContentFormatter.cleanDisplayText(text)
     }
 
     /// 旧版曾把无冒号的长句截成前 42 个字符作为标题，同时把完整句子放进详情。
@@ -915,7 +990,9 @@ public struct DailySummary: Identifiable, Codable, Hashable, Sendable {
         if sameSection && sharesEvidence { return true }
         let entryTopic = entry.topic.map(DailyReviewPresentation.key) ?? ""
         let itemTopic = item.knowledge?.topic.map(DailyReviewPresentation.key) ?? ""
-        return sameSection && entryTopic == itemTopic && entry.detail == item.detail
+        return sameSection && entryTopic == itemTopic
+            && DailySummaryContentFormatter.normalizingSelfReference(in: entry.detail)
+                == DailySummaryContentFormatter.normalizingSelfReference(in: item.detail)
     }
 
     /// Returns true when the day's overview appears to mention the given item's title or topic.
@@ -947,6 +1024,8 @@ public enum DailySummaryTargetDay: String, Codable, CaseIterable, Hashable, Send
 
 public struct DailySummarySettings: Codable, Hashable, Sendable {
     public static let automaticLookbackDays = 14
+    /// 开机/唤醒补跑时，对「已有回顾但新增了未纳入记录」的日期的回看天数，避免突然重跑两周前的旧回顾。
+    public static let automaticRefreshLookbackDays = 3
     public var isEnabled: Bool
     public var hour: Int
     public var minute: Int

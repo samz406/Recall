@@ -816,9 +816,7 @@ private struct TodayOverview: View {
 
     private func reviewPreview(_ summary: DailySummary) -> String {
         let raw = summary.modelOverview.flatMap { $0.isEmpty ? nil : $0 } ?? summary.content
-        let cleaned = DailySummaryContentFormatter.removingMarkdownEmphasisMarkers(
-            from: DailySummaryContentFormatter.removingCitationMarkers(from: raw)
-        )
+        let cleaned = DailySummaryContentFormatter.cleanDisplayText(raw)
         return cleaned
             .components(separatedBy: .newlines)
             .map { $0.trimmingCharacters(in: .whitespaces) }

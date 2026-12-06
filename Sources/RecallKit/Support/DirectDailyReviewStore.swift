@@ -22,6 +22,45 @@ extension RecallState {
     public func hasAttemptedDailyReview(on day: Date, calendar: Calendar = .current) -> Bool {
         dailyReviewAttemptedDays.contains { calendar.isDate($0, inSameDayAs: day) }
     }
+
+    public static func dailyReviewDayKey(for day: Date, calendar: Calendar = .current) -> String {
+        let components = calendar.dateComponents([.year, .month, .day], from: calendar.startOfDay(for: day))
+        return String(format: "%04d-%02d-%02d", components.year ?? 0, components.month ?? 0, components.day ?? 0)
+    }
+
+    /// Returns IDs of review-eligible captures on `day` not yet included in the saved daily review.
+    public func uncoveredDailyReviewCaptureIDs(on day: Date, period: ReviewPeriod? = nil, calendar: Calendar = .current) -> Set<UUID> {
+        let start = calendar.startOfDay(for: day)
+        guard let summary = dailyReview(on: start, calendar: calendar) else { return [] }
+        let resolvedPeriod: ReviewPeriod
+        if let period {
+            resolvedPeriod = period
+        } else {
+            let end = calendar.date(byAdding: .day, value: 1, to: start) ?? start.addingTimeInterval(86_400)
+            resolvedPeriod = ReviewPeriod(start: start, end: end, timeZoneIdentifier: calendar.timeZone.identifier)
+        }
+        let eligible = Set(ModelReviewEvidence.records(in: self, period: resolvedPeriod).map(\.id))
+        return eligible.subtracting(summary.sourceCaptureIDs)
+    }
+
+    /// True when `day` already has a saved daily review created before its scheduled trigger time,
+    /// newer review-eligible captures arrived after that review, and this trigger slot has not yet
+    /// attempted an automatic refresh.
+    public func canRunScheduledDailyReviewRefresh(
+        on day: Date,
+        now: Date = .now,
+        period: ReviewPeriod? = nil,
+        calendar: Calendar = .current
+    ) -> Bool {
+        guard dailySummarySettings.isEnabled else { return false }
+        let start = calendar.startOfDay(for: day)
+        guard let summary = dailyReview(on: start, calendar: calendar) else { return false }
+        let triggerDate = dailySummarySettings.scheduledTriggerDate(forTargetDay: start, calendar: calendar)
+        guard now >= triggerDate, summary.createdAt < triggerDate else { return false }
+        let dayKey = Self.dailyReviewDayKey(for: start, calendar: calendar)
+        guard dailyReviewScheduledRefreshTriggers[dayKey] != triggerDate else { return false }
+        return !uncoveredDailyReviewCaptureIDs(on: start, period: period, calendar: calendar).isEmpty
+    }
 }
 
 private actor DailyReviewMeter: LLMResponding {
@@ -63,10 +102,30 @@ extension FileMemoryStore {
         do {
             try Task.checkCancellation()
             let original = state.dailyReview(on: reviewDay, calendar: calendar)
-            if policy != .replaceExisting, original != nil { throw DailyReviewSkipped.alreadySaved }
+            let isScheduledRefresh: Bool
+            let scheduledRefreshTrigger: Date?
             if policy == .scheduled {
                 guard state.dailySummarySettings.isEnabled else { throw DailyReviewSkipped.scheduleDisabled }
-                guard !state.hasAttemptedDailyReview(on: reviewDay, calendar: calendar) else { throw DailyReviewSkipped.alreadyAttempted }
+                if original != nil {
+                    let trigger = state.dailySummarySettings.scheduledTriggerDate(forTargetDay: reviewDay, calendar: calendar)
+                    guard state.canRunScheduledDailyReviewRefresh(on: reviewDay, now: start, period: period, calendar: calendar) else {
+                        let key = RecallState.dailyReviewDayKey(for: reviewDay, calendar: calendar)
+                        if state.dailyReviewScheduledRefreshTriggers[key] == trigger {
+                            throw DailyReviewSkipped.alreadyAttempted
+                        }
+                        throw DailyReviewSkipped.alreadySaved
+                    }
+                    isScheduledRefresh = true
+                    scheduledRefreshTrigger = trigger
+                } else {
+                    guard !state.hasAttemptedDailyReview(on: reviewDay, calendar: calendar) else { throw DailyReviewSkipped.alreadyAttempted }
+                    isScheduledRefresh = false
+                    scheduledRefreshTrigger = nil
+                }
+            } else {
+                if policy != .replaceExisting, original != nil { throw DailyReviewSkipped.alreadySaved }
+                isScheduledRefresh = false
+                scheduledRefreshTrigger = nil
             }
             guard state.privacy.cloudUseEnabled, state.llmConfiguration.provider != .localOnly, state.llmConfiguration.hasCredential,
                   expectedConfiguration == nil || state.llmConfiguration == expectedConfiguration,
@@ -78,7 +137,15 @@ extension FileMemoryStore {
             // can then only be repeated by an explicit user action — except for transient network
             // transport errors (e.g. Wi-Fi still reconnecting right after Mac wake), which release
             // the attempt marker so scheduled backfill can retry after a backoff.
-            let recordedAttemptNow = try recordDailyReviewAttempt(on: reviewDay, now: start, calendar: calendar)
+            let recordedAttemptNow: Bool
+            let recordedRefreshAttemptNow: Bool
+            if isScheduledRefresh, let trigger = scheduledRefreshTrigger {
+                recordedAttemptNow = false
+                recordedRefreshAttemptNow = try recordScheduledRefreshAttempt(on: reviewDay, trigger: trigger, now: start, calendar: calendar)
+            } else {
+                recordedAttemptNow = try recordDailyReviewAttempt(on: reviewDay, now: start, calendar: calendar)
+                recordedRefreshAttemptNow = false
+            }
             let baseline = state
             await onProgress?(ReviewGenerationProgress(.preparing, detail: "正在读取所选日期的材料；已有整理直接复用，其余使用脱敏原文。"))
             let preparation = Task.detached(priority: .userInitiated) {
@@ -99,8 +166,12 @@ extension FileMemoryStore {
                     saveCheckpoint: { try await self.saveDailyReviewCheckpoint($0, input: input, baseline: baseline) },
                     onProgress: onProgress, onCacheHit: { await meter.hit() }, responder: meter)
             } catch {
-                if policy == .scheduled && recordedAttemptNow && Self.isTransientNetworkError(error) {
-                    try? releaseDailyReviewAttempt(on: reviewDay, calendar: calendar)
+                if policy == .scheduled && Self.isTransientNetworkError(error) {
+                    if recordedRefreshAttemptNow, let trigger = scheduledRefreshTrigger {
+                        try? releaseScheduledRefreshAttempt(on: reviewDay, trigger: trigger, calendar: calendar)
+                    } else if recordedAttemptNow {
+                        try? releaseDailyReviewAttempt(on: reviewDay, calendar: calendar)
+                    }
                 }
                 throw error
             }
@@ -117,7 +188,7 @@ extension FileMemoryStore {
             await onProgress?(ReviewGenerationProgress(.saving, detail: "回顾已生成，本地来源和格式校验通过，正在保存。"))
             try Task.checkCancellation(); try validateDirectDailyReview(input, baseline: baseline)
             let old = state.dailyReview(on: reviewDay, calendar: calendar)
-            if policy != .replaceExisting, old != nil { throw DailyReviewSkipped.alreadySaved }
+            if policy != .replaceExisting, !isScheduledRefresh, old != nil { throw DailyReviewSkipped.alreadySaved }
             guard old?.id == original?.id, old?.content == original?.content else { throw ModelReviewError.changed }
             let saveStart = Date.now, previous = state
             var saved = summary
@@ -163,6 +234,29 @@ extension FileMemoryStore {
         guard state.hasAttemptedDailyReview(on: day, calendar: calendar) else { return }
         let previous = state
         state.dailyReviewAttemptedDays.removeAll { calendar.isDate($0, inSameDayAs: day) }
+        do { try persistReviewState(invalidateAnalysis: false) } catch { state = previous; throw error }
+    }
+
+    @discardableResult
+    private func recordScheduledRefreshAttempt(on day: Date, trigger: Date, now: Date, calendar: Calendar) throws -> Bool {
+        let today = calendar.startOfDay(for: now)
+        let key = RecallState.dailyReviewDayKey(for: day, calendar: calendar)
+        guard state.dailyReviewScheduledRefreshTriggers[key] != trigger else { return false }
+        let earliest = calendar.date(byAdding: .day, value: -DailySummarySettings.automaticLookbackDays, to: today) ?? today
+        let cutoff = calendar.date(byAdding: .day, value: -1, to: earliest) ?? earliest
+        let previous = state
+        var updated = state.dailyReviewScheduledRefreshTriggers.filter { $0.value >= cutoff }
+        updated[key] = trigger
+        state.dailyReviewScheduledRefreshTriggers = updated
+        do { try persistReviewState(invalidateAnalysis: false) } catch { state = previous; throw error }
+        return true
+    }
+
+    private func releaseScheduledRefreshAttempt(on day: Date, trigger: Date, calendar: Calendar) throws {
+        let key = RecallState.dailyReviewDayKey(for: day, calendar: calendar)
+        guard state.dailyReviewScheduledRefreshTriggers[key] == trigger else { return }
+        let previous = state
+        state.dailyReviewScheduledRefreshTriggers.removeValue(forKey: key)
         do { try persistReviewState(invalidateAnalysis: false) } catch { state = previous; throw error }
     }
 

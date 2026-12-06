@@ -128,6 +128,9 @@ public struct RecallState: Codable, Sendable {
     public var dailyReviewCheckpoints: [DailyReviewCheckpoint] = []
     public var pendingDailyReviewMaintenance: [UUID] = []
     public var dailyReviewAttemptedDays: [Date] = []
+    /// 日期键（yyyy-MM-dd）→ 已针对该定时触发点尝试过「已有回顾增量刷新」的触发时间。
+    /// 防止对同一批新增记录在失败或重启后反复自动重跑。
+    public var dailyReviewScheduledRefreshTriggers: [String: Date] = [:]
     public var summaryFeedback: [SummaryFeedback] = []
     public var summaryFeedbackSettings = SummaryFeedbackSettings()
     public var topicGroups: [MemoryTopicGroup] = []
@@ -223,7 +226,7 @@ public struct RecallState: Codable, Sendable {
         case dataGeneration, pendingFileDeletions, pendingRecoveryCleanup
         case schemaVersion, workflow
         case topicReviews, understandingJobs, understandingSettings, dailyReviewCheckpoints, pendingDailyReviewMaintenance
-        case dailyReviewAttemptedDays
+        case dailyReviewAttemptedDays, dailyReviewScheduledRefreshTriggers
         case summaryFeedback, summaryFeedbackSettings
         case rules, captures, messages, reminders, reminderDiscoveryCheckpoint, reminderLearningProfile, dailySummaries, dailySummarySettings
         case privacy, llmConfiguration, conversationSummary, conversationSummaryCoveredMessageCount
@@ -251,6 +254,7 @@ public struct RecallState: Codable, Sendable {
         dailyReviewCheckpoints = try container.decodeIfPresent([DailyReviewCheckpoint].self, forKey: .dailyReviewCheckpoints) ?? []
         pendingDailyReviewMaintenance = try container.decodeIfPresent([UUID].self, forKey: .pendingDailyReviewMaintenance) ?? []
         dailyReviewAttemptedDays = try container.decodeIfPresent([Date].self, forKey: .dailyReviewAttemptedDays) ?? []
+        dailyReviewScheduledRefreshTriggers = try container.decodeIfPresent([String: Date].self, forKey: .dailyReviewScheduledRefreshTriggers) ?? [:]
         summaryFeedback = try container.decodeIfPresent([SummaryFeedback].self, forKey: .summaryFeedback) ?? []
         summaryFeedbackSettings = try container.decodeIfPresent(SummaryFeedbackSettings.self, forKey: .summaryFeedbackSettings) ?? SummaryFeedbackSettings()
         rules = try container.decodeIfPresent([EventRule].self, forKey: .rules) ?? EventRule.defaults()
@@ -693,6 +697,9 @@ public actor FileMemoryStore {
         invalidateMemoryOutputs(sourceIDs: Set(correction.evidenceIDs))
         if !affectedDays.isEmpty {
             state.dailyReviewAttemptedDays.removeAll { affectedDays.contains(calendar.startOfDay(for: $0)) }
+            for day in affectedDays {
+                state.dailyReviewScheduledRefreshTriggers.removeValue(forKey: RecallState.dailyReviewDayKey(for: day, calendar: calendar))
+            }
         }
         // Prevent old assistant conclusions from surviving a correction via conversation compression.
         state.conversationSummary = nil
@@ -1862,6 +1869,7 @@ public actor FileMemoryStore {
         state.dailyReviewCheckpoints = []
         state.pendingDailyReviewMaintenance = []
         state.dailyReviewAttemptedDays = []
+        state.dailyReviewScheduledRefreshTriggers = [:]
         state.pendingPersonaRefresh = []
         state.personaTraitObservations = []
         state.personaTraits = []

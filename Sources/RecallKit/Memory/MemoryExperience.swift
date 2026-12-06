@@ -7,13 +7,18 @@ public struct TopicTimelineEntry: Identifiable, Equatable, Sendable {
     public let body: String
     public var status: WorkEpisodeStatus { event.status }
     public var date: Date { event.date }
-    public var nextAction: String? { event.nextAction }
+    public var nextAction: String? {
+        event.nextAction.map(DailySummaryContentFormatter.normalizingSelfReference(in:))
+    }
     public var evidenceIDs: [UUID] { event.evidenceIDs }
 
     public init(event: MatterEvent) {
         self.event = event
-        let raw = Self.strippingTopicPrefix(event.detail.trimmingCharacters(in: .whitespacesAndNewlines), topicTitle: event.title)
-        if let explicit = event.headline?.trimmingCharacters(in: .whitespacesAndNewlines), !explicit.isEmpty {
+        let raw = DailySummaryContentFormatter.normalizingSelfReference(
+            in: Self.strippingTopicPrefix(event.detail.trimmingCharacters(in: .whitespacesAndNewlines), topicTitle: event.title)
+        )
+        if let explicitRaw = event.headline?.trimmingCharacters(in: .whitespacesAndNewlines), !explicitRaw.isEmpty {
+            let explicit = DailySummaryContentFormatter.normalizingSelfReference(in: explicitRaw)
             self.headline = explicit
             let stripped = Self.strippingPrefix(raw, prefix: explicit)
             let furtherStripped = Self.strippingTopicPrefix(stripped, topicTitle: event.title)
@@ -117,7 +122,8 @@ public struct TopicReading: Sendable {
         let summarySentence = (current ? usable?.overview : nil)?
             .split(whereSeparator: { "。！？!?\n".contains($0) }).first.map(String.init)
         let eventHeadline = file.latest.headline?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
-        let resolvedHeadline = String((summarySentence ?? eventHeadline ?? TopicTimelineEntry(event: file.latest).headline.nilIfEmpty ?? file.latest.detail).prefix(60))
+        let rawHeadline = summarySentence ?? eventHeadline ?? TopicTimelineEntry(event: file.latest).headline.nilIfEmpty ?? file.latest.detail
+        let resolvedHeadline = String(DailySummaryContentFormatter.normalizingSelfReference(in: rawHeadline).prefix(60))
         return TopicCardSummary(headline: resolvedHeadline, timelineCount: seen.count)
     }
 
@@ -172,17 +178,18 @@ public struct TopicReading: Sendable {
         lastConfirmedDate = anchorEvent.date
 
         let resolvedNext = Self.resolveEvidenceBackedNextAction(for: file)
-        openNextAction = resolvedNext?.text
+        openNextAction = resolvedNext.map { DailySummaryContentFormatter.normalizingSelfReference(in: $0.text) }
         nextActionOrigin = resolvedNext?.origin
 
         let usable = review.flatMap { $0.id == file.id ? $0 : nil }
         let current = usable.map { $0.inputFingerprint == Self.fingerprint(file) && Set(file.evidenceIDs).isSubset(of: Set($0.sourceVersions.keys)) } ?? false
-        let resolvedOverview = current ? (usable?.overview.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty ?? file.latest.detail) : file.latest.detail
+        let rawOverview = current ? (usable?.overview.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty ?? file.latest.detail) : file.latest.detail
+        let resolvedOverview = DailySummaryContentFormatter.normalizingSelfReference(in: rawOverview)
         overview = resolvedOverview
         latestSourceIDs = current ? file.evidenceIDs : anchorEvent.evidenceIDs
 
         if current, let summaryOverview = usable?.overview.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty {
-            currentStatusSummary = summaryOverview
+            currentStatusSummary = DailySummaryContentFormatter.normalizingSelfReference(in: summaryOverview)
         } else {
             let entry = TopicTimelineEntry(event: anchorEvent)
             if !entry.headline.isEmpty && !entry.body.isEmpty {
@@ -204,9 +211,16 @@ public struct TopicReading: Sendable {
         let summarySentence = (current ? usable?.overview : nil)?
             .split(whereSeparator: { "。！？!?\n".contains($0) }).first.map(String.init)
         let eventHeadline = file.latest.headline?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
-        headline = String((summarySentence ?? eventHeadline ?? TopicTimelineEntry(event: file.latest).headline.nilIfEmpty ?? file.latest.detail).prefix(60))
-        if let usable, current { points = usable.points }
-        else {
+        let rawHeadline = summarySentence ?? eventHeadline ?? TopicTimelineEntry(event: file.latest).headline.nilIfEmpty ?? file.latest.detail
+        headline = String(DailySummaryContentFormatter.normalizingSelfReference(in: rawHeadline).prefix(60))
+        if let usable, current {
+            points = usable.points.map { point in
+                var normalized = point
+                normalized.title = DailySummaryContentFormatter.normalizingSelfReference(in: point.title)
+                normalized.detail = DailySummaryContentFormatter.normalizingSelfReference(in: point.detail)
+                return normalized
+            }
+        } else {
             // Select actual milestones; no generated explanations or guessed decisions.
             var previous: WorkEpisodeStatus?
             var milestones: [MatterEvent] = []
@@ -214,9 +228,11 @@ public struct TopicReading: Sendable {
                 if milestones.isEmpty || previous != event.status { milestones.append(event) }
                 previous = event.status
             }
-            points = milestones.suffix(3).filter { $0.detail != resolvedOverview }.map { event in
+            points = milestones.suffix(3).filter {
+                DailySummaryContentFormatter.normalizingSelfReference(in: $0.detail) != resolvedOverview
+            }.map { event in
                 TopicReviewPoint(title: RecallLocalization.both("记录于 ", "Recorded ") + event.date.formatted(date: .abbreviated, time: .omitted),
-                    detail: event.detail, section: "progress", sourceIDs: event.evidenceIDs)
+                    detail: DailySummaryContentFormatter.normalizingSelfReference(in: event.detail), section: "progress", sourceIDs: event.evidenceIDs)
             }
         }
         hasUpdatedSummary = current

@@ -187,17 +187,28 @@ extension RecallAppModel {
             }
         }
 
-        let completed = summary.items.filter { item in
-            guard item.section == .actions, item.evidenceIDs.contains(where: live.contains) else { return false }
-            if item.knowledge?.status == "completed" { return true }
-            if let action = DailyReviewPresentation.action(for: item, in: summary) {
-                if action.status == .completed { return true }
-                if let reminder = DailyReviewPresentation.reminder(for: action, item: item, in: state),
-                   reminder.status == .completed {
-                    return true
+        let completed: [DailySummaryItem] = summary.items.compactMap { original in
+            guard original.section == .actions, original.evidenceIDs.contains(where: live.contains) else { return nil }
+            let isCompleted: Bool
+            if original.knowledge?.status == "completed" {
+                isCompleted = true
+            } else if let action = DailyReviewPresentation.action(for: original, in: summary) {
+                if action.status == .completed {
+                    isCompleted = true
+                } else if let reminder = DailyReviewPresentation.reminder(for: action, item: original, in: state),
+                          reminder.status == .completed {
+                    isCompleted = true
+                } else {
+                    isCompleted = false
                 }
+            } else {
+                isCompleted = false
             }
-            return false
+            guard isCompleted else { return nil }
+            var item = original
+            item.title = DailySummaryContentFormatter.cleanDisplayText(item.title).trimmingCharacters(in: .whitespacesAndNewlines)
+            item.detail = DailySummaryContentFormatter.cleanDisplayText(item.detail).trimmingCharacters(in: .whitespacesAndNewlines)
+            return item
         }
 
         var highlighted: [UUID: AttributedString] = [:]
@@ -218,10 +229,14 @@ extension RecallAppModel {
         }
 
         let shownItems = rows + completed
-        let additionalLedgerEntries = summary.ledger.filter { entry in
-            guard entry.evidenceIDs.contains(where: live.contains),
-                  !DailyReviewPresentation.key(entry.title).isEmpty else { return false }
-            return !shownItems.contains { DailySummary.ledgerEntry(entry, matches: $0) }
+        let additionalLedgerEntries: [DailyMatterLedgerEntry] = summary.ledger.compactMap { original in
+            guard original.evidenceIDs.contains(where: live.contains),
+                  !DailyReviewPresentation.key(original.title).isEmpty,
+                  !shownItems.contains(where: { DailySummary.ledgerEntry(original, matches: $0) }) else { return nil }
+            var entry = original
+            entry.title = DailySummaryContentFormatter.cleanDisplayText(entry.title).trimmingCharacters(in: .whitespacesAndNewlines)
+            entry.detail = DailySummaryContentFormatter.cleanDisplayText(entry.detail).trimmingCharacters(in: .whitespacesAndNewlines)
+            return entry
         }
         for entry in additionalLedgerEntries where !entry.detail.isEmpty && highlighted[entry.id] == nil {
             highlighted[entry.id] = ReviewTextHighlight.attributed(entry.detail)
@@ -234,9 +249,7 @@ extension RecallAppModel {
 
         let cleanedOverview: String?
         if let overview = summary.modelOverview, !overview.isEmpty {
-            cleanedOverview = DailySummaryContentFormatter.removingMarkdownEmphasisMarkers(
-                from: DailySummaryContentFormatter.removingCitationMarkers(from: overview)
-            )
+            cleanedOverview = DailySummaryContentFormatter.cleanDisplayText(overview)
         } else {
             cleanedOverview = nil
         }
@@ -388,7 +401,8 @@ extension RecallAppModel {
         var seen = Set<String>()
         var words: [String] = []
         for item in summary.items where item.section.canonical == .progress {
-            let word = item.knowledge?.topic ?? item.title
+            let rawWord = item.knowledge?.topic ?? item.title
+            let word = DailySummaryContentFormatter.cleanDisplayText(rawWord).trimmingCharacters(in: .whitespacesAndNewlines)
             if !word.isEmpty, seen.insert(word).inserted {
                 words.append(word)
                 if words.count == 2 { break }
