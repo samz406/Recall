@@ -34,6 +34,29 @@ enum GlobalSearchVerification {
         try expect(search.search("SavedReferenceToken").count == 1, "对方内容或保存资料不能作为原始记录检索")
         try expect(search.search("").isEmpty && search.search("TailNeedleToken", limit: 0).isEmpty, "空搜索/零条上限仍产生结果")
         try expect(search.search("", app: "Synthetic Chat").count == 1, "只筛选来源不能查询")
+        let screenCap = CaptureRecord(
+            eventTemplate: .enterKeyTrigger,
+            sourceAppName: "Orca",
+            sourceBundleIdentifier: "synthetic.orca",
+            contentHash: "search-screen-clean",
+            ocrText: "Orca\n帮助\n功能目录\nmoxt/1026/5d7d5332-9df\n后台人工修改套餐接口返回 503 需要继续排查",
+            textOrigin: .screenOCR
+        )
+        let dailyForScreen = DailySummary(
+            day: screenCap.createdAt,
+            content: "",
+            sourceCaptureIDs: [screenCap.id],
+            todos: [],
+            generationKind: .cloud,
+            items: [DailySummaryItem(section: .progress, title: "套餐修改接口 503 排查", detail: "继续定位代理隧道异常", evidenceIDs: [screenCap.id])]
+        )
+        let screenSearch = GlobalMemorySearch(state: RecallState(captures: [screenCap], dailySummaries: [dailyForScreen]), matters: [])
+        let appFiltered = screenSearch.search("", app: "Orca").filter { $0.kind == "原始记录" }
+        try expect(appFiltered.first?.title == "套餐修改接口 503 排查", "全局搜索原始记录未复用每日回顾标题")
+        try expect(appFiltered.first?.detail.contains("503") == true
+            && appFiltered.first?.detail.contains("功能目录") == false
+            && appFiltered.first?.detail.contains("moxt/") == false,
+            "全局搜索无词筛选时仍把侧边栏菜单或会话路径当成摘要")
     }
     private static func scopesAndVersions() async throws {
         let source = try ManualMatterNote(title: "Atlas 账单验收", detail: "Atlas 账单已经完成边界核对，待提交评审。", status: .progressed, eventAt: .now).capture()

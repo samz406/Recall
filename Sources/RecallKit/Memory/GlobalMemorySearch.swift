@@ -105,6 +105,7 @@ public struct GlobalMemorySearch: Sendable {
     }
     private let documents: [Document]
     private let applications: [UUID: String]
+    private let capturesByID: [UUID: CaptureRecord]
     private let versions: Versions
     public func nextExpiry(after now: Date = .now) -> Date? {
         documents.compactMap(\.validUntil).filter { $0 > now }.min()
@@ -116,13 +117,28 @@ public struct GlobalMemorySearch: Sendable {
         let invalid = Set(state.matterCorrections.filter { $0.kind == .notMine || $0.kind == .inaccurate }.flatMap(\.evidenceIDs))
         let usable = live.subtracting(invalid)
         applications = Dictionary(sources.map { ($0.id, $0.sourceAppName ?? "") }, uniquingKeysWith: { _, last in last })
+        capturesByID = Dictionary(sources.map { ($0.id, $0) }, uniquingKeysWith: { _, last in last })
         versions = Versions(state, sources: sources)
+        var reviewTitles: [UUID: String] = [:]
+        for review in state.dailySummaries.sorted(by: { $0.day < $1.day }) {
+            for entry in review.ledger {
+                let text = entry.title.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !text.isEmpty else { continue }
+                for id in entry.evidenceIDs { reviewTitles[id] = text }
+            }
+            for item in review.items {
+                let text = item.title.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !text.isEmpty else { continue }
+                for id in item.evidenceIDs { reviewTitles[id] = text }
+            }
+        }
         var rows: [Document] = []
         func permitted(_ ids: Set<UUID>) -> Bool { !ids.isEmpty && ids.isSubset(of: usable) }
         for source in sources {
             if Task.isCancelled { break }
             guard source.isMemoryEvidenceArchive != true, source.eventTemplate != .dailyReview, source.memoryDirective == nil else { continue }
-            let title = source.correctedText.map { String($0.prefix(96)).trimmingCharacters(in: .whitespacesAndNewlines) } ?? ChatSourceRow(source).title
+            let title = source.correctedText.map { String($0.prefix(96)).trimmingCharacters(in: .whitespacesAndNewlines) }
+                ?? ChatSourceRow(source, reviewTitle: reviewTitles[source.id]).title
             rows.append(Document(hit: MemorySearchHit(id: "record:" + source.id.uuidString,
                 title: title.isEmpty ? (source.sourceAppName ?? "原始记录") : title, detail: "", kind: "原始记录",
                 date: source.createdAt, sourceIDs: [source.id], destination: .record(source.id)),
@@ -210,7 +226,15 @@ public struct GlobalMemorySearch: Sendable {
             try Task.checkCancellation()
             guard !seen.contains(document.hit.id), document.signatures.allSatisfy(versions.matches) else { continue }
             seen.insert(document.hit.id)
-            var row = document.hit; row.detail = Self.snippet(document.text, terms: terms)
+            var row = document.hit
+            if terms.isEmpty, row.kind == "原始记录",
+               let captureID = row.sourceIDs.first,
+               let capture = capturesByID[captureID],
+               let clean = SourceEvidenceExcerpt.text(for: capture, context: row.title, limit: 240) {
+                row.detail = clean
+            } else {
+                row.detail = Self.snippet(document.text, terms: terms)
+            }
             hits.append(row)
             if hits.count >= limit { break }
         }

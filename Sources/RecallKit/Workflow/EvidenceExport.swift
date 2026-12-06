@@ -42,6 +42,18 @@ public enum EvidenceExportBuilder {
         // Unversioned historical answers remain readable but must be regenerated before source export.
         guard let expectedVersions = message.sourceVersions,
               message.citations.allSatisfy({ id in expectedVersions[id.uuidString] == records[id].map { CaptureUnderstandingEngine.sourceVersion($0, in: state) } }) else { throw WorkflowError.changed }
+        var reviewQuotes: [UUID: [String]] = [:]
+        for summary in state.dailySummaries.sorted(by: { $0.day < $1.day }) {
+            for row in summary.ledger {
+                let quotes = row.quotes.map(\.text)
+                guard !quotes.isEmpty else { continue }
+                for id in row.evidenceIDs { reviewQuotes[id, default: []].append(contentsOf: quotes) }
+            }
+            for item in summary.items {
+                guard let quotes = item.knowledge?.quotes, !quotes.isEmpty else { continue }
+                for id in item.evidenceIDs { reviewQuotes[id, default: []].append(contentsOf: quotes) }
+            }
+        }
         var versions: [UUID: String] = [:]
         var sections = ["# Recall", publicText(message.content), "## " + RecallLocalization.text("回答依据"),
             RecallLocalization.text("以下来源支持整段回答，不表示每句话都有单独核验。")]
@@ -50,7 +62,23 @@ public enum EvidenceExportBuilder {
             versions[id] = CaptureUnderstandingEngine.sourceVersion(record, in: state)
             let label = escape(publicText(record.sourceAppName ?? "Record"))
             let date = ISO8601DateFormatter().string(from: record.createdAt)
-            let quote = publicText(record.correctedText ?? record.ocrText).prefix(360)
+            let rawExcerpt: String
+            if record.correctedText != nil
+                || record.textOrigin == .userInput
+                || record.textOrigin == .importedText
+                || record.textOrigin == .selectedText {
+                rawExcerpt = record.correctedText ?? record.ocrText
+            } else if let clean = SourceEvidenceExcerpt.text(
+                for: record,
+                quotes: reviewQuotes[id] ?? [],
+                context: message.content,
+                limit: 360
+            ) {
+                rawExcerpt = clean
+            } else {
+                rawExcerpt = record.ocrText
+            }
+            let quote = publicText(rawExcerpt).prefix(360)
             sections.append("- **\(label)** · \(date)\n\n" + quote.components(separatedBy: .newlines).map { "> " + escape($0) }.joined(separator: "\n"))
         }
         sections.append("---\n" + RecallLocalization.text("创建时间") + ": " + ISO8601DateFormatter().string(from: now))

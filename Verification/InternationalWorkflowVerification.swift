@@ -190,6 +190,21 @@ enum InternationalWorkflowVerification {
         var legacy = answer; legacy.sourceVersions = nil; cleared = state; cleared.messages = [legacy]
         do { _ = try EvidenceExportBuilder.answer(legacy, state: cleared); throw VerificationError.failed("Unversioned legacy answer was certified") } catch is WorkflowError {}
         try expect(export.markdown.contains("Atlas rollout passed") && !export.markdown.contains("<script>") && !export.markdown.contains("](file:"), "Export did not safely quote evidence")
+        let ocrSource = CaptureRecord(
+            eventTemplate: .enterKeyTrigger,
+            sourceAppName: "Orca",
+            sourceBundleIdentifier: "example.orca",
+            contentHash: "ocr-export-check",
+            ocrText: "Orca\n帮助\n功能目录\nmoxt/1026/5d7d5332-9df\n后台人工调整用户套餐能力因服务返回 503 中断",
+            textOrigin: .screenOCR
+        )
+        var ocrState = RecallState(captures: [ocrSource])
+        var ocrAnswer = ConversationMessage(role: .assistant, content: "后台人工调整套餐目前因 503 受阻。", citations: [ocrSource.id])
+        ocrAnswer.sourceVersions = [ocrSource.id.uuidString: CaptureUnderstandingEngine.sourceVersion(ocrSource, in: ocrState)]
+        ocrState.messages = [ocrAnswer]
+        let ocrExport = try EvidenceExportBuilder.answer(ocrAnswer, state: ocrState)
+        try expect(ocrExport.markdown.contains("503") && !ocrExport.markdown.contains("功能目录") && !ocrExport.markdown.contains("moxt/"),
+            "Screen OCR export leaked sidebar chrome or session path")
         try expect(EvidenceLinkRouter.captureID(URL(string: EvidenceLinkRouter.link(source.id))!) == source.id, "Local deep link failed")
         try expect(EvidenceLinkRouter.captureID(URL(string: "recall://capture/" + source.id.uuidString + "?path=/private")!) == nil, "Deep link allowed arbitrary query")
         source.ocrText = "Revised evidence"; state.captures = [source]
