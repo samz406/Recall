@@ -84,7 +84,14 @@ enum TopicCompletionVerification {
             "撤销完成未恢复原状态或删除了回顾")
         try await reopened.organizeMemory(force: true)
         let reorganized = await reopened.snapshot()
-        try expect(engine.files(in: reorganized).first { $0.id == target.id }?.latest.status == .pending, "撤销后重建仍显示完成")
+        let restoredTopic = engine.files(in: reorganized).first { $0.id == target.id }
+        try expect(restoredTopic?.latest.status == .pending, "撤销后重建仍显示完成")
+        try expect(restoredTopic?.latest.quotes.contains(second.ocrText) == true, "记忆账本还原主题事件时丢失了逐字依据")
+        try expect(restoredTopic?.latest.headline?.isEmpty == false, "记忆账本还原主题事件时丢失了结论标题")
+        if let restoredTopic {
+            let reading = TopicReading(file: restoredTopic)
+            try expect(reading.nextActionOrigin == .record, "每日回顾待办经记忆账本重建后被误标为用户留话")
+        }
 
         // Legacy corrections without a topic scope still decode.
         var object = try JSONSerialization.jsonObject(with: encoder.encode(correction)) as! [String: Any]

@@ -1123,6 +1123,8 @@ private struct TopicSourcesSheetRequest: Identifiable {
     let id = UUID()
     let title: String
     let evidenceIDs: [UUID]
+    let quotes: [String]
+    let context: String
 }
 
 private struct TopicDetailContentView: View {
@@ -1146,13 +1148,11 @@ private struct TopicDetailContentView: View {
     @State private var agreement = false
     @State private var aliases = false
     @State private var sourcesSheet: TopicSourcesSheetRequest?
-    @State private var source: CaptureRecord?
     @State private var correcting: MatterEvent?
     @State private var quickQuestion = ""
     @FocusState private var askFieldFocused: Bool
     @State private var expandedTimelineIDs: Set<UUID> = []
     @State private var hoveredTimelineID: UUID?
-    @State private var hoveredSourceID: UUID?
     @State private var dismissedMergeSuggestionIDs: Set<String> = []
     @State private var isMergingSuggestion = false
 
@@ -1249,9 +1249,13 @@ private struct TopicDetailContentView: View {
             }
         }
         .sheet(item: $sourcesSheet) { request in
-            RecallSourcesView(title: request.title, ids: request.evidenceIDs).environmentObject(model)
+            RecallSourcesView(
+                title: request.title,
+                ids: request.evidenceIDs,
+                quotes: request.quotes,
+                context: request.context
+            ).environmentObject(model)
         }
-        .sheet(item: $source) { CaptureDetailSheet(capture: $0).environmentObject(model) }
         .sheet(item: $correcting) { event in
             MatterCorrectionSheet(event: event) { model.correctMatter($0); correcting = nil }
         }
@@ -1407,7 +1411,16 @@ private struct TopicDetailContentView: View {
             }
             if !file.evidenceIDs.isEmpty {
                 Button(t("查看全部来源（\(file.evidenceIDs.count)）", "View all sources (\(file.evidenceIDs.count))")) {
-                    sourcesSheet = TopicSourcesSheetRequest(title: file.title, evidenceIDs: file.evidenceIDs)
+                    let allQuotes = file.events.reversed().flatMap(\.quotes)
+                    let context = ([file.title, reading.conciseStatusLine] + file.events.suffix(3).map(\.detail))
+                        .filter { !$0.isEmpty }
+                        .joined(separator: " ")
+                    sourcesSheet = TopicSourcesSheetRequest(
+                        title: file.title,
+                        evidenceIDs: file.evidenceIDs,
+                        quotes: allQuotes,
+                        context: context
+                    )
                 }
             }
             Divider()
@@ -1985,30 +1998,12 @@ private struct TopicDetailContentView: View {
                 }
 
                 if !sources.isEmpty {
-                    TopicFlowLayout(spacing: 6, lineSpacing: 6) {
-                        Text(t("来源", "Sources"))
-                            .font(RecallTypography.annotation)
-                            .foregroundStyle(RecallPalette.secondary)
-                            .padding(.trailing, 2)
-                        ForEach(sources.prefix(5)) { record in
-                            sourceChip(record)
-                        }
-                        if sources.count > 5 {
-                            Button {
-                                sourcesSheet = TopicSourcesSheetRequest(
-                                    title: conclusion.isEmpty ? topicTitle : conclusion,
-                                    evidenceIDs: entry.evidenceIDs
-                                )
-                            } label: {
-                                Text(t("查看全部 \(sources.count) 条来源 →", "All \(sources.count) sources →"))
-                                    .font(.system(size: 12, weight: .medium))
-                                    .foregroundStyle(RecallPalette.accent)
-                                    .padding(.horizontal, 4)
-                                    .padding(.vertical, 4)
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
+                    evidenceSummaryButton(
+                        sources: sources,
+                        entry: entry,
+                        topicTitle: topicTitle,
+                        conclusion: conclusion
+                    )
                     .padding(.top, 2)
                 }
             }
@@ -2060,82 +2055,67 @@ private struct TopicDetailContentView: View {
         .help(t("更正这条记录的内容、状态或时间", "Correct what this record says, its status, or when it happened"))
     }
 
-    private func sourceChip(_ record: CaptureRecord) -> some View {
-        Button {
-            hoveredSourceID = nil
-            source = record
+    private func evidenceSummaryButton(
+        sources: [CaptureRecord],
+        entry: TopicTimelineEntry,
+        topicTitle: String,
+        conclusion: String
+    ) -> some View {
+        let label = evidenceSummaryLabel(for: sources)
+        let isUserOnly = sources.allSatisfy { $0.textOrigin == .userInput }
+        return Button {
+            let context = [topicTitle, conclusion, entry.body]
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+                .joined(separator: " ")
+            sourcesSheet = TopicSourcesSheetRequest(
+                title: conclusion.isEmpty ? topicTitle : conclusion,
+                evidenceIDs: entry.evidenceIDs,
+                quotes: entry.event.quotes,
+                context: context
+            )
         } label: {
-            HStack(spacing: 4) {
-                Image(systemName: record.textOrigin == .userInput ? "square.and.pencil" : "doc.text")
+            HStack(spacing: 5) {
+                Image(systemName: isUserOnly ? "square.and.pencil" : "doc.text")
                     .font(.system(size: 11))
-                Text((record.sourceAppName ?? t("记录", "Record")) + " " + record.createdAt.formatted(date: .omitted, time: .shortened))
+                Text(label)
                     .font(RecallTypography.annotation)
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .opacity(0.7)
             }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 4)
             .foregroundStyle(RecallPalette.secondary)
-            .background(RecallPalette.border.opacity(hoveredSourceID == record.id ? 0.42 : 0.22), in: Capsule())
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3.5)
+            .background(RecallPalette.border.opacity(0.22), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
         }
         .buttonStyle(.plain)
         .fixedSize(horizontal: true, vertical: true)
-        .onHover { inside in
-            if inside {
-                hoveredSourceID = record.id
-            } else if hoveredSourceID == record.id {
-                hoveredSourceID = nil
+        .help(t("查看这条进展的关键依据与关联记录", "View key quotes and source records for this update"))
+    }
+
+    private func evidenceSummaryLabel(for sources: [CaptureRecord]) -> String {
+        var apps: [String] = []
+        var seen: Set<String> = []
+        for record in sources {
+            let name = record.sourceAppName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let resolved = name.isEmpty ? t("记录", "Record") : name
+            if seen.insert(resolved).inserted {
+                apps.append(resolved)
             }
         }
-        .popover(isPresented: sourcePreviewPresented(record), arrowEdge: .bottom) {
-            sourcePreview(record)
-                .presentationBackground(RecallPalette.surface)
+        let appText: String
+        if apps.count <= 2 {
+            appText = apps.joined(separator: RecallLocalization.isEnglish ? ", " : "、")
+        } else {
+            let head = apps.prefix(2).joined(separator: RecallLocalization.isEnglish ? ", " : "、")
+            appText = RecallLocalization.isEnglish ? "\(head)…" : "\(head) 等"
         }
-        .accessibilityHint(sourcePreviewHelp(record))
-    }
-
-    private func sourcePreviewPresented(_ record: CaptureRecord) -> Binding<Bool> {
-        Binding(
-            get: { hoveredSourceID == record.id },
-            set: { isShown in
-                if isShown {
-                    hoveredSourceID = record.id
-                } else if hoveredSourceID == record.id {
-                    hoveredSourceID = nil
-                }
-            }
-        )
-    }
-
-    private func sourcePreviewHelp(_ record: CaptureRecord) -> String {
-        let name = sourcePreviewTitle(record)
-        let excerpt = SourceEvidenceExcerpt.text(for: record)?.replacingOccurrences(of: "\n", with: " ") ?? ""
-        return excerpt.isEmpty ? name : name + " — " + excerpt
-    }
-
-    private func sourcePreviewTitle(_ record: CaptureRecord) -> String {
-        let app = record.sourceAppName ?? t("记录", "Record")
-        let window = record.windowTitle?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        guard !window.isEmpty, !LocalSummary.containsSessionPath(window) else { return app }
-        return window
-    }
-
-    private func sourcePreview(_ record: CaptureRecord) -> some View {
-        let excerpt = SourceEvidenceExcerpt.text(for: record)?.replacingOccurrences(of: "\n", with: " ")
-        return VStack(alignment: .leading, spacing: 6) {
-            Text(sourcePreviewTitle(record))
-                .font(.system(size: 12.5, weight: .semibold))
-                .foregroundStyle(RecallPalette.text)
-                .lineLimit(2)
-            Text(record.createdAt.formatted(date: .abbreviated, time: .shortened))
-                .font(RecallTypography.annotation)
-                .foregroundStyle(RecallPalette.secondary)
-            Text(excerpt ?? t("这条来源没有可核对的摘录。", "This source has no usable excerpt."))
-                .font(RecallTypography.annotation)
-                .foregroundStyle(RecallPalette.secondary)
-                .lineLimit(4)
-                .fixedSize(horizontal: false, vertical: true)
+        if sources.count == 1, let only = sources.first {
+            let time = only.createdAt.formatted(date: .omitted, time: .shortened)
+            return t("\(appText) \(time) · 1 条依据", "\(appText) \(time) · 1 source")
         }
-        .padding(12)
-        .frame(width: 280, alignment: .leading)
+        return t("\(appText) · \(sources.count) 条依据", "\(appText) · \(sources.count) sources")
     }
 
     // MARK: - Minimal Inline Progress Composer & Topic Instructions

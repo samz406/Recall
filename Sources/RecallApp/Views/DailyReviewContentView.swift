@@ -382,10 +382,11 @@ struct DailyEvidenceSheet: View {
                                 } label: {
                                     VStack(alignment: .leading, spacing: 6) {
                                         HStack {
-                                            Text(capture.sourceAppName ?? capture.eventTemplate.title)
+                                            let appName = capture.sourceAppName ?? capture.eventTemplate.title
+                                            Text(appName)
                                                 .font(.headline)
                                                 .foregroundStyle(RecallPalette.text)
-                                            if let window = capture.windowTitle, !window.isEmpty {
+                                            if let window = cleanWindowTitle(capture.windowTitle, appName: appName) {
                                                 Text("· " + window)
                                                     .font(.caption)
                                                     .foregroundStyle(RecallPalette.secondary)
@@ -422,18 +423,19 @@ struct DailyEvidenceSheet: View {
         .background(RecallPalette.background)
     }
 
+    private func cleanWindowTitle(_ raw: String?, appName: String) -> String? {
+        let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !trimmed.isEmpty,
+              trimmed.caseInsensitiveCompare(appName) != .orderedSame,
+              !LocalSummary.containsSessionPath(trimmed) else { return nil }
+        return trimmed
+    }
+
     private func capturePreviewText(_ capture: CaptureRecord) -> String {
-        if let summary = capture.summary?.trimmingCharacters(in: .whitespacesAndNewlines), !summary.isEmpty {
-            return summary
+        if let excerpt = SourceEvidenceExcerpt.text(for: capture, quotes: uniqueQuotes, context: title, limit: 180) {
+            return excerpt
         }
-        if let firstFact = capture.understanding?.facts.first?.statement, !firstFact.isEmpty {
-            return firstFact
-        }
-        if let note = capture.manualMatter {
-            return note.detail.isEmpty ? note.title : "\(note.title)：\(note.detail)"
-        }
-        let cleaned = capture.ocrText.trimmingCharacters(in: .whitespacesAndNewlines)
-        return cleaned.isEmpty ? RecallLocalization.both("查看原始记录详情", "Open source record") : String(cleaned.prefix(160))
+        return RecallLocalization.both("查看原始截图与完整记录", "Open screenshot and full record")
     }
 }
 

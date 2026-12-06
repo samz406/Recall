@@ -326,49 +326,218 @@ struct RecallSourcesView: View {
     @Environment(\.dismiss) var dismiss
     let title: String
     let ids: [UUID]
+    var quotes: [String] = []
+    var context: String? = nil
+    @State private var inspectingCapture: CaptureRecord?
+    @State private var pendingExclusion: (source: CaptureRecord, kind: MatterCorrectionKind)?
+    @State private var separatingSource: CaptureRecord?
+    @State private var locallyHandledIDs: Set<UUID> = []
+
+    private var cleanQuotes: [String] {
+        SourceEvidenceExcerpt.cleanQuotes(quotes)
+    }
+
     var body: some View {
+        let idSet = Set(ids)
+        let excludedByCorrection = Set(
+            model.state.matterCorrections
+                .filter { $0.kind == .notMine || $0.kind == .inaccurate }
+                .flatMap(\.evidenceIDs)
+        )
+        let sources = model.state.captures
+            .filter { idSet.contains($0.id) && !excludedByCorrection.contains($0.id) && !locallyHandledIDs.contains($0.id) }
+            .sorted { $0.createdAt > $1.createdAt }
+        let matchedContext = context ?? title
+
         VStack(alignment: .leading, spacing: 0) {
             RecallPageHeader(title: "内容依据", subtitle: title) { Button(RecallLocalization.text("完成")) { dismiss() } }
             Divider()
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 16) {
-                    let sources = model.state.captures.filter { ids.contains($0.id) }
-                    if sources.isEmpty { Text(RecallLocalization.text("来源已删除或不再可用。")) }
-                    ForEach(sources) { source in
-                        SourceEvidenceCard(source: source) {
-                            dismiss()
-                            model.destination = .record(source.id)
-                        } onCorrect: { kind in
-                            model.correctMatter(MatterCorrection(evidenceIDs: [source.id], kind: kind))
-                            dismiss()
+                LazyVStack(alignment: .leading, spacing: 18) {
+                    if !cleanQuotes.isEmpty {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text(RecallLocalization.both("关键依据", "Key quotes"))
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(RecallPalette.secondary)
+                            ForEach(cleanQuotes, id: \.self) { quote in
+                                Text("“\(quote)”")
+                                    .font(RecallTypography.body)
+                                    .foregroundStyle(RecallPalette.text.opacity(0.92))
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .textSelection(.enabled)
+                                    .padding(12)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .background(RecallPalette.selected.opacity(0.55), in: RoundedRectangle(cornerRadius: 10))
+                            }
+                        }
+                    }
+
+                    VStack(alignment: .leading, spacing: 12) {
+                        if !sources.isEmpty {
+                            Text(RecallLocalization.both("关联记录（\(sources.count)）", "Source records (\(sources.count))"))
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(RecallPalette.secondary)
+                        }
+                        if sources.isEmpty {
+                            Text(RecallLocalization.both(
+                                locallyHandledIDs.isEmpty ? "来源已删除或不再可用。" : "这里的来源均已更正或移出。",
+                                locallyHandledIDs.isEmpty ? "Sources were deleted or are no longer available." : "All listed sources have been updated or excluded."
+                            ))
+                                .foregroundStyle(RecallPalette.secondary)
+                        }
+                        ForEach(sources) { source in
+                            SourceEvidenceCard(
+                                source: source,
+                                quotes: cleanQuotes,
+                                context: matchedContext,
+                                onInspect: {
+                                    inspectingCapture = source
+                                },
+                                onLocateInTimeline: {
+                                    dismiss()
+                                    model.destination = .record(source.id)
+                                },
+                                onSeparate: {
+                                    separatingSource = source
+                                },
+                                onExclude: { kind in
+                                    pendingExclusion = (source, kind)
+                                }
+                            )
                         }
                     }
                 }.padding(24)
             }.clipped()
-        }.frame(minWidth: 600, idealWidth: 720, minHeight: 430, idealHeight: 650)
+        }
+        .frame(minWidth: 620, idealWidth: 740, minHeight: 440, idealHeight: 660)
+        .sheet(item: $inspectingCapture) { capture in
+            CaptureDetailSheet(capture: capture).environmentObject(model)
+        }
+        .sheet(item: $separatingSource) { capture in
+            SingleSourceSeparateSheet(source: capture) { targetTopic in
+                model.correctMatter(MatterCorrection(evidenceIDs: [capture.id], kind: .separate, text: targetTopic))
+                locallyHandledIDs.insert(capture.id)
+                separatingSource = nil
+            }
+        }
+        .confirmationDialog(
+            RecallLocalization.both("确认排除这条来源记录？", "Exclude this source record?"),
+            isPresented: Binding(get: { pendingExclusion != nil }, set: { if !$0 { pendingExclusion = nil } }),
+            titleVisibility: .visible
+        ) {
+            Button(RecallLocalization.both("确认排除", "Exclude"), role: .destructive) {
+                if let pending = pendingExclusion {
+                    model.correctMatter(MatterCorrection(evidenceIDs: [pending.source.id], kind: pending.kind))
+                    locallyHandledIDs.insert(pending.source.id)
+                }
+                pendingExclusion = nil
+            }
+            Button(RecallLocalization.text("取消"), role: .cancel) { pendingExclusion = nil }
+        } message: {
+            Text(RecallLocalization.both(
+                "该记录将不再用于所有主题、回顾与问一问分析；如只是归错主题，建议改用“另归为一件事”。原始记录仍保留。",
+                "This record will be excluded from all topics, reviews, and Ask answers. If it just belongs to another topic, use \"Move to another topic\" instead. The original record is kept."
+            ))
+        }
+    }
+}
+
+private struct SingleSourceSeparateSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    let source: CaptureRecord
+    let onSave: (String) -> Void
+    @State private var topicName = ""
+
+    private var trimmedTopic: String {
+        topicName.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Text(RecallLocalization.both("将这条来源另归为一件事", "Move this source to another topic"))
+                .font(.title3.weight(.semibold))
+            Text(RecallLocalization.both(
+                "只调整这条记录的归属主题，不会排除原始记录，也不会影响其他主题对该记录的引用。",
+                "Only changes which topic this record belongs to. The original record stays kept and usable."
+            ))
+            .font(.callout)
+            .foregroundStyle(RecallPalette.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+            TextField(RecallLocalization.both("输入目标主题名称（至少 3 个字）", "Target topic name (at least 3 characters)"), text: $topicName)
+                .textFieldStyle(.roundedBorder)
+                .onSubmit {
+                    if trimmedTopic.count >= 3 { onSave(trimmedTopic) }
+                }
+            HStack {
+                Spacer()
+                Button(RecallLocalization.text("取消")) { dismiss() }
+                Button(RecallLocalization.both("确认归入", "Move")) {
+                    onSave(trimmedTopic)
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(trimmedTopic.count < 3)
+            }
+        }
+        .padding(24)
+        .frame(width: 460)
     }
 }
 
 private struct SourceEvidenceCard: View {
     @EnvironmentObject var model: RecallAppModel
     let source: CaptureRecord
-    let onOpen: () -> Void
-    let onCorrect: (MatterCorrectionKind) -> Void
+    let quotes: [String]
+    let context: String?
+    let onInspect: () -> Void
+    let onLocateInTimeline: () -> Void
+    let onSeparate: () -> Void
+    let onExclude: (MatterCorrectionKind) -> Void
     @State private var thumbnail: NSImage?
 
+    private var headerTitle: String {
+        let app = source.sourceAppName ?? RecallLocalization.both("记录", "Record")
+        let window = source.windowTitle?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !window.isEmpty,
+              window != app,
+              !LocalSummary.containsSessionPath(window) else {
+            return app
+        }
+        return "\(app) · \(window)"
+    }
+
     var body: some View {
-        let excerpt = SourceEvidenceExcerpt.text(for: source)
+        let excerpt = SourceEvidenceExcerpt.text(for: source, quotes: quotes, context: context)
+        let rawText = (source.correctedText ?? source.ocrText).trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasScreenshot = source.imageRelativePath != nil
+
         VStack(alignment: .leading, spacing: 10) {
-            Text((source.sourceAppName ?? "记录") + " · " + source.createdAt.formatted())
-                .font(.caption).foregroundStyle(RecallPalette.secondary)
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text(headerTitle)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(RecallPalette.secondary)
+                    .lineLimit(1)
+                Spacer(minLength: 8)
+                Text(source.createdAt.formatted(date: .abbreviated, time: .shortened))
+                    .font(.caption)
+                    .foregroundStyle(RecallPalette.secondary)
+                    .fixedSize()
+            }
             HStack(alignment: .top, spacing: 12) {
                 if let thumbnail {
-                    Image(nsImage: thumbnail)
-                        .resizable()
-                        .scaledToFill()
-                        .frame(width: 88, height: 64)
-                        .clipShape(RoundedRectangle(cornerRadius: 6))
-                        .accessibilityLabel(RecallLocalization.both("来源截图", "Source screenshot"))
+                    Button(action: onInspect) {
+                        Image(nsImage: thumbnail)
+                            .resizable()
+                            .scaledToFill()
+                            .frame(width: 108, height: 74)
+                            .clipShape(RoundedRectangle(cornerRadius: 6))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 6)
+                                    .stroke(RecallPalette.border.opacity(0.6), lineWidth: 1)
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .help(RecallLocalization.both("点击查看原图与完整记录", "Click to view full screenshot and record"))
+                    .accessibilityLabel(RecallLocalization.both("查看来源截图", "View source screenshot"))
                 }
                 Group {
                     if let excerpt {
@@ -378,8 +547,8 @@ private struct SourceEvidenceCard: View {
                             .fixedSize(horizontal: false, vertical: true)
                     } else {
                         Text(RecallLocalization.both(
-                            "这条来源没有抽出可核对的正文。",
-                            "Nothing in this source could be checked against the point."
+                            "这条来源没有抽出可核对的正文，可查看原图或展开原始识别文本。",
+                            "No checkable excerpt was extracted from this source. Open the screenshot or original text instead."
                         ))
                         .font(RecallTypography.body)
                         .foregroundStyle(RecallPalette.secondary)
@@ -388,15 +557,15 @@ private struct SourceEvidenceCard: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
-            if !source.ocrText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                DisclosureGroup(RecallLocalization.both("原始记录", "Original text")) {
+            if !rawText.isEmpty {
+                DisclosureGroup(RecallLocalization.both("原始识别文本", "Original text")) {
                     Text(RecallLocalization.both(
                         "以下是当时保存的识别文本，可能包含界面文字和识别误差。",
                         "Saved recognition text. It can include interface labels and recognition errors."
                     ))
                     .font(.caption)
                     .foregroundStyle(RecallPalette.secondary)
-                    Text(source.ocrText)
+                    Text(rawText)
                         .font(.caption)
                         .foregroundStyle(RecallPalette.secondary)
                         .textSelection(.enabled)
@@ -406,13 +575,26 @@ private struct SourceEvidenceCard: View {
                 .font(.caption)
                 .foregroundStyle(RecallPalette.secondary)
             }
-            HStack {
-                Button(RecallLocalization.both("打开这条记忆", "Open this memory"), action: onOpen)
+            HStack(spacing: 10) {
+                Button(
+                    RecallLocalization.both(
+                        hasScreenshot ? "查看原图与详情" : "查看详情",
+                        hasScreenshot ? "View screenshot & details" : "View details"
+                    ),
+                    action: onInspect
+                )
+                Button(RecallLocalization.both("去时间线定位", "Locate in timeline"), action: onLocateInTimeline)
+                    .buttonStyle(.borderless)
+                    .foregroundStyle(RecallPalette.secondary)
+                Spacer(minLength: 0)
                 Menu(RecallLocalization.text("更正这条记录")) {
-                    Button(RecallLocalization.text("不是我说的")) { onCorrect(.notMine) }
-                    Button(RecallLocalization.text("内容不准确")) { onCorrect(.inaccurate) }
+                    Button(RecallLocalization.both("另归为一件事…", "Move to another topic…")) { onSeparate() }
+                    Divider()
+                    Button(RecallLocalization.text("不是我说的"), role: .destructive) { onExclude(.notMine) }
+                    Button(RecallLocalization.text("内容不准确"), role: .destructive) { onExclude(.inaccurate) }
                 }
             }
+            .font(.callout)
         }
         .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)

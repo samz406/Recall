@@ -3,6 +3,29 @@ import RecallKit
 
 private func t(_ chinese: String, _ english: String) -> String { RecallLocalization.both(chinese, english) }
 
+private func briefingRecordTitle(_ record: CaptureRecord, context: String) -> String {
+    if let note = record.userNote?.trimmingCharacters(in: .whitespacesAndNewlines), !note.isEmpty {
+        return note
+    }
+    if let manual = record.manualMatter?.title.trimmingCharacters(in: .whitespacesAndNewlines), !manual.isEmpty {
+        return manual
+    }
+    if let subject = record.understanding?.facts.first?.subject.trimmingCharacters(in: .whitespacesAndNewlines), !subject.isEmpty {
+        return subject
+    }
+    let app = record.sourceAppName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    if let window = record.windowTitle?.trimmingCharacters(in: .whitespacesAndNewlines),
+       !window.isEmpty,
+       window.caseInsensitiveCompare(app) != .orderedSame,
+       !LocalSummary.containsSessionPath(window) {
+        return window
+    }
+    if let excerpt = SourceEvidenceExcerpt.text(for: record, context: context, limit: 64) {
+        return excerpt
+    }
+    return app.isEmpty ? t("记录", "Record") : app
+}
+
 /// Past records related to the window the user was looking at. Opening a row shows the saved source.
 struct LastTimeSheet: View {
     @EnvironmentObject private var model: RecallAppModel
@@ -29,11 +52,15 @@ struct LastTimeSheet: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 10) {
                         ForEach(query.records) { record in
+                            let rowTitle = briefingRecordTitle(record, context: query.title)
+                            let preview = SourceEvidenceExcerpt.text(for: record, context: query.title, limit: 160)
                             Button { dismiss(); model.sourceToOpen = record } label: {
                                 VStack(alignment: .leading, spacing: 4) {
-                                    Text(record.userNote ?? record.windowTitle ?? record.summary ?? t("记录", "Record")).font(.subheadline.weight(.medium)).lineLimit(2)
+                                    Text(rowTitle).font(.subheadline.weight(.medium)).lineLimit(2)
                                     Text((record.sourceAppName ?? "") + " · " + record.createdAt.formatted(date: .abbreviated, time: .shortened)).font(.caption).foregroundStyle(RecallPalette.secondary)
-                                    Text(String(record.searchableText.prefix(160))).font(.caption).foregroundStyle(RecallPalette.secondary).lineLimit(2)
+                                    if let preview, preview != rowTitle {
+                                        Text(preview).font(.caption).foregroundStyle(RecallPalette.secondary).lineLimit(2)
+                                    }
                                 }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
                             }.buttonStyle(.plain).recallSurface(padding: 14)
                         }
@@ -75,10 +102,15 @@ struct MeetingBriefSheet: View {
                     }
                     Text(t("相关记录", "Related records")).font(.headline)
                     ForEach(brief.records) { record in
+                        let rowTitle = briefingRecordTitle(record, context: brief.event.title)
+                        let preview = SourceEvidenceExcerpt.text(for: record, context: brief.event.title, limit: 140)
                         Button { dismiss(); model.sourceToOpen = record } label: {
                             VStack(alignment: .leading, spacing: 3) {
-                                Text(record.userNote ?? record.windowTitle ?? record.summary ?? t("记录", "Record")).font(.subheadline.weight(.medium)).lineLimit(2)
+                                Text(rowTitle).font(.subheadline.weight(.medium)).lineLimit(2)
                                 Text((record.sourceAppName ?? "") + " · " + record.createdAt.formatted(date: .abbreviated, time: .shortened)).font(.caption).foregroundStyle(RecallPalette.secondary)
+                                if let preview, preview != rowTitle {
+                                    Text(preview).font(.caption).foregroundStyle(RecallPalette.secondary).lineLimit(2)
+                                }
                             }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
                         }.buttonStyle(.plain).recallSurface(padding: 12)
                     }

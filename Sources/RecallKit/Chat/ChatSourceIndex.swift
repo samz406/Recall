@@ -16,13 +16,21 @@ public struct ChatSourceRow: Identifiable, Sendable, Equatable {
         app = Self.bounded(record.sourceAppName ?? "", limit: 64)
         let choices: [String?] = [
             record.correctedText,
+            record.userNote,
             reviewTitle,
             record.understanding?.facts.first?.subject,
             InterpretedEvidence.readableText(record),
-            record.windowTitle
+            Self.sanitizedWindowTitle(record.windowTitle, appName: app)
         ]
         let chosen = choices.compactMap(Self.firstNonEmptyLine).first ?? ""
         title = Self.bounded(chosen, limit: 96)
+    }
+
+    private static func sanitizedWindowTitle(_ raw: String?, appName: String) -> String? {
+        guard let line = firstNonEmptyLine(raw) else { return nil }
+        if !appName.isEmpty, line.caseInsensitiveCompare(appName) == .orderedSame { return nil }
+        if LocalSummary.containsSessionPath(line) { return nil }
+        return line
     }
 
     private static func firstNonEmptyLine(_ text: String?) -> String? {

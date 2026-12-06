@@ -119,6 +119,22 @@ enum ChatSourceIndexVerification {
         let noReviewRow = ChatSourceRow(screenCap)
         try expect(noReviewRow.title.isEmpty, "纯 screenOCR 无回顾时不应暴露原始屏幕 OCR 或 summary：\(noReviewRow.title)")
 
+        let sessionPathCap = CaptureRecord(
+            eventTemplate: .enterKeyTrigger,
+            sourceAppName: "Orca",
+            sourceBundleIdentifier: "synthetic.orca",
+            windowTitle: "moxt/1026/5d7d5332-9df",
+            contentHash: "session-path-window",
+            ocrText: rawOCR,
+            textOrigin: .screenOCR
+        )
+        try expect(ChatSourceRow(sessionPathCap).title.isEmpty, "引用标题未过滤会话路径窗口名：\(ChatSourceRow(sessionPathCap).title)")
+        var sameAppWindowCap = sessionPathCap
+        sameAppWindowCap.windowTitle = "Orca"
+        try expect(ChatSourceRow(sameAppWindowCap).title.isEmpty, "引用标题未去除与应用名重复的窗口名")
+        sameAppWindowCap.userNote = "人工改套餐档位报错 503"
+        try expect(ChatSourceRow(sameAppWindowCap).title == "人工改套餐档位报错 503", "引用标题未优先展示用户备注")
+
         let item = DailySummaryItem(
             section: .progress,
             title: "完成 Atlas 检索链路优化",

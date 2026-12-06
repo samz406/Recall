@@ -194,6 +194,7 @@ public struct MemoryClaim: Identifiable, Codable, Hashable, Sendable {
     public var status: WorkEpisodeStatus?
     public var resultStatus: WorkEpisodeStatus?
     public var nextAction: String?
+    public var headline: String? = nil
     public var validFrom: Date
     public var validUntil: Date?
     public var updatedAt: Date
@@ -461,12 +462,12 @@ public struct MemoryKnowledgeEngine: Sendable {
         func claim(key: String, subject: String, title: String, content: String, kind: MemoryClaimKind,
                    scope: MemoryScope = .global, scopeID: String? = nil, evidence: [MemoryEvidence],
                    status: WorkEpisodeStatus? = nil, resultStatus: WorkEpisodeStatus? = nil,
-                   nextAction: String? = nil, explicit: Bool = false) -> MemoryClaim {
+                   nextAction: String? = nil, headline: String? = nil, explicit: Bool = false) -> MemoryClaim {
             let first = evidence.map(\.recordedAt).min() ?? now
             let identifier = Self.id(key)
             return MemoryClaim(id: identifier, key: identifier.uuidString, subjectID: subject, title: title, content: content, kind: kind,
                 state: .active, scope: scope, scopeID: scopeID, evidence: evidence, dependencies: [], supersedes: [],
-                status: status, resultStatus: resultStatus, nextAction: nextAction, validFrom: first,
+                status: status, resultStatus: resultStatus, nextAction: nextAction, headline: headline, validFrom: first,
                 validUntil: nil, updatedAt: evidence.map(\.recordedAt).max() ?? now, explicit: explicit)
         }
         let understoodFacts = Dictionary(safe.captures.compactMap(\.understanding).flatMap(\.facts).map { ($0.eventID, $0) }, uniquingKeysWith: { first, next in
@@ -521,7 +522,7 @@ public struct MemoryKnowledgeEngine: Sendable {
                 let key = "event:" + file.id + ":" + event.id.uuidString
                 candidates.append(claim(key: key, subject: file.id, title: file.title, content: event.detail,
                     kind: .event, scope: .project, scopeID: file.id, evidence: evidence,
-                    status: event.status, resultStatus: event.resultStatus, nextAction: event.nextAction))
+                    status: event.status, resultStatus: event.resultStatus, nextAction: event.nextAction, headline: event.headline))
             }
         }
         for file in references {
@@ -796,6 +797,25 @@ public struct MemoryKnowledgeEngine: Sendable {
                 var event = MatterEvent(id: claim.id, title: claim.title, detail: claim.content,
                     recordedAt: recordedAt, eventAt: eventAt, status: status,
                     evidenceIDs: claim.sourceIDs, nextAction: claim.nextAction)
+                let restoredQuotes = claim.evidence
+                    .filter { $0.speaker != "自己" && $0.speaker != "用户更正" }
+                    .map { $0.quote.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .filter { !$0.isEmpty && $0 != claim.content }
+                    .memoryUnique()
+                if !restoredQuotes.isEmpty {
+                    event.quotes = restoredQuotes
+                }
+                if let headline = claim.headline?.trimmingCharacters(in: .whitespacesAndNewlines), !headline.isEmpty {
+                    event.headline = headline
+                } else if claim.evidence.contains(where: { $0.speaker.hasPrefix("每日回顾") }) {
+                    if let sep = claim.content.firstIndex(of: "：") {
+                        let head = String(claim.content[..<sep]).trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !head.isEmpty { event.headline = head }
+                    } else {
+                        let trimmed = claim.content.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !trimmed.isEmpty { event.headline = trimmed }
+                    }
+                }
                 event.resultStatus = claim.resultStatus
                 event.sequence = claim.evidence.first?.fragment ?? 0
                 events.append(event)

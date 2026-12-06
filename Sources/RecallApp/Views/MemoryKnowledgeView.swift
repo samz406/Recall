@@ -1011,7 +1011,14 @@ struct MemoryReferenceBrowser: View {
                 }
             }
         }.padding(28).frame(width: 720, height: 600).onChange(of: query) { _, _ in limit = 20 }
-            .sheet(item: $selected) { claim in RecallSourcesView(title: claim.title, ids: claim.sourceIDs).environmentObject(model) }
+            .sheet(item: $selected) { claim in
+                RecallSourcesView(
+                    title: claim.title,
+                    ids: claim.sourceIDs,
+                    quotes: claim.evidence.map(\.quote),
+                    context: [claim.title, claim.content].joined(separator: " ")
+                ).environmentObject(model)
+            }
     }
 }
 

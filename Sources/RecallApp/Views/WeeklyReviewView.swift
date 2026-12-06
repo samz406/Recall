@@ -1340,8 +1340,27 @@ private struct ReviewSourcesSheet: View {
                             VStack(alignment: .leading, spacing: 10) {
                                 Text((entry.eventTimeKnown == true ? "发生于 " : "记录于 ") + entry.date.formatted()).font(.caption).foregroundStyle(RecallPalette.secondary)
                                 Text(entry.text).textSelection(.enabled)
-                                ForEach(model.state.captures.filter { entry.sourceIDs.contains($0.id) }) { capture in
-                                    Button(RecallLocalization.text("在时间线定位 · ") + (capture.sourceAppName ?? "已保存记录")) { dismiss(); model.destination = .record(capture.id) }
+                                ForEach(model.state.captures.filter { entry.sourceIDs.contains($0.id) }.sorted { $0.createdAt > $1.createdAt }) { capture in
+                                    HStack(spacing: 10) {
+                                        Button {
+                                            source = capture
+                                        } label: {
+                                            Label(
+                                                (capture.sourceAppName ?? RecallLocalization.both("已保存记录", "Saved record"))
+                                                    + " · "
+                                                    + capture.createdAt.formatted(date: .abbreviated, time: .shortened),
+                                                systemImage: capture.imageRelativePath != nil ? "photo" : "doc.text"
+                                            )
+                                        }
+                                        Spacer(minLength: 8)
+                                        Button(RecallLocalization.both("去时间线", "Timeline")) {
+                                            dismiss()
+                                            model.destination = .record(capture.id)
+                                        }
+                                        .buttonStyle(.borderless)
+                                        .font(.caption)
+                                        .foregroundStyle(RecallPalette.secondary)
+                                    }
                                 }
                             }.padding(18).frame(maxWidth: .infinity, alignment: .leading).reviewSurface()
                         }
@@ -1349,8 +1368,27 @@ private struct ReviewSourcesSheet: View {
                             VStack(alignment: .leading, spacing: 10) {
                                 Text(RecallLocalization.text("记录中的后续安排")).font(.caption).foregroundStyle(RecallPalette.secondary)
                                 Text(action).textSelection(.enabled)
-                                ForEach(model.state.captures.filter { item.nextActionSourceIDs.contains($0.id) }) { capture in
-                                    Button(RecallLocalization.text("在时间线定位 · ") + (capture.sourceAppName ?? "已保存记录")) { dismiss(); model.destination = .record(capture.id) }
+                                ForEach(model.state.captures.filter { item.nextActionSourceIDs.contains($0.id) }.sorted { $0.createdAt > $1.createdAt }) { capture in
+                                    HStack(spacing: 10) {
+                                        Button {
+                                            source = capture
+                                        } label: {
+                                            Label(
+                                                (capture.sourceAppName ?? RecallLocalization.both("已保存记录", "Saved record"))
+                                                    + " · "
+                                                    + capture.createdAt.formatted(date: .abbreviated, time: .shortened),
+                                                systemImage: capture.imageRelativePath != nil ? "photo" : "doc.text"
+                                            )
+                                        }
+                                        Spacer(minLength: 8)
+                                        Button(RecallLocalization.both("去时间线", "Timeline")) {
+                                            dismiss()
+                                            model.destination = .record(capture.id)
+                                        }
+                                        .buttonStyle(.borderless)
+                                        .font(.caption)
+                                        .foregroundStyle(RecallPalette.secondary)
+                                    }
                                 }
                             }.padding(18).frame(maxWidth: .infinity, alignment: .leading).reviewSurface()
                         }

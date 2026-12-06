@@ -511,6 +511,32 @@ struct RecallVerifier {
             eventAt: .now
         )
         try expect(SourceEvidenceExcerpt.text(for: chromeOnly)?.contains("功能没有落地") == true, "手写进展没有优先于截图识别文本")
+        let sidebarAndTopic = """
+        Orca
+        Gmaker 出包页改动已完成滚动部署，方案评审已通过
+        功能目录
+        orca/1026/5d7d5332-9df
+        需求是在后台用户详情中增加人工修改套餐能力，把单个用户调整为 Team 档位
+        """
+        let contextualCapture = makeCapture(text: sidebarAndTopic, app: "Orca")
+        let contextualExcerpt = SourceEvidenceExcerpt.text(
+            for: contextualCapture,
+            context: "套餐模型档位限制 后台人工调整用户套餐能力"
+        ) ?? ""
+        try expect(contextualExcerpt.contains("人工修改套餐能力"), "带主题上下文时没有优先抽出与主题相关的正文")
+        try expect(!contextualExcerpt.contains("出包页改动") && !contextualExcerpt.contains("orca/1026/"), "带主题上下文时仍抽到了侧边栏无关会话或会话路径")
+        let quotedExcerpt = SourceEvidenceExcerpt.text(
+            for: contextualCapture,
+            quotes: ["需求是在后台用户详情中增加人工修改套餐能力，把单个用户调整为 Team 档位"],
+            context: "套餐模型档位限制"
+        ) ?? ""
+        try expect(quotedExcerpt.contains("Team 档位") && !quotedExcerpt.contains("出包页改动"), "命中当前截图的逐字依据没有优先展示")
+        let cleanedQuotes = SourceEvidenceExcerpt.cleanQuotes([
+            "moxt/1026/5d7d5332-9df",
+            "后续会话因 503 中断",
+            "后续会话因 503 中断"
+        ])
+        try expect(cleanedQuotes == ["后续会话因 503 中断"], "关键依据没有过滤会话路径或去重")
         let longText = "完成验证：" + String(repeating: "事务一致性与权限校验", count: 40)
         let bounded = LocalSummary.make(from: longText) ?? ""
         try expect(bounded.count == 240 && bounded.hasSuffix("…"), "长摘要没有在限制内明确显示省略")
@@ -537,6 +563,15 @@ struct RecallVerifier {
         try expect(empty.title == "季度产品设计评审" && empty.summary.contains("未识别出文本"), "空 OCR 没有使用可读窗口标题回退")
         capture.summary = "完成历史记录迁移"
         try expect(CapturePresentation(capture: capture).title == "完成历史记录迁移", "仅有摘要的兼容记录无法展示")
+        let sidebarCap = makeCapture(
+            text: "Orca\nGmaker 后台运营\n功能目录\n扣费规则\n需求是在后台用户详情中增加人工修改套餐能力",
+            app: "Orca"
+        )
+        let sidebarPresentation = CapturePresentation(capture: sidebarCap)
+        try expect(sidebarPresentation.title.contains("人工修改套餐能力")
+            && !sidebarPresentation.summary.contains("功能目录")
+            && !sidebarPresentation.summary.contains("后台运营"),
+            "时间线展示仍优先抽到侧边栏短词")
     }
 
     private static func verifyConversationRoleRecognition() throws {
