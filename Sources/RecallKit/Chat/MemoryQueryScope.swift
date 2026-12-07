@@ -71,6 +71,19 @@ public struct MemoryQueryScope: Hashable, Sendable {
             var copy = entity; copy.sourceIDs = copy.sourceIDs.filter(ids.contains)
             return copy.sourceIDs.isEmpty ? nil : copy
         }
+        state.cognition.threads = state.cognition.threads.compactMap { thread in
+            var copy = thread
+            copy.evidence = thread.evidence.filter { ids.contains($0.captureID) }
+            return copy.evidence.isEmpty ? nil : copy
+        }
+        state.cognition.stances.removeAll { $0.sourceIDs.isEmpty || !Set($0.sourceIDs).isSubset(of: ids) }
+        state.cognition.concepts = state.cognition.concepts.compactMap { concept in
+            var copy = concept
+            copy.evidence = concept.evidence.filter { ids.contains($0.captureID) }
+            return copy.evidence.isEmpty ? nil : copy
+        }
+        state.cognition.signals.removeAll { $0.sourceIDs.isEmpty || !Set($0.sourceIDs).isSubset(of: ids) }
+        state.cognition.snapshots.removeAll { $0.sourceIDs.isEmpty || !Set($0.sourceIDs).isSubset(of: ids) }
         if start != nil || end != nil {
             state.conversationSummary = nil
             state.messages = []

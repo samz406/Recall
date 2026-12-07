@@ -60,6 +60,11 @@ struct DailyReviewDocument: Sendable {
 }
 struct DailyReviewDraft: Codable, Sendable {
     struct Evidence: Codable, Hashable, Sendable { var id: String; var quote: String }
+    struct StanceDraft: Codable, Hashable, Sendable {
+        var kind: String?
+        var statement: String?
+        var mentionedAlternatives: Bool?
+    }
     struct Item: Codable, Hashable, Sendable {
         var section: String; var title: String; var detail: String
         var owner: UnderstandingSpeaker; var status: UnderstandingStatus
@@ -74,6 +79,10 @@ struct DailyReviewDraft: Codable, Sendable {
         /// work / personal / learning, or null when unclear
         var category: String? = nil
         var reminderID: UUID? = nil
+        /// 可选轻量认知线索（由每日回顾顺带产出，零额外模型调用）
+        var openQuestion: String? = nil
+        var stance: StanceDraft? = nil
+        var concepts: [String]? = nil
     }
     struct Coverage: Codable, Sendable { var id: String; var disposition: String }
     var overview: String
@@ -326,6 +335,8 @@ public struct DirectDailyReviewEngine: Sendable {
         每个输入 id 必须恰好返回一条 coverage，disposition=used/background/uncertain。items 或 ledger 引用了该材料就标 used。原文缺上下文用 uncertain，重复材料、界面噪声或无新增价值用 background。
         每项还要给出：topic=这件事所属持续性主题或功能模块的稳定名称（4–30字，具体到业务对象或模块，如“发布流程页面改版”；单个 PR、小修复或单步操作写在 title 里，topic 优先归入所属模块或已有项目主线，不要按单个 PR 号拆成碎主题；不要用应用名、日期、“工作/学习”泛称，也不要把“当日工作学习记录”“每日笔记整理”这类记笔记动作本身当作 topic，笔记里记下的具体事项按各自事项分别命名；同一件事在不同日子用同一个名字）；kind=matter（我有实际推进、产出、决策、阻塞或明确后续行动的事项；具体需求、接口、字段、定时任务或缺陷修复里的业务规则与技术结论一律归为 matter，不得标为 preference 或 agreement）、preference（我明确表达的跨事项长期个人工作或沟通偏好）、agreement（我明确提出的跨项目长期个人原则或边界红线，不含单个需求的业务逻辑）、person（我记录中提及的人物身份、关系或专属术语解释）、reference（读到的资料、文章、他人内容，以及单纯浏览商品搜索页未下单、随手看行情资讯、一次性试玩网页且无我产出或后续承诺的记录，不要强行标为 matter）。资料类 topic 可以为 null。preference/agreement/person 只在原文由我明确说出且跨单次任务长期有效时才用，其 title 必须写成脱离原对话仍主语清晰、独立完整的陈述句（禁止“所以…”等残句）。category=这件事的类别：work（工作、项目、代码、交付、客户）、personal（家庭、生活、健康、运动、出行、娱乐）、learning（学习、阅读、课程、练习）；拿不准为 null，不要硬猜。
         输出：{"overview":"概括","items":[{"section":"progress","title":"具体事情","detail":"完整摘要","topic":"所属主题","kind":"matter","category":"work","owner":"unknown","status":"unknown","explicitCommitment":false,"condition":null,"reminderID":null,"evidence":[{"id":"输入id","quote":"逐字原文"}]}],"ledger":[{"section":"progress","title":"具体事情","detail":"完整摘要","topic":"所属主题","kind":"matter","category":"work","owner":"unknown","status":"unknown","explicitCommitment":false,"condition":null,"evidence":[{"id":"输入id","quote":"逐字原文"}]}],"coverage":[{"id":"输入id","disposition":"used"}]}。
+        当且仅当 owner="user" 且该条目由逐字 evidence 明确支撑时，可额外附带可选认知线索：若含跨天值得持续追问的未决核心问题则填 "openQuestion"（<=50字，琐碎单步操作留空）；若含我明确作出的判断、前提假设或路线取舍则填 "stance":{"kind":"judgment|assumption|decision","statement":"判断原文归纳","mentionedAlternatives":false}。
+        若该条目涉及明确领域概念，可附 "concepts":["专有概念1"]（1–2个去除“修复/优化/推进/调整/更新/整理/测试/处理”等通用动词后的专有概念名）；无则省略上述可选字段，不编造、不推断性格。
         items 是阅读页的重点，优先覆盖当天有事实依据的不同主线。ledger 补充 items 未收录的可核对事项，每项都要有稳定 topic、逐字 evidence、来源和状态。分组材料中不同事项的重要结果和限制至少保留在一处。最后根据 items 写 overview，概览中的主线都要在正文有对应条目。
         \(knownTopicsSection(input.knownTopics, projects: input.knownProjects))\(input.lexiconContext.isEmpty ? "" : "\n        用户术语与人物词表（仅供理解原文中的缩写指代与统一归并主题名称，不作为当天新发生的事实、成果或承诺）：\(input.lexiconContext)")
         用户已生效的纠错要求：\(input.feedback)
@@ -606,10 +617,18 @@ public struct DirectDailyReviewEngine: Sendable {
             }
             guard !represented,
                   let evidence = restoredEvidence(quotes: knowledge.quotes, sourceIDs: sourceIDs, input: input) else { continue }
+            let restoredHint = knowledge.cognitionHint
+            let restoredStance: DailyReviewDraft.StanceDraft? = {
+                guard let kind = restoredHint?.stanceKind, let stmt = restoredHint?.stanceStatement else { return nil }
+                return DailyReviewDraft.StanceDraft(kind: kind.rawValue, statement: stmt, mentionedAlternatives: restoredHint?.mentionedAlternatives)
+            }()
             let item = DailyReviewDraft.Item(section: "progress", title: clean(previous.title), detail: clean(previous.detail),
                 owner: knowledge.ownedByUser ? .user : .unknown, status: UnderstandingStatus(rawValue: knowledge.status) ?? .unknown,
                 explicitCommitment: false, condition: knowledge.condition, evidence: evidence, topic: knowledge.topic,
-                kind: knowledge.kind.rawValue, category: knowledge.category)
+                kind: knowledge.kind.rawValue, category: knowledge.category,
+                openQuestion: restoredHint?.openQuestion,
+                stance: restoredStance,
+                concepts: (restoredHint?.concepts.isEmpty == false) ? restoredHint?.concepts : nil)
             // Recheck the same attribution and structure rules as a fresh row. Historical progress carries no reminder link.
             if isProgress(item, documents: originalByID), (try? validateItem(item, documents: originalByID)) != nil {
                 restored.append(item)
@@ -837,7 +856,8 @@ public struct DirectDailyReviewEngine: Sendable {
             let own = Self.isOwnedByUser(item.owner, proofs: proofs)
             var value = ModelReviewItem(section: item.section, title: item.title, detail: item.detail, factIDs: Array(Set(ids)).sorted(),
                 topic: Self.cleanTopic(item.topic), kind: Self.cleanKind(item.kind, owned: own),
-                status: item.status.rawValue, ownedByUser: own, category: Self.cleanCategory(item.category))
+                status: item.status.rawValue, ownedByUser: own, category: Self.cleanCategory(item.category),
+                cognitionHint: Self.cleanCognitionHint(from: item, owned: own))
             value.reminderID = item.reminderID
             // 归入已有主题时以登记表的名字为准，避免同一主题出现两种写法。
             let known = item.topicID.flatMap { id in input.knownTopics.first { $0.id == id } }
@@ -864,6 +884,45 @@ public struct DirectDailyReviewEngine: Sendable {
         }
         return isOwnedByUser(.user, proofs: proofs)
     }
+    static func cleanCognitionHint(from item: DailyReviewDraft.Item, owned: Bool) -> DailyCognitionHint? {
+        let openQuestion: String? = owned
+            ? item.openQuestion.flatMap { CognitionExtractor.sanitizedText($0, maxLength: 60, minLength: 5) }
+            : nil
+        var stanceKind: StanceSnapshot.Kind?
+        var stanceStatement: String?
+        var mentionedAlternatives: Bool?
+        if owned, let draft = item.stance,
+           let rawKind = draft.kind?.trimmingCharacters(in: .whitespacesAndNewlines),
+           let parsedKind = StanceSnapshot.Kind(rawValue: rawKind),
+           [.judgment, .assumption, .decision].contains(parsedKind),
+           let rawStmt = draft.statement,
+           let cleanStmt = CognitionExtractor.sanitizedText(rawStmt, maxLength: 220, minLength: 6) {
+            stanceKind = parsedKind
+            stanceStatement = cleanStmt
+            mentionedAlternatives = draft.mentionedAlternatives
+        }
+        var cleanConcepts: [String] = []
+        for raw in (item.concepts ?? []).prefix(4) {
+            guard let clean = CognitionExtractor.sanitizedText(raw, maxLength: 30, minLength: 2),
+                  !CognitionExtractor.isGenericProcessConcept(clean),
+                  !cleanConcepts.contains(where: { DailyKnowledgeEngine.topicKey($0) == DailyKnowledgeEngine.topicKey(clean) }) else {
+                continue
+            }
+            cleanConcepts.append(clean)
+            if cleanConcepts.count >= 2 { break }
+        }
+        if openQuestion == nil && stanceStatement == nil && cleanConcepts.isEmpty {
+            return nil
+        }
+        return DailyCognitionHint(
+            openQuestion: openQuestion,
+            stanceKind: stanceKind,
+            stanceStatement: stanceStatement,
+            mentionedAlternatives: mentionedAlternatives,
+            concepts: cleanConcepts
+        )
+    }
+
     static func cleanCategory(_ value: String?) -> String? {
         guard let value, ["work", "personal", "learning"].contains(value) else { return nil }
         return value

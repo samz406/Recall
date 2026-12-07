@@ -157,6 +157,7 @@ public struct RecallState: Codable, Sendable {
     /// Proactive notices that went past the daily budget wait here instead of interrupting.
     public var attentionInbox: [AttentionNotice] = []
     public var meetingBriefSettings = MeetingBriefSettings()
+    public var cognition = CognitionState()
     public static let currentAboutMeCleanResetVersion = 1
     public var aboutMeCleanResetVersion: Int? = RecallState.currentAboutMeCleanResetVersion
 
@@ -237,6 +238,7 @@ public struct RecallState: Codable, Sendable {
         case personaProfileSettings, personaRefreshJobs, personaProfileRevision, personaProfileVersion, rejectedPersonaEvidence
         case dismissedPersonaDimensions
         case reviewAttemptMetrics, attentionSettings, attentionInbox, meetingBriefSettings, aboutMeCleanResetVersion
+        case cognition
     }
 
     public init(from decoder: Decoder) throws {
@@ -303,6 +305,7 @@ public struct RecallState: Codable, Sendable {
         attentionInbox = try container.decodeIfPresent([AttentionNotice].self, forKey: .attentionInbox) ?? []
         meetingBriefSettings = try container.decodeIfPresent(MeetingBriefSettings.self, forKey: .meetingBriefSettings) ?? MeetingBriefSettings()
         aboutMeCleanResetVersion = try container.decodeIfPresent(Int.self, forKey: .aboutMeCleanResetVersion)
+        cognition = try container.decodeIfPresent(CognitionState.self, forKey: .cognition) ?? CognitionState()
     }
 
     /// One-time clean reset of legacy "关于我" synthetic directives, personal claims, and 14-dimension persona
@@ -377,10 +380,11 @@ public actor FileMemoryStore {
     var activeDailyReviewDays: Set<Date> = []
     // Runtime identity prevents an in-flight answer from repopulating a cleared session.
     private var conversationID = UUID()
-    private let intelligenceIndex: SQLiteIntelligenceIndex?
+    let intelligenceIndex: SQLiteIntelligenceIndex?
     private var indexNeedsRebuild = false
     /// Corrected copy reused by 问一问 until a memory write. Chat messages do not clear it.
     var personaRefreshInFlight = false
+    var cognitionRefreshInFlight = false
     private var chatAnalysis: RecallState?
     private var startupMaintenancePending = false
     private var committedState: RecallState?
@@ -1007,6 +1011,18 @@ public actor FileMemoryStore {
         }
         if let primaryFile, !state.topicRegistry.topics.isEmpty,
            var primaryTopic = state.topicRegistry.resolvedTopic(for: primaryFile) {
+            var memberUUIDs = Set<UUID>()
+            for file in memberFiles {
+                if let resolved = state.topicRegistry.resolvedTopic(for: file), resolved.id != primaryTopic.id {
+                    memberUUIDs.insert(resolved.id)
+                }
+            }
+            for memberID in uniqueMembers {
+                if let resolved = state.topicRegistry.resolvedTopic(id: memberID), resolved.id != primaryTopic.id {
+                    memberUUIDs.insert(resolved.id)
+                }
+            }
+
             var registry = state.topicRegistry
             let primaryKey = DailyKnowledgeEngine.topicKey(primaryTopic.title)
             var existingKeys = Set(([primaryTopic.title] + primaryTopic.aliases).map(DailyKnowledgeEngine.topicKey))
@@ -1022,6 +1038,9 @@ public actor FileMemoryStore {
                 registry.upsert(primaryTopic)
                 state.topicRegistry = registry
                 mergedRegAliases[primaryTopic.id, default: []].append(contentsOf: newlyAdded)
+            }
+            for memberUUID in memberUUIDs.sorted(by: { $0.uuidString < $1.uuidString }) {
+                state.cognition.mergeTopicReferences(from: memberUUID, into: primaryTopic.id)
             }
         }
         resolvedGroup.mergedRegistryAliases = mergedRegAliases.isEmpty ? nil : mergedRegAliases
@@ -1050,6 +1069,7 @@ public actor FileMemoryStore {
             var registry = state.topicRegistry
             registry.remove(id: uuid)
             state.topicRegistry = registry
+            state.cognition.removeTopicReferences(topicUUID: uuid)
         }
         // 闭包里读 state 会和 removeAll 的写冲突，先把登记表取出来。
         let registry = state.topicRegistry
@@ -1876,6 +1896,9 @@ public actor FileMemoryStore {
         state.dismissedPersonaDimensions = []
         state.personaRefreshJobs = []; state.personaProfileRevision = UUID()
         state.rejectedPersonaEvidence = []
+        state.cognition.clearDerivedData(keepSuppressedKeys: false)
+        state.attentionInbox.removeAll { $0.kind == .cognition }
+        try? intelligenceIndex?.clearConceptVectors()
         state.pendingFileDeletions = ((state.pendingFileDeletions ?? []) + activePaths + deletedPaths.map { "Recently Deleted/Screenshots/" + URL(fileURLWithPath: $0).lastPathComponent } + managedScreenshotFiles()).memoryUnique()
         state.pendingRecoveryCleanup = true
         let beforeArchive = conversationArchive
@@ -2352,11 +2375,13 @@ public actor FileMemoryStore {
 
     public func updateReminder(_ reminder: ReminderCandidate) throws {
         let previous = state
+        let wasExisting = state.reminders.contains(where: { $0.id == reminder.id })
         if let index = state.reminders.firstIndex(where: { $0.id == reminder.id }) {
             state.reminders[index] = reminder
         } else {
             state.reminders.insert(reminder, at: 0)
         }
+        recordCognitionReminderConversionIfNeeded(for: reminder, wasExisting: wasExisting, now: reminder.updatedAt)
         do {
             if reminder.origin == .manual && reminder.sourceCaptureIDs.isEmpty {
                 try persistReviewState()
@@ -2384,11 +2409,13 @@ public actor FileMemoryStore {
 
     private func saveReminder(_ reminder: ReminderCandidate, learningProfile: ReminderLearningProfile, isCompletion: Bool) throws {
         let previous = state
+        let wasExisting = state.reminders.contains(where: { $0.id == reminder.id })
         if let index = state.reminders.firstIndex(where: { $0.id == reminder.id }) {
             state.reminders[index] = reminder
         } else {
             state.reminders.insert(reminder, at: 0)
         }
+        recordCognitionReminderConversionIfNeeded(for: reminder, wasExisting: wasExisting, now: reminder.updatedAt)
         state.reminderLearningProfile = learningProfile
         for i in state.dailySummaries.indices {
             for j in state.dailySummaries[i].todos.indices {

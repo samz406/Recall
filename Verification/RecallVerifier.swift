@@ -8,6 +8,7 @@ struct RecallVerifier {
         UserDefaults.standard.set("zh-Hans", forKey: RecallLocalization.languageKey)
 
         do {
+            try await CognitionVerification.run()
             try await InternationalWorkflowVerification.run()
             try await KanoImprovementsVerification.run()
             try await ModelReminderDiscoveryVerification.run()

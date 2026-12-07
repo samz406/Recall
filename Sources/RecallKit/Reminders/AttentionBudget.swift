@@ -12,7 +12,7 @@ public struct AttentionSettings: Codable, Hashable, Sendable {
 }
 
 public struct AttentionNotice: Codable, Hashable, Identifiable, Sendable {
-    public enum Kind: String, Codable, Sendable { case dailyReview, periodReview, meetingBrief, morningResume, persona }
+    public enum Kind: String, Codable, Sendable { case dailyReview, periodReview, meetingBrief, morningResume, persona, cognition }
     public var id = UUID()
     public var kind: Kind
     public var title: String
@@ -20,9 +20,10 @@ public struct AttentionNotice: Codable, Hashable, Identifiable, Sendable {
     public var createdAt: Date
     public var dailyReviewID: UUID?
     public var weeklyReportID: UUID?
-    public init(kind: Kind, title: String, body: String, createdAt: Date = .now, dailyReviewID: UUID? = nil, weeklyReportID: UUID? = nil) {
+    public var signalID: UUID?
+    public init(kind: Kind, title: String, body: String, createdAt: Date = .now, dailyReviewID: UUID? = nil, weeklyReportID: UUID? = nil, signalID: UUID? = nil) {
         self.kind = kind; self.title = title; self.body = body; self.createdAt = createdAt
-        self.dailyReviewID = dailyReviewID; self.weeklyReportID = weeklyReportID
+        self.dailyReviewID = dailyReviewID; self.weeklyReportID = weeklyReportID; self.signalID = signalID
     }
 }
 

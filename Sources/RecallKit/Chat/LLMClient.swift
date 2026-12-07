@@ -123,7 +123,7 @@ public struct LLMConfiguration: Codable, Hashable, Sendable {
 }
 
 public enum LLMRequestPurpose: Equatable, Sendable {
-    case chat, chatPlanning, answerVerification, dailySummary, reviewSynthesis, reviewAudit, weeklySelection, weeklyComposition, weeklyAudit, memoryLookup, summaryFeedback, summaryFeedbackAudit, captureUnderstanding, captureUnderstandingAudit, reminderDiscovery, reminderDiscoveryAudit, personaInsight, personalMemoryRefinement
+    case chat, chatPlanning, answerVerification, dailySummary, reviewSynthesis, reviewAudit, weeklySelection, weeklyComposition, weeklyAudit, memoryLookup, summaryFeedback, summaryFeedbackAudit, captureUnderstanding, captureUnderstandingAudit, reminderDiscovery, reminderDiscoveryAudit, personaInsight, personalMemoryRefinement, cognitionRefinement, cognitionBridge
 }
 
 public struct LLMRequest: Sendable {
@@ -582,7 +582,7 @@ public struct CompatibleLLM: LLMResponding {
     }
 
     public func answer(to request: LLMRequest) async throws -> LLMAnswer {
-        if request.purpose == .personaInsight {
+        if request.purpose == .personaInsight || request.purpose == .cognitionRefinement || request.purpose == .cognitionBridge {
             return try await ModelRequestPriority.shared.backgroundAnswer { try await BackgroundAdapter(client: self).answerCancellably(to: request) }
         }
         return try await ModelRequestPriority.shared.foregroundAnswer { try await self.performAnswer(to: request) }
@@ -822,6 +822,8 @@ public struct CompatibleLLM: LLMResponding {
             case .chatPlanning: role = "决定要读取哪些本地记忆，或在材料足够时直接回答"
             case .personaInsight: role = "从当天已核对的本人事项中提炼当天有逐字依据的行为证据，不推断稳定人格，不做心理诊断"
             case .personalMemoryRefinement: role = "将用户明确输入的个人背景整理为独立陈述句、判定分类并检查与已有条目的近义合并关系，不编造事实"
+            case .cognitionRefinement: role = "从已核对的本人账本片段中规范化未决问题、判断与前后观点关系，所有输出必须附逐字原文依据，不推断人格"
+            case .cognitionBridge: role = "根据两个不同领域概念及其原文片段，提出一句克制、可检验的潜在联系问题，必须引用两侧原文，不做无根据拔高"
             default: role = "根据模板整理周回顾正文"
             }
             let evidence: String

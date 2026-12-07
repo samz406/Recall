@@ -449,6 +449,8 @@ struct PrivacyAndModelView: View {
             ) {
                 MemoryOrganizationSettings().environmentObject(model)
             }
+            CognitionSettingsCard()
+                .environmentObject(model)
             SettingsCard(title: RecallLocalization.text("回顾纠正"), subtitle: RecallLocalization.text("查看纠正记录，撤销更改或停用写作偏好。")) {
                 SettingsRow(title: RecallLocalization.text("纠正记录")) {
                     Button(RecallLocalization.text("管理纠正记录")) { model.showsSummaryFeedbackHistory = true }

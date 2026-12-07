@@ -15,21 +15,28 @@ enum MemoryReadText {
     }
 }
 
-struct MemoryToolResult: Sendable {
-    var text: String
+public struct MemoryToolResult: Sendable {
+    public var text: String
     /// The interpreted material this call returned. Answers cite these; each expands to its records.
-    var entries: [InterpretedEvidence.Entry]
+    public var entries: [InterpretedEvidence.Entry]
     /// Days in range that have records but no saved review, so the answer can say so.
-    var missingReviewDays: [Date]
-    var rejected: Bool
+    public var missingReviewDays: [Date]
+    public var rejected: Bool
 }
 
 /// Read-only local tools. Scope, exclusions, corrections and length limits are applied here.
-struct MemoryReadTools: Sendable {
-    var state: RecallState
-    var scope: MemoryQueryScope
-    var textIndex: CaptureTextIndex?
-    var calendar: Calendar = .current
+public struct MemoryReadTools: Sendable {
+    public var state: RecallState
+    public var scope: MemoryQueryScope
+    public var textIndex: CaptureTextIndex?
+    public var calendar: Calendar = .current
+
+    public init(state: RecallState, scope: MemoryQueryScope = .all, textIndex: CaptureTextIndex? = nil, calendar: Calendar = .current) {
+        self.state = state
+        self.scope = scope
+        self.textIndex = textIndex
+        self.calendar = calendar
+    }
 
     func catalog(now: Date = .now) -> String {
         let allowed = allowedCaptures()
@@ -73,6 +80,11 @@ struct MemoryReadTools: Sendable {
         lines.append("主题：\(topics.isEmpty ? "无" : topics.joined(separator: "、"))")
         lines.append("应用：\(apps.isEmpty ? "无" : apps.joined(separator: "、"))")
         lines.append("待处理提醒 \(pending) 项。")
+        if state.cognition.settings.enabled {
+            let openThreads = state.cognition.threads.filter { $0.isActiveOpen(at: now) && !$0.sourceIDs.isEmpty && sourcesAllowed($0.sourceIDs, allowedIDs: allowedIDs) }.count
+            let activeSignals = state.cognition.signals.filter { $0.isVisible(at: now) && !$0.sourceIDs.isEmpty && sourcesAllowed($0.sourceIDs, allowedIDs: allowedIDs) }.count
+            lines.append("认知模型已启用：未决问题 \(openThreads) 条，活跃认知信号 \(activeSignals) 条。")
+        }
         return lines.joined(separator: "\n")
     }
 
@@ -156,7 +168,7 @@ struct MemoryReadTools: Sendable {
         }
     }
 
-    func call(name: String, args: [String: Any]) -> MemoryToolResult {
+    public func call(name: String, args: [String: Any]) -> MemoryToolResult {
         switch name {
         case "get_daily_reviews", "get_overview": return overview(args)
         case "list_days": return listDays(args)
@@ -165,6 +177,10 @@ struct MemoryReadTools: Sendable {
         case "get_topic": return topic(args)
         case "get_memories": return memories()
         case "list_reminders": return reminders(args)
+        case "get_open_threads": return openThreads(args)
+        case "get_stance_history": return stanceHistory(args)
+        case "get_attention_shift": return attentionShift(args)
+        case "get_signals": return cognitionSignals(args)
         default: return reject("未知工具。")
         }
     }
@@ -506,6 +522,116 @@ struct MemoryReadTools: Sendable {
             return InterpretedEvidence.Entry(id: reminder.id, day: calendar.startOfDay(for: reminder.createdAt), label: "提醒",
                                              text: "\(clip(reminder.title, 120))\(detail)（\(reminder.status.rawValue)，\(due)）", sourceIDs: reminder.sourceCaptureIDs)
         })
+    }
+
+    private func openThreads(_ args: [String: Any]) -> MemoryToolResult {
+        guard state.cognition.settings.enabled else { return reject("持续认知服务未启用。") }
+        let allowedIDs = Set(allowedCaptures().map(\.id))
+        let includeAnswered = (args["include_answered"] as? Bool) ?? false
+        let query = text(args, "query")
+        let filtered = state.cognition.threads.filter { thread in
+            guard !thread.sourceIDs.isEmpty, sourcesAllowed(thread.sourceIDs, allowedIDs: allowedIDs) else { return false }
+            let stateOK = thread.isActiveOpen() || (includeAnswered && thread.state == .answered)
+            guard stateOK else { return false }
+            if let query {
+                let haystack = thread.question + " " + (thread.resolution ?? "") + " " + thread.evidence.map(\.quote).joined(separator: " ")
+                return haystack.localizedCaseInsensitiveContains(query)
+            }
+            return true
+        }.sorted { ($0.lastMentionDate ?? $0.updatedAt) > ($1.lastMentionDate ?? $1.updatedAt) }
+        guard !filtered.isEmpty else { return note("没有符合条件的未决问题线。") }
+        let entries = filtered.prefix(20).map { thread in
+            let span = thread.daySpan(calendar: calendar)
+            let sample = thread.evidence.last.map { "原文摘录：" + clip($0.quote, 140) } ?? ""
+            let res = thread.resolution.map { "；已记结论：" + clip($0, 120) } ?? ""
+            let summary = "\(clip(thread.question, 80))（状态：\(thread.state.title)，提及 \(thread.mentionDays.count) 天，跨度 \(span) 天。\(sample)\(res)）"
+            let day = calendar.startOfDay(for: thread.lastMentionDate ?? thread.updatedAt)
+            return InterpretedEvidence.Entry(id: thread.id, day: day, label: "问题线", text: summary, sourceIDs: thread.sourceIDs)
+        }
+        return pack("", entries: entries)
+    }
+
+    private func stanceHistory(_ args: [String: Any]) -> MemoryToolResult {
+        guard state.cognition.settings.enabled else { return reject("持续认知服务未启用。") }
+        let allowedIDs = Set(allowedCaptures().map(\.id))
+        let subject = text(args, "subject")
+        let terms = subject.map { QuestionTerms.topicTerms($0) } ?? []
+        let matched = state.cognition.stances.filter { stance in
+            guard !stance.sourceIDs.isEmpty, sourcesAllowed(stance.sourceIDs, allowedIDs: allowedIDs) else { return false }
+            guard let subject else { return true }
+            let haystack = stance.subjectLabel + " " + stance.statement + " " + (stance.changeReason ?? "")
+            if haystack.localizedCaseInsensitiveContains(subject) { return true }
+            return terms.contains { haystack.localizedCaseInsensitiveContains($0) }
+        }.sorted { $0.day.sortKey == $1.day.sortKey ? $0.createdAt < $1.createdAt : $0.day.sortKey < $1.day.sortKey }
+        guard !matched.isEmpty else { return note("没有找到匹配的本人观点演进记录。") }
+        let entries = matched.suffix(24).map { stance in
+            let supNote = stance.supersededBy != nil ? "（后续已更新判断\(stance.changeReason.map { "，原因：" + clip($0, 100) } ?? "")）" : ""
+            let cert = stance.certainty.map { " · 确定度：\($0)" } ?? ""
+            let textBody = "[\(stance.subjectLabel) · \(stance.kind.title)\(cert)] \(clip(stance.statement, 180))\(supNote)"
+            return InterpretedEvidence.Entry(id: stance.id, day: calendar.startOfDay(for: stance.day.date), label: "观点快照", text: textBody, sourceIDs: stance.sourceIDs)
+        }
+        return pack("", entries: entries)
+    }
+
+    private func attentionShift(_ args: [String: Any]) -> MemoryToolResult {
+        guard state.cognition.settings.enabled else { return reject("持续认知服务未启用。") }
+        let allowedIDs = Set(allowedCaptures().map(\.id))
+        var entries: [InterpretedEvidence.Entry] = []
+
+        let driftSignals = state.cognition.signals.filter {
+            $0.kind == .attentionDrift && !$0.sourceIDs.isEmpty && sourcesAllowed($0.sourceIDs, allowedIDs: allowedIDs)
+        }
+        for sig in driftSignals.prefix(6) {
+            entries.append(InterpretedEvidence.Entry(
+                id: sig.id,
+                day: calendar.startOfDay(for: sig.createdAt),
+                label: "目标与记录分布偏离",
+                text: "\(clip(sig.headline, 60))：\(clip(sig.body, 180))",
+                sourceIDs: sig.sourceIDs
+            ))
+        }
+
+        if let diff = CognitionDetectors.snapshotDiff(in: state, calendar: calendar) {
+            let validSnapSources = diff.current.sourceIDs.filter { allowedIDs.contains($0) }
+            if !validSnapSources.isEmpty {
+                let topText = diff.current.topDistributions.map { "\($0.title) \(Int(($0.share * 100).rounded()))%（\($0.activeDays)天）" }.joined(separator: "、")
+                let addedText = diff.current.addedFocuses.isEmpty ? "" : "；较上月新增关注：" + diff.current.addedFocuses.joined(separator: "、")
+                let droppedText = diff.current.droppedFocuses.isEmpty ? "" : "；较上月减少关注：" + diff.current.droppedFocuses.joined(separator: "、")
+                let snapID = UUID(uuidString: String(CognitionHash.sha256("snap:" + diff.current.monthKey).prefix(8)) + "-0000-4000-8000-000000000001") ?? UUID()
+                entries.append(InterpretedEvidence.Entry(
+                    id: snapID,
+                    day: calendar.startOfDay(for: diff.current.createdAt),
+                    label: "月度记录分布",
+                    text: "\(diff.current.monthKey) 记录分布前五：\(topText)\(addedText)\(droppedText)。新增问题线 \(diff.current.newThreadCount) 条，已有结论 \(diff.current.resolvedThreadCount) 条。",
+                    sourceIDs: Array(validSnapSources.prefix(12))
+                ))
+            }
+        }
+        guard !entries.isEmpty else { return note("当前还没有足够的记录分布对比数据。") }
+        return pack("", entries: entries)
+    }
+
+    private func cognitionSignals(_ args: [String: Any]) -> MemoryToolResult {
+        guard state.cognition.settings.enabled else { return reject("持续认知服务未启用。") }
+        let allowedIDs = Set(allowedCaptures().map(\.id))
+        let kindFilter = text(args, "kind").flatMap(CognitiveSignal.Kind.init(rawValue:))
+        let rows = state.cognition.signals.filter { sig in
+            guard (sig.isVisible() || sig.state == .answered),
+                  !sig.sourceIDs.isEmpty,
+                  sourcesAllowed(sig.sourceIDs, allowedIDs: allowedIDs) else { return false }
+            return kindFilter == nil || sig.kind == kindFilter
+        }.sorted { $0.score > $1.score }
+        guard !rows.isEmpty else { return note("当前没有活跃的认知信号。") }
+        let entries = rows.prefix(15).map { sig in
+            InterpretedEvidence.Entry(
+                id: sig.id,
+                day: calendar.startOfDay(for: sig.createdAt),
+                label: sig.kind.title,
+                text: "\(clip(sig.headline, 70))：\(clip(sig.body, 160)) 思考问题：\(clip(sig.question, 90))",
+                sourceIDs: sig.sourceIDs
+            )
+        }
+        return pack("", entries: entries)
     }
 
     private func entry(_ claim: MemoryClaim, label: String) -> InterpretedEvidence.Entry {

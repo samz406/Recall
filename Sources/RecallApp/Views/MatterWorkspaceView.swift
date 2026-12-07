@@ -4,7 +4,7 @@ import RecallKit
 
 private func t(_ chinese: String, _ english: String) -> String { RecallLocalization.both(chinese, english) }
 
-private enum MatterWorkspaceTab: String { case topics = "记忆主题", knowledge = "长期记忆", timeline = "时间线" }
+private enum MatterWorkspaceTab: String { case topics = "记忆主题", thinking = "思考", knowledge = "长期记忆", timeline = "时间线" }
 
 private enum TopicListFilter: Int, CaseIterable {
     case active = 0, dormant = 1, completed = 2, all = 3
@@ -94,6 +94,9 @@ struct MatterWorkspaceView: View {
             switch tab {
             case .timeline:
                 RecordTimelineView()
+            case .thinking:
+                ThinkingView()
+                    .environmentObject(model)
             case .knowledge:
                 ScrollView {
                     MemoryKnowledgeView(search: "", adding: $addingMemory)
@@ -107,7 +110,19 @@ struct MatterWorkspaceView: View {
                 topicsWorkspace
             }
         }
-        .onAppear { syncSelectionAndDestination() }
+        .onAppear {
+            if model.openThinkingTabRequested {
+                tab = .thinking
+                model.openThinkingTabRequested = false
+            }
+            syncSelectionAndDestination()
+        }
+        .onChange(of: model.openThinkingTabRequested) { _, requested in
+            if requested {
+                tab = .thinking
+                model.openThinkingTabRequested = false
+            }
+        }
         .onChange(of: model.navigationRevision) { _, _ in syncSelectionAndDestination() }
         .onChange(of: model.selectedWorkspaceTopicID) { _, id in
             if let id {
@@ -201,6 +216,7 @@ struct MatterWorkspaceView: View {
 
             HStack(spacing: 22) {
                 tabButton("主题", english: "Topics", value: .topics)
+                tabButton("思考", english: "Thinking", value: .thinking)
                 tabButton("时间线", english: "Timeline", value: .timeline)
                 tabButton("关于我", english: "About me", value: .knowledge)
             }
@@ -1179,6 +1195,7 @@ private struct TopicDetailContentView: View {
                 let linkedReminders = model.relatedReminders(for: file)
 
                 dossierHeader(file: file, reading: reading, lifecycle: lifecycle, registered: registered, parentProject: parentProject)
+                    .onAppear { model.checkReentryBrief(for: file.id) }
 
                 ScrollView {
                     VStack(alignment: .leading, spacing: 20) {
@@ -1205,10 +1222,16 @@ private struct TopicDetailContentView: View {
                             linkedReminders: linkedReminders
                         )
 
+                        if let reentryBrief = model.reentryBriefByTopicID[file.id] {
+                            TopicReentryBriefCard(topicID: file.id, brief: reentryBrief)
+                        }
+
                         let agreements = topicAgreements(for: file)
                         if !agreements.isEmpty {
                             agreementsBanner(agreements)
                         }
+
+                        TopicStanceTimelineCard(topicUUID: registered?.id, topicTitle: file.title)
 
                         storyTimelineSection(file: file, reading: reading)
                     }

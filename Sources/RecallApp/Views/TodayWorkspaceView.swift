@@ -203,8 +203,9 @@ private struct TodayOverview: View {
         let proposed = snapshot.proposedReminders
         let iOweCommitments = snapshot.overviewData.iOweCommitments
         let latestSummary = snapshot.latestSummary
+        let topCognitiveSignal = model.topTodayCognitiveSignal()
         let offlineMode = !model.state.privacy.cloudUseEnabled || !model.state.llmConfiguration.hasCredential
-        let hasRightColumnContent = latestSummary != nil || !iOweCommitments.isEmpty || offlineMode
+        let hasRightColumnContent = latestSummary != nil || !iOweCommitments.isEmpty || offlineMode || topCognitiveSignal != nil
 
         VStack(alignment: .leading, spacing: 18) {
             if model.shouldAskAboutPersona { personaQuestion }
@@ -221,6 +222,9 @@ private struct TodayOverview: View {
                     .frame(maxWidth: .infinity, alignment: .topLeading)
 
                     VStack(alignment: .leading, spacing: 18) {
+                        if let topCognitiveSignal {
+                            TodayCognitiveSignalCard(signal: topCognitiveSignal)
+                        }
                         if let latestSummary {
                             recentReview(latestSummary)
                         }
@@ -236,6 +240,9 @@ private struct TodayOverview: View {
             } else {
                 VStack(alignment: .leading, spacing: 18) {
                     resumeSection(brief)
+                    if let topCognitiveSignal {
+                        TodayCognitiveSignalCard(signal: topCognitiveSignal)
+                    }
                     if !proposed.isEmpty {
                         proposedRemindersCard(proposed)
                     }

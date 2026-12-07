@@ -23,6 +23,7 @@ extension RecallAppModel {
     func openAttention(_ notice: AttentionNotice) {
         if let id = notice.dailyReviewID { destination = .daily(id) }
         else if let id = notice.weeklyReportID { destination = .review(id) }
+        else if notice.kind == .cognition { openThinkingWorkspace() }
         dismissAttention([notice.id])
     }
     func setAttentionLimit(_ limit: Int) {

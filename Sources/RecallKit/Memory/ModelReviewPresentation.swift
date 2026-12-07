@@ -11,7 +11,8 @@ public extension ModelReviewResult {
             if let kind = item.kind.flatMap(DailyItemKind.init(rawValue:)) {
                 let quotes = facts.filter { item.factIDs.contains($0.id) }.flatMap(\.quotes)
                 knowledge = DailyItemKnowledge(topic: item.topic, kind: kind, status: item.status ?? "unknown",
-                    ownedByUser: item.ownedByUser ?? false, quotes: Array(Set(quotes)).sorted(), category: item.category)
+                    ownedByUser: item.ownedByUser ?? false, quotes: Array(Set(quotes)).sorted(), category: item.category,
+                    cognitionHint: item.cognitionHint)
                 knowledge?.topicID = item.topicID
                 knowledge?.reminderID = item.reminderID
                 let itemSources = Set(sourceIDs(for: item))
@@ -55,7 +56,7 @@ public extension ModelReviewResult {
             if let matchedHighlight { claimedHighlightIDs.insert(matchedHighlight.id) }
             return DailyMatterLedgerEntry(id: matchedHighlight?.id ?? UUID(), topic: item.topic, topicID: item.topicID, kind: kind, status: item.status ?? "unknown", section: item.section,
                 title: item.title, detail: item.detail, ownedByUser: item.ownedByUser ?? false, quotes: quotes, evidenceIDs: ids,
-                occurredAt: related.map(\.recordedAt).min(), category: item.category)
+                occurredAt: related.map(\.recordedAt).min(), category: item.category, cognitionHint: item.cognitionHint)
         }
         return report
     }

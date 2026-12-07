@@ -100,6 +100,21 @@ struct MeetingBriefSheet: View {
                             Button { dismiss(); model.destination = .reminder(reminder.id) } label: { Label(reminder.title, systemImage: "bell") }.buttonStyle(.plain)
                         }
                     }
+                    if !brief.openThreads.isEmpty {
+                        Text(t("相关的未决问题线", "Related open questions")).font(.headline)
+                        ForEach(brief.openThreads) { thread in
+                            HStack(alignment: .top, spacing: 8) {
+                                Image(systemName: "questionmark.bubble").foregroundStyle(RecallPalette.accent)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(thread.question).font(.subheadline.weight(.medium))
+                                    Text(t("记录里提及 \(thread.mentionDays.count) 天", "Mentioned across \(thread.mentionDays.count) days"))
+                                        .font(.caption).foregroundStyle(RecallPalette.secondary)
+                                }
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .recallSurface(padding: 10)
+                        }
+                    }
                     Text(t("相关记录", "Related records")).font(.headline)
                     ForEach(brief.records) { record in
                         let rowTitle = briefingRecordTitle(record, context: brief.event.title)

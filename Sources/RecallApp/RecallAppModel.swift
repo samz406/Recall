@@ -55,6 +55,12 @@ final class RecallAppModel: ObservableObject {
             if let source = sourceToOpen, !state.captures.contains(where: { $0.id == source.id }) {
                 sourceToOpen = nil
             }
+            if let echo = activeCognitionEcho {
+                let allowedIDs = Set(EvidenceAccess.records(state).map(\.id))
+                if !state.cognition.settings.isRunningAllowed || !Set(echo.sourceIDs).isSubset(of: allowedIDs) {
+                    activeCognitionEcho = nil
+                }
+            }
             if oldValue.reminders != state.reminders {
                 proposedReminderCount = state.reminders.reduce(into: 0) { count, item in
                     if item.status == .proposed { count += 1 }
@@ -93,6 +99,12 @@ final class RecallAppModel: ObservableObject {
     @Published var pendingEvidenceURL: URL?
     @Published var showsOnboarding = false
     @Published var showsTextEntry = false
+    @Published var showsThoughtComposer = false
+    @Published var openThinkingTabRequested = false
+    @Published var isRunningCognition = false
+    @Published var reentryBriefByTopicID: [String: ReentryBrief] = [:]
+    @Published var activeCognitionEcho: CognitionEcho?
+    var cognitionTask: Task<Void, Never>?
     @Published var showsMeetingPanel = false
     @Published var addedTodayUndo: ReminderCandidate?
     @Published var topicActionUndo: TopicActionUndo?
@@ -408,6 +420,7 @@ final class RecallAppModel: ObservableObject {
         runDueWeeklySchedule()
         startSummaryFeedbackWorker()
         startCaptureUnderstandingWorker()
+        runCognitionIfNeeded()
         if memoryMaintenanceTimer == nil {
             memoryMaintenanceTimer = Timer.scheduledTimer(withTimeInterval: 5 * 60, repeats: true) { [weak self] _ in
                 Task { @MainActor [weak self] in await self?.refresh() }
@@ -834,7 +847,7 @@ final class RecallAppModel: ObservableObject {
         guard let report = snapshot.weeklyReports.first(where: { $0.id == id && $0.isReadable }),
               WeeklyReviewEngine.sourcesUnchanged(report, in: snapshot) else { return nil }
         let gaps = PeriodReviewFromDaily.gaps(in: snapshot, period: report.period)
-        return gaps.headline + "\n\n" + report.markdown
+        return gaps.headline + "\n\n" + report.markdown(in: snapshot)
     }
 
     func logWeeklyExportFailure(_ error: Error) { recordError(error, source: "WeeklyReview", message: "导出一周回顾失败") }
@@ -988,10 +1001,14 @@ final class RecallAppModel: ObservableObject {
 
     func saveManualMatter(_ note: ManualMatterNote) async -> Bool {
         do {
-            try await store.addManualMatter(note)
+            let savedRecord = try await store.addManualMatter(note)
             state = await store.snapshot()
             rebuildMatterFiles()
-            noticeMessage = RecallLocalization.both("记录已保存，同名主题的相关内容会串联在一起。", "Progress saved and linked to matching topics.")
+            if let echo = CognitionDetectors.instantEcho(for: savedRecord, in: state) {
+                activeCognitionEcho = echo
+            } else {
+                noticeMessage = RecallLocalization.both("记录已保存，同名主题的相关内容会串联在一起。", "Progress saved and linked to matching topics.")
+            }
             return true
         } catch {
             recordError(error, source: "Memory", message: "手动记录事情失败")

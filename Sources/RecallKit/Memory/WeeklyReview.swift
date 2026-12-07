@@ -73,10 +73,31 @@ public struct ReviewTemplate: Codable, Equatable, Identifiable, Sendable {
     public var length: ReviewLength
     public var tone: ReviewTone
     public var version: Int
-    public init(kind: ReviewTemplateKind, id: String? = nil) {
+    /// 可选：在周期回顾末尾附上由认知层信号本地拼装的「认知变化与下周值得想的事」，默认关闭。
+    public var includesCognition: Bool
+
+    public init(kind: ReviewTemplateKind, id: String? = nil, includesCognition: Bool = false) {
         self.id = id ?? kind.rawValue; self.kind = kind; name = kind.title
         sections = ReviewSection.allCases; headings = [:]; length = .standard
         tone = kind.requiresWorkScope ? .formal : .natural; version = 1
+        self.includesCognition = includesCognition
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, kind, name, sections, headings, length, tone, version, includesCognition
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        kind = try c.decode(ReviewTemplateKind.self, forKey: .kind)
+        name = try c.decode(String.self, forKey: .name)
+        sections = try c.decode([ReviewSection].self, forKey: .sections)
+        headings = try c.decodeIfPresent([String: String].self, forKey: .headings) ?? [:]
+        length = try c.decode(ReviewLength.self, forKey: .length)
+        tone = try c.decode(ReviewTone.self, forKey: .tone)
+        version = try c.decodeIfPresent(Int.self, forKey: .version) ?? 1
+        includesCognition = try c.decodeIfPresent(Bool.self, forKey: .includesCognition) ?? false
     }
     public static var builtIns: [ReviewTemplate] { ReviewTemplateKind.allCases.map { ReviewTemplate(kind: $0) } }
     public func heading(_ section: ReviewSection) -> String {
@@ -349,6 +370,31 @@ public struct WeeklyReport: Codable, Identifiable, Equatable, Sendable {
             }
         }
         return lines.joined(separator: "\n")
+    }
+
+    /// 在启用了周期回顾认知栏目（模板勾选或认知层设置开启）时，纯本地附加上期认知变化与下周值得想的问题。
+    public func markdown(in state: RecallState, now: Date = .now) -> String {
+        let base = markdown
+        guard isReadable,
+              editedMarkdown == nil,
+              state.cognition.settings.enabled,
+              template.includesCognition || state.cognition.settings.includeInPeriodReview else {
+            return base
+        }
+        let entries = CognitionDetectors.periodReviewEntries(for: period, scope: scope, in: state, now: now)
+        guard !entries.isEmpty else { return base }
+        var extra = ["", "## " + RecallLocalization.both("认知变化与下周值得想的事", "Cognitive Shifts & Worth Thinking About"), ""]
+        for entry in entries {
+            extra += [
+                "### " + entry.headline + "（" + entry.kindTitle + "）",
+                "",
+                entry.body,
+                "",
+                RecallLocalization.both("思考问题：", "Question: ") + entry.question,
+                ""
+            ]
+        }
+        return base + "\n" + extra.joined(separator: "\n")
     }
     /// Remove dependent text, including user edits, instead of merely concealing it in the UI.
     public mutating func invalidate(at date: Date = .now) {

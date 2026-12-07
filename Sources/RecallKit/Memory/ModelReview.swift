@@ -64,6 +64,7 @@ public struct ModelReviewItem: Codable, Hashable, Sendable {
     public var status: String? = nil
     public var ownedByUser: Bool? = nil
     public var category: String? = nil
+    public var cognitionHint: DailyCognitionHint? = nil
 }
 public struct ModelReviewResult: Sendable {
     public var overview: String

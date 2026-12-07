@@ -204,6 +204,7 @@ extension FileMemoryStore {
             // 新一天的主题进入登记表，下一次回顾才有已有主题可选；同时同步更新关于我的高置信度候选，无需等待 5 分钟后台维护。
             syncTopicRegistry(for: saved)
             state.syncPersonalCandidatesFromDailyReviews()
+            state.enqueueCognitionIfAllowed(for: saved)
             let reminders = DailyReviewReminderEngine.reconcile(&state)
             do { try persistReviewState(indexChanged: true) } catch { state = previous; throw error }
             let metrics = await meter.finish(start: start, saveMilliseconds: DailyReviewMeter.milliseconds(since: saveStart))

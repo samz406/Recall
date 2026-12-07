@@ -26,19 +26,53 @@ public struct MeetingBrief: Sendable, Equatable {
     public var event: CalendarEventSummary
     public var records: [CaptureRecord]
     public var openReminders: [ReminderCandidate]
+    public var openThreads: [CognitiveThread]
+
+    public init(
+        event: CalendarEventSummary,
+        records: [CaptureRecord],
+        openReminders: [ReminderCandidate],
+        openThreads: [CognitiveThread] = []
+    ) {
+        self.event = event
+        self.records = records
+        self.openReminders = openReminders
+        self.openThreads = openThreads
+    }
 }
 
 public enum MeetingBriefEngine {
     public static func brief(for event: CalendarEventSummary, in state: RecallState, limit: Int = 6) -> MeetingBrief {
         let keywords = (QuestionTerms.topicTerms(event.title) + event.attendees.map { $0.lowercased() })
             .filter { $0.count >= 2 }
-        let records = EvidenceAccess.records(state).filter { record in
+        let allowed = EvidenceAccess.records(state)
+        let allowedIDs = Set(allowed.map(\.id))
+        let records = allowed.filter { record in
             let text = (record.searchableText + " " + (record.windowTitle ?? "")).lowercased()
             return keywords.contains { text.contains($0.lowercased()) }
         }.sorted { $0.createdAt > $1.createdAt }
         let sourceIDs = Set(records.map(\.id))
         let reminders = state.reminders.filter { $0.status.isAction && !sourceIDs.isDisjoint(with: $0.sourceCaptureIDs) }
-        return MeetingBrief(event: event, records: Array(records.prefix(limit)), openReminders: Array(reminders.prefix(3)))
+        let openThreads: [CognitiveThread]
+        if state.cognition.settings.enabled {
+            openThreads = state.cognition.threads.filter { thread in
+                guard thread.isActiveOpen(),
+                      !thread.sourceIDs.isEmpty,
+                      Set(thread.sourceIDs).isSubset(of: allowedIDs) else { return false }
+                if !sourceIDs.isDisjoint(with: thread.sourceIDs) { return true }
+                let topicTitles = thread.topicIDs.compactMap { state.topicRegistry.topic(id: $0)?.title }.joined(separator: " ")
+                let haystack = (thread.question + " " + topicTitles).lowercased()
+                return keywords.contains { haystack.contains($0.lowercased()) }
+            }.prefix(3).map { $0 }
+        } else {
+            openThreads = []
+        }
+        return MeetingBrief(
+            event: event,
+            records: Array(records.prefix(limit)),
+            openReminders: Array(reminders.prefix(3)),
+            openThreads: openThreads
+        )
     }
 
     /// Events starting within the brief window that were not briefed yet.

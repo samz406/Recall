@@ -494,6 +494,45 @@ public struct DailyLedgerQuote: Codable, Hashable, Sendable {
     }
 }
 
+/// 每日回顾在单次请求中顺带产出的轻量认知线索（全部可选，旧存档解码为 nil）。
+public struct DailyCognitionHint: Codable, Hashable, Sendable {
+    /// 仅当该事项包含跨天值得持续追问的未决核心问题时填写（<=50字），琐碎单步操作留空
+    public var openQuestion: String?
+    /// 仅当包含我明确作出的判断、前提假设或路线取舍时填写：judgment | assumption | decision
+    public var stanceKind: StanceSnapshot.Kind?
+    public var stanceStatement: String?
+    public var mentionedAlternatives: Bool?
+    /// 1–2 个去除了“修复/优化/推进”等通用动词后的领域专有概念名（如“稀疏激活”“注意力预算”）
+    public var concepts: [String]
+
+    public init(
+        openQuestion: String? = nil,
+        stanceKind: StanceSnapshot.Kind? = nil,
+        stanceStatement: String? = nil,
+        mentionedAlternatives: Bool? = nil,
+        concepts: [String] = []
+    ) {
+        self.openQuestion = openQuestion
+        self.stanceKind = stanceKind
+        self.stanceStatement = stanceStatement
+        self.mentionedAlternatives = mentionedAlternatives
+        self.concepts = concepts
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case openQuestion, stanceKind, stanceStatement, mentionedAlternatives, concepts
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        openQuestion = try c.decodeIfPresent(String.self, forKey: .openQuestion)
+        stanceKind = try c.decodeIfPresent(StanceSnapshot.Kind.self, forKey: .stanceKind)
+        stanceStatement = try c.decodeIfPresent(String.self, forKey: .stanceStatement)
+        mentionedAlternatives = try c.decodeIfPresent(Bool.self, forKey: .mentionedAlternatives)
+        concepts = try c.decodeIfPresent([String].self, forKey: .concepts) ?? []
+    }
+}
+
 public struct DailyMatterLedgerEntry: Identifiable, Codable, Hashable, Sendable {
     public var id: UUID
     public var topic: String?
@@ -508,7 +547,23 @@ public struct DailyMatterLedgerEntry: Identifiable, Codable, Hashable, Sendable 
     public var evidenceIDs: [UUID]
     public var occurredAt: Date?
     public var category: String?
-    public init(id: UUID = UUID(), topic: String?, topicID: UUID? = nil, kind: DailyItemKind, status: String, section: String, title: String, detail: String, ownedByUser: Bool, quotes: [DailyLedgerQuote], evidenceIDs: [UUID], occurredAt: Date?, category: String? = nil) {
+    public var cognitionHint: DailyCognitionHint?
+    public init(
+        id: UUID = UUID(),
+        topic: String?,
+        topicID: UUID? = nil,
+        kind: DailyItemKind,
+        status: String,
+        section: String,
+        title: String,
+        detail: String,
+        ownedByUser: Bool,
+        quotes: [DailyLedgerQuote],
+        evidenceIDs: [UUID],
+        occurredAt: Date?,
+        category: String? = nil,
+        cognitionHint: DailyCognitionHint? = nil
+    ) {
         self.id = id
         self.topic = topic
         self.topicID = topicID
@@ -522,6 +577,7 @@ public struct DailyMatterLedgerEntry: Identifiable, Codable, Hashable, Sendable 
         self.evidenceIDs = evidenceIDs
         self.occurredAt = occurredAt
         self.category = category
+        self.cognitionHint = cognitionHint
     }
 }
 
@@ -544,8 +600,18 @@ public struct DailyItemKnowledge: Codable, Hashable, Sendable {
     public var quotes: [String]
     /// 模型依据当天原文判断的类别：work / personal / learning；拿不准为 nil。
     public var category: String?
-    public init(topic: String?, kind: DailyItemKind, status: String, ownedByUser: Bool, quotes: [String], category: String? = nil) {
-        self.topic = topic; self.kind = kind; self.status = status; self.ownedByUser = ownedByUser; self.quotes = quotes; self.category = category
+    /// 每日回顾顺带产出的轻量认知线索（旧数据为 nil）。
+    public var cognitionHint: DailyCognitionHint? = nil
+    public init(
+        topic: String?,
+        kind: DailyItemKind,
+        status: String,
+        ownedByUser: Bool,
+        quotes: [String],
+        category: String? = nil,
+        cognitionHint: DailyCognitionHint? = nil
+    ) {
+        self.topic = topic; self.kind = kind; self.status = status; self.ownedByUser = ownedByUser; self.quotes = quotes; self.category = category; self.cognitionHint = cognitionHint
     }
 }
 

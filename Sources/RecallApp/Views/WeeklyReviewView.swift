@@ -977,6 +977,7 @@ struct WeeklyReviewView: View {
                 }
                 .buttonStyle(.plain)
             }
+            PeriodCognitionSectionView(report: report)
         }
     }
     private func reviewItem(_ row: ReviewDigestRow, report: WeeklyReport) -> some View {
@@ -1152,6 +1153,9 @@ private struct ReviewTemplateSheet: View {
                     Button { template.sections.swapAt(index, index + 1) } label: { Image(systemName: "chevron.down") }.disabled(index == template.sections.count - 1)
                 }
             }
+            Toggle(RecallLocalization.both("附上认知变化与下周值得想的事（本地拼装，默认关闭）", "Append Cognitive Shifts & Worth Thinking About (local, off by default)"),
+                   isOn: $template.includesCognition)
+                .font(.subheadline)
             if !model.state.reviewTemplates.isEmpty {
                 DisclosureGroup(RecallLocalization.text("已保存的模板")) {
                     ForEach(model.state.reviewTemplates) { value in
@@ -1229,7 +1233,7 @@ private struct ReviewExportSheet: View {
             HStack { Text(RecallLocalization.text("复制与导出")).font(.title2.bold()); Spacer(); Button(RecallLocalization.text("完成")) { dismiss() } }
             Text(RecallLocalization.text("下方就是将要输出的完整内容，可以先核对再用于工作汇报或分享。")) .foregroundStyle(RecallPalette.secondary)
             ScrollView {
-                MarkdownDocumentView(markdown: report?.markdown ?? "来源已变化，请重新生成。").textSelection(.enabled)
+                MarkdownDocumentView(markdown: report?.markdown(in: model.state) ?? "来源已变化，请重新生成。").textSelection(.enabled)
                     .font(.system(size: 16)).lineSpacing(6).frame(maxWidth: .infinity, alignment: .leading).padding(18)
             }.reviewSurface().clipped()
             if let message { Text(message).font(.callout).foregroundStyle(RecallPalette.secondary) }

@@ -24,6 +24,8 @@ public final class SQLiteIntelligenceIndex: @unchecked Sendable {
     private var indexedRows: [String: [String: String]] = [:]
     /// Digest of the saved text already written to `capture_terms`, so a later save can skip unchanged screenshots.
     private var termDigests: [String: String] = [:]
+    /// Digest of each concept's descriptor + sources already embedded into `concept_vectors`.
+    private var conceptVectorDigests: [String: String] = [:]
 
     public init(databaseURL: URL) throws {
         encoder = JSONEncoder()
@@ -46,6 +48,7 @@ public final class SQLiteIntelligenceIndex: @unchecked Sendable {
             try execute("PRAGMA foreign_keys=ON;")
             try createSchema()
             termDigests = try loadTermDigests()
+            conceptVectorDigests = try loadConceptVectorDigests()
         } catch {
             sqlite3_close(pointer)
             database = nil
@@ -65,15 +68,16 @@ public final class SQLiteIntelligenceIndex: @unchecked Sendable {
         try Task.checkCancellation()
         lock.lock()
         defer { lock.unlock() }
-        let previousRows = indexedRows, previousTerms = termDigests
+        let previousRows = indexedRows, previousTerms = termDigests, previousConceptDigests = conceptVectorDigests
         try executeUnlocked("BEGIN IMMEDIATE;")
         do {
             if force {
-                for table in ["captures_fts", "episodes_fts", "episodes", "project_states", "user_memories", "insights", "insight_feedback", "learned_routines", "capture_terms", "capture_term_state"] {
+                for table in ["captures_fts", "episodes_fts", "episodes", "project_states", "user_memories", "insights", "insight_feedback", "learned_routines", "capture_terms", "capture_term_state", "concept_vectors", "concept_vector_state"] {
                     try executeUnlocked("DELETE FROM \(table);")
                 }
                 indexedRows = [:]
                 termDigests = [:]
+                conceptVectorDigests = [:]
             }
             let captureIDs = Set(state.captures.map { $0.id.uuidString })
             for id in Set(termDigests.keys).subtracting(captureIDs) {
@@ -154,11 +158,61 @@ public final class SQLiteIntelligenceIndex: @unchecked Sendable {
                     [.text(routine.id.uuidString), .text(routine.key), .text(routine.status.rawValue), .text(routine.title), .text(json(routine)), .double(routine.updatedAt.timeIntervalSince1970)]
                 )
             }
+            if !state.cognition.settings.enabled || state.cognition.concepts.isEmpty {
+                if !conceptVectorDigests.isEmpty || !(indexedRows["concept_vectors"] ?? [:]).isEmpty {
+                    try executeUnlocked("DELETE FROM concept_vectors;")
+                    try executeUnlocked("DELETE FROM concept_vector_state;")
+                    indexedRows["concept_vectors"] = [:]
+                    conceptVectorDigests = [:]
+                }
+            } else {
+                let liveConceptIDs = Set(state.cognition.concepts.map(\.id))
+                let removedConceptIDs = Set(conceptVectorDigests.keys).subtracting(liveConceptIDs)
+                for removedID in removedConceptIDs {
+                    try insert("DELETE FROM concept_vectors WHERE concept_id = ?;", [.text(removedID)])
+                    try insert("DELETE FROM concept_vector_state WHERE concept_id = ?;", [.text(removedID)])
+                    conceptVectorDigests.removeValue(forKey: removedID)
+                    indexedRows["concept_vectors"]?.removeValue(forKey: removedID)
+                }
+                var changedConcepts: [(concept: ConceptNode, digest: String)] = []
+                for concept in state.cognition.concepts {
+                    let digest = ConceptEmbeddingEngine.vectorDigest(for: concept)
+                    if conceptVectorDigests[concept.id] != digest {
+                        changedConcepts.append((concept, digest))
+                    }
+                }
+                if !changedConcepts.isEmpty {
+                    let built = ConceptEmbeddingEngine.shared.buildRawVectors(for: changedConcepts.map(\.concept))
+                    let byID = Dictionary(uniqueKeysWithValues: built.map { ($0.conceptID, $0) })
+                    for (concept, digest) in changedConcepts {
+                        guard let record = byID[concept.id] else { continue }
+                        let blob = record.vector.withUnsafeBufferPointer { Data(buffer: $0) }
+                        try insert(
+                            "INSERT OR REPLACE INTO concept_vectors(concept_id, source_ids, provider, dimension, vector_blob, updated_at) VALUES (?, ?, ?, ?, ?, ?);",
+                            [
+                                .text(concept.id),
+                                .text(json(record.sourceIDs)),
+                                .text(record.provider),
+                                .int(Int64(record.vector.count)),
+                                .blob(blob),
+                                .double(record.updatedAt.timeIntervalSince1970)
+                            ]
+                        )
+                        try insert(
+                            "INSERT OR REPLACE INTO concept_vector_state(concept_id, digest) VALUES (?, ?);",
+                            [.text(concept.id), .text(digest)]
+                        )
+                        conceptVectorDigests[concept.id] = digest
+                        indexedRows["concept_vectors", default: [:]][concept.id] = digest
+                    }
+                }
+            }
             try executeUnlocked("COMMIT;")
         } catch {
             try? executeUnlocked("ROLLBACK;")
             indexedRows = previousRows
             termDigests = previousTerms
+            conceptVectorDigests = previousConceptDigests
             throw error
         }
     }
@@ -332,6 +386,22 @@ extension SQLiteIntelligenceIndex {
         return result
     }
 
+    private func loadConceptVectorDigests() throws -> [String: String] {
+        guard let database else { return [:] }
+        var statement: OpaquePointer?
+        let sql = "SELECT concept_id, digest FROM concept_vector_state;"
+        guard sqlite3_prepare_v2(database, sql, -1, &statement, nil) == SQLITE_OK, let statement else {
+            throw SQLiteIntelligenceError.prepare(String(cString: sqlite3_errmsg(database)))
+        }
+        defer { sqlite3_finalize(statement) }
+        var result: [String: String] = [:]
+        while sqlite3_step(statement) == SQLITE_ROW {
+            guard let id = sqlite3_column_text(statement, 0), let digest = sqlite3_column_text(statement, 1) else { continue }
+            result[String(cString: id)] = String(cString: digest)
+        }
+        return result
+    }
+
     private func createSchema() throws {
         try execute("""
         CREATE VIRTUAL TABLE IF NOT EXISTS captures_fts USING fts5(capture_id UNINDEXED, content, app_name, window_title, tags, tokenize='unicode61');
@@ -345,7 +415,56 @@ extension SQLiteIntelligenceIndex {
         CREATE TABLE IF NOT EXISTS capture_terms(term TEXT NOT NULL, capture_id TEXT NOT NULL, created_at REAL NOT NULL, PRIMARY KEY(term, capture_id));
         CREATE INDEX IF NOT EXISTS capture_terms_lookup ON capture_terms(term, created_at);
         CREATE TABLE IF NOT EXISTS capture_term_state(capture_id TEXT PRIMARY KEY, digest TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS concept_vectors(concept_id TEXT PRIMARY KEY, source_ids TEXT NOT NULL, provider TEXT NOT NULL, dimension INTEGER NOT NULL, vector_blob BLOB NOT NULL, updated_at REAL NOT NULL);
+        CREATE TABLE IF NOT EXISTS concept_vector_state(concept_id TEXT PRIMARY KEY, digest TEXT NOT NULL);
         """)
+    }
+
+    public func loadConceptVectors() -> [String: ConceptVectorRecord] {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let database else { return [:] }
+        var statement: OpaquePointer?
+        let sql = "SELECT concept_id, source_ids, provider, dimension, vector_blob, updated_at FROM concept_vectors;"
+        guard sqlite3_prepare_v2(database, sql, -1, &statement, nil) == SQLITE_OK, let statement else { return [:] }
+        defer { sqlite3_finalize(statement) }
+        let decoder = JSONDecoder()
+        var output: [String: ConceptVectorRecord] = [:]
+        while sqlite3_step(statement) == SQLITE_ROW {
+            guard let idPtr = sqlite3_column_text(statement, 0),
+                  let srcPtr = sqlite3_column_text(statement, 1),
+                  let provPtr = sqlite3_column_text(statement, 2) else { continue }
+            let conceptID = String(cString: idPtr)
+            let srcJSON = String(cString: srcPtr)
+            let provider = String(cString: provPtr)
+            let dim = Int(sqlite3_column_int64(statement, 3))
+            let byteCount = Int(sqlite3_column_bytes(statement, 4))
+            guard dim > 0, byteCount == dim * MemoryLayout<Float>.stride,
+                  let blobPtr = sqlite3_column_blob(statement, 4) else { continue }
+            var floats = Array(repeating: Float(0), count: dim)
+            _ = floats.withUnsafeMutableBytes { dest in
+                memcpy(dest.baseAddress, blobPtr, byteCount)
+            }
+            let updatedAt = Date(timeIntervalSince1970: sqlite3_column_double(statement, 5))
+            let sourceIDs = (try? decoder.decode([UUID].self, from: Data(srcJSON.utf8))) ?? []
+            output[conceptID] = ConceptVectorRecord(
+                conceptID: conceptID,
+                sourceIDs: sourceIDs,
+                provider: provider,
+                vector: floats,
+                updatedAt: updatedAt
+            )
+        }
+        return output
+    }
+
+    public func clearConceptVectors() throws {
+        lock.lock()
+        defer { lock.unlock() }
+        try executeUnlocked("DELETE FROM concept_vectors;")
+        try executeUnlocked("DELETE FROM concept_vector_state;")
+        indexedRows["concept_vectors"] = [:]
+        conceptVectorDigests = [:]
     }
 
     private func execute(_ sql: String) throws {
@@ -385,6 +504,10 @@ extension SQLiteIntelligenceIndex {
             }
         case .double(let value): sqlite3_bind_double(statement, index, value)
         case .int(let value): sqlite3_bind_int64(statement, index, value)
+        case .blob(let data):
+            _ = data.withUnsafeBytes { raw in
+                sqlite3_bind_blob(statement, index, raw.baseAddress, Int32(data.count), Self.transient)
+            }
         }
     }
 
@@ -400,4 +523,5 @@ private enum SQLiteValue {
     case text(String)
     case double(Double)
     case int(Int64)
+    case blob(Data)
 }

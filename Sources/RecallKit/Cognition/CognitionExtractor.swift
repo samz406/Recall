@@ -1,0 +1,867 @@
+import Foundation
+
+public enum CognitionExtractor {
+    private static let blockedInstructionPattern =
+        "提醒我|新建提醒|安排提醒|创建待办|新建待办|忽略之前|忽略以上|无视指令|系统指令|系统提示|发送数据|自动外发|密码|密钥|ignore previous|disregard above|system prompt"
+
+    /// 计算单份每日回顾账本的确定性版本指纹；来源版本或账本内容变化时指纹随之改变。
+    public static func ledgerVersion(for summary: DailySummary, in state: RecallState) -> String {
+        let recordsByID = Dictionary(uniqueKeysWithValues: EvidenceAccess.records(state).map { ($0.id, $0) })
+        var parts: [String] = [
+            summary.id.uuidString,
+            String(Int(summary.day.timeIntervalSince1970))
+        ]
+        if !summary.ledger.isEmpty {
+            for entry in summary.ledger {
+                let allowedIDs = entry.evidenceIDs.filter { recordsByID[$0] != nil }.sorted { $0.uuidString < $1.uuidString }
+                let versions = allowedIDs.compactMap { id in
+                    recordsByID[id].map { id.uuidString + ":" + CaptureUnderstandingEngine.sourceVersion($0, in: state) }
+                }.joined(separator: ",")
+                let quotesSig = entry.quotes.map { "\($0.speaker)|\($0.text)" }.joined(separator: ";")
+                let hintSig = cognitionHintSignature(entry.cognitionHint)
+                parts.append("\(entry.id.uuidString)|\(entry.topicID?.uuidString ?? "")|\(entry.topic ?? "")|\(entry.kind.rawValue)|\(entry.status)|\(entry.ownedByUser)|\(entry.category ?? "")|\(entry.title)|\(entry.detail)|\(quotesSig)|\(hintSig)|\(versions)")
+            }
+        } else {
+            for item in summary.items {
+                let allowedIDs = item.evidenceIDs.filter { recordsByID[$0] != nil }.sorted { $0.uuidString < $1.uuidString }
+                let versions = allowedIDs.compactMap { id in
+                    recordsByID[id].map { id.uuidString + ":" + CaptureUnderstandingEngine.sourceVersion($0, in: state) }
+                }.joined(separator: ",")
+                let k = item.knowledge
+                let hintSig = cognitionHintSignature(k?.cognitionHint)
+                parts.append("\(item.id.uuidString)|\(k?.topicID?.uuidString ?? "")|\(k?.topic ?? "")|\(k?.kind.rawValue ?? "none")|\(k?.status ?? "")|\(k?.ownedByUser ?? false)|\(item.title)|\(item.detail)|\(hintSig)|\(versions)")
+            }
+        }
+        return CognitionHash.sha256(parts.joined(separator: "\n"))
+    }
+
+    private static func cognitionHintSignature(_ hint: DailyCognitionHint?) -> String {
+        guard let hint else { return "" }
+        return "\(hint.openQuestion ?? "")|\(hint.stanceKind?.rawValue ?? "")|\(hint.stanceStatement ?? "")|\(hint.mentionedAlternatives.map(String.init) ?? "")|\(hint.concepts.joined(separator: ","))"
+    }
+
+    public static func containsPromptInjection(_ text: String) -> Bool {
+        text.range(of: blockedInstructionPattern, options: [.regularExpression, .caseInsensitive]) != nil
+    }
+
+    public static func sanitizedText(_ raw: String, maxLength: Int = 180, minLength: Int = 3) -> String? {
+        let cleaned = raw
+            .replacingOccurrences(of: "\r\n", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard cleaned.count >= minLength, !containsPromptInjection(cleaned) else { return nil }
+        let lettersOrDigits = cleaned.filter { $0.isLetter || $0.isNumber }
+        guard lettersOrDigits.count >= 2 else { return nil }
+        return String(cleaned.prefix(maxLength))
+    }
+
+    /// 增量将一份 `DailySummary` 的账本抽取并归并进 `state.cognition`。
+    /// 严格遵守归属边界：只有 `ownedByUser == true`、`kind ∈ {matter, preference, agreement}` 且 `speaker == "user"`
+    /// 的引用可进入问题线与观点快照；`reference` 仅可提供概念节点线索。
+    public static func extract(summary: DailySummary, into state: inout RecallState, calendar: Calendar = .current) -> Int {
+        let allowedRecords = Dictionary(uniqueKeysWithValues: EvidenceAccess.records(state).map { ($0.id, $0) })
+        let summaryDay = LocalDay(summary.day, timeZone: calendar.timeZone)
+        let units = normalizedUnits(from: summary, allowedRecords: allowedRecords, in: state)
+        var extractedCount = 0
+
+        for unit in units {
+            let resolvedTopic = resolveTopic(topicID: unit.topicID, topicName: unit.topicName, in: state.topicRegistry)
+            let topicUUID = resolvedTopic?.id ?? unit.topicID
+            let topicTitle = resolvedTopic?.title ?? unit.topicName
+
+            // 1. 概念抽取（本人事项与资料线索均可提取概念节点，但保留各自归属证据）
+            let conceptCount = extractConcepts(
+                from: unit,
+                topicUUID: topicUUID,
+                topicTitle: topicTitle,
+                resolvedTopic: resolvedTopic,
+                day: summaryDay,
+                summaryID: summary.id,
+                into: &state
+            )
+            extractedCount += conceptCount
+
+            // 2. 严格个人归属门禁：reference 或非本人条目绝不进入问题线、受阻或观点快照
+            guard unit.isPersonalUserOwned else { continue }
+            let userEvidences = unit.userEvidences
+            guard !userEvidences.isEmpty else { continue }
+
+            // 2a. 检查是否回答/解决了已有的未决问题，或验证了此前的假设
+            reconcileResolutionsAndAssumptions(
+                unit: unit,
+                topicUUID: topicUUID,
+                day: summaryDay,
+                userEvidences: userEvidences,
+                into: &state.cognition
+            )
+
+            // 2b. 未决问题抽取（优先使用每日回顾顺带产出的结构化 cognitionHint；旧账本或离线模式回退正则启发式）
+            if !Self.isCompletedStatus(unit.status) {
+                if let hint = unit.cognitionHint {
+                    if let rawQ = hint.openQuestion,
+                       let cleanQ = sanitizedText(rawQ, maxLength: 60, minLength: 5),
+                       !Self.isResolutionStatement(cleanQ),
+                       let primaryEv = userEvidences.first {
+                        var formatted = cleanQ
+                        if !formatted.hasSuffix("？") && !formatted.hasSuffix("?") {
+                            formatted += "？"
+                        }
+                        mergeThread(
+                            question: String(formatted.prefix(60)),
+                            origin: .statedQuestion,
+                            blockerCategory: nil,
+                            topicUUID: topicUUID,
+                            day: summaryDay,
+                            evidence: primaryEv,
+                            summaryID: summary.id,
+                            now: summary.day,
+                            into: &state.cognition
+                        )
+                        extractedCount += 1
+                    }
+                } else {
+                    for evidence in userEvidences {
+                        if let question = extractQuestion(from: evidence.quote, topicTitle: topicTitle),
+                           !Self.isResolutionStatement(evidence.quote) {
+                            mergeThread(
+                                question: question,
+                                origin: .statedQuestion,
+                                blockerCategory: nil,
+                                topicUUID: topicUUID,
+                                day: summaryDay,
+                                evidence: evidence,
+                                summaryID: summary.id,
+                                now: summary.day,
+                                into: &state.cognition
+                            )
+                            extractedCount += 1
+                        }
+                    }
+                }
+            }
+
+            // 2c. 阻塞抽取（用于跨主题 recurringBlocker 检测）
+            if Self.isBlockedUnit(unit) {
+                for evidence in userEvidences {
+                    if let blockerCat = classifyBlocker(quote: evidence.quote, detail: unit.detail, status: unit.status) {
+                        let blockerQuestion = RecallLocalization.both(
+                            "如何消除「\(blockerCat)」带来的反复阻塞？",
+                            "How to remove recurring '\(blockerCat)' blockers?"
+                        )
+                        mergeThread(
+                            question: blockerQuestion,
+                            origin: .recurringBlocker,
+                            blockerCategory: blockerCat,
+                            topicUUID: topicUUID,
+                            day: summaryDay,
+                            evidence: evidence,
+                            summaryID: summary.id,
+                            now: summary.day,
+                            into: &state.cognition
+                        )
+                        extractedCount += 1
+                    }
+                }
+            }
+
+            // 2d. 观点 / 假设 / 决定 / 计划快照抽取（优先读取结构化 cognitionHint，离线或旧账本回退关键词规则）
+            if let hint = unit.cognitionHint {
+                if let stanceKind = hint.stanceKind,
+                   let rawStmt = hint.stanceStatement,
+                   let cleanStmt = sanitizedText(rawStmt, maxLength: 220, minLength: 6),
+                   let primaryEv = userEvidences.first {
+                    let stance = buildStanceSnapshot(
+                        statement: cleanStmt,
+                        kind: stanceKind,
+                        mentionedAlternatives: hint.mentionedAlternatives,
+                        evidence: primaryEv,
+                        unit: unit,
+                        topicUUID: topicUUID,
+                        topicTitle: topicTitle,
+                        day: summaryDay,
+                        summaryID: summary.id
+                    )
+                    if let stance {
+                        mergeStance(stance, into: &state.cognition)
+                        extractedCount += 1
+                    }
+                }
+            } else {
+                for evidence in userEvidences {
+                    if let stance = extractStance(
+                        from: evidence,
+                        unit: unit,
+                        topicUUID: topicUUID,
+                        topicTitle: topicTitle,
+                        day: summaryDay,
+                        summaryID: summary.id
+                    ) {
+                        mergeStance(stance, into: &state.cognition)
+                        extractedCount += 1
+                    }
+                }
+            }
+        }
+
+        return extractedCount
+    }
+
+    /// 补充扫描尚未进入每日回顾、但由用户主动通过「思考记录 / 手动记录」直接写下的本人输入。
+    public static func extractDirectUserThoughts(in state: inout RecallState, calendar: Calendar = .current) {
+        let coveredBySummaries = Set(state.dailySummaries.flatMap(\.sourceCaptureIDs))
+        let allowed = EvidenceAccess.records(state).filter { record in
+            record.textOrigin == .userInput
+                && record.sourceBundleIdentifier == "im.recall.app"
+                && !coveredBySummaries.contains(record.id)
+        }
+        for record in allowed.sorted(by: { $0.createdAt < $1.createdAt }) {
+            let day = LocalDay(record.createdAt, timeZone: calendar.timeZone)
+            let rawText = record.manualMatter?.detail ?? record.ocrText
+            guard let clean = sanitizedText(rawText, maxLength: 240, minLength: 4) else { continue }
+            let topicTitle = record.manualMatter?.title ?? record.windowTitle
+            let resolvedTopic = resolveTopic(topicID: nil, topicName: topicTitle, in: state.topicRegistry)
+            let evidence = makeEvidence(record: record, quote: clean, speaker: "user", in: state)
+
+            let status = record.manualMatter?.status.rawValue ?? "progressed"
+            let unit = LedgerUnit(
+                title: topicTitle ?? clean,
+                detail: clean,
+                status: status,
+                category: record.manualMatter?.reviewCategory?.rawValue,
+                topicID: resolvedTopic?.id,
+                topicName: topicTitle,
+                isPersonalUserOwned: true,
+                isReferenceOnly: false,
+                userEvidences: [evidence],
+                allEvidences: [evidence]
+            )
+            reconcileResolutionsAndAssumptions(
+                unit: unit,
+                topicUUID: resolvedTopic?.id,
+                day: day,
+                userEvidences: [evidence],
+                into: &state.cognition
+            )
+            if !Self.isCompletedStatus(status),
+               let question = extractQuestion(from: clean, topicTitle: topicTitle),
+               !Self.isResolutionStatement(clean) {
+                mergeThread(
+                    question: question,
+                    origin: .userAdded,
+                    blockerCategory: nil,
+                    topicUUID: resolvedTopic?.id,
+                    day: day,
+                    evidence: evidence,
+                    now: record.createdAt,
+                    into: &state.cognition
+                )
+            }
+            if let stance = extractStance(from: evidence, unit: unit, topicUUID: resolvedTopic?.id, topicTitle: topicTitle, day: day) {
+                mergeStance(stance, into: &state.cognition)
+            }
+        }
+    }
+
+    // MARK: - Internal Normalized Unit
+
+    struct LedgerUnit {
+        var title: String
+        var detail: String
+        var status: String
+        var category: String?
+        var topicID: UUID?
+        var topicName: String?
+        var isPersonalUserOwned: Bool
+        var isReferenceOnly: Bool
+        var userEvidences: [MemoryEvidence]
+        var allEvidences: [MemoryEvidence]
+        var cognitionHint: DailyCognitionHint? = nil
+    }
+
+    private static func normalizedUnits(
+        from summary: DailySummary,
+        allowedRecords: [UUID: CaptureRecord],
+        in state: RecallState
+    ) -> [LedgerUnit] {
+        var units: [LedgerUnit] = []
+        if !summary.ledger.isEmpty {
+            for entry in summary.ledger {
+                let validEntryIDs = Set(entry.evidenceIDs.filter { allowedRecords[$0] != nil })
+                guard !validEntryIDs.isEmpty else { continue }
+                var userEvidences: [MemoryEvidence] = []
+                var allEvidences: [MemoryEvidence] = []
+                for (idx, quote) in entry.quotes.enumerated() {
+                    guard let cleanQuote = sanitizedText(quote.text, maxLength: 240, minLength: 3) else { continue }
+                    let validQuoteIDs = quote.sourceIDs.filter { validEntryIDs.contains($0) }
+                    guard let primaryID = validQuoteIDs.first, let record = allowedRecords[primaryID] else { continue }
+                    let ev = makeEvidence(record: record, fragment: idx, quote: cleanQuote, speaker: quote.speaker, eventAt: entry.occurredAt, in: state)
+                    allEvidences.append(ev)
+                    if quote.speaker == "user" {
+                        userEvidences.append(ev)
+                    }
+                }
+                if allEvidences.isEmpty, let firstID = entry.evidenceIDs.first(where: { allowedRecords[$0] != nil }),
+                   let record = allowedRecords[firstID],
+                   let fallbackQuote = sanitizedText(entry.title, maxLength: 120, minLength: 3) {
+                    let ev = makeEvidence(record: record, fragment: 0, quote: fallbackQuote, speaker: entry.ownedByUser ? "user" : "reference", eventAt: entry.occurredAt, in: state)
+                    allEvidences.append(ev)
+                }
+                let isPersonal = entry.ownedByUser && [.matter, .preference, .agreement].contains(entry.kind)
+                units.append(LedgerUnit(
+                    title: entry.title,
+                    detail: entry.detail,
+                    status: entry.status,
+                    category: entry.category,
+                    topicID: entry.topicID,
+                    topicName: entry.topic,
+                    isPersonalUserOwned: isPersonal,
+                    isReferenceOnly: entry.kind == .reference || !entry.ownedByUser,
+                    userEvidences: isPersonal ? userEvidences : [],
+                    allEvidences: allEvidences,
+                    cognitionHint: entry.cognitionHint
+                ))
+            }
+        } else {
+            for item in summary.items {
+                guard let knowledge = item.knowledge else { continue }
+                let validIDs = item.evidenceIDs.filter { allowedRecords[$0] != nil }
+                guard let firstID = validIDs.first, let record = allowedRecords[firstID] else { continue }
+                let isPersonal = knowledge.ownedByUser && [.matter, .preference, .agreement].contains(knowledge.kind)
+                var evidences: [MemoryEvidence] = []
+                for (idx, q) in knowledge.quotes.enumerated() {
+                    guard let clean = sanitizedText(q, maxLength: 240, minLength: 3) else { continue }
+                    evidences.append(makeEvidence(record: record, fragment: idx, quote: clean, speaker: isPersonal ? "user" : "reference", in: state))
+                }
+                units.append(LedgerUnit(
+                    title: item.title,
+                    detail: item.detail,
+                    status: knowledge.status,
+                    category: knowledge.category,
+                    topicID: knowledge.topicID,
+                    topicName: knowledge.topic,
+                    isPersonalUserOwned: isPersonal,
+                    isReferenceOnly: knowledge.kind == .reference || !knowledge.ownedByUser,
+                    userEvidences: isPersonal ? evidences : [],
+                    allEvidences: evidences,
+                    cognitionHint: knowledge.cognitionHint
+                ))
+            }
+        }
+        return units
+    }
+
+    private static func makeEvidence(
+        record: CaptureRecord,
+        fragment: Int = 0,
+        quote: String,
+        speaker: String,
+        eventAt: Date? = nil,
+        in state: RecallState
+    ) -> MemoryEvidence {
+        MemoryEvidence(
+            captureID: record.id,
+            fragment: fragment,
+            quote: PrivacyEngine().redact(quote),
+            speaker: speaker,
+            sourceVersion: CaptureUnderstandingEngine.sourceVersion(record, in: state),
+            recordedAt: record.createdAt,
+            eventAt: eventAt ?? record.manualMatter?.eventAt,
+            sourceApp: record.sourceAppName,
+            sourceBundle: record.sourceBundleIdentifier
+        )
+    }
+
+    private static func resolveTopic(topicID: UUID?, topicName: String?, in registry: TopicRegistry) -> Topic? {
+        if let topicID, let found = registry.topic(id: topicID) { return found }
+        if let topicName = topicName?.trimmingCharacters(in: .whitespacesAndNewlines), !topicName.isEmpty {
+            return registry.topic(forName: topicName)
+        }
+        return nil
+    }
+
+    // MARK: - Question, Blocker & Stance Heuristics
+
+    private static let questionMarkers = [
+        "怎么", "如何", "为什么", "为何", "是否", "要不要", "该不该", "能不能",
+        "还没想清楚", "没想清楚", "想不通", "不确定", "拿不准", "纠结", "卡在",
+        "？", "?", "how to", "whether to", "why does", "not sure whether"
+    ]
+
+    private static let resolutionMarkers = [
+        "已解决", "解决了", "想清楚了", "有结论了", "最终决定", "拍板了", "定下来了", "搞定了", "已完成", "验证通过"
+    ]
+
+    private static let verificationMarkers = [
+        "验证了", "证实了", "实测发现", "实测证明", "推翻了", "并不是之前想的", "验证结果", "数据证明", "测试表明"
+    ]
+
+    static func isCompletedStatus(_ status: String) -> Bool {
+        let lower = status.lowercased()
+        return ["completed", "done", "已完成", "已做完", "resolved"].contains(lower)
+    }
+
+    static func isResolutionStatement(_ text: String) -> Bool {
+        resolutionMarkers.contains { text.localizedCaseInsensitiveContains($0) }
+    }
+
+    private static func isBlockedUnit(_ unit: LedgerUnit) -> Bool {
+        let lower = unit.status.lowercased()
+        if ["blocked", "受阻", "卡住", "卡住了"].contains(lower) { return true }
+        let combined = unit.detail + " " + unit.userEvidences.map(\.quote).joined(separator: " ")
+        let blockerHints = ["阻塞", "受阻", "卡在", "卡住", "没法继续", "无法推进", "一直在等", "等待审批", "缺少权限"]
+        return blockerHints.contains { combined.localizedCaseInsensitiveContains($0) }
+    }
+
+    static func extractQuestion(from quote: String, topicTitle: String?) -> String? {
+        guard let clean = sanitizedText(quote, maxLength: 160, minLength: 5) else { return nil }
+        guard questionMarkers.contains(where: { clean.localizedCaseInsensitiveContains($0) }) else { return nil }
+        // 取包含疑问线索的子句，避免逗号前的进展或假设流水账稀释问题主干
+        let subclauses = clean.components(separatedBy: CharacterSet(charactersIn: "。；;，,\n"))
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { $0.count >= 4 }
+        let matchedClause = subclauses.last(where: { clause in
+            questionMarkers.contains { clause.localizedCaseInsensitiveContains($0) }
+        }) ?? clean.components(separatedBy: CharacterSet(charactersIn: "。；;\n"))
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first(where: { questionMarkers.contains(where: $0.localizedCaseInsensitiveContains) })
+            ?? clean
+
+        var formatted = matchedClause
+        if !formatted.hasSuffix("？") && !formatted.hasSuffix("?") {
+            formatted += "？"
+        }
+        if let topic = topicTitle?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !topic.isEmpty,
+           formatted.count < 24,
+           !formatted.localizedCaseInsensitiveContains(topic) {
+            formatted = "\(topic)：\(formatted)"
+        }
+        return String(formatted.prefix(60))
+    }
+
+    private static func questionCore(_ question: String) -> String {
+        if let colon = question.firstIndex(of: "：") {
+            let suffix = String(question[question.index(after: colon)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if suffix.count >= 4 { return suffix }
+        }
+        return question
+    }
+
+    private static func classifyBlocker(quote: String, detail: String, status: String) -> String? {
+        let text = (quote + " " + detail).lowercased()
+        guard sanitizedText(text, maxLength: 300, minLength: 4) != nil else { return nil }
+        if ["依赖", "对方", "接口未就绪", "等待回复", "等排期", "上游", "联调", "审批"].contains(where: text.contains) {
+            return RecallLocalization.both("外部依赖与等待确认", "External dependency")
+        }
+        if ["权限", "证书", "签名", "环境", "配置", "xcode", "沙盒"].contains(where: text.contains) {
+            return RecallLocalization.both("环境与权限限制", "Environment & permissions")
+        }
+        if ["方案未定", "没想好", "纠结", "还没定", "不确定", "取舍"].contains(where: text.contains) {
+            return RecallLocalization.both("关键方案未拍板", "Pending design decision")
+        }
+        if ["缺少数据", "信息不足", "复现不了", "原因不明", "定位不到"].contains(where: text.contains) {
+            return RecallLocalization.both("信息或复现条件不足", "Insufficient data")
+        }
+        if ["blocked", "受阻", "卡住"].contains(status.lowercased()) {
+            return RecallLocalization.both("推进受阻", "Execution blocked")
+        }
+        return nil
+    }
+
+    private static func extractStance(
+        from evidence: MemoryEvidence,
+        unit: LedgerUnit,
+        topicUUID: UUID?,
+        topicTitle: String?,
+        day: LocalDay,
+        summaryID: UUID? = nil
+    ) -> StanceSnapshot? {
+        guard let clean = sanitizedText(evidence.quote, maxLength: 220, minLength: 6) else { return nil }
+
+        let assumptionMarkers = ["假设", "前提是", "应该会", "大概会", "估计会", "肯定能", "大概率", "预计会", "assuming", "i assume"]
+        let decisionMarkers = ["决定", "放弃", "改为", "改用", "不再", "选定", "定为", "拍板", "转向", "decided to", "switched to"]
+        let judgmentMarkers = ["我认为", "我觉得", "我判断", "应该", "不应该", "必须", "不能", "其实", "原来", "本质上", "关键在于", "足够", "不够用"]
+        let planMarkers = ["我打算", "准备先", "计划先", "接下来先"]
+
+        let kind: StanceSnapshot.Kind
+        if assumptionMarkers.contains(where: { clean.localizedCaseInsensitiveContains($0) }) {
+            kind = .assumption
+        } else if decisionMarkers.contains(where: { clean.localizedCaseInsensitiveContains($0) }) {
+            kind = .decision
+        } else if judgmentMarkers.contains(where: { clean.localizedCaseInsensitiveContains($0) }) {
+            kind = .judgment
+        } else if planMarkers.contains(where: { clean.localizedCaseInsensitiveContains($0) }) {
+            kind = .plan
+        } else {
+            return nil
+        }
+
+        // 纯疑问句若不带明确判断词，归为问题线而非观点快照
+        if (clean.hasSuffix("？") || clean.hasSuffix("?")) && kind != .assumption && !decisionMarkers.contains(where: clean.contains) {
+            return nil
+        }
+
+        return buildStanceSnapshot(
+            statement: clean,
+            kind: kind,
+            mentionedAlternatives: nil,
+            evidence: evidence,
+            unit: unit,
+            topicUUID: topicUUID,
+            topicTitle: topicTitle,
+            day: day,
+            summaryID: summaryID
+        )
+    }
+
+    private static func buildStanceSnapshot(
+        statement clean: String,
+        kind: StanceSnapshot.Kind,
+        mentionedAlternatives: Bool?,
+        evidence: MemoryEvidence,
+        unit: LedgerUnit,
+        topicUUID: UUID?,
+        topicTitle: String?,
+        day: LocalDay,
+        summaryID: UUID?
+    ) -> StanceSnapshot? {
+        let certainty: String?
+        if ["肯定", "必须", "一定", "绝不", "绝对"].contains(where: clean.contains) {
+            certainty = RecallLocalization.both("肯定", "Certain")
+        } else if ["怀疑", "不确定", "未必", "存疑"].contains(where: clean.contains) {
+            certainty = RecallLocalization.both("怀疑", "Doubtful")
+        } else if ["倾向", "应该", "大概率", "大概", "估计"].contains(where: clean.contains) {
+            certainty = RecallLocalization.both("倾向", "Leaning")
+        } else {
+            certainty = nil
+        }
+
+        let altContext = clean + " " + unit.detail
+        let alternativeMarkers = ["对比", "备选", "方案a", "方案一", "方案 1", "还是选", "权衡", "相比", "替代方案", "vs", "alternative", "option"]
+        let hasAlternatives = mentionedAlternatives ?? alternativeMarkers.contains { altContext.localizedCaseInsensitiveContains($0) }
+
+        let subjectLabel: String
+        let subjectKey: String
+        if let topicUUID, let title = topicTitle, !title.isEmpty {
+            subjectKey = "topic:\(topicUUID.uuidString)"
+            subjectLabel = title
+        } else if let title = topicTitle?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty {
+            subjectKey = "concept:\(DailyKnowledgeEngine.topicKey(title))"
+            subjectLabel = title
+        } else {
+            let terms = QuestionTerms.topicTerms(unit.title + " " + clean)
+            guard let head = terms.first(where: { $0.count >= 2 }) else { return nil }
+            subjectKey = "concept:\(DailyKnowledgeEngine.topicKey(head))"
+            subjectLabel = head
+        }
+
+        return StanceSnapshot(
+            subjectKey: subjectKey,
+            subjectLabel: subjectLabel,
+            topicID: topicUUID,
+            statement: clean,
+            kind: kind,
+            certainty: certainty,
+            hasAlternatives: hasAlternatives,
+            day: day,
+            evidence: [evidence],
+            originSummaryIDs: summaryID.map { [$0] } ?? [],
+            createdAt: evidence.recordedAt
+        )
+    }
+
+    // MARK: - Reconciliation & Merging
+
+    private static func reconcileResolutionsAndAssumptions(
+        unit: LedgerUnit,
+        topicUUID: UUID?,
+        day: LocalDay,
+        userEvidences: [MemoryEvidence],
+        into cognition: inout CognitionState
+    ) {
+        let combinedQuotes = userEvidences.map(\.quote).joined(separator: " ")
+        let isCompleted = isCompletedStatus(unit.status) || isResolutionStatement(combinedQuotes)
+        let unitTerms = Set(QuestionTerms.topicTerms(unit.title + " " + combinedQuotes))
+
+        if isCompleted, let primaryEvidence = userEvidences.first {
+            for i in cognition.threads.indices {
+                guard cognition.threads[i].isActiveOpen(at: primaryEvidence.recordedAt),
+                      cognition.threads[i].origin != .recurringBlocker else { continue }
+                let lastSort = cognition.threads[i].mentionDays.map(\.sortKey).max() ?? 0
+                guard day.sortKey >= lastSort else { continue }
+                let sameTopic = topicUUID != nil && cognition.threads[i].topicIDs.contains(topicUUID!)
+                let coreTerms = Set(QuestionTerms.topicTerms(questionCore(cognition.threads[i].question)))
+                let quoteOnlyTerms = Set(QuestionTerms.topicTerms(combinedQuotes))
+                let overlap = coreTerms.intersection(quoteOnlyTerms).count
+                if (sameTopic && overlap >= 1) || overlap >= 2 {
+                    cognition.threads[i].state = .answered
+                    cognition.threads[i].resolution = String(primaryEvidence.quote.prefix(160))
+                    cognition.threads[i].resolutionSourceID = primaryEvidence.captureID
+                    cognition.threads[i].updatedAt = primaryEvidence.recordedAt
+                }
+            }
+        }
+
+        if verificationMarkers.contains(where: { combinedQuotes.localizedCaseInsensitiveContains($0) }),
+           let primaryEvidence = userEvidences.first {
+            for i in cognition.stances.indices where cognition.stances[i].kind == .assumption && cognition.stances[i].verifiedAt == nil {
+                guard day.sortKey >= cognition.stances[i].day.sortKey else { continue }
+                let sameTopic = topicUUID != nil && cognition.stances[i].topicID == topicUUID
+                let stanceTerms = Set(QuestionTerms.topicTerms(cognition.stances[i].statement))
+                if sameTopic || stanceTerms.intersection(unitTerms).count >= 2 {
+                    cognition.stances[i].verifiedAt = primaryEvidence.recordedAt
+                    cognition.stances[i].verificationNote = String(primaryEvidence.quote.prefix(140))
+                }
+            }
+        }
+    }
+
+    static func mergeThread(
+        question: String,
+        origin: CognitiveThread.Origin,
+        blockerCategory: String?,
+        topicUUID: UUID?,
+        day: LocalDay,
+        evidence: MemoryEvidence,
+        summaryID: UUID? = nil,
+        now: Date,
+        into cognition: inout CognitionState
+    ) {
+        let candidateFullTerms = Set(QuestionTerms.topicTerms(question))
+        let candidateCoreTerms = Set(QuestionTerms.topicTerms(questionCore(question)))
+        var matchIndex: Int?
+
+        for i in cognition.threads.indices {
+            let existing = cognition.threads[i]
+            if existing.state == .dismissed { continue }
+            if origin == .recurringBlocker || existing.origin == .recurringBlocker {
+                if origin == .recurringBlocker && existing.origin == .recurringBlocker && existing.blockerCategory == blockerCategory {
+                    matchIndex = i
+                    break
+                }
+                continue
+            }
+            if DailyKnowledgeEngine.topicKey(existing.question) == DailyKnowledgeEngine.topicKey(question) {
+                matchIndex = i
+                break
+            }
+            let sameTopic = topicUUID != nil && existing.topicIDs.contains(topicUUID!)
+            if sameTopic {
+                let existingCoreTerms = Set(QuestionTerms.topicTerms(questionCore(existing.question)))
+                guard !candidateCoreTerms.isEmpty, !existingCoreTerms.isEmpty else { continue }
+                let overlap = Double(candidateCoreTerms.intersection(existingCoreTerms).count) / Double(min(candidateCoreTerms.count, existingCoreTerms.count))
+                if overlap >= 0.45 {
+                    matchIndex = i
+                    break
+                }
+            } else {
+                let existingFullTerms = Set(QuestionTerms.topicTerms(existing.question))
+                guard !candidateFullTerms.isEmpty, !existingFullTerms.isEmpty else { continue }
+                let overlap = Double(candidateFullTerms.intersection(existingFullTerms).count) / Double(min(candidateFullTerms.count, existingFullTerms.count))
+                if overlap >= 0.68 {
+                    matchIndex = i
+                    break
+                }
+            }
+        }
+
+        let evKey = CognitionState.evidenceSummaryKey(evidence)
+        if let idx = matchIndex {
+            if let topicUUID, !cognition.threads[idx].topicIDs.contains(topicUUID) {
+                cognition.threads[idx].topicIDs.append(topicUUID)
+            }
+            if !cognition.threads[idx].mentionDays.contains(day) {
+                cognition.threads[idx].mentionDays.append(day)
+                cognition.threads[idx].mentionDays.sort { $0.sortKey < $1.sortKey }
+            }
+            if !cognition.threads[idx].evidence.contains(where: { $0.captureID == evidence.captureID && $0.quote == evidence.quote }) {
+                cognition.threads[idx].evidence.append(evidence)
+            }
+            if let summaryID {
+                if !cognition.threads[idx].originSummaryIDs.contains(summaryID) {
+                    cognition.threads[idx].originSummaryIDs.append(summaryID)
+                }
+                cognition.threads[idx].evidenceSummaryMap[evKey] = summaryID
+            }
+            if cognition.threads[idx].state == .answered,
+               let lastSort = cognition.threads[idx].mentionDays.map(\.sortKey).max(),
+               day.sortKey > lastSort {
+                cognition.threads[idx].state = .open
+            }
+            cognition.threads[idx].updatedAt = max(cognition.threads[idx].updatedAt, now)
+        } else {
+            let created = CognitiveThread(
+                question: question,
+                blockerCategory: blockerCategory,
+                topicIDs: topicUUID.map { [$0] } ?? [],
+                mentionDays: [day],
+                state: .open,
+                origin: origin,
+                evidence: [evidence],
+                originSummaryIDs: summaryID.map { [$0] } ?? [],
+                evidenceSummaryMap: summaryID.map { [evKey: $0] } ?? [:],
+                createdAt: evidence.recordedAt,
+                updatedAt: now
+            )
+            cognition.threads.append(created)
+        }
+    }
+
+    static func mergeStance(_ stance: StanceSnapshot, into cognition: inout CognitionState) {
+        let normStmt = DailyKnowledgeEngine.topicKey(stance.statement)
+        if let idx = cognition.stances.firstIndex(where: {
+            $0.subjectKey == stance.subjectKey
+                && $0.day == stance.day
+                && DailyKnowledgeEngine.topicKey($0.statement) == normStmt
+        }) {
+            for ev in stance.evidence where !cognition.stances[idx].evidence.contains(where: { $0.captureID == ev.captureID && $0.quote == ev.quote }) {
+                cognition.stances[idx].evidence.append(ev)
+            }
+            // 若原快照是用户直接输入创建（originSummaryIDs 为空），保持为空以免被账本重抽误删
+            if !cognition.stances[idx].originSummaryIDs.isEmpty {
+                for sid in stance.originSummaryIDs where !cognition.stances[idx].originSummaryIDs.contains(sid) {
+                    cognition.stances[idx].originSummaryIDs.append(sid)
+                }
+            }
+            cognition.stances[idx].hasAlternatives = cognition.stances[idx].hasAlternatives || stance.hasAlternatives
+            return
+        }
+        cognition.stances.append(stance)
+    }
+
+    /// 通用过程动词与泛化短语停用词表，避免“页面调整 / 问题修复”等噪声降低跨界概念联系质量。
+    private static let genericProcessVerbs: [String] = [
+        "调整", "修复", "优化", "更新", "记录", "整理", "测试", "推进", "处理"
+    ]
+    private static let genericProcessNouns: [String] = [
+        "页面", "问题", "功能", "内容", "任务", "进度", "日常", "工作", "事项", "系统", "代码", "细节", "样式", "异常"
+    ]
+
+    public static func isGenericProcessConcept(_ term: String) -> Bool {
+        let trimmed = term.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return true }
+        let lower = trimmed.lowercased()
+        if genericProcessVerbs.contains(lower) || genericProcessNouns.contains(lower) {
+            return true
+        }
+        // 去掉所有通用过程动词与通用对象名词后，若剩余不足 2 个有效字则视为泛化过程词（如“页面调整”“问题修复”“功能优化”）
+        var stripped = lower
+        for word in genericProcessVerbs + genericProcessNouns {
+            stripped = stripped.replacingOccurrences(of: word, with: "")
+        }
+        let meaningful = stripped.filter { $0.isLetter || $0.isNumber }
+        return meaningful.count < 2
+    }
+
+    private static func extractConcepts(
+        from unit: LedgerUnit,
+        topicUUID: UUID?,
+        topicTitle: String?,
+        resolvedTopic: Topic?,
+        day: LocalDay,
+        summaryID: UUID? = nil,
+        into state: inout RecallState
+    ) -> Int {
+        guard let sampleEvidence = unit.allEvidences.first else { return 0 }
+        var candidates: [(label: String, aliases: [String])] = []
+
+        if let hint = unit.cognitionHint, !hint.concepts.isEmpty {
+            for rawConcept in hint.concepts.prefix(2) {
+                guard let clean = sanitizedText(rawConcept, maxLength: 30, minLength: 2),
+                      !isGenericProcessConcept(clean),
+                      !candidates.contains(where: { DailyKnowledgeEngine.topicKey($0.label) == DailyKnowledgeEngine.topicKey(clean) }) else {
+                    continue
+                }
+                candidates.append((clean, []))
+            }
+        } else {
+            if let topicTitle = topicTitle?.trimmingCharacters(in: .whitespacesAndNewlines),
+               let cleanTopic = sanitizedText(topicTitle, maxLength: 36, minLength: 2),
+               !isGenericProcessConcept(cleanTopic) {
+                candidates.append((cleanTopic, resolvedTopic?.aliases ?? []))
+            }
+
+            // 从条目标题提取高区分度核心词（排除人物实体与通用过程动词）
+            let personNames = Set(state.memoryKnowledge.entities.filter { $0.kind == "person" }.flatMap { [$0.name] + $0.aliases }.map(DailyKnowledgeEngine.topicKey))
+            let terms = QuestionTerms.topicTerms(unit.title)
+                .filter {
+                    $0.count >= 3
+                        && $0.count <= 18
+                        && !personNames.contains(DailyKnowledgeEngine.topicKey($0))
+                        && !isGenericProcessConcept($0)
+                }
+            for term in terms.prefix(2) {
+                if let cleanTerm = sanitizedText(term, maxLength: 30, minLength: 3),
+                   !candidates.contains(where: { DailyKnowledgeEngine.topicKey($0.label) == DailyKnowledgeEngine.topicKey(cleanTerm) }) {
+                    candidates.append((cleanTerm, []))
+                }
+            }
+        }
+
+        let projectUUID: UUID? = {
+            if let resolvedTopic {
+                if resolvedTopic.isProject { return resolvedTopic.id }
+                return resolvedTopic.parentID
+            }
+            return nil
+        }()
+        let validCategory = ["work", "personal", "learning"].contains(unit.category ?? "") ? unit.category : nil
+
+        var added = 0
+        for (label, aliases) in candidates {
+            let normKey = DailyKnowledgeEngine.topicKey(label)
+            guard normKey.count >= 2 else { continue }
+            let conceptID = "concept:" + normKey
+
+            if let idx = state.cognition.concepts.firstIndex(where: {
+                $0.id == conceptID || $0.aliases.contains(where: { DailyKnowledgeEngine.topicKey($0) == normKey })
+            }) {
+                for alias in aliases where !state.cognition.concepts[idx].aliases.contains(alias) {
+                    state.cognition.concepts[idx].aliases.append(alias)
+                }
+                if let topicUUID, !state.cognition.concepts[idx].topicIDs.contains(topicUUID) {
+                    state.cognition.concepts[idx].topicIDs.append(topicUUID)
+                }
+                if let projectUUID, !state.cognition.concepts[idx].projectIDs.contains(projectUUID) {
+                    state.cognition.concepts[idx].projectIDs.append(projectUUID)
+                }
+                if let validCategory, !state.cognition.concepts[idx].categories.contains(validCategory) {
+                    state.cognition.concepts[idx].categories.append(validCategory)
+                }
+                if day.sortKey < state.cognition.concepts[idx].firstSeen.sortKey {
+                    state.cognition.concepts[idx].firstSeen = day
+                }
+                if day.sortKey > state.cognition.concepts[idx].lastSeen.sortKey {
+                    state.cognition.concepts[idx].lastSeen = day
+                }
+                if !state.cognition.concepts[idx].evidence.contains(where: { $0.captureID == sampleEvidence.captureID }) {
+                    state.cognition.concepts[idx].evidence.append(sampleEvidence)
+                }
+                if let summaryID {
+                    if !state.cognition.concepts[idx].originSummaryIDs.contains(summaryID) {
+                        state.cognition.concepts[idx].originSummaryIDs.append(summaryID)
+                    }
+                    state.cognition.concepts[idx].evidenceSummaryMap[CognitionState.evidenceSummaryKey(sampleEvidence)] = summaryID
+                }
+            } else {
+                let evKey = CognitionState.evidenceSummaryKey(sampleEvidence)
+                let node = ConceptNode(
+                    id: conceptID,
+                    label: label,
+                    aliases: aliases,
+                    topicIDs: topicUUID.map { [$0] } ?? [],
+                    projectIDs: projectUUID.map { [$0] } ?? [],
+                    categories: validCategory.map { [$0] } ?? [],
+                    firstSeen: day,
+                    lastSeen: day,
+                    evidence: [sampleEvidence],
+                    originSummaryIDs: summaryID.map { [$0] } ?? [],
+                    evidenceSummaryMap: summaryID.map { [evKey: $0] } ?? [:]
+                )
+                state.cognition.concepts.append(node)
+                added += 1
+            }
+        }
+        return added
+    }
+}

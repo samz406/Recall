@@ -179,6 +179,12 @@ extension RecallState {
         self.projects = self.projects.compactMap { project in
             return project.evidenceIDs.contains(id) ? nil : project
         }
+        self.cognition.invalidateSources([id])
+        let liveSignalIDs = Set(self.cognition.signals.map(\.id))
+        self.attentionInbox.removeAll { notice in
+            guard notice.kind == .cognition, let sid = notice.signalID else { return false }
+            return !liveSignalIDs.contains(sid)
+        }
         return removed
     }
 

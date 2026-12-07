@@ -1,0 +1,254 @@
+import Foundation
+import RecallKit
+
+@MainActor
+extension RecallAppModel {
+    func topTodayCognitiveSignal(now: Date = .now) -> CognitiveSignal? {
+        guard state.cognition.settings.enabled, !state.cognition.settings.paused else { return nil }
+        let allowedIDs = Set(EvidenceAccess.records(state).map(\.id))
+        return state.cognition.signals
+            .filter { $0.kind != .reentryBrief && $0.isVisible(at: now) && $0.score >= 0.95 && Set($0.sourceIDs).isSubset(of: allowedIDs) }
+            .max { $0.score < $1.score }
+    }
+
+    func activeCognitionSignalCount(now: Date = .now) -> Int {
+        guard state.cognition.settings.enabled else { return 0 }
+        return state.cognition.signals.filter { $0.kind != .reentryBrief && $0.isVisible(at: now) && $0.state == .new }.count
+    }
+
+    func runCognitionIfNeeded(forceDetectors: Bool = false) {
+        guard !isPreview, state.cognition.settings.isRunningAllowed, cognitionTask == nil else { return }
+        isRunningCognition = true
+        let config = state.llmConfiguration
+        let canRefine = CognitionRefiner.canUseModel(in: state)
+        cognitionTask = Task(priority: .utility) { [weak self] in
+            guard let self else { return }
+            defer {
+                self.isRunningCognition = false
+                self.cognitionTask = nil
+            }
+            let responder: (any LLMResponding)? = canRefine ? (try? ModelResponderFactory.make(configuration: config)) : nil
+            do {
+                let outcome = try await self.store.processCognition(responder: responder, forceDetectors: forceDetectors)
+                guard !Task.isCancelled else { return }
+                self.state = await self.store.snapshot()
+                if let notice = outcome.proactiveNoticeToDeliver {
+                    try? await self.notificationScheduler.deliverNotice(
+                        title: notice.title,
+                        body: notice.body,
+                        identifier: "im.recall.app.cognition." + notice.id.uuidString
+                    )
+                }
+            } catch is CancellationError {
+                return
+            } catch {
+                self.recordError(error, source: "Cognition", message: "持续认知整理失败，已回退保留本地结果")
+                self.state = await self.store.snapshot()
+            }
+        }
+    }
+
+    func updateCognitionSettings(_ settings: CognitionSettings, clearWhenDisabled: Bool = false) {
+        if !settings.isRunningAllowed {
+            cognitionTask?.cancel()
+            cognitionTask = nil
+            isRunningCognition = false
+        }
+        Task {
+            do {
+                try await store.updateCognitionSettings(settings, clearDataWhenDisabled: clearWhenDisabled)
+                state = await store.snapshot()
+                if settings.isRunningAllowed {
+                    runCognitionIfNeeded(forceDetectors: true)
+                }
+            } catch {
+                recordError(error, source: "Cognition", message: "保存认知服务设置失败")
+            }
+        }
+    }
+
+    func rebuildCognitionNow() {
+        cognitionTask?.cancel()
+        cognitionTask = nil
+        let taskID = beginTask(
+            RecallLocalization.both("重新分析认知脉络", "Rebuild cognition"),
+            target: RecallLocalization.both("每日回顾账本", "Daily ledgers"),
+            phase: RecallLocalization.both("整理问题线与观点变化", "Extracting threads and stances"),
+            retry: { [weak self] in self?.rebuildCognitionNow() }
+        )
+        isRunningCognition = true
+        let config = state.llmConfiguration
+        let canRefine = CognitionRefiner.canUseModel(in: state)
+        cognitionTask = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                self.isRunningCognition = false
+                self.cognitionTask = nil
+            }
+            let responder: (any LLMResponding)? = canRefine ? (try? ModelResponderFactory.make(configuration: config)) : nil
+            do {
+                let outcome = try await self.store.rebuildCognition(responder: responder)
+                self.state = await self.store.snapshot()
+                let msg = RecallLocalization.both(
+                    "已从账本重建认知脉络，生成 \(outcome.generatedSignals.count) 条思考信号。",
+                    "Rebuilt cognition with \(outcome.generatedSignals.count) signals."
+                )
+                self.finishTask(taskID, state: .succeeded, message: msg)
+                self.noticeMessage = msg
+            } catch is CancellationError {
+                self.finishTask(taskID, state: .cancelled, message: RecallLocalization.both("已取消重新分析", "Cancelled"))
+            } catch {
+                self.recordError(error, source: "Cognition", message: "重建认知层失败")
+                self.finishTask(taskID, state: .failed, message: error.localizedDescription)
+            }
+        }
+    }
+
+    func clearCognitionDataNow() {
+        cognitionTask?.cancel()
+        cognitionTask = nil
+        isRunningCognition = false
+        Task {
+            do {
+                try await store.clearCognitionData()
+                reentryBriefByTopicID.removeAll()
+                state = await store.snapshot()
+                noticeMessage = RecallLocalization.both("已清除全部认知派生数据，原始记录与回顾不受影响。", "Cleared all cognitive derived data.")
+            } catch {
+                recordError(error, source: "Cognition", message: "清除认知数据失败")
+            }
+        }
+    }
+
+    func submitSignalFeedback(_ signal: CognitiveSignal, choice: SignalFeedbackChoice) {
+        Task {
+            do {
+                try await store.recordSignalFeedback(signalID: signal.id, choice: choice)
+                state = await store.snapshot()
+            } catch {
+                recordError(error, source: "Cognition", message: "保存思考信号反馈失败")
+            }
+        }
+    }
+
+    func markCognitiveSignalSeen(_ signalID: UUID) {
+        Task {
+            try? await store.markSignalSeen(signalID: signalID)
+            state = await store.snapshot()
+        }
+    }
+
+    func submitCognitionThought(_ input: CognitionThoughtInput) async -> Bool {
+        do {
+            let savedRecord = try await store.submitCognitionThought(input)
+            await refresh()
+            if input.mode == .thoughtOrStance || input.mode == .openQuestion,
+               let echo = CognitionDetectors.instantEcho(for: savedRecord, in: state) {
+                activeCognitionEcho = echo
+            }
+            runCognitionIfNeeded(forceDetectors: true)
+            return true
+        } catch {
+            recordError(error, source: "Cognition", message: error.localizedDescription)
+            noticeMessage = error.localizedDescription
+            return false
+        }
+    }
+
+    func applyCognitionEcho(_ echo: CognitionEcho) {
+        activeCognitionEcho = nil
+        Task {
+            do {
+                try await store.resolveCognitionEcho(echo)
+                state = await store.snapshot()
+                noticeMessage = RecallLocalization.both("已更新认知记录状态。", "Updated cognitive record.")
+            } catch {
+                recordError(error, source: "Cognition", message: "更新即时认知回响失败")
+            }
+        }
+    }
+
+    func dismissCognitionEcho() {
+        activeCognitionEcho = nil
+    }
+
+    func updateGoalFromDriftSignal(_ signal: CognitiveSignal, newGoalText: String) async -> Bool {
+        do {
+            _ = try await store.updateGoalFromAttentionDrift(signalID: signal.id, newGoalStatement: newGoalText)
+            await refresh()
+            noticeMessage = RecallLocalization.both("已更新主线目标，旧目标已归档为历史版本。", "Updated primary goal.")
+            return true
+        } catch {
+            recordError(error, source: "Cognition", message: error.localizedDescription)
+            noticeMessage = error.localizedDescription
+            return false
+        }
+    }
+
+    func convertSignalToReminder(_ signal: CognitiveSignal) {
+        // 仅在内存中构造草稿；用户取消提醒弹窗时零写入、零残留，确认时间后才落盘并计入北极星指标
+        reminderDraft = FileMemoryStore.makeReminderDraft(
+            from: signal,
+            existingReminders: state.reminders
+        )
+    }
+
+    func parkCognitiveThread(_ id: UUID, days: Int = 30) {
+        Task {
+            do {
+                try await store.parkThread(id: id, days: days)
+                state = await store.snapshot()
+            } catch {
+                recordError(error, source: "Cognition", message: "暂缓问题线失败")
+            }
+        }
+    }
+
+    func dismissCognitiveThread(_ id: UUID) {
+        Task {
+            do {
+                try await store.dismissThread(id: id)
+                state = await store.snapshot()
+            } catch {
+                recordError(error, source: "Cognition", message: "忽略问题线失败")
+            }
+        }
+    }
+
+    func reopenCognitiveThread(_ id: UUID) {
+        Task {
+            do {
+                try await store.reopenThread(id: id)
+                state = await store.snapshot()
+                runCognitionIfNeeded(forceDetectors: true)
+            } catch {
+                recordError(error, source: "Cognition", message: "重新开启问题线失败")
+            }
+        }
+    }
+
+    func checkReentryBrief(for topicID: String) {
+        guard state.cognition.settings.enabled else { return }
+        Task {
+            if let brief = try? await store.recordTopicOpenedForReentry(topicID: topicID) {
+                reentryBriefByTopicID[topicID] = brief
+                state = await store.snapshot()
+            }
+        }
+    }
+
+    func dismissReentryBrief(for topicID: String) {
+        reentryBriefByTopicID.removeValue(forKey: topicID)
+    }
+
+    func openThinkingWorkspace() {
+        openThinkingTabRequested = true
+        openMattersSectionRequested = true
+    }
+
+    func openEvidenceRecord(id: UUID) {
+        if let found = state.captures.first(where: { $0.id == id }) {
+            sourceToOpen = found
+        }
+    }
+}

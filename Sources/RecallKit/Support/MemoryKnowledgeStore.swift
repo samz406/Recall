@@ -321,6 +321,12 @@ extension RecallState {
         for i in weeklyReports.indices where !weeklyReports[i].sourceIDs.isDisjoint(with: sourceIDs) {
             weeklyReports[i].invalidate()
         }
+        cognition.invalidateSources(sourceIDs)
+        let liveSignalIDs = Set(cognition.signals.map(\.id))
+        attentionInbox.removeAll { notice in
+            guard notice.kind == .cognition, let sid = notice.signalID else { return false }
+            return !liveSignalIDs.contains(sid)
+        }
         conversationSummary = nil
         conversationSummaryCoveredMessageCount = messages.count
     }

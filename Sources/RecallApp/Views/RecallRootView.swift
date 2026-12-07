@@ -49,6 +49,7 @@ struct RecallRootView: View {
                                 Button(RecallLocalization.both("记录：", "Record: ") + target.appName) { model.record(rule: rule, targetOverride: target) }.disabled(model.isRecording || model.state.privacy.screenCapturePaused)
                             }
                             Button(RecallLocalization.both("写一条记录", "Write a record")) { model.showsTextEntry = true }
+                            Button(RecallLocalization.both("记下一个想法 / 问题…", "Record a thought or question…")) { model.showsThoughtComposer = true }
                             Button(RecallLocalization.both("保存剪贴板文字", "Save clipboard text")) { model.saveClipboard() }
                             Button(RecallLocalization.both("导入文件…", "Import files…")) { importFilesPanel() }
                             Button(RecallLocalization.both("会议记录", "Meeting moments")) { model.showsMeetingPanel = true }
@@ -101,6 +102,7 @@ struct RecallRootView: View {
         .sheet(isPresented: $model.showsOnboarding) { FirstMomentView().environmentObject(model) }
         .sheet(isPresented: $model.showsMeetingPanel) { MeetingMomentsSheet().environmentObject(model) }
         .sheet(isPresented: $model.showsTextEntry) { TextEvidenceEntrySheet().environmentObject(model) }
+        .sheet(isPresented: $model.showsThoughtComposer) { ThoughtComposerSheet().environmentObject(model) }
         .onChange(of: model.navigationRevision) { _, _ in
             let target = model.destination
             guard let target else { return }
@@ -321,6 +323,13 @@ private struct RecallNoticeAndUndoModifier: ViewModifier {
             }
             .animation(.easeInOut(duration: 0.22), value: model.noticeMessage)
             .animation(.easeInOut(duration: 0.2), value: model.topicActionUndo)
+            .animation(.easeInOut(duration: 0.22), value: model.activeCognitionEcho?.id)
+            .task(id: model.activeCognitionEcho?.id) {
+                guard let id = model.activeCognitionEcho?.id else { return }
+                try? await Task.sleep(for: .seconds(8))
+                guard !Task.isCancelled, model.activeCognitionEcho?.id == id else { return }
+                model.dismissCognitionEcho()
+            }
             .task(id: model.topicActionUndo?.id) {
                 guard let id = model.topicActionUndo?.id else { return }
                 try? await Task.sleep(for: .seconds(5))
@@ -413,6 +422,16 @@ private struct RecallNoticeAndUndoModifier: ViewModifier {
                 .padding(.bottom, 22)
                 .transition(.move(edge: .bottom).combined(with: .opacity))
                 .zIndex(110)
+        } else if let echo = model.activeCognitionEcho {
+            EchoToastBanner(
+                echo: echo,
+                onApply: { model.applyCognitionEcho(echo) },
+                onDismiss: { model.dismissCognitionEcho() }
+            )
+            .padding(.horizontal, 24)
+            .padding(.bottom, 22)
+            .transition(.move(edge: .bottom).combined(with: .opacity))
+            .zIndex(110)
         }
     }
 }
