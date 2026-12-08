@@ -89,7 +89,7 @@ public struct MemoryReadTools: Sendable {
     }
 
     /// Local search before the first plan. Candidates are interpreted entries, never raw screen text.
-    func preliminary(question: String, limit: Int = 6) -> [InterpretedEvidence.Entry] {
+    package func preliminary(question: String, limit: Int = 6) -> [InterpretedEvidence.Entry] {
         let allowed = allowedCaptures()
         let reviews = allowedReviews()
         let range = MemoryTimeRangeResolver().resolve(question, calendar: calendar)

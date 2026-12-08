@@ -148,7 +148,7 @@ public final class ConceptEmbeddingEngine: @unchecked Sendable {
         let byDimension = Dictionary(grouping: rawContextual, by: { $0.vector.count })
         for (_, group) in byDimension {
             let rawMap = Dictionary(uniqueKeysWithValues: group.map { ($0.conceptID, $0.vector) })
-            let centeredMap = rawMap.count >= 4 ? meanCentered(rawMap) : rawMap
+            let centeredMap = rawMap.count >= 8 ? meanCentered(rawMap) : rawMap
             for rec in group {
                 var updated = rec
                 updated.provider = "nl-contextual"

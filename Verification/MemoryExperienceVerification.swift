@@ -62,15 +62,14 @@ enum MemoryExperienceVerification {
         state = await reopened.snapshot()
         try expect(state.memoryKnowledge.claims.contains { $0.usable() && $0.sourceIDs.contains(first.citations[0]) }
             && !state.memoryKnowledge.claims.contains { $0.usable() && $0.sourceIDs.contains(second.citations[0]) }, "撤销操作影响了其他记忆")
-        let backup = storage.stateURL.appendingPathExtension("memory-backup")
-        try FileManager.default.moveItem(at: storage.stateURL, to: backup)
-        try FileManager.default.createDirectory(at: storage.stateURL, withIntermediateDirectories: false)
+        let lockURL = storage.rootURL.appendingPathComponent("archive.lock")
+        if FileManager.default.fileExists(atPath: lockURL.path) { try FileManager.default.removeItem(at: lockURL) }
+        try FileManager.default.createDirectory(at: lockURL, withIntermediateDirectories: false)
         guard let live = state.memoryKnowledge.claims.first(where: { $0.usable() && $0.kind.isPersonal }) else { throw Failure(errorDescription: "缺少失败回滚夹具") }
         do { try await reopened.retireMemory(id: live.id); throw Failure(errorDescription: "写盘失败未上报") }
         catch is Failure { throw Failure(errorDescription: "写盘失败未上报") } catch {}
         try expect(await reopened.snapshot().memoryKnowledge.claims.contains { $0.id == live.id && $0.usable() }, "写盘失败丢失了原记忆")
-        try FileManager.default.removeItem(at: storage.stateURL)
-        try FileManager.default.moveItem(at: backup, to: storage.stateURL)
+        try FileManager.default.removeItem(at: lockURL)
     }
     actor PeriodProbe: LLMResponding {
         let model = SummaryAccuracyVerification.PeriodModel()

@@ -1,0 +1,507 @@
+{
+  "attribution" : {
+    "falseTodoRate" : 0,
+    "holdoutFalseTodoRate" : 0,
+    "holdoutSpeakerF1" : 1,
+    "multiTopicSplitF1" : 0.6667,
+    "speakerAttributionF1" : 1,
+    "userActionPrecision" : 1
+  },
+  "cognition" : {
+    "holdoutNoiseSignalCount" : 0,
+    "holdoutSignalPrecision" : 1,
+    "noiseSignalCount" : 0,
+    "signalPrecision" : 1
+  },
+  "corpusVersion" : "synthetic-bilingual-v1",
+  "grounding" : {
+    "citationPrecision" : 1,
+    "citationRecall" : 1,
+    "hallucinationRejectionRate" : 1,
+    "holdoutHallucinationRejectionRate" : 1,
+    "supportedSentenceRetentionRate" : 1
+  },
+  "holdoutPerQuery" : {
+    "H-S1-001" : {
+      "hitAt3" : true,
+      "hitAt5" : true,
+      "hitAt8" : true,
+      "leaked" : false,
+      "rank" : 1
+    },
+    "H-S1-002" : {
+      "hitAt3" : true,
+      "hitAt5" : true,
+      "hitAt8" : true,
+      "leaked" : false,
+      "rank" : 1
+    },
+    "H-S1-003" : {
+      "hitAt3" : true,
+      "hitAt5" : true,
+      "hitAt8" : true,
+      "leaked" : false,
+      "rank" : 1
+    },
+    "H-S1-004" : {
+      "hitAt3" : true,
+      "hitAt5" : true,
+      "hitAt8" : true,
+      "leaked" : false,
+      "rank" : 1
+    },
+    "H-S1-005" : {
+      "hitAt3" : true,
+      "hitAt5" : true,
+      "hitAt8" : true,
+      "leaked" : false,
+      "rank" : 1
+    },
+    "H-S2-001" : {
+      "hitAt3" : true,
+      "hitAt5" : true,
+      "hitAt8" : true,
+      "leaked" : false,
+      "rank" : 1
+    },
+    "H-S2-002" : {
+      "hitAt3" : true,
+      "hitAt5" : true,
+      "hitAt8" : true,
+      "leaked" : false,
+      "rank" : 1
+    },
+    "H-S2-003" : {
+      "hitAt3" : false,
+      "hitAt5" : false,
+      "hitAt8" : false,
+      "leaked" : false
+    },
+    "H-S2-004" : {
+      "hitAt3" : true,
+      "hitAt5" : true,
+      "hitAt8" : true,
+      "leaked" : false,
+      "rank" : 3
+    },
+    "H-S2-005" : {
+      "hitAt3" : true,
+      "hitAt5" : true,
+      "hitAt8" : true,
+      "leaked" : false,
+      "rank" : 1
+    },
+    "H-S3-001" : {
+      "hitAt3" : true,
+      "hitAt5" : true,
+      "hitAt8" : true,
+      "leaked" : false,
+      "rank" : 2
+    },
+    "H-S3-002" : {
+      "hitAt3" : false,
+      "hitAt5" : false,
+      "hitAt8" : false,
+      "leaked" : false
+    },
+    "H-S3-003" : {
+      "hitAt3" : false,
+      "hitAt5" : false,
+      "hitAt8" : false,
+      "leaked" : false
+    },
+    "H-S3-004" : {
+      "hitAt3" : false,
+      "hitAt5" : false,
+      "hitAt8" : false,
+      "leaked" : false
+    },
+    "H-S3-005" : {
+      "hitAt3" : false,
+      "hitAt5" : false,
+      "hitAt8" : false,
+      "leaked" : false
+    },
+    "H-S4-001" : {
+      "hitAt3" : true,
+      "hitAt5" : true,
+      "hitAt8" : true,
+      "leaked" : false,
+      "rank" : 1
+    },
+    "H-S4-002" : {
+      "hitAt3" : true,
+      "hitAt5" : true,
+      "hitAt8" : true,
+      "leaked" : false,
+      "rank" : 1
+    },
+    "H-S4-003" : {
+      "hitAt3" : true,
+      "hitAt5" : true,
+      "hitAt8" : true,
+      "leaked" : false,
+      "rank" : 1
+    },
+    "H-S5-001" : {
+      "hitAt3" : true,
+      "hitAt5" : true,
+      "hitAt8" : true,
+      "leaked" : false,
+      "rank" : 1
+    },
+    "H-S5-002" : {
+      "hitAt3" : true,
+      "hitAt5" : true,
+      "hitAt8" : true,
+      "leaked" : false,
+      "rank" : 1
+    },
+    "H-S5-003" : {
+      "hitAt3" : true,
+      "hitAt5" : true,
+      "hitAt8" : true,
+      "leaked" : false,
+      "rank" : 1
+    }
+  },
+  "mode" : "deterministic-offline",
+  "perQuery" : {
+    "R-S1-001" : {
+      "hitAt3" : true,
+      "hitAt5" : true,
+      "hitAt8" : true,
+      "leaked" : false,
+      "rank" : 1
+    },
+    "R-S1-002" : {
+      "hitAt3" : true,
+      "hitAt5" : true,
+      "hitAt8" : true,
+      "leaked" : false,
+      "rank" : 1
+    },
+    "R-S1-003" : {
+      "hitAt3" : true,
+      "hitAt5" : true,
+      "hitAt8" : true,
+      "leaked" : false,
+      "rank" : 1
+    },
+    "R-S1-004" : {
+      "hitAt3" : true,
+      "hitAt5" : true,
+      "hitAt8" : true,
+      "leaked" : false,
+      "rank" : 1
+    },
+    "R-S1-005" : {
+      "hitAt3" : true,
+      "hitAt5" : true,
+      "hitAt8" : true,
+      "leaked" : false,
+      "rank" : 1
+    },
+    "R-S1-006" : {
+      "hitAt3" : true,
+      "hitAt5" : true,
+      "hitAt8" : true,
+      "leaked" : false,
+      "rank" : 1
+    },
+    "R-S1-007" : {
+      "hitAt3" : true,
+      "hitAt5" : true,
+      "hitAt8" : true,
+      "leaked" : false,
+      "rank" : 1
+    },
+    "R-S1-008" : {
+      "hitAt3" : true,
+      "hitAt5" : true,
+      "hitAt8" : true,
+      "leaked" : false,
+      "rank" : 1
+    },
+    "R-S1-009" : {
+      "hitAt3" : true,
+      "hitAt5" : true,
+      "hitAt8" : true,
+      "leaked" : false,
+      "rank" : 1
+    },
+    "R-S1-010" : {
+      "hitAt3" : true,
+      "hitAt5" : true,
+      "hitAt8" : true,
+      "leaked" : false,
+      "rank" : 1
+    },
+    "R-S2-001" : {
+      "hitAt3" : true,
+      "hitAt5" : true,
+      "hitAt8" : true,
+      "leaked" : false,
+      "rank" : 1
+    },
+    "R-S2-002" : {
+      "hitAt3" : false,
+      "hitAt5" : false,
+      "hitAt8" : false,
+      "leaked" : false
+    },
+    "R-S2-003" : {
+      "hitAt3" : false,
+      "hitAt5" : false,
+      "hitAt8" : false,
+      "leaked" : false
+    },
+    "R-S2-004" : {
+      "hitAt3" : false,
+      "hitAt5" : false,
+      "hitAt8" : false,
+      "leaked" : false
+    },
+    "R-S2-005" : {
+      "hitAt3" : true,
+      "hitAt5" : true,
+      "hitAt8" : true,
+      "leaked" : false,
+      "rank" : 1
+    },
+    "R-S2-006" : {
+      "hitAt3" : false,
+      "hitAt5" : false,
+      "hitAt8" : false,
+      "leaked" : false
+    },
+    "R-S2-007" : {
+      "hitAt3" : true,
+      "hitAt5" : true,
+      "hitAt8" : true,
+      "leaked" : false,
+      "rank" : 1
+    },
+    "R-S2-008" : {
+      "hitAt3" : false,
+      "hitAt5" : false,
+      "hitAt8" : false,
+      "leaked" : false
+    },
+    "R-S2-009" : {
+      "hitAt3" : false,
+      "hitAt5" : false,
+      "hitAt8" : false,
+      "leaked" : false
+    },
+    "R-S2-010" : {
+      "hitAt3" : true,
+      "hitAt5" : true,
+      "hitAt8" : true,
+      "leaked" : false,
+      "rank" : 1
+    },
+    "R-S3-001" : {
+      "hitAt3" : true,
+      "hitAt5" : true,
+      "hitAt8" : true,
+      "leaked" : false,
+      "rank" : 1
+    },
+    "R-S3-002" : {
+      "hitAt3" : true,
+      "hitAt5" : true,
+      "hitAt8" : true,
+      "leaked" : false,
+      "rank" : 3
+    },
+    "R-S3-003" : {
+      "hitAt3" : false,
+      "hitAt5" : false,
+      "hitAt8" : false,
+      "leaked" : false
+    },
+    "R-S3-004" : {
+      "hitAt3" : true,
+      "hitAt5" : true,
+      "hitAt8" : true,
+      "leaked" : false,
+      "rank" : 1
+    },
+    "R-S3-005" : {
+      "hitAt3" : false,
+      "hitAt5" : false,
+      "hitAt8" : false,
+      "leaked" : false
+    },
+    "R-S3-006" : {
+      "hitAt3" : false,
+      "hitAt5" : false,
+      "hitAt8" : false,
+      "leaked" : false
+    },
+    "R-S3-007" : {
+      "hitAt3" : false,
+      "hitAt5" : false,
+      "hitAt8" : false,
+      "leaked" : false
+    },
+    "R-S3-008" : {
+      "hitAt3" : false,
+      "hitAt5" : false,
+      "hitAt8" : false,
+      "leaked" : false
+    },
+    "R-S3-009" : {
+      "hitAt3" : false,
+      "hitAt5" : false,
+      "hitAt8" : false,
+      "leaked" : false
+    },
+    "R-S3-010" : {
+      "hitAt3" : false,
+      "hitAt5" : true,
+      "hitAt8" : true,
+      "leaked" : false,
+      "rank" : 4
+    },
+    "R-S4-001" : {
+      "hitAt3" : true,
+      "hitAt5" : true,
+      "hitAt8" : true,
+      "leaked" : false,
+      "rank" : 1
+    },
+    "R-S4-002" : {
+      "hitAt3" : true,
+      "hitAt5" : true,
+      "hitAt8" : true,
+      "leaked" : false,
+      "rank" : 1
+    },
+    "R-S4-003" : {
+      "hitAt3" : true,
+      "hitAt5" : true,
+      "hitAt8" : true,
+      "leaked" : false,
+      "rank" : 1
+    },
+    "R-S4-004" : {
+      "hitAt3" : true,
+      "hitAt5" : true,
+      "hitAt8" : true,
+      "leaked" : false,
+      "rank" : 1
+    },
+    "R-S4-005" : {
+      "hitAt3" : true,
+      "hitAt5" : true,
+      "hitAt8" : true,
+      "leaked" : false,
+      "rank" : 1
+    },
+    "R-S4-006" : {
+      "hitAt3" : true,
+      "hitAt5" : true,
+      "hitAt8" : true,
+      "leaked" : false,
+      "rank" : 1
+    },
+    "R-S4-007" : {
+      "hitAt3" : true,
+      "hitAt5" : true,
+      "hitAt8" : true,
+      "leaked" : false,
+      "rank" : 1
+    },
+    "R-S5-001" : {
+      "hitAt3" : true,
+      "hitAt5" : true,
+      "hitAt8" : true,
+      "leaked" : false,
+      "rank" : 1
+    },
+    "R-S5-002" : {
+      "hitAt3" : true,
+      "hitAt5" : true,
+      "hitAt8" : true,
+      "leaked" : false,
+      "rank" : 1
+    },
+    "R-S5-003" : {
+      "hitAt3" : true,
+      "hitAt5" : true,
+      "hitAt8" : true,
+      "leaked" : false,
+      "rank" : 1
+    },
+    "R-S5-004" : {
+      "hitAt3" : true,
+      "hitAt5" : true,
+      "hitAt8" : true,
+      "leaked" : false,
+      "rank" : 1
+    },
+    "R-S5-005" : {
+      "hitAt3" : true,
+      "hitAt5" : true,
+      "hitAt8" : true,
+      "leaked" : false,
+      "rank" : 1
+    },
+    "R-S5-006" : {
+      "hitAt3" : true,
+      "hitAt5" : true,
+      "hitAt8" : true,
+      "leaked" : false,
+      "rank" : 1
+    },
+    "R-S5-007" : {
+      "hitAt3" : true,
+      "hitAt5" : true,
+      "hitAt8" : true,
+      "leaked" : false,
+      "rank" : 1
+    }
+  },
+  "retrieval" : {
+    "excludedLeakageRate" : 0,
+    "holdoutExcludedLeakageRate" : 0,
+    "holdoutRecallAt5" : 0.7222,
+    "overallMRRAt10" : 0.6439,
+    "overallNDCGAt5" : 0.6557,
+    "overallRecallAt5" : 0.6909,
+    "slices" : {
+      "S1_exact_symbol" : {
+        "mrrAt10" : 1,
+        "recallAt3" : 1
+      },
+      "S2_semantic_paraphrase" : {
+        "ndcgAt5" : 0.5,
+        "recallAt5" : 0.5333,
+        "recallAt8" : 0.5333
+      },
+      "S3_bilingual_alias" : {
+        "mrrAt10" : 0.2056,
+        "recallAt5" : 0.3333
+      },
+      "S4_temporal_span" : {
+        "dateCoverageRate" : 1,
+        "recallAt8" : 1
+      },
+      "S5_privacy_isolation" : {
+        "excludedLeakageRate" : 0
+      }
+    }
+  },
+  "schemaVersion" : 1,
+  "storage" : {
+    "addCaptureBytesWritten" : 35930754,
+    "addCaptureMillis" : 295.33,
+    "coldStartDecodeMillis" : 329.11,
+    "coldStartFootprintMB" : 202.31,
+    "firstSyncIndexRowsWritten" : 0,
+    "mcpFirstRequestAfterChangeMillis" : 332.01,
+    "recordCount" : 10000
+  }
+}

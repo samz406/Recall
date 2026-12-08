@@ -504,23 +504,27 @@ public struct DailyCognitionHint: Codable, Hashable, Sendable {
     public var mentionedAlternatives: Bool?
     /// 1–2 个去除了“修复/优化/推进”等通用动词后的领域专有概念名（如“稀疏激活”“注意力预算”）
     public var concepts: [String]
+    /// 仅当原文包含我明确总结的跨任务工作原则、AI 协作边界或已验证的踩坑铁律时填写（独立陈述句，<=120字）
+    public var principleCandidate: String?
 
     public init(
         openQuestion: String? = nil,
         stanceKind: StanceSnapshot.Kind? = nil,
         stanceStatement: String? = nil,
         mentionedAlternatives: Bool? = nil,
-        concepts: [String] = []
+        concepts: [String] = [],
+        principleCandidate: String? = nil
     ) {
         self.openQuestion = openQuestion
         self.stanceKind = stanceKind
         self.stanceStatement = stanceStatement
         self.mentionedAlternatives = mentionedAlternatives
         self.concepts = concepts
+        self.principleCandidate = principleCandidate
     }
 
     private enum CodingKeys: String, CodingKey {
-        case openQuestion, stanceKind, stanceStatement, mentionedAlternatives, concepts
+        case openQuestion, stanceKind, stanceStatement, mentionedAlternatives, concepts, principleCandidate
     }
 
     public init(from decoder: Decoder) throws {
@@ -530,6 +534,7 @@ public struct DailyCognitionHint: Codable, Hashable, Sendable {
         stanceStatement = try c.decodeIfPresent(String.self, forKey: .stanceStatement)
         mentionedAlternatives = try c.decodeIfPresent(Bool.self, forKey: .mentionedAlternatives)
         concepts = try c.decodeIfPresent([String].self, forKey: .concepts) ?? []
+        principleCandidate = try c.decodeIfPresent(String.self, forKey: .principleCandidate)
     }
 }
 

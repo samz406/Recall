@@ -14,10 +14,12 @@ public struct RecallStorage: Sendable {
     public let rootURL: URL
     public let screenshotsURL: URL
     public let recentlyDeletedScreenshotsURL: URL
+    public let primaryDatabaseURL: URL
     public let stateURL: URL
     public let intelligenceDatabaseURL: URL
     public let reviewSchedulesURL: URL
     public let conversationURL: URL
+    public let legacyMigrationDirectoryURL: URL
 
     public init(fileManager: FileManager = .default) throws {
         guard let appSupport = fileManager.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else {
@@ -26,10 +28,12 @@ public struct RecallStorage: Sendable {
         rootURL = appSupport.appendingPathComponent("Recall", isDirectory: true)
         screenshotsURL = rootURL.appendingPathComponent("Screenshots", isDirectory: true)
         recentlyDeletedScreenshotsURL = rootURL.appendingPathComponent("Recently Deleted/Screenshots", isDirectory: true)
+        primaryDatabaseURL = rootURL.appendingPathComponent("recall.sqlite")
         stateURL = rootURL.appendingPathComponent("recall-state.json")
         intelligenceDatabaseURL = rootURL.appendingPathComponent("recall-intelligence.sqlite")
         reviewSchedulesURL = rootURL.appendingPathComponent("review-schedules.json")
         conversationURL = rootURL.appendingPathComponent("conversation.json")
+        legacyMigrationDirectoryURL = rootURL.appendingPathComponent("Recovery/pre-sqlite-migration", isDirectory: true)
         try fileManager.createDirectory(at: rootURL, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         try fileManager.setAttributes([.posixPermissions: 0o700], ofItemAtPath: rootURL.path)
         try fileManager.createDirectory(at: screenshotsURL, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
@@ -40,10 +44,12 @@ public struct RecallStorage: Sendable {
         self.rootURL = rootURL
         screenshotsURL = rootURL.appendingPathComponent("Screenshots", isDirectory: true)
         recentlyDeletedScreenshotsURL = rootURL.appendingPathComponent("Recently Deleted/Screenshots", isDirectory: true)
+        primaryDatabaseURL = rootURL.appendingPathComponent("recall.sqlite")
         stateURL = rootURL.appendingPathComponent("recall-state.json")
         intelligenceDatabaseURL = rootURL.appendingPathComponent("recall-intelligence.sqlite")
         reviewSchedulesURL = rootURL.appendingPathComponent("review-schedules.json")
         conversationURL = rootURL.appendingPathComponent("conversation.json")
+        legacyMigrationDirectoryURL = rootURL.appendingPathComponent("Recovery/pre-sqlite-migration", isDirectory: true)
         try fileManager.createDirectory(at: rootURL, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         try fileManager.setAttributes([.posixPermissions: 0o700], ofItemAtPath: rootURL.path)
         try fileManager.createDirectory(at: screenshotsURL, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
@@ -380,7 +386,9 @@ public actor FileMemoryStore {
     var activeDailyReviewDays: Set<Date> = []
     // Runtime identity prevents an in-flight answer from repopulating a cleared session.
     private var conversationID = UUID()
-    let intelligenceIndex: SQLiteIntelligenceIndex?
+    var archiveStore: SQLiteArchiveStore?
+    private var lastCommittedWriteGeneration: Int64 = 0
+    var intelligenceIndex: SQLiteIntelligenceIndex?
     private var indexNeedsRebuild = false
     /// Corrected copy reused by 问一问 until a memory write. Chat messages do not clear it.
     var personaRefreshInFlight = false
@@ -388,29 +396,37 @@ public actor FileMemoryStore {
     private var chatAnalysis: RecallState?
     private var startupMaintenancePending = false
     private var committedState: RecallState?
-    private var lastDiskDigest: String?
     var archiveRevision: UInt64 = 0
     /// Changes only when the set of captures or their searchable text changes. Chat writes,
     /// reminders and preferences do not bump it, so 问一问 can skip re-comparing every screenshot.
-    /// 各作用域的会话消息与上一轮来源，随 conversation.json 一起落盘。
+    /// 各作用域的会话消息与上一轮来源，保存在 `recall.sqlite` 的 `conversation_threads` / `conversation_messages` 表中。
     private var conversationArchive = ConversationArchive()
     private var captureDigest: Int?
     private var captureContentRev: UInt64 = 0
 
     public func captureContentRevision() -> UInt64 { captureContentRev }
 
-    private func refreshCaptureRevision() {
+    private static func computeCaptureDigest(_ captures: [CaptureRecord]) -> Int {
         var hasher = Hasher()
-        for capture in state.captures {
+        for capture in captures {
             hasher.combine(capture.id)
             hasher.combine(capture.searchableText)
         }
-        let digest = hasher.finalize()
-        if digest != captureDigest { captureDigest = digest; captureContentRev &+= 1 }
+        return hasher.finalize()
+    }
+
+    private func refreshCaptureRevision() -> Bool {
+        let digest = Self.computeCaptureDigest(state.captures)
+        if digest != captureDigest {
+            captureDigest = digest
+            captureContentRev &+= 1
+            return true
+        }
+        return false
     }
     var backgroundMaintenanceInFlight = false
     private var lastMaintenanceRevision: UInt64?
-    public private(set) var backupPending = false
+    public internal(set) var backupPending = false
 
     public init() throws {
         try self.init(storage: RecallStorage())
@@ -426,22 +442,105 @@ public actor FileMemoryStore {
     public init(storage: RecallStorage, deferMaintenance: Bool = false, credentials: any CredentialStore = KeychainCredentialStore.shared) throws {
         self.credentials = credentials
         self.storage = storage
+        let indexRebuildMarker = storage.rootURL.appendingPathComponent(".index-needs-rebuild")
+        if FileManager.default.fileExists(atPath: indexRebuildMarker.path) {
+            Self.removeSQLiteFiles(at: storage.intelligenceDatabaseURL)
+            try? FileManager.default.removeItem(at: indexRebuildMarker)
+            indexNeedsRebuild = true
+        }
         intelligenceIndex = try? SQLiteIntelligenceIndex(databaseURL: storage.intelligenceDatabaseURL)
         encoder = JSONEncoder()
-        // Compact output keeps the archive smaller, so every load and save reads or writes fewer bytes.
         encoder.outputFormatting = [.sortedKeys]
         encoder.dateEncodingStrategy = .iso8601
         decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
 
-        var initialDigest: String?
-        if FileManager.default.fileExists(atPath: storage.stateURL.path) {
+        let fm = FileManager.default
+        let primaryExists = fm.fileExists(atPath: storage.primaryDatabaseURL.path)
+        let legacyJSONExists = fm.fileExists(atPath: storage.stateURL.path)
+            && !SQLiteArchiveMigration.isPlaceholderJSON(at: storage.stateURL)
+
+        var shouldMigrateFromLegacy = false
+        if primaryExists {
+            do {
+                let validation = try SQLiteArchiveStore.validateDatabase(at: storage.primaryDatabaseURL)
+                if !validation.migrationCompleted && legacyJSONExists {
+                    shouldMigrateFromLegacy = true
+                } else if !validation.migrationCompleted {
+                    throw ArchiveReliabilityError.invalidArchive
+                }
+            } catch ArchiveReliabilityError.unsupportedVersion {
+                throw ArchiveReliabilityError.unsupportedVersion
+            } catch {
+                // Corrupt primary DB: never overwrite it; rethrow so recovery UI handles it.
+                throw error
+            }
+        } else if legacyJSONExists {
+            shouldMigrateFromLegacy = true
+        }
+
+        if primaryExists && !shouldMigrateFromLegacy {
+            let db = try SQLiteArchiveStore(databaseURL: storage.primaryDatabaseURL, readOnly: false)
+            let loaded = try db.loadState()
+            archiveStore = db
+            lastCommittedWriteGeneration = loaded.writeGeneration
+            var restoredState = loaded.state
+            var loadedConversation = loaded.conversationArchive ?? ConversationArchive()
+
+            // Compatibility: if a legacy conversation.json sidecar exists alongside recall.sqlite,
+            // absorb it cleanly (preserving no-evidence citation sanitization) and remove the sidecar.
+            var absorbedLegacyConversation = false
+            if var sidecar = ConversationStore.readArchive(from: storage.conversationURL, decoder: decoder) {
+                let active = sidecar.ensureActiveThread()
+                loadedConversation = sidecar
+                restoredState.messages = active.messages
+                if active.conversationSummary != nil || active.coveredMessageCount > 0 {
+                    restoredState.conversationSummary = active.conversationSummary
+                    restoredState.conversationSummaryCoveredMessageCount = active.coveredMessageCount
+                }
+                absorbedLegacyConversation = true
+            } else {
+                let active = loadedConversation.ensureActiveThread()
+                restoredState.messages = active.messages
+                if active.conversationSummary != nil || active.coveredMessageCount > 0 {
+                    restoredState.conversationSummary = active.conversationSummary
+                    restoredState.conversationSummaryCoveredMessageCount = active.coveredMessageCount
+                }
+            }
+            conversationArchive = loadedConversation
+
+            let preNormalize = restoredState
+            Self.applyStartupRuleAndTopicMigrations(to: &restoredState)
+            state = restoredState
+            committedState = preNormalize
+
+            if absorbedLegacyConversation {
+                let archiveSnapshot = loadedConversation
+                let currentGen = lastCommittedWriteGeneration
+                lastCommittedWriteGeneration = try ArchiveReliability.exclusive(storage) {
+                    try db.saveConversationArchive(archiveSnapshot, expectedGeneration: currentGen)
+                }
+                try? fm.removeItem(at: storage.conversationURL)
+            }
+            if !deferMaintenance {
+                SQLiteArchiveMigration.purgeExpiredLegacyMigrationIfNeeded(storage: storage)
+                do { try Self.scrubLegacyBackups(in: storage.rootURL) }
+                catch { credentialMaintenanceWarning = "Legacy backup cleanup failed; retry from Settings." }
+            }
+            if Self.stateNeedsStartupCommit(from: preNormalize, to: state) {
+                lastCommittedWriteGeneration = try Self.commitStartupDelta(
+                    storage: storage,
+                    from: preNormalize,
+                    to: state,
+                    db: db,
+                    expectedGeneration: lastCommittedWriteGeneration
+                )
+            }
+            committedState = state
+        } else if shouldMigrateFromLegacy {
             let data = try Data(contentsOf: storage.stateURL)
-            initialDigest = ArchiveReliability.digest(data)
             var restoredState = try ArchiveReliability.decode(data)
             Self.overlayNewerReviewSchedules(&restoredState, storage: storage, decoder: decoder)
-            // 会话消息以 sidecar 为准。旧存档里仍带消息时先写 sidecar，
-            // 下一次写盘就不再把它们放进主存档。
             if var archive = ConversationStore.readArchive(from: storage.conversationURL, decoder: decoder) {
                 let active = archive.ensureActiveThread()
                 conversationArchive = archive
@@ -456,11 +555,10 @@ public actor FileMemoryStore {
                     summary: restoredState.conversationSummary,
                     coveredCount: restoredState.conversationSummaryCoveredMessageCount ?? 0
                 )
-                try? ConversationStore.writeArchive(conversationArchive, to: storage.conversationURL, encoder: encoder)
             }
+
             if !restoredState.llmConfiguration.apiKey.isEmpty {
                 var config = restoredState.llmConfiguration
-                // A pre-ID archive must find the same Keychain item after an interrupted migration.
                 let json = try JSONSerialization.jsonObject(with: data) as? [String: Any]
                 let savedConfig = json?["llmConfiguration"] as? [String: Any]
                 if savedConfig?["connectionID"] == nil {
@@ -469,79 +567,87 @@ public actor FileMemoryStore {
                 do {
                     if try credentials.read(config.connectionID) == nil { try credentials.write(config.apiKey, id: config.connectionID) }
                     guard try credentials.read(config.connectionID) != nil else { throw CredentialError.unavailable }
-                    config.apiKey = ""; config.credentialReference = config.connectionID.uuidString; config.credentialRevision += 1
+                    config.apiKey = ""
+                    config.credentialReference = config.connectionID.uuidString
+                    config.credentialRevision += 1
                     restoredState.llmConfiguration = config
-                    initialDigest = try Self.write(restoredState, encoder: encoder, to: storage.stateURL, expectedDigest: initialDigest)
                 } catch {
                     pendingLegacyCredential = (config.connectionID, config.apiKey)
-                    config.apiKey = ""; config.credentialReference = nil; restoredState.llmConfiguration = config
+                    config.apiKey = ""
+                    config.credentialReference = nil
+                    restoredState.llmConfiguration = config
                     credentialMaintenanceWarning = "Credential migration pending. Local records are read-only until Keychain is available."
                 }
             }
-            if pendingLegacyCredential == nil && !deferMaintenance {
+
+            Self.applyStartupRuleAndTopicMigrations(to: &restoredState)
+
+            if pendingLegacyCredential != nil {
+                // Precondition (§2.5.0): NEVER migrate to SQLite while legacy credential migration is pending!
+                archiveStore = nil
+                state = restoredState
+                committedState = state
+                backupPending = false
+                indexNeedsRebuild = true
+                captureDigest = Self.computeCaptureDigest(restoredState.captures)
+                return
+            }
+
+            if !deferMaintenance {
                 do { try Self.scrubLegacyBackups(in: storage.rootURL) }
                 catch { credentialMaintenanceWarning = "Legacy backup cleanup failed; retry from Settings." }
             }
-            let existingTemplates = Set(restoredState.rules.map(\.template))
-            let missingRules = EventRule.defaults().filter { !existingTemplates.contains($0.template) }
-            if !missingRules.isEmpty {
-                restoredState.rules.append(contentsOf: missingRules)
+
+            let migrationConversation = conversationArchive
+            let migrated = try ArchiveReliability.exclusive(storage) {
+                try SQLiteArchiveMigration.migrate(
+                    state: restoredState,
+                    conversationArchive: migrationConversation,
+                    storage: storage
+                )
             }
-            // 仅迁移完全等于旧版默认值的提醒范围；用户手动调整过的规则保持不变。
-            let legacyReminderTemplates: Set<CaptureEventTemplate> = [.taskCommitment, .dailyReview]
-            let currentReminderTemplates = Set(restoredState.rules.filter(\.participatesInReminders).map(\.template))
-            if currentReminderTemplates == legacyReminderTemplates {
-                let nextDefaults = Dictionary(uniqueKeysWithValues: EventRule.defaults().map { ($0.template, $0.participatesInReminders) })
-                restoredState.rules = restoredState.rules.map { rule in
-                    var updated = rule
-                    updated.participatesInReminders = nextDefaults[rule.template] ?? rule.participatesInReminders
-                    return updated
+            archiveStore = migrated.store
+            lastCommittedWriteGeneration = migrated.writeGeneration
+            // Drop cold recognition lines from in-memory snapshot immediately after migration
+            for idx in restoredState.captures.indices {
+                if restoredState.captures[idx].recognition != nil {
+                    restoredState.captures[idx].hasRecognition = true
+                    restoredState.captures[idx].recognition = nil
                 }
-            }
-            let credentialsReady = pendingLegacyCredential == nil
-            if !deferMaintenance && credentialsReady {
-                initialDigest = try Self.write(restoredState, encoder: encoder, to: storage.stateURL, expectedDigest: initialDigest)
-            }
-            // 主题登记表首次迁移：只迁移有每日回顾的存档，重复运行得到同一组 ID。
-            if restoredState.topicRegistry.topics.isEmpty, !restoredState.dailySummaries.isEmpty {
-                let registry = TopicRegistry.migrated(from: restoredState)
-                if !registry.topics.isEmpty {
-                    restoredState.topicRegistry = registry
-                    // 一次性改写现有引用：合并组、完成标记、主题小结都改挂到稳定 ID，
-                    // 界面里的查找不用再关心旧键。
-                    for i in restoredState.topicReviews.indices {
-                        restoredState.topicReviews[i].id = registry.rewritten(restoredState.topicReviews[i].id)
-                    }
-                    for i in restoredState.matterCorrections.indices {
-                        if let topicID = restoredState.matterCorrections[i].topicID {
-                            restoredState.matterCorrections[i].topicID = registry.rewritten(topicID)
-                        }
-                    }
-                    for i in restoredState.topicGroups.indices {
-                        restoredState.topicGroups[i].memberIDs = restoredState.topicGroups[i].memberIDs.map { registry.rewritten($0) }
-                    }
-                    do { initialDigest = try Self.write(restoredState, encoder: encoder, to: storage.stateURL, expectedDigest: initialDigest) }
-                    catch { credentialMaintenanceWarning = "Topic registry migration pending. Saved topics remain readable." }
-                }
-            }
-            let resetLegacy = restoredState.resetLegacyAboutMeDataIfNeeded()
-            let prunedCorrupted = restoredState.pruneCorruptedPersonalDirectivesIfNeeded()
-            if resetLegacy || prunedCorrupted {
-                do { initialDigest = try Self.write(restoredState, encoder: encoder, to: storage.stateURL, expectedDigest: initialDigest) }
-                catch { credentialMaintenanceWarning = "Personal context cleanup pending." }
             }
             state = restoredState
+            committedState = state
         } else {
-            guard ArchiveReliability.backups(storage).isEmpty else { throw ArchiveReliabilityError.missingPrimary }
-            state = RecallState()
-            initialDigest = try Self.write(state, encoder: encoder, to: storage.stateURL, requireMissing: true)
+            // Neither valid recall.sqlite nor non-placeholder recall-state.json exists.
+            guard ArchiveReliability.backups(storage).isEmpty else {
+                throw ArchiveReliabilityError.missingPrimary
+            }
+            let fresh = RecallState()
+            let freshConversation = conversationArchive
+            let (db, gen) = try ArchiveReliability.exclusive(storage) { () -> (SQLiteArchiveStore, Int64) in
+                guard !fm.fileExists(atPath: storage.primaryDatabaseURL.path) else {
+                    throw ArchiveReliabilityError.changedExternally
+                }
+                let created = try SQLiteArchiveStore(databaseURL: storage.primaryDatabaseURL, readOnly: false)
+                let initialGen = try created.bulkWriteInitial(
+                    state: fresh,
+                    conversationArchive: freshConversation,
+                    markCompleted: true
+                )
+                _ = try? ArchiveReliability.refreshSQLiteMirror(from: created, storage: storage)
+                try SQLiteArchiveMigration.writePlaceholderJSON(to: storage.stateURL)
+                return (created, initialGen)
+            }
+            archiveStore = db
+            lastCommittedWriteGeneration = gen
+            state = fresh
+            committedState = fresh
         }
-        committedState = state
-        lastDiskDigest = initialDigest
-        if let lastDiskDigest {
-            backupPending = !FileManager.default.fileExists(atPath: storage.rootURL.appendingPathComponent("Recovery/latest-" + lastDiskDigest + ".json").path)
-        }
-        if pendingLegacyCredential != nil { indexNeedsRebuild = true; return }
+
+        backupPending = !ArchiveReliability.hasValidSQLiteMirror(storage)
+        captureDigest = Self.computeCaptureDigest(state.captures)
+        captureContentRev = 1
+
         // Withdraw invalid original sources before displaying or rebuilding the archive.
         let loaded = state
         let invalid = Set(loaded.matterCorrections.filter { $0.kind == .notMine || $0.kind == .inaccurate }.flatMap(\.evidenceIDs))
@@ -571,10 +677,162 @@ public actor FileMemoryStore {
                 })
             }
         }
-        lastDiskDigest = try Self.write(state, encoder: encoder, to: storage.stateURL, expectedDigest: lastDiskDigest)
-        do { try intelligenceIndex?.replace(with: state) } catch { indexNeedsRebuild = true }
+        if let db = archiveStore, let prev = committedState, Self.stateNeedsStartupCommit(from: prev, to: state) {
+            lastCommittedWriteGeneration = try Self.commitStartupDelta(
+                storage: storage,
+                from: prev,
+                to: state,
+                db: db,
+                expectedGeneration: lastCommittedWriteGeneration
+            )
+            captureDigest = Self.computeCaptureDigest(state.captures)
+        }
+        if indexNeedsRebuild {
+            do {
+                try intelligenceIndex?.replace(with: state)
+                indexNeedsRebuild = false
+            } catch {
+                indexNeedsRebuild = true
+            }
+        } else {
+            do { try intelligenceIndex?.synchronize(with: state) } catch { indexNeedsRebuild = true }
+        }
         committedState = state
-        if let lastDiskDigest { backupPending = !FileManager.default.fileExists(atPath: storage.rootURL.appendingPathComponent("Recovery/latest-" + lastDiskDigest + ".json").path) }
+        backupPending = !ArchiveReliability.hasValidSQLiteMirror(storage)
+    }
+
+    private static func removeSQLiteFiles(at url: URL) {
+        for suffix in ["", "-wal", "-shm"] {
+            let file = URL(fileURLWithPath: url.path + suffix)
+            if FileManager.default.fileExists(atPath: file.path) {
+                try? FileManager.default.removeItem(at: file)
+            }
+        }
+    }
+
+    private static func applyStartupRuleAndTopicMigrations(to restoredState: inout RecallState) {
+        let existingTemplates = Set(restoredState.rules.map(\.template))
+        let missingRules = EventRule.defaults().filter { !existingTemplates.contains($0.template) }
+        if !missingRules.isEmpty {
+            restoredState.rules.append(contentsOf: missingRules)
+        }
+        let legacyReminderTemplates: Set<CaptureEventTemplate> = [.taskCommitment, .dailyReview]
+        let currentReminderTemplates = Set(restoredState.rules.filter(\.participatesInReminders).map(\.template))
+        if currentReminderTemplates == legacyReminderTemplates {
+            let nextDefaults = Dictionary(uniqueKeysWithValues: EventRule.defaults().map { ($0.template, $0.participatesInReminders) })
+            restoredState.rules = restoredState.rules.map { rule in
+                var updated = rule
+                updated.participatesInReminders = nextDefaults[rule.template] ?? rule.participatesInReminders
+                return updated
+            }
+        }
+        if restoredState.topicRegistry.topics.isEmpty, !restoredState.dailySummaries.isEmpty {
+            let registry = TopicRegistry.migrated(from: restoredState)
+            if !registry.topics.isEmpty {
+                restoredState.topicRegistry = registry
+                for i in restoredState.topicReviews.indices {
+                    restoredState.topicReviews[i].id = registry.rewritten(restoredState.topicReviews[i].id)
+                }
+                for i in restoredState.matterCorrections.indices {
+                    if let topicID = restoredState.matterCorrections[i].topicID {
+                        restoredState.matterCorrections[i].topicID = registry.rewritten(topicID)
+                    }
+                }
+                for i in restoredState.topicGroups.indices {
+                    restoredState.topicGroups[i].memberIDs = restoredState.topicGroups[i].memberIDs.map { registry.rewritten($0) }
+                }
+            }
+        }
+        _ = restoredState.resetLegacyAboutMeDataIfNeeded()
+        _ = restoredState.pruneCorruptedPersonalDirectivesIfNeeded()
+    }
+
+    private static func stateNeedsStartupCommit(from prev: RecallState, to next: RecallState) -> Bool {
+        if prev.rules != next.rules { return true }
+        if prev.captures != next.captures { return true }
+        if prev.dailySummaries != next.dailySummaries { return true }
+        if prev.weeklyReports != next.weeklyReports { return true }
+        if prev.reminders != next.reminders { return true }
+        if prev.memoryKnowledge.claims != next.memoryKnowledge.claims { return true }
+        if prev.memoryKnowledge.entities != next.memoryKnowledge.entities { return true }
+        if prev.memoryKnowledge.ledgerInputStamp != next.memoryKnowledge.ledgerInputStamp { return true }
+        if prev.matterCorrections != next.matterCorrections { return true }
+        if prev.topicReviews != next.topicReviews { return true }
+        if prev.topicGroups != next.topicGroups { return true }
+        if prev.topicRegistry.topics != next.topicRegistry.topics { return true }
+        if prev.personaTraits != next.personaTraits || prev.personaRefreshJobs != next.personaRefreshJobs { return true }
+        if prev.aboutMeCleanResetVersion != next.aboutMeCleanResetVersion { return true }
+        return false
+    }
+
+    private static func commitStartupDelta(
+        storage: RecallStorage,
+        from prev: RecallState,
+        to next: RecallState,
+        db: SQLiteArchiveStore,
+        expectedGeneration: Int64
+    ) throws -> Int64 {
+        let bumped = computeCaptureDigest(prev.captures) != computeCaptureDigest(next.captures)
+        return try ArchiveReliability.exclusive(storage) {
+            try db.commitDiff(
+                from: prev,
+                to: next,
+                expectedGeneration: expectedGeneration,
+                bumpCaptureRevision: bumped,
+                purgeDeleted: next.captures.count < prev.captures.count
+            )
+        }
+    }
+
+    // MARK: - Explicit Cold Table APIs (`capture_recognitions`)
+
+    public func loadRecognition(for captureID: UUID) throws -> CaptureRecognition? {
+        if let db = archiveStore {
+            return try db.loadRecognition(for: captureID)
+        }
+        return state.captures.first(where: { $0.id == captureID })?.recognition
+    }
+
+    public func setRecognition(_ recognition: CaptureRecognition, for captureID: UUID) throws {
+        guard pendingLegacyCredential == nil else { throw CredentialError.unavailable }
+        guard let idx = state.captures.firstIndex(where: { $0.id == captureID }) else { return }
+        guard let db = archiveStore else { throw CredentialError.unavailable }
+        let before = state
+        state.captures[idx].hasRecognition = true
+        state.captures[idx].recognition = nil
+        do {
+            lastCommittedWriteGeneration = try ArchiveReliability.exclusive(storage) {
+                try db.setRecognition(recognition, for: captureID, expectedGeneration: lastCommittedWriteGeneration)
+            }
+            committedState = state
+            archiveRevision &+= 1
+            backupPending = true
+        } catch {
+            state = before
+            throw error
+        }
+    }
+
+    public func clearRecognition(for captureID: UUID) throws {
+        guard pendingLegacyCredential == nil else { throw CredentialError.unavailable }
+        guard let idx = state.captures.firstIndex(where: { $0.id == captureID }) else { return }
+        guard let db = archiveStore else { throw CredentialError.unavailable }
+        let before = state
+        state.captures[idx].hasRecognition = false
+        state.captures[idx].recognition = nil
+        do {
+            try ArchiveReliability.exclusive(storage) {
+                try ArchiveReliability.removeAllMirrors(storage)
+                try ArchiveReliability.discardHistory(storage)
+                lastCommittedWriteGeneration = try db.clearRecognition(for: captureID, expectedGeneration: lastCommittedWriteGeneration)
+                backupPending = try !ArchiveReliability.refreshSQLiteMirror(from: db, storage: storage)
+            }
+            committedState = state
+            archiveRevision &+= 1
+        } catch {
+            state = before
+            throw error
+        }
     }
 
     /// Reads must not re-hash every recent review and its raw screenshots. Writes reconcile the profile.
@@ -1267,6 +1525,7 @@ public actor FileMemoryStore {
 
     public func saveReviewSchedule(_ schedule: ReviewSchedule, now: Date = .now) throws {
         guard schedule.isValid else { throw WeeklyReviewError.invalidTemplate }
+        guard pendingLegacyCredential == nil else { throw CredentialError.unavailable }
         let before = state
         var value = schedule
         let old = state.reviewSchedules.first { $0.id == value.id }
@@ -1274,16 +1533,19 @@ public actor FileMemoryStore {
         value.nextRunAt = value.nextTrigger(after: now); value.retryAfter = nil
         value.failureCount = 0; value.lastReportID = nil
         state.reviewSchedules.removeAll { $0.id == value.id }; state.reviewSchedules.append(value)
-        // The plan is a few hundred bytes. Rewriting the capture archive here blocks the save button
-        // for as long as it takes to encode and copy every stored record.
-        do { try writeReviewScheduleSidecar() } catch { state = before; throw error }
+        do {
+            try saveReviewScheduleDirectly(value)
+        } catch {
+            state = before
+            throw error
+        }
     }
 
     public func deleteReviewSchedule(id: UUID) throws {
         guard state.reviewSchedules.contains(where: { $0.id == id }) else { return }
         let before = state
         state.reviewSchedules.removeAll { $0.id == id }
-        do { try writeReviewScheduleSidecar() } catch { state = before; throw error }
+        do { try persistReviewState() } catch { state = before; throw error }
     }
 
     public func commitWeeklyReport(_ submitted: WeeklyReport, replacing id: UUID? = nil,
@@ -1552,8 +1814,14 @@ public actor FileMemoryStore {
         now: Date = .now
     ) throws -> RecentlyDeletedMemory? {
         let previousState = state
-        let removedCaptures = state.captures.filter { ids.contains($0.id) }
+        var removedCaptures = state.captures.filter { ids.contains($0.id) }
         guard !removedCaptures.isEmpty else { return nil }
+        // Hydrate cold recognition into the 7-day soft-delete bundle so restore recovers it completely.
+        if let db = archiveStore {
+            for idx in removedCaptures.indices where removedCaptures[idx].hasRecognition && removedCaptures[idx].recognition == nil {
+                removedCaptures[idx].recognition = try? db.loadRecognition(for: removedCaptures[idx].id)
+            }
+        }
         let actualIDs = Set(removedCaptures.map(\.id))
         let removedSummaries = state.dailySummaries.filter { !$0.sourceCaptureIDs.filter(actualIDs.contains).isEmpty }
         let removedMessages = state.messages.filter { $0.role == .assistant && !$0.citations.filter(actualIDs.contains).isEmpty }
@@ -1734,8 +2002,18 @@ public actor FileMemoryStore {
         }
         let transaction = state.recentlyDeletedMemories.remove(at: index)
         let captureIDs = Set(transaction.captures.map(\.id))
+        var restoredRecognitionUpserts: [UUID: CaptureRecognition] = [:]
+        var restoredCaptures: [CaptureRecord] = []
+        for var cap in transaction.captures {
+            if let rec = cap.recognition {
+                restoredRecognitionUpserts[cap.id] = rec
+                cap.hasRecognition = true
+                cap.recognition = nil
+            }
+            restoredCaptures.append(cap)
+        }
         state.captures.removeAll { captureIDs.contains($0.id) }
-        state.captures.append(contentsOf: transaction.captures)
+        state.captures.append(contentsOf: restoredCaptures)
         state.captures.sort { $0.createdAt > $1.createdAt }
         for summary in transaction.summaries {
             state.dailySummaries.removeAll { $0.id == summary.id || Calendar.current.isDate($0.day, inSameDayAs: summary.day) }
@@ -1793,7 +2071,7 @@ public actor FileMemoryStore {
         }
         do {
             for path in transaction.screenshotPaths { try storage.restoreScreenshot(relativePath: path) }
-            try persist()
+            try persist(recognitionUpserts: restoredRecognitionUpserts)
         } catch {
             state = previousState
             for path in transaction.screenshotPaths { try? storage.moveScreenshotToRecentlyDeleted(relativePath: path) }
@@ -1905,8 +2183,11 @@ public actor FileMemoryStore {
         conversationArchive = ConversationArchive()
         _ = conversationArchive.ensureActiveThread()
         do {
-            try persist()
-            try? ConversationStore.writeArchive(conversationArchive, to: storage.conversationURL, encoder: encoder)
+            try saveConversationArchiveToStore()
+            try persist(purgeDeleted: true)
+            if FileManager.default.fileExists(atPath: storage.conversationURL.path) {
+                try? FileManager.default.removeItem(at: storage.conversationURL)
+            }
         } catch {
             state = before
             conversationArchive = beforeArchive
@@ -1926,18 +2207,53 @@ public actor FileMemoryStore {
     }
 
     public func addCapture(_ capture: CaptureRecord) throws {
+        guard pendingLegacyCredential == nil else { throw CredentialError.unavailable }
         let before = state
-        state.captures.insert(capture, at: 0)
-        do { try persistAppended() } catch { state = before; throw error }
+        var inMemory = capture
+        if capture.recognition != nil {
+            inMemory.hasRecognition = true
+            inMemory.recognition = nil
+        }
+        state.captures.insert(inMemory, at: 0)
+        do {
+            try persistAppended(capture)
+        } catch {
+            state = before
+            throw error
+        }
     }
 
-    /// A new capture cannot change an existing source version, so existing reviews, feedback and
-    /// understanding stay valid. The whole-archive reconciliation in `persist()` runs on the
-    /// maintenance cycle (`organizeMemory`) instead of blocking every recording.
-    private func persistAppended() throws {
+    /// Direct single-row SQLite fast path for appending a capture (writes only 1 row + optional cold recognition).
+    private func persistAppended(_ rawCapture: CaptureRecord) throws {
         chatAnalysis = nil
         guard pendingLegacyCredential == nil else { throw CredentialError.unavailable }
-        try writeState()
+        guard let db = archiveStore else {
+            try writeState(recognitionUpserts: rawCapture.recognition.map { [rawCapture.id: $0] } ?? [:])
+            return
+        }
+        do {
+            captureDigest = nil
+            captureContentRev &+= 1
+            try ArchiveReliability.exclusive(storage) {
+                lastCommittedWriteGeneration = try db.insertCapture(
+                    rawCapture,
+                    expectedGeneration: lastCommittedWriteGeneration
+                )
+            }
+            if !ArchiveReliability.hasValidSQLiteMirror(storage) {
+                _ = try ArchiveReliability.exclusive(storage) {
+                    backupPending = try !ArchiveReliability.refreshSQLiteMirror(from: db, storage: storage)
+                }
+            } else {
+                backupPending = true
+            }
+            committedState = state
+            archiveRevision &+= 1
+        } catch {
+            if let committedState { state = committedState }
+            chatAnalysis = nil
+            throw error
+        }
         guard !indexNeedsRebuild else { return }
         do { try intelligenceIndex?.synchronize(with: state) } catch { indexNeedsRebuild = true }
     }
@@ -1979,7 +2295,19 @@ public actor FileMemoryStore {
 
     private func removeCaptureState(id: UUID) -> CaptureRecord? { state.removeCaptureState(id: id) }
 
-    /// 会话消息单独写盘；不再重启整份存档的编码。
+    private func saveConversationArchiveToStore() throws {
+        guard pendingLegacyCredential == nil else { throw CredentialError.unavailable }
+        guard let db = archiveStore else { throw CredentialError.unavailable }
+        try ArchiveReliability.exclusive(storage) {
+            lastCommittedWriteGeneration = try db.saveConversationArchive(
+                conversationArchive,
+                expectedGeneration: lastCommittedWriteGeneration
+            )
+        }
+        archiveRevision &+= 1
+    }
+
+    /// 会话消息直接写入 SQLite `conversation_threads` / `conversation_messages` 表，不递增 `capture_revision`。
     /// 凭据迁移未完成时整份存档只读，这里同样要拦住，否则消息会在只读状态下落盘。
     private func persistConversation(touchUpdatedAt: Bool = true) throws {
         try Task.checkCancellation()
@@ -1990,7 +2318,7 @@ public actor FileMemoryStore {
             coveredCount: state.conversationSummaryCoveredMessageCount ?? 0,
             touchUpdatedAt: touchUpdatedAt
         )
-        try ConversationStore.writeArchive(conversationArchive, to: storage.conversationURL, encoder: encoder)
+        try saveConversationArchiveToStore()
     }
 
     /// 返回当前激活 Session 的稳定身份及其持久化的检索范围。
@@ -2007,7 +2335,7 @@ public actor FileMemoryStore {
         let previousArchive = conversationArchive
         do {
             conversationArchive.updateCurrentScope(topicID: canonicalTopicID, recentDays: recentDays)
-            try ConversationStore.writeArchive(conversationArchive, to: storage.conversationURL, encoder: encoder)
+            try saveConversationArchiveToStore()
         } catch {
             conversationArchive = previousArchive
             throw error
@@ -2031,7 +2359,7 @@ public actor FileMemoryStore {
             state.conversationSummaryCoveredMessageCount = thread.coveredMessageCount
             // 在途回答不应再写进新切换的会话。
             conversationID = UUID()
-            try ConversationStore.writeArchive(conversationArchive, to: storage.conversationURL, encoder: encoder)
+            try saveConversationArchiveToStore()
         } catch {
             state = previousState
             conversationArchive = previousArchive
@@ -2059,7 +2387,7 @@ public actor FileMemoryStore {
             state.conversationSummary = nil
             state.conversationSummaryCoveredMessageCount = 0
             conversationID = UUID()
-            try ConversationStore.writeArchive(conversationArchive, to: storage.conversationURL, encoder: encoder)
+            try saveConversationArchiveToStore()
             return fresh.id
         } catch {
             state = previousState
@@ -2090,7 +2418,7 @@ public actor FileMemoryStore {
             state.conversationSummary = thread.conversationSummary
             state.conversationSummaryCoveredMessageCount = thread.coveredMessageCount
             conversationID = UUID()
-            try ConversationStore.writeArchive(conversationArchive, to: storage.conversationURL, encoder: encoder)
+            try saveConversationArchiveToStore()
             return (thread.topicID, thread.recentDays)
         } catch {
             state = previousState
@@ -2106,7 +2434,7 @@ public actor FileMemoryStore {
         do {
             try persistConversation(touchUpdatedAt: false)
             guard conversationArchive.renameThread(id: id, customTitle: customTitle) else { return }
-            try ConversationStore.writeArchive(conversationArchive, to: storage.conversationURL, encoder: encoder)
+            try saveConversationArchiveToStore()
         } catch {
             conversationArchive = previousArchive
             throw error
@@ -2120,7 +2448,7 @@ public actor FileMemoryStore {
         do {
             try persistConversation(touchUpdatedAt: false)
             guard conversationArchive.setThreadPinned(id: id, isPinned: isPinned) else { return }
-            try ConversationStore.writeArchive(conversationArchive, to: storage.conversationURL, encoder: encoder)
+            try saveConversationArchiveToStore()
         } catch {
             conversationArchive = previousArchive
             throw error
@@ -2157,7 +2485,7 @@ public actor FileMemoryStore {
                 state.conversationSummaryCoveredMessageCount = deleted.active.coveredMessageCount
                 conversationID = UUID()
             }
-            try ConversationStore.writeArchive(conversationArchive, to: storage.conversationURL, encoder: encoder)
+            try saveConversationArchiveToStore()
             if !expiredClaims.isEmpty { try writeState() }
             return DeletedConversationUndoSnapshot(
                 thread: deleted.removed,
@@ -2196,7 +2524,7 @@ public actor FileMemoryStore {
                 state.conversationSummaryCoveredMessageCount = snapshot.thread.coveredMessageCount
                 conversationID = UUID()
             }
-            try ConversationStore.writeArchive(conversationArchive, to: storage.conversationURL, encoder: encoder)
+            try saveConversationArchiveToStore()
             if restoredClaim { try writeState() }
         } catch {
             state = previousState
@@ -2310,7 +2638,7 @@ public actor FileMemoryStore {
             conversationID = UUID()
         }
         do {
-            try ConversationStore.writeArchive(conversationArchive, to: storage.conversationURL, encoder: encoder)
+            try saveConversationArchiveToStore()
         } catch {
             state = previousState
             conversationArchive = previousArchive
@@ -2504,23 +2832,47 @@ public actor FileMemoryStore {
 
     public func prune(now: Date = .now) throws -> [String] {
         let previous = state
+        let previousHadRec = Set(previous.captures.filter(\.hadRecognitionData).map(\.id))
         var copy = state
         guard try copy.pruneExpiredSources(now: now) else { return state.memoryKnowledge.pendingScreenshotDeletions }
+        let clearedRecognitions = Set(copy.captures.filter { previousHadRec.contains($0.id) && !$0.hadRecognitionData }.map(\.id))
         state = copy
-        do { try persist() } catch { state = previous; throw error }
+        do {
+            try persist(recognitionClears: clearedRecognitions, purgeDeleted: true)
+        } catch {
+            state = previous
+            throw error
+        }
         return state.memoryKnowledge.pendingScreenshotDeletions
     }
 
-    func persist(preservingReviewsFrom previous: RecallState? = nil) throws {
+    func persist(
+        preservingReviewsFrom previous: RecallState? = nil,
+        recognitionClears: Set<UUID> = [],
+        recognitionUpserts: [UUID: CaptureRecognition] = [:],
+        purgeDeleted: Bool = false
+    ) throws {
         do {
             chatAnalysis = nil
             guard pendingLegacyCredential == nil else { throw CredentialError.unavailable }
             try state.reconcileForPersistence()
             if let previous { preserveReviewHistory(from: previous) }
-            try writeState()
-            // A full rebuild took ~70 s here and held every caller, including a question, behind it. Leave it to
-            // the background organize step, which rebuilds off this actor; lookups use the in-memory path meanwhile.
-            if !indexNeedsRebuild {
+            let didPurge = isDeletionCommit(
+                explicitPurge: purgeDeleted,
+                recognitionClears: recognitionClears
+            )
+            try writeState(
+                recognitionClears: recognitionClears,
+                recognitionUpserts: recognitionUpserts,
+                purgeDeleted: didPurge
+            )
+            if didPurge {
+                do {
+                    try intelligenceIndex?.synchronize(with: state, purgeDeletedText: true)
+                } catch {
+                    handleIndexPurgeFailure()
+                }
+            } else if !indexNeedsRebuild {
                 do { try intelligenceIndex?.synchronize(with: state) } catch { indexNeedsRebuild = true }
             }
         } catch {
@@ -2528,6 +2880,26 @@ public actor FileMemoryStore {
             chatAnalysis = nil
             throw error
         }
+    }
+
+    private func handleIndexPurgeFailure() {
+        indexNeedsRebuild = true
+        intelligenceIndex?.close()
+        Self.removeSQLiteFiles(at: storage.intelligenceDatabaseURL)
+        let marker = storage.rootURL.appendingPathComponent(".index-needs-rebuild")
+        try? Data("1".utf8).write(to: marker, options: .atomic)
+        intelligenceIndex = try? SQLiteIntelligenceIndex(databaseURL: storage.intelligenceDatabaseURL)
+    }
+
+    private func isDeletionCommit(explicitPurge: Bool, recognitionClears: Set<UUID>) -> Bool {
+        if explicitPurge || !recognitionClears.isEmpty || state.pendingRecoveryCleanup == true {
+            return true
+        }
+        if let prev = committedState {
+            if state.captures.count < prev.captures.count { return true }
+            if state.recentlyDeletedMemories.count < prev.recentlyDeletedMemories.count { return true }
+        }
+        return false
     }
 
     /// Only review-owned fields changed. Full reconciliation/index maintenance follows
@@ -2541,7 +2913,8 @@ public actor FileMemoryStore {
             if invalidateAnalysis { chatAnalysis = nil }
             guard pendingLegacyCredential == nil else { throw CredentialError.unavailable }
             try Task.checkCancellation()
-            let metrics = try writeState()
+            let didPurge = isDeletionCommit(explicitPurge: false, recognitionClears: [])
+            let metrics = try writeState(purgeDeleted: didPurge)
             if indexChanged { indexNeedsRebuild = true }
             return metrics
         } catch {
@@ -2551,20 +2924,7 @@ public actor FileMemoryStore {
         }
     }
 
-    @discardableResult
-    private static func withoutMessages(_ state: RecallState) -> RecallState {
-        var copy = state
-        copy.messages = []
-        return copy
-    }
-
-    private static func write(_ state: RecallState, encoder: JSONEncoder, to url: URL, expectedDigest: String? = nil, requireMissing: Bool = false) throws -> String {
-        let data = try encoder.encode(Self.withoutMessages(state))
-        _ = try ArchiveReliability.write(data, storage: RecallStorage(rootURL: url.deletingLastPathComponent()), expectedDigest: expectedDigest, requireMissing: requireMissing)
-        return ArchiveReliability.digest(data)
-    }
-
-    /// A newer sidecar wins on the next launch. A full archive write is newer than the sidecar, so its copy is used instead.
+    /// A newer sidecar wins on legacy JSON migration. Once migrated to SQLite, `review_schedules` is authoritative.
     private static func overlayNewerReviewSchedules(_ state: inout RecallState, storage: RecallStorage, decoder: JSONDecoder) {
         let sidecar = storage.reviewSchedulesURL
         guard FileManager.default.fileExists(atPath: sidecar.path),
@@ -2576,40 +2936,101 @@ public actor FileMemoryStore {
         state.reviewSchedules = saved.reviewSchedules
     }
 
-    private func writeReviewScheduleSidecar() throws {
+    private func saveReviewScheduleDirectly(_ schedule: ReviewSchedule) throws {
         chatAnalysis = nil
-        let data = try encoder.encode(ReviewScheduleSidecar(reviewSchedules: state.reviewSchedules))
-        let url = storage.reviewSchedulesURL
-        try ArchiveReliability.exclusive(storage) {
-            var isDirectory: ObjCBool = false
-            if FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory), isDirectory.boolValue {
-                throw CocoaError(.fileWriteUnknown)
-            }
-            try data.write(to: url, options: .atomic)
-            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        guard pendingLegacyCredential == nil else { throw CredentialError.unavailable }
+        guard let db = archiveStore else {
+            try writeState()
+            return
         }
+        try ArchiveReliability.exclusive(storage) {
+            lastCommittedWriteGeneration = try db.saveReviewSchedule(
+                schedule,
+                expectedGeneration: lastCommittedWriteGeneration
+            )
+        }
+        committedState = state
         archiveRevision &+= 1
+        backupPending = true
     }
 
     @discardableResult
-    private func writeState() throws -> ArchiveWriteMetrics {
+    private func writeState(
+        recognitionClears: Set<UUID> = [],
+        recognitionUpserts: [UUID: CaptureRecognition] = [:],
+        purgeDeleted: Bool = false
+    ) throws -> ArchiveWriteMetrics {
         do {
             state.reconcilePersonaProfile()
-            refreshCaptureRevision()
+            let captureRevBumped = refreshCaptureRevision()
             let started = Date.now
-            // 消息在 conversation.json 里，主存档不带，避免每条消息重写整份 OCR。
-            let data = try encoder.encode(Self.withoutMessages(state))
-            let encodeMs = Int(Date.now.timeIntervalSince(started) * 1000)
+
+            // If startup had pendingLegacyCredential and the user just completed credential migration,
+            // perform the deferred JSON -> SQLite migration now.
+            if archiveStore == nil {
+                guard pendingLegacyCredential == nil else { throw CredentialError.unavailable }
+                let migrated = try ArchiveReliability.exclusive(storage) {
+                    try SQLiteArchiveMigration.migrate(
+                        state: state,
+                        conversationArchive: conversationArchive,
+                        storage: storage
+                    )
+                }
+                archiveStore = migrated.store
+                lastCommittedWriteGeneration = migrated.writeGeneration
+                for idx in state.captures.indices where state.captures[idx].recognition != nil {
+                    state.captures[idx].hasRecognition = true
+                    state.captures[idx].recognition = nil
+                }
+                committedState = state
+                archiveRevision &+= 1
+                backupPending = !ArchiveReliability.hasValidSQLiteMirror(storage)
+                let elapsed = Int(Date.now.timeIntervalSince(started) * 1000)
+                return ArchiveWriteMetrics(encodeMilliseconds: 0, writeMilliseconds: elapsed, bytes: 0)
+            }
+
+            guard let db = archiveStore else { throw ArchiveReliabilityError.invalidArchive }
+            let previous = committedState ?? RecallState()
+            let effectivePurge = isDeletionCommit(explicitPurge: purgeDeleted, recognitionClears: recognitionClears)
             let writing = Date.now
-            backupPending = try !ArchiveReliability.write(data, storage: storage, expectedDigest: lastDiskDigest)
-            lastDiskDigest = ArchiveReliability.digest(data)
+
+            try ArchiveReliability.exclusive(storage) {
+                if effectivePurge {
+                    // Invalidate old mirrors & pre-migration JSON BEFORE commit so a crash can never resurrect deleted data.
+                    try ArchiveReliability.removeAllMirrors(storage)
+                    try ArchiveReliability.discardHistory(storage)
+                }
+                lastCommittedWriteGeneration = try db.commitDiff(
+                    from: previous,
+                    to: state,
+                    expectedGeneration: lastCommittedWriteGeneration,
+                    recognitionClears: recognitionClears,
+                    recognitionUpserts: recognitionUpserts,
+                    bumpCaptureRevision: captureRevBumped,
+                    purgeDeleted: effectivePurge
+                )
+                if effectivePurge {
+                    backupPending = try !ArchiveReliability.refreshSQLiteMirror(from: db, storage: storage)
+                } else if !ArchiveReliability.hasValidSQLiteMirror(storage) {
+                    backupPending = try !ArchiveReliability.refreshSQLiteMirror(from: db, storage: storage)
+                } else {
+                    backupPending = true
+                }
+            }
+
             committedState = state
             archiveRevision &+= 1
-            return ArchiveWriteMetrics(encodeMilliseconds: encodeMs, writeMilliseconds: Int(Date.now.timeIntervalSince(writing) * 1000), bytes: data.count)
+            let walURL = URL(fileURLWithPath: storage.primaryDatabaseURL.path + "-wal")
+            let walBytes = (try? FileManager.default.attributesOfItem(atPath: walURL.path)[.size] as? NSNumber)?.intValue ?? 0
+            return ArchiveWriteMetrics(
+                encodeMilliseconds: Int(writing.timeIntervalSince(started) * 1000),
+                writeMilliseconds: Int(Date.now.timeIntervalSince(writing) * 1000),
+                bytes: walBytes
+            )
         } catch {
             if let committedState { state = committedState }
-            if let lastDiskDigest { backupPending = !FileManager.default.fileExists(atPath: storage.rootURL.appendingPathComponent("Recovery/latest-" + lastDiskDigest + ".json").path) }
-            chatAnalysis = nil; indexNeedsRebuild = true
+            backupPending = !ArchiveReliability.hasValidSQLiteMirror(storage)
+            chatAnalysis = nil
             throw error
         }
     }

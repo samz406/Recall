@@ -72,8 +72,8 @@ enum AskPerformanceVerification {
         try expect(!answer.content.contains("已上线") && answer.content.contains("审批"), "不被支持的完成断言原样返回，或兜底没有展示已整理的事项")
     }
 
-    /// 每条消息原本都会编码整份存档（含全部 OCR）。消息改存 sidecar 后，
-    /// 主存档不再包含消息，重新打开也能读回。
+    /// 消息独立写入 SQLite `conversation_messages` 表，不递增 `captureContentRevision`，
+    /// 不再生成旧版 `conversation.json` sidecar，重新打开后完整读回。
     private static func messagesLiveInSidecar() async throws {
         let storage = try RecallStorage(rootURL: FileManager.default.temporaryDirectory.appendingPathComponent("recall-ask-sidecar-" + UUID().uuidString))
         defer { try? FileManager.default.removeItem(at: storage.rootURL) }
@@ -81,12 +81,12 @@ enum AskPerformanceVerification {
             let store = try verificationStore(storage: storage)
             try await store.addCapture(CaptureRecord(eventTemplate: .manualMoment, createdAt: .now, sourceAppName: "合成验证",
                 sourceBundleIdentifier: "example.ask-sidecar", contentHash: UUID().uuidString, ocrText: "ATLAS-CAPTURE-TEXT", textOrigin: .userInput))
+            let revBefore = await store.captureContentRevision()
             try await store.addMessage(ConversationMessage(role: .user, content: "SIDECAR-SYNTHETIC-1"))
+            let revAfter = await store.captureContentRevision()
+            try expect(revAfter == revBefore, "写入会话消息不应递增 captureContentRevision")
         }
-        let main = try String(contentsOf: storage.stateURL, encoding: .utf8)
-        try expect(!main.contains("SIDECAR-SYNTHETIC-1"), "消息不应再写入主存档")
-        try expect(main.contains("ATLAS-CAPTURE-TEXT"), "主存档仍应包含截图文本")
-        try expect(FileManager.default.fileExists(atPath: storage.conversationURL.path), "应生成会话 sidecar 文件")
+        try expect(!FileManager.default.fileExists(atPath: storage.conversationURL.path), "SQLite 权威存储下不应再生成 conversation.json sidecar")
 
         let reopened = try verificationStore(storage: storage)
         let messages = await reopened.snapshot().messages

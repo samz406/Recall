@@ -98,55 +98,167 @@ public enum ArchiveReliability {
         let values = try folder.resourceValues(forKeys: [.isSymbolicLinkKey])
         guard values.isSymbolicLink != true else { throw ArchiveReliabilityError.invalidBackup }
         return try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
-            .filter { $0.lastPathComponent.hasPrefix("latest-") && $0.pathExtension == "json" }
+            .filter {
+                $0.lastPathComponent.hasPrefix("latest-")
+                    && ($0.pathExtension == "sqlite" || $0.pathExtension == "json")
+            }
     }
+
+    static func hasValidSQLiteMirror(_ storage: RecallStorage) -> Bool {
+        guard let mirrors = try? managedMirrors(storage) else { return false }
+        return mirrors.contains { $0.pathExtension == "sqlite" && (try? checkedSQLiteBackup($0)) != nil }
+    }
+
+    /// Removes all managed mirrors (both `.sqlite` and legacy `.json`) inside `Recovery/`.
+    static func removeAllMirrors(_ storage: RecallStorage) throws {
+        for url in try managedMirrors(storage) {
+            try FileManager.default.removeItem(at: url)
+        }
+    }
+
+    /// Builds a fresh, checksum-verified `Recovery/latest-<sha256>.sqlite` mirror via `sqlite3_backup`.
+    /// Removes older mirrors before finalizing so a crash can never leave pre-deletion mirrors behind.
+    @discardableResult
+    static func refreshSQLiteMirror(from store: SQLiteArchiveStore, storage: RecallStorage) throws -> Bool {
+        let folder = directory(storage)
+        let fm = FileManager.default
+        try fm.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let tempURL = folder.appendingPathComponent("tmp-\(UUID().uuidString).sqlite")
+        defer {
+            if fm.fileExists(atPath: tempURL.path) { try? fm.removeItem(at: tempURL) }
+        }
+        do {
+            try store.backup(to: tempURL)
+            let data = try Data(contentsOf: tempURL)
+            let hash = digest(data)
+            let targetURL = folder.appendingPathComponent("latest-\(hash).sqlite")
+            try removeAllMirrors(storage)
+            if fm.fileExists(atPath: targetURL.path) { try fm.removeItem(at: targetURL) }
+            try fm.moveItem(at: tempURL, to: targetURL)
+            try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: targetURL.path)
+            return true
+        } catch {
+            return false
+        }
+    }
+
     public static func backups(_ storage: RecallStorage) -> [ArchiveBackup] {
-        ((try? managedMirrors(storage)) ?? []).compactMap { url in
-            guard let data = try? checkedBackup(url), let state = try? decode(data), state.llmConfiguration.apiKey.isEmpty else { return nil }
+        // Version gate: if primary DB is from a newer schema version, never offer downgrade backups.
+        if FileManager.default.fileExists(atPath: storage.primaryDatabaseURL.path) {
+            do {
+                _ = try SQLiteArchiveStore.validateDatabase(at: storage.primaryDatabaseURL)
+            } catch ArchiveReliabilityError.unsupportedVersion {
+                return []
+            } catch {
+                // Corrupt primary DB: proceed to list valid backups.
+            }
+        }
+        return ((try? managedMirrors(storage)) ?? []).compactMap { url -> ArchiveBackup? in
             let date = (try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
-            return ArchiveBackup(id: url.lastPathComponent, createdAt: date, captureCount: state.captures.count)
+            if url.pathExtension == "sqlite" {
+                guard let validation = try? checkedSQLiteBackup(url),
+                      validation.migrationCompleted,
+                      !validation.hasNonEmptyAPIKey else { return nil }
+                return ArchiveBackup(id: url.lastPathComponent, createdAt: date, captureCount: validation.captureCount)
+            } else {
+                guard let data = try? checkedBackup(url),
+                      let state = try? decode(data),
+                      state.llmConfiguration.apiKey.isEmpty else { return nil }
+                return ArchiveBackup(id: url.lastPathComponent, createdAt: date, captureCount: state.captures.count)
+            }
         }.sorted { $0.createdAt > $1.createdAt }
     }
+
     private static func checkedBackup(_ url: URL) throws -> Data {
         guard try url.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink != true else { throw ArchiveReliabilityError.invalidBackup }
         let data = try Data(contentsOf: url)
         guard url.lastPathComponent == "latest-" + digest(data) + ".json" else { throw ArchiveReliabilityError.invalidBackup }
         return data
     }
+
+    private static func checkedSQLiteBackup(_ url: URL) throws -> SQLiteArchiveValidation {
+        guard try url.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink != true else { throw ArchiveReliabilityError.invalidBackup }
+        let data = try Data(contentsOf: url)
+        guard url.lastPathComponent == "latest-" + digest(data) + ".sqlite" else { throw ArchiveReliabilityError.invalidBackup }
+        let validation = try SQLiteArchiveStore.validateDatabase(at: url)
+        guard !validation.hasNonEmptyAPIKey, validation.migrationCompleted else { throw ArchiveReliabilityError.invalidBackup }
+        return validation
+    }
+
     /// User-initiated only. Damaged bytes are isolated before replacement; no blank archive fallback.
     public static func restore(_ backup: ArchiveBackup, storage: RecallStorage) throws {
         try exclusive(storage) {
+            let fm = FileManager.default
             guard backup.id == URL(fileURLWithPath: backup.id).lastPathComponent,
                   try managedMirrors(storage).contains(where: { $0.lastPathComponent == backup.id }) else { throw ArchiveReliabilityError.invalidBackup }
-            let data = try checkedBackup(directory(storage).appendingPathComponent(backup.id))
-            let state = try decode(data)
-            guard state.llmConfiguration.apiKey.isEmpty else { throw ArchiveReliabilityError.invalidBackup }
+            let backupURL = directory(storage).appendingPathComponent(backup.id)
             let damaged = storage.rootURL.appendingPathComponent("Damaged Archives", isDirectory: true)
-            try FileManager.default.createDirectory(at: damaged, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-            var isolated: URL?
-            if FileManager.default.fileExists(atPath: storage.stateURL.path) {
-                let destination = damaged.appendingPathComponent(UUID().uuidString + ".bin")
-                // Move the original inode instead of making another plaintext copy of a potentially
-                // pre-migration archive. The original remains available if replacement fails.
-                try FileManager.default.moveItem(at: storage.stateURL, to: destination)
-                isolated = destination
-            }
-            do {
-                try data.write(to: storage.stateURL, options: .atomic)
-                // A restored archive is the schedule source of truth. A newer sidecar would put the old plan back.
-                if FileManager.default.fileExists(atPath: storage.reviewSchedulesURL.path) {
-                    try FileManager.default.removeItem(at: storage.reviewSchedulesURL)
+            try fm.createDirectory(at: damaged, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+
+            if backupURL.pathExtension == "sqlite" {
+                _ = try checkedSQLiteBackup(backupURL)
+                let batchID = UUID().uuidString
+                var isolatedPrimary: [(from: URL, to: URL)] = []
+                for suffix in ["", "-wal", "-shm"] {
+                    let src = URL(fileURLWithPath: storage.primaryDatabaseURL.path + suffix)
+                    guard fm.fileExists(atPath: src.path) else { continue }
+                    let dst = damaged.appendingPathComponent(batchID + ".sqlite" + suffix)
+                    try fm.moveItem(at: src, to: dst)
+                    isolatedPrimary.append((from: src, to: dst))
                 }
-            } catch {
-                if let isolated, !FileManager.default.fileExists(atPath: storage.stateURL.path) {
-                    try? FileManager.default.moveItem(at: isolated, to: storage.stateURL)
+                do {
+                    let staging = storage.rootURL.appendingPathComponent("recall.sqlite.restoring")
+                    if fm.fileExists(atPath: staging.path) { try? fm.removeItem(at: staging) }
+                    try fm.copyItem(at: backupURL, to: staging)
+                    try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: staging.path)
+                    try fm.moveItem(at: staging, to: storage.primaryDatabaseURL)
+                    try SQLiteArchiveMigration.writePlaceholderJSON(to: storage.stateURL)
+                    for stale in [storage.reviewSchedulesURL, storage.conversationURL] where fm.fileExists(atPath: stale.path) {
+                        try? fm.removeItem(at: stale)
+                    }
+                } catch {
+                    for pair in isolatedPrimary where !fm.fileExists(atPath: pair.from.path) {
+                        try? fm.moveItem(at: pair.to, to: pair.from)
+                    }
+                    throw error
                 }
-                throw error
+            } else {
+                let data = try checkedBackup(backupURL)
+                let state = try decode(data)
+                guard state.llmConfiguration.apiKey.isEmpty else { throw ArchiveReliabilityError.invalidBackup }
+                var isolatedJSON: URL?
+                if fm.fileExists(atPath: storage.stateURL.path) {
+                    let destination = damaged.appendingPathComponent(UUID().uuidString + ".bin")
+                    try fm.moveItem(at: storage.stateURL, to: destination)
+                    isolatedJSON = destination
+                }
+                // Remove any broken recall.sqlite* so the restored JSON becomes authoritative and re-migrates cleanly.
+                let batchID = UUID().uuidString
+                for suffix in ["", "-wal", "-shm"] {
+                    let src = URL(fileURLWithPath: storage.primaryDatabaseURL.path + suffix)
+                    if fm.fileExists(atPath: src.path) {
+                        try? fm.moveItem(at: src, to: damaged.appendingPathComponent(batchID + ".sqlite" + suffix))
+                    }
+                }
+                do {
+                    try data.write(to: storage.stateURL, options: .atomic)
+                    try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: storage.stateURL.path)
+                    if fm.fileExists(atPath: storage.reviewSchedulesURL.path) {
+                        try fm.removeItem(at: storage.reviewSchedulesURL)
+                    }
+                } catch {
+                    if let isolatedJSON, !fm.fileExists(atPath: storage.stateURL.path) {
+                        try? fm.moveItem(at: isolatedJSON, to: storage.stateURL)
+                    }
+                    throw error
+                }
             }
         }
     }
-    /// Remove application-managed legacy copies and damaged archives when content is withdrawn.
+
+    /// Remove application-managed legacy copies, pre-migration quarantine, and damaged archives when content is withdrawn.
     static func discardHistory(_ storage: RecallStorage) throws {
+        SQLiteArchiveMigration.purgeLegacyMigrationDirectory(storage: storage)
         for url in try FileManager.default.contentsOfDirectory(at: storage.rootURL, includingPropertiesForKeys: nil) {
             if url.lastPathComponent == "Damaged Archives" || (url.lastPathComponent.hasPrefix("recall-state.backup-") && url.pathExtension == "json") {
                 try FileManager.default.removeItem(at: url)

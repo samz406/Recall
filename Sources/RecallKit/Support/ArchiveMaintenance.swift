@@ -211,6 +211,7 @@ extension RecallState {
                 // Keep only the user's explicit agreement and minimal attribution, not the original screen.
                 self.captures[i].ocrText = directive.content
                 self.captures[i].recognition = nil
+                self.captures[i].hasRecognition = false
                 self.captures[i].understanding = nil
                 self.captures[i].correctedText = nil
                 self.captures[i].summary = nil

@@ -38,6 +38,9 @@ enum StartupLoadingVerification {
     static func firstSnapshotSkipsMaintenance() async throws {
         let f = try fixture(count: 1_200)
         defer { try? FileManager.default.removeItem(at: f.storage.rootURL) }
+        // First open performs one-time JSON -> SQLite migration; then measure cold-start reopen with zero rewrites.
+        _ = try verificationStore(storage: f.storage, deferMaintenance: true)
+        let genBefore = try SQLiteArchiveStore(databaseURL: f.storage.primaryDatabaseURL, readOnly: true).readWriteGeneration()
         let start = Date.now
         let store = try verificationStore(storage: f.storage, deferMaintenance: true)
         let state = await store.snapshot(), dirty = await store.memoryIndexNeedsRebuild()
@@ -46,18 +49,20 @@ enum StartupLoadingVerification {
             && state.dailySummaries.map(\.content) == f.state.dailySummaries.map(\.content), "首次快照没有直接返回已保存回顾")
         try expect(state.memoryKnowledge.claims.isEmpty && state.episodes.isEmpty && dirty,
             "首次读取仍执行全库归纳或索引重建")
-        let disk = try Data(contentsOf: f.storage.stateURL)
-        try expect(disk == f.bytes, "首次读取重复写回整份档案")
+        let genAfter = try SQLiteArchiveStore(databaseURL: f.storage.primaryDatabaseURL, readOnly: true).readWriteGeneration()
+        try expect(genAfter == genBefore, "首次读取重复写回整份档案")
         print("PASS: startup first snapshot restored 1200 synthetic records and 20 reviews in \(elapsed) ms, without archive rewrites or index rebuild")
     }
     static func idleRecoveryDoesNotRewriteArchive() async throws {
         let f = try fixture()
         defer { try? FileManager.default.removeItem(at: f.storage.rootURL) }
         let store = try verificationStore(storage: f.storage, deferMaintenance: true)
+        let genBefore = try SQLiteArchiveStore(databaseURL: f.storage.primaryDatabaseURL, readOnly: true).readWriteGeneration()
         try await store.recoverCaptureUnderstandingJobs()
         try await store.recoverSummaryFeedbackJobs()
-        let disk = try Data(contentsOf: f.storage.stateURL), state = await store.snapshot()
-        try expect(disk == f.bytes && state.dailySummaries.count == f.state.dailySummaries.count,
+        let genAfter = try SQLiteArchiveStore(databaseURL: f.storage.primaryDatabaseURL, readOnly: true).readWriteGeneration()
+        let state = await store.snapshot()
+        try expect(genAfter == genBefore && state.dailySummaries.count == f.state.dailySummaries.count,
             "没有待恢复任务时仍重复保存和维护全库")
     }
     static func startupWithdrawsKnownUnusableReports() async throws {

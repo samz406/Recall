@@ -5,11 +5,23 @@ extension FileMemoryStore {
         guard let index = state.captures.firstIndex(where: { $0.id == captureID }) else { throw CaptureUnderstandingError.changed }
         if let text, text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || text.count > 120_000 { throw CaptureUnderstandingError.invalid }
         let before = state
-        state.captures[index].correctedText = text.map { PrivacyEngine().redact($0) }
+        let cleaned = text.map { PrivacyEngine().redact($0) }
+        state.captures[index].correctedText = cleaned
+        var clears: Set<UUID> = []
+        if cleaned != nil {
+            state.captures[index].recognition = nil
+            state.captures[index].hasRecognition = false
+            clears.insert(captureID)
+        }
         invalidateMemoryOutputs(sourceIDs: [captureID])
         state.reminderDiscoveryCheckpoint = ReminderDiscoveryCheckpoint()
         state.reminders.removeAll { $0.origin == .discovered && $0.status == .proposed && $0.sourceCaptureIDs.contains(captureID) }
-        do { try persist() } catch { state = before; throw error }
+        do {
+            try persist(recognitionClears: clears, purgeDeleted: !clears.isEmpty)
+        } catch {
+            state = before
+            throw error
+        }
     }
     public func updateCaptureUnderstandingSettings(_ settings: CaptureUnderstandingSettings, now: Date = .now) throws {
         let before = state
@@ -89,7 +101,8 @@ extension FileMemoryStore {
                 && (captureID == nil || state.understandingJobs[$0].captureID == captureID)
                 && (state.understandingJobs[$0].retryAt ?? .distantPast) <= now
         }).min(by: { state.understandingJobs[$0].updatedAt < state.understandingJobs[$1].updatedAt }) else { return nil }
-        let pages = CaptureUnderstandingEngine.pages(for: state.understandingJobs[index].captureID, in: state)
+        let hydrated = stateHydratingRecognition(for: state.understandingJobs[index].captureID)
+        let pages = CaptureUnderstandingEngine.pages(for: state.understandingJobs[index].captureID, in: hydrated)
         guard let first = pages.first else {
             state.understandingJobs.remove(at: index)
             do { try persist() } catch { state = before; throw error }; return nil
@@ -118,8 +131,21 @@ extension FileMemoryStore {
         return state.understandingJobs[index]
     }
 
+    private func stateHydratingRecognition(for captureID: UUID) -> RecallState {
+        guard let idx = state.captures.firstIndex(where: { $0.id == captureID }),
+              state.captures[idx].hasRecognition,
+              state.captures[idx].recognition == nil,
+              let rec = try? loadRecognition(for: captureID) else {
+            return state
+        }
+        var copy = state
+        copy.captures[idx].recognition = rec
+        return copy
+    }
+
     public func captureUnderstandingPage(_ job: CaptureUnderstandingJob) throws -> UnderstandingPage {
-        let pages = CaptureUnderstandingEngine.pages(for: job.captureID, in: state, blockCounts: job.pageBlockCounts)
+        let hydrated = stateHydratingRecognition(for: job.captureID)
+        let pages = CaptureUnderstandingEngine.pages(for: job.captureID, in: hydrated, blockCounts: job.pageBlockCounts)
         guard pages.indices.contains(job.nextPage), pages[job.nextPage].sourceVersions == job.sourceVersions else { throw CaptureUnderstandingError.changed }
         return pages[job.nextPage]
     }

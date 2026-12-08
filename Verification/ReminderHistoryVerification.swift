@@ -175,16 +175,15 @@ enum ReminderHistoryVerification {
         var linked = old; linked.sourceCaptureIDs = [source.id]
         let storage = try storage(RecallState(captures: [source], reminders: [linked]))
         let store = try verificationStore(storage: storage)
-        let backup = storage.stateURL.appendingPathExtension("backup")
-        try FileManager.default.moveItem(at: storage.stateURL, to: backup)
-        try FileManager.default.createDirectory(at: storage.stateURL, withIntermediateDirectories: false)
+        let lockURL = storage.rootURL.appendingPathComponent("archive.lock")
+        if FileManager.default.fileExists(atPath: lockURL.path) { try FileManager.default.removeItem(at: lockURL) }
+        try FileManager.default.createDirectory(at: lockURL, withIntermediateDirectories: false)
         do { _ = try await store.removeReminderHistory(ids: [linked.id], now: now); throw Failure(message: "未触发合成写入失败") }
         catch is Failure { throw Failure(message: "写入失败未被传播") }
         catch {}
         let state = await store.snapshot()
         try expect(state.reminders == [linked] && state.reminderLearningProfile.clearedHistory == nil, "失败写入没有回滚历史和指纹")
-        try FileManager.default.removeItem(at: storage.stateURL)
-        try FileManager.default.moveItem(at: backup, to: storage.stateURL)
+        try FileManager.default.removeItem(at: lockURL)
     }
     private static func missingSources() async throws {
         let old = item(source: capture()), manual = item("手动历史记录")

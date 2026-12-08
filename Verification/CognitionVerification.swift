@@ -18,7 +18,8 @@ enum CognitionVerification {
         try await refinementDedupPersistenceAndThreadResolutions()
         try await ledgerRetractionIncrementalVectorsAndTopicMerge()
         try await cognitionHintDirectAskRouteDraftReminderAndInstantEcho()
-        print("PASS: Continuous Cognitive Service (P0-P3 + Optimizations 1-8) threads, stances, incremental SQLite concept vectors, shared detector context, pair dedup & verified relation persistence, ledger retraction, topic-merge migration, daily cognitionHint, metacognitive Ask direct route, draft reminder zero-residue, and in-the-moment local echo")
+        try await noiseFilteringChurnPrinciplesOrganicShiftAndReflectionBench()
+        print("PASS: Continuous Cognitive Service (P0-P3 + Optimizations 1-8 + Thinking V2: noise/fragment/half-life filtering, architectural churn, principle distillation -> About Me promotion, goal-free organic focus shift, and local/verified thinking mirror)")
     }
 
     // MARK: - Helpers
@@ -241,8 +242,13 @@ enum CognitionVerification {
         _ = try await store.deleteCapture(id: blk1.id)
         let afterDelete = await store.snapshot()
         try expect(!afterDelete.cognition.signals.contains(where: { $0.kind == .recurringBlocker }), "删除任一来源后依赖它的信号必须撤回")
-        let rawAfterDelete = String(decoding: try Data(contentsOf: storage.stateURL), as: UTF8.self)
-        try expect(!rawAfterDelete.contains("沙盒签名权限配置缺失"), "删除源记录后存档不得残留被删原文")
+        let needle = Data("沙盒签名权限配置缺失".utf8)
+        let dbBytesAfterDelete = try Data(contentsOf: storage.primaryDatabaseURL)
+        try expect(dbBytesAfterDelete.range(of: needle) == nil, "删除源记录后主库不得残留被删原文")
+        let walURL = URL(fileURLWithPath: storage.primaryDatabaseURL.path + "-wal")
+        if FileManager.default.fileExists(atPath: walURL.path) {
+            try expect((try Data(contentsOf: walURL)).range(of: needle) == nil, "删除源记录后 WAL 不得残留被删原文")
+        }
     }
 
     // MARK: - 3. Attention Drift, Goal Superseding & Monthly Snapshot Diff
@@ -323,6 +329,10 @@ enum CognitionVerification {
             ], captures: [cap]))
         }
 
+        for suffix in ["", "-wal", "-shm"] {
+            let dbFile = URL(fileURLWithPath: storage.primaryDatabaseURL.path + suffix)
+            if FileManager.default.fileExists(atPath: dbFile.path) { try? FileManager.default.removeItem(at: dbFile) }
+        }
         try encoder.encode(snap).write(to: storage.stateURL)
         let reloaded = try verificationStore(storage: storage, deferMaintenance: true)
         _ = try await reloaded.processCognition(forceDetectors: true, now: now, calendar: cal)
@@ -493,9 +503,9 @@ enum CognitionVerification {
         _ = try await store.processCognition(forceDetectors: true, now: now)
         let snap = await store.snapshot()
 
-        // 验证 JSON 备份绝不包含向量字段
-        let stateJSON = String(decoding: try Data(contentsOf: storage.stateURL), as: UTF8.self)
-        try expect(!stateJSON.contains("vector_blob") && !stateJSON.contains("nl-contextual"), "概念向量绝不能写入 recall-state.json 存档")
+        // 验证主权威库绝不包含向量字段（向量仅存派生索引库）
+        let primaryBytes = try Data(contentsOf: storage.primaryDatabaseURL)
+        try expect(primaryBytes.range(of: Data("vector_blob".utf8)) == nil && primaryBytes.range(of: Data("nl-contextual".utf8)) == nil, "概念向量绝不能写入主权威库 recall.sqlite")
 
         let bridges = snap.cognition.signals.filter { $0.kind == .bridge }
         try expect(bridges.count == 1, "跨项目高相似未共现概念对每周应生成最多 1 条 bridge 信号，实际 \(bridges.count)")
@@ -1027,6 +1037,156 @@ enum CognitionVerification {
         let snapAfterDeleteAssumption = await store.snapshot()
         let echoAfterDelete = CognitionDetectors.instantEcho(for: savedManual, in: snapAfterDeleteAssumption, now: now)
         try expect(echoAfterDelete == nil, "源记录删除后对应的即时认知回响必须立即消失")
+    }
+
+    // MARK: - 10. Thinking V2: Noise/Half-Life Gate, Churn, Principle Distillation, Organic Shift & Reflection Bench
+
+    private static func noiseFilteringChurnPrinciplesOrganicShiftAndReflectionBench() async throws {
+        let storage = try RecallStorage(rootURL: FileManager.default.temporaryDirectory.appendingPathComponent("cognition-v2-" + UUID().uuidString))
+        defer { try? FileManager.default.removeItem(at: storage.rootURL) }
+
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(identifier: "Asia/Shanghai")!
+        let now = cal.date(from: DateComponents(year: 2026, month: 12, day: 8, hour: 20))!
+
+        // 1. 噪音与残片过滤单元测试
+        try expect(CognitionExtractor.isNoiseOrFragmentQuote("已选 0位，最多 6位"), "UI 计数残片必须被过滤")
+        try expect(CognitionExtractor.isNoiseOrFragmentQuote("先不部署："), "尾部冒号截断短句必须被过滤")
+        try expect(!CognitionExtractor.isNoiseOrFragmentQuote("因为沙盒签名权限配置缺失无法推进验证"), "有效阻塞陈述不得被误杀")
+        try expect(CognitionExtractor.isSettledGotchaOrPrinciple("Local proxy has to be running, or remote git pulls will fail with a connection error."), "明确的环境踩坑铁律应识别为可沉淀经验")
+
+        let topicChurn = Topic(title: "状态栏渲染边界修复", lifecycle: .active, createdAt: makeDay(18, from: now, calendar: cal))
+        let topicLegacyOld = Topic(title: "旧版同步工具链", lifecycle: .active, createdAt: makeDay(60, from: now, calendar: cal))
+        let topicBaseline = Topic(title: "移动端原型打磨", lifecycle: .active, createdAt: makeDay(40, from: now, calendar: cal))
+        let topicNewFocus = Topic(title: "本地检索管线重做", lifecycle: .active, createdAt: makeDay(12, from: now, calendar: cal))
+
+        // 2. 55 天前的僵尸报错 + 通用 blocked 噪音残片：绝不能触发“推进受阻”或复活旧阻塞
+        let zombieTimeout = makeCapture(createdAt: makeDay(55, from: now, calendar: cal), text: "git push origin dev timed out connecting to remote twice.")
+        let uiNoise = makeCapture(createdAt: makeDay(10, from: now, calendar: cal), text: "已选 0位，最多 6位")
+        let danglingCmd = makeCapture(createdAt: makeDay(9, from: now, calendar: cal), text: "先不部署：")
+        let genericBlocked1 = makeCapture(createdAt: makeDay(7, from: now, calendar: cal), text: "今天先暂停一下手头的打包整理流程")
+        let genericBlocked2 = makeCapture(createdAt: makeDay(4, from: now, calendar: cal), text: "这边准备晚点再继续处理发布事项")
+
+        // 3. 已沉淀的环境踩坑铁律：应走 principleCandidate，而不是 recurringBlocker
+        let gotchaCap = makeCapture(createdAt: makeDay(6, from: now, calendar: cal), text: "Local proxy has to be running, or remote git pulls will fail with a connection error.")
+
+        // 4. 高频返工未收敛（近 14 天跨 3 天持续修复/排障）
+        let churn1 = makeCapture(createdAt: makeDay(11, from: now, calendar: cal), text: "修复状态栏按钮置灰后再次出现状态同步异常")
+        let churn2 = makeCapture(createdAt: makeDay(6, from: now, calendar: cal), text: "调整状态栏渲染边界并回退了昨天的局部补丁")
+        let churn3 = makeCapture(createdAt: makeDay(2, from: now, calendar: cal), text: "排查状态栏置灰逻辑依然报错，准备重新梳理状态机")
+
+        // 5. 免预设目标的自然重心漂移：前四周主力是移动端原型打磨（4条），近两周归零且转向本地检索管线重做（5条）
+        let baseCaps = [35, 30, 25, 20].map { d in
+            makeCapture(createdAt: makeDay(d, from: now, calendar: cal), text: "推进移动端原型打磨交互细节 \(d)")
+        }
+        let riseCaps = [12, 8, 5, 3, 1].map { d in
+            makeCapture(createdAt: makeDay(d, from: now, calendar: cal), text: "实现本地检索管线重做索引分片 \(d)")
+        }
+
+        func mkEntry(_ cap: CaptureRecord, topic: Topic, status: String = "progressed", hint: DailyCognitionHint? = nil) -> DailyMatterLedgerEntry {
+            DailyMatterLedgerEntry(
+                topic: topic.title,
+                topicID: topic.id,
+                kind: .matter,
+                status: status,
+                section: "progress",
+                title: topic.title,
+                detail: cap.ocrText,
+                ownedByUser: true,
+                quotes: [DailyLedgerQuote(text: cap.ocrText, sourceIDs: [cap.id], speaker: "user")],
+                evidenceIDs: [cap.id],
+                occurredAt: cap.createdAt,
+                category: "work",
+                cognitionHint: hint
+            )
+        }
+
+        let captures: [CaptureRecord] = [zombieTimeout, uiNoise, danglingCmd, genericBlocked1, genericBlocked2, gotchaCap, churn1, churn2, churn3] + baseCaps + riseCaps
+        var summaries: [DailySummary] = [
+            makeSummary(day: makeDay(55, from: now, calendar: cal), entries: [mkEntry(zombieTimeout, topic: topicLegacyOld, status: "blocked")], captures: [zombieTimeout]),
+            makeSummary(day: makeDay(11, from: now, calendar: cal), entries: [mkEntry(churn1, topic: topicChurn, status: "inProgress")], captures: [churn1]),
+            makeSummary(day: makeDay(10, from: now, calendar: cal), entries: [mkEntry(uiNoise, topic: topicLegacyOld, status: "blocked")], captures: [uiNoise]),
+            makeSummary(day: makeDay(9, from: now, calendar: cal), entries: [mkEntry(danglingCmd, topic: topicChurn, status: "blocked")], captures: [danglingCmd]),
+            makeSummary(day: makeDay(7, from: now, calendar: cal), entries: [mkEntry(genericBlocked1, topic: topicLegacyOld, status: "blocked")], captures: [genericBlocked1]),
+            makeSummary(day: makeDay(6, from: now, calendar: cal), entries: [
+                mkEntry(gotchaCap, topic: topicLegacyOld, status: "blocked"),
+                mkEntry(churn2, topic: topicChurn, status: "inProgress")
+            ], captures: [gotchaCap, churn2]),
+            makeSummary(day: makeDay(4, from: now, calendar: cal), entries: [mkEntry(genericBlocked2, topic: topicChurn, status: "blocked")], captures: [genericBlocked2]),
+            makeSummary(day: makeDay(2, from: now, calendar: cal), entries: [mkEntry(churn3, topic: topicChurn, status: "inProgress")], captures: [churn3])
+        ]
+        for cap in baseCaps {
+            summaries.append(makeSummary(day: cap.createdAt, entries: [mkEntry(cap, topic: topicBaseline)], captures: [cap]))
+        }
+        for cap in riseCaps {
+            summaries.append(makeSummary(day: cap.createdAt, entries: [mkEntry(cap, topic: topicNewFocus)], captures: [cap]))
+        }
+
+        var state = RecallState(captures: captures, dailySummaries: summaries)
+        state.topicRegistry = TopicRegistry(topics: [topicChurn, topicLegacyOld, topicBaseline, topicNewFocus])
+        var cogSettings = CognitionSettings()
+        cogSettings.enabled = true
+        cogSettings.weeklySignalLimit = 8
+        state.cognition.settings = cogSettings
+
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        try encoder.encode(state).write(to: storage.stateURL)
+
+        let store = try verificationStore(storage: storage, deferMaintenance: true)
+        _ = try await store.processCognition(forceDetectors: true, now: now, calendar: cal)
+        let snap = await store.snapshot()
+
+        // 验收 1：严禁出现“推进受阻”垃圾桶信号，且瞬时超时与噪音残片不生成 recurringBlocker
+        let blockers = snap.cognition.signals.filter { $0.kind == .recurringBlocker }
+        try expect(blockers.isEmpty, "兜底“推进受阻”、55天前超时与UI残片均不得生成 recurringBlocker，实际 \(blockers.map(\.headline))")
+
+        // 验收 2：高频返工信号准确浮现且带完整 topicLabels
+        let churnSignals = snap.cognition.signals.filter { $0.kind == .architecturalChurn }
+        try expect(churnSignals.count == 1, "连续 3 天修改排障未收敛的主题应生成 1 条 architecturalChurn，实际 \(churnSignals.count)")
+        try expect(churnSignals[0].topicLabels.contains("状态栏渲染边界修复"), "architecturalChurn 应带完整 topicLabels")
+
+        // 验收 3：环境踩坑铁律应被提炼为 principleCandidate，并支持一键收入「关于我」且后续不再重复提示
+        let principleSignals = snap.cognition.signals.filter { $0.kind == .principleCandidate }
+        try expect(principleSignals.count == 1, "明确的环境踩坑铁律应生成 1 条 principleCandidate，实际 \(principleSignals.count)")
+        try expect(principleSignals[0].suggestedPrinciple?.contains("Local proxy") == true, "principleCandidate 应预填可确认的规则正文")
+
+        _ = try await store.promotePrincipleFromSignal(signalID: principleSignals[0].id, now: now)
+        let afterPromote = await store.snapshot()
+        try expect(afterPromote.memoryKnowledge.claims.contains(where: { $0.kind == .workflow && $0.content.contains("Local proxy") && $0.usable(at: now) }), "一键收入「关于我」后应写入有效的 workflow 记忆")
+        try expect(afterPromote.cognition.actionEvents.contains(where: { $0.action == .promotedPrinciple }), "收入原则应计入北极星行动指标")
+
+        // 验收 4：无需显式目标，自动产出自然重心漂移信号
+        let organicDrifts = snap.cognition.signals.filter { $0.kind == .attentionDrift && $0.subkind == "organicFocusShift" }
+        try expect(organicDrifts.count == 1, "无显式目标时应检测到前四周到近两周的自然重心迁移，实际 \(organicDrifts.count)")
+        try expect(organicDrifts[0].body.contains("移动端原型打磨") && organicDrifts[0].body.contains("本地检索管线重做"), "自然重心迁移应指明下降与转向的主题")
+
+        // 验收 5：标记已翻篇后该信号消失且被抑制
+        try await store.markSignalMovedOn(signalID: churnSignals[0].id, now: now)
+        let afterMovedOn = await store.snapshot()
+        try expect(!afterMovedOn.cognition.signals.contains(where: { $0.id == churnSignals[0].id && $0.isVisible(at: now) }), "标记已翻篇后信号不得继续可见")
+
+        // 验收 6：主动思考台实时本地历史对照 + 显式触发推演（含逐字核验与无模型本地回退）
+        let mirror = CognitionDetectors.buildReflectionContext(for: "要不要重构状态栏渲染边界并检查 Local proxy 规则", in: afterPromote, now: now)
+        try expect(!mirror.matchingPrinciples.isEmpty, "本地历史镜子应命中刚收入「关于我」的 Local proxy 规则")
+        try expect(mirror.relatedTopics.contains(where: { $0.title == "状态栏渲染边界修复" }), "本地历史镜子应匹配相关主题及现状")
+        try expect(!mirror.relatedEvidences.isEmpty, "本地历史镜子应返回历史本人原话")
+
+        let offlineCritique = await CognitionRefiner.critiqueThought(draft: "要不要重构状态栏渲染边界", context: mirror, responder: nil)
+        try expect(!offlineCritique.usedModel && !offlineCritique.summary.isEmpty && !offlineCritique.tensionOrBlindSpot.isEmpty, "无模型时主动推演必须平滑回退到本地对照")
+
+        let mockCritiqueResponder = StaticJSONResponder(json: """
+        {
+          "summary": "当前想法与你在关于我里刚确认的 Local proxy 规则和近期状态栏返工脉络直接相关。",
+          "tensionOrBlindSpot": "近两周状态栏已连续修补三次仍报错，继续局部打补丁风险较高。",
+          "suggestedNextStep": "先画出单一状态源的最小重构范围，再动代码。",
+          "citedQuotes": ["排查状态栏置灰逻辑依然报错", "这是一条模型编造的虚假引用"]
+        }
+        """)
+        let modelCritique = await CognitionRefiner.critiqueThought(draft: "要不要重构状态栏渲染边界", context: mirror, responder: mockCritiqueResponder)
+        try expect(modelCritique.usedModel, "显式触发且有模型时应标记 usedModel == true")
+        try expect(modelCritique.citedQuotes.contains("排查状态栏置灰逻辑依然报错"), "逐字核验应保留真实历史引用")
+        try expect(!modelCritique.citedQuotes.contains("这是一条模型编造的虚假引用"), "逐字核验必须剔除模型编造引用")
     }
 
     private static func makeEvidence(capture: CaptureRecord, in state: RecallState) throws -> MemoryEvidence {

@@ -189,6 +189,9 @@ public struct CaptureRecord: Identifiable, Codable, Hashable, Sendable {
     public var importMetadata: TextImportMetadata? = nil
     public var meetingSessionID: UUID? = nil
     public var recognition: CaptureRecognition?
+    /// O(1) metadata flag indicating whether cold `capture_recognitions` data exists in SQLite
+    /// even when `recognition` is not loaded into memory.
+    public var hasRecognition: Bool = false
     public var understanding: CaptureUnderstanding?
     /// One line the user wrote about why this was worth keeping. Never populated from OCR or a model.
     public var userNote: String? = nil
@@ -214,6 +217,7 @@ public struct CaptureRecord: Identifiable, Codable, Hashable, Sendable {
         memoryDirective: MemoryDirective? = nil,
         isMemoryEvidenceArchive: Bool? = nil,
         recognition: CaptureRecognition? = nil,
+        hasRecognition: Bool? = nil,
         understanding: CaptureUnderstanding? = nil
     ) {
         self.id = id
@@ -232,8 +236,50 @@ public struct CaptureRecord: Identifiable, Codable, Hashable, Sendable {
         self.manualMatter = manualMatter
         self.memoryDirective = memoryDirective
         self.isMemoryEvidenceArchive = isMemoryEvidenceArchive
-        self.recognition = recognition; self.understanding = understanding
+        self.recognition = recognition
+        self.hasRecognition = hasRecognition ?? (recognition != nil)
+        self.understanding = understanding
     }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, eventTemplate, createdAt, sourceAppName, sourceBundleIdentifier, windowTitle
+        case imageRelativePath, contentHash, isRedacted, ocrText, summary, tags, textOrigin
+        case manualMatter, memoryDirective, isMemoryEvidenceArchive, keepTextIndefinitely
+        case correctedText, sourceMessages, importMetadata, meetingSessionID
+        case recognition, hasRecognition, understanding, userNote, pageURL
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(UUID.self, forKey: .id)
+        eventTemplate = try c.decode(CaptureEventTemplate.self, forKey: .eventTemplate)
+        createdAt = try c.decode(Date.self, forKey: .createdAt)
+        sourceAppName = try c.decodeIfPresent(String.self, forKey: .sourceAppName)
+        sourceBundleIdentifier = try c.decodeIfPresent(String.self, forKey: .sourceBundleIdentifier)
+        windowTitle = try c.decodeIfPresent(String.self, forKey: .windowTitle)
+        imageRelativePath = try c.decodeIfPresent(String.self, forKey: .imageRelativePath)
+        contentHash = try c.decode(String.self, forKey: .contentHash)
+        isRedacted = try c.decode(Bool.self, forKey: .isRedacted)
+        ocrText = try c.decode(String.self, forKey: .ocrText)
+        summary = try c.decodeIfPresent(String.self, forKey: .summary)
+        tags = try c.decodeIfPresent([String].self, forKey: .tags) ?? []
+        textOrigin = try c.decodeIfPresent(CaptureTextOrigin.self, forKey: .textOrigin)
+        manualMatter = try c.decodeIfPresent(ManualMatterNote.self, forKey: .manualMatter)
+        memoryDirective = try c.decodeIfPresent(MemoryDirective.self, forKey: .memoryDirective)
+        isMemoryEvidenceArchive = try c.decodeIfPresent(Bool.self, forKey: .isMemoryEvidenceArchive)
+        keepTextIndefinitely = try c.decodeIfPresent(Bool.self, forKey: .keepTextIndefinitely)
+        correctedText = try c.decodeIfPresent(String.self, forKey: .correctedText)
+        sourceMessages = try c.decodeIfPresent([SourceMessage].self, forKey: .sourceMessages)
+        importMetadata = try c.decodeIfPresent(TextImportMetadata.self, forKey: .importMetadata)
+        meetingSessionID = try c.decodeIfPresent(UUID.self, forKey: .meetingSessionID)
+        recognition = try c.decodeIfPresent(CaptureRecognition.self, forKey: .recognition)
+        hasRecognition = try c.decodeIfPresent(Bool.self, forKey: .hasRecognition) ?? (recognition != nil)
+        understanding = try c.decodeIfPresent(CaptureUnderstanding.self, forKey: .understanding)
+        userNote = try c.decodeIfPresent(String.self, forKey: .userNote)
+        pageURL = try c.decodeIfPresent(String.self, forKey: .pageURL)
+    }
+
+    public var hadRecognitionData: Bool { hasRecognition || recognition != nil }
 }
 
 public extension CaptureRecord {

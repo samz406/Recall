@@ -676,6 +676,76 @@ extension FileMemoryStore {
         return savedRecord
     }
 
+    /// 将「可沉淀的原则与经验」信号一键收入「关于我」（写入 `MemoryKnowledge` 长期记忆，供问答、回顾与只读 MCP 复用）。
+    @discardableResult
+    public func promotePrincipleFromSignal(
+        signalID: UUID,
+        statement: String? = nil,
+        kind: MemoryClaimKind? = nil,
+        scope: MemoryScope = .global,
+        now: Date = .now
+    ) throws -> CaptureRecord {
+        let signal = state.cognition.signals.first(where: { $0.id == signalID })
+        let rawText = (statement ?? signal?.suggestedPrinciple ?? signal?.evidence.first?.quote ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleaned = AboutMeStatementNormalizer.cleanUserStatement(rawText)
+        guard (4...400).contains(cleaned.count) else {
+            throw LLMError.serviceError(RecallLocalization.both("请输入明确的原则或经验表述（至少 4 字）。", "Please enter a clear principle or lesson (at least 4 characters)."))
+        }
+        let resolvedKind = kind ?? signal?.suggestedPrincipleKind ?? .workflow
+        var directive = MemoryDirective(
+            content: cleaned,
+            key: "principle:" + MemoryDirective.normalized(cleaned),
+            kind: resolvedKind,
+            scope: scope,
+            scopeID: nil,
+            replacesPrevious: true
+        )
+        directive.scopeExplicitlySet = true
+        let savedRecord = try remember(directive, now: now)
+
+        if let sIdx = state.cognition.signals.firstIndex(where: { $0.id == signalID }) {
+            let before = state
+            let sig = state.cognition.signals[sIdx]
+            state.cognition.signals[sIdx].state = .answered
+            state.cognition.signals[sIdx].answeredCaptureID = savedRecord.id
+            for sid in sig.stanceIDs {
+                if let stIdx = state.cognition.stances.firstIndex(where: { $0.id == sid }) {
+                    state.cognition.stances[stIdx].verifiedAt = now
+                    state.cognition.stances[stIdx].verificationNote = String(cleaned.prefix(160))
+                }
+            }
+            var stats = state.cognition.feedbackStats[sig.kind.rawValue] ?? SignalFeedbackStats()
+            stats.answeredCount += 1
+            state.cognition.feedbackStats[sig.kind.rawValue] = stats
+            appendActionEvent(.promotedPrinciple, kind: sig.kind, now: now)
+            state.attentionInbox.removeAll { $0.kind == .cognition && $0.signalID == signalID }
+            state.cognition.revision = UUID()
+            do { try persistReviewState(invalidateAnalysis: false) } catch { state = before; throw error }
+        }
+        return savedRecord
+    }
+
+    /// 一键标记该信号对应事项「已翻篇 / 已解决」，关闭关联问题线并抑制该主体避免重复打扰。
+    public func markSignalMovedOn(signalID: UUID, now: Date = .now) throws {
+        guard let sIdx = state.cognition.signals.firstIndex(where: { $0.id == signalID }) else { return }
+        let before = state
+        let sig = state.cognition.signals[sIdx]
+        state.cognition.signals[sIdx].state = .dismissed
+        state.cognition.suppress(subjectKey: sig.subjectKey)
+        for tid in sig.threadIDs {
+            if let tIdx = state.cognition.threads.firstIndex(where: { $0.id == tid }),
+               state.cognition.threads[tIdx].isActiveOpen(at: now) {
+                state.cognition.threads[tIdx].state = .answered
+                state.cognition.threads[tIdx].resolution = RecallLocalization.both("已标记翻篇", "Marked as resolved")
+                state.cognition.threads[tIdx].updatedAt = now
+            }
+        }
+        state.attentionInbox.removeAll { $0.kind == .cognition && $0.signalID == signalID }
+        state.cognition.revision = UUID()
+        do { try persistReviewState(invalidateAnalysis: false) } catch { state = before; throw error }
+    }
+
     /// 构造内存中的「认知信号转提醒」草稿，不提前写入磁盘；仅在用户确认提醒时间后由 `updateReminder` 落盘并计入行动指标。
     public static func makeReminderDraft(
         from signal: CognitiveSignal,

@@ -340,7 +340,9 @@ enum ModelReminderDiscoveryVerification {
     static func persistenceFailure() async throws {
         let source = record("[聊天·自己] 我会整理验收清单")
         let (memory, storage) = try store(state([source])); defer { try? FileManager.default.removeItem(at:storage.rootURL) }
-        try FileManager.default.removeItem(at:storage.stateURL); try FileManager.default.createDirectory(at:storage.stateURL,withIntermediateDirectories:false)
+        let lockURL = storage.rootURL.appendingPathComponent("archive.lock")
+        if FileManager.default.fileExists(atPath: lockURL.path) { try FileManager.default.removeItem(at: lockURL) }
+        try FileManager.default.createDirectory(at: lockURL, withIntermediateDirectories: false)
         do { _ = try await memory.discoverRemindersUsingModel(responder:Model()); throw Failure(errorDescription:"预期写入失败") }
         catch let error as Failure { throw error } catch {}
         let saved = await memory.snapshot(); try check(saved.reminders.isEmpty && saved.reminderDiscoveryCheckpoint.processedCaptureHashes.isEmpty, "写入失败未回滚")

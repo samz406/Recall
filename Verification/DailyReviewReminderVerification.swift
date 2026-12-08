@@ -215,8 +215,9 @@ enum DailyReviewReminderVerification {
         try encoder.encode(state).write(to: other.stateURL)
         let failed = try verificationStore(storage: other)
         let before = await failed.snapshot()
-        try FileManager.default.removeItem(at: other.stateURL)
-        try FileManager.default.createDirectory(at: other.stateURL, withIntermediateDirectories: false)
+        let lockURL = other.rootURL.appendingPathComponent("archive.lock")
+        if FileManager.default.fileExists(atPath: lockURL.path) { try FileManager.default.removeItem(at: lockURL) }
+        try FileManager.default.createDirectory(at: lockURL, withIntermediateDirectories: false)
         do { try await failed.syncDailyReviewReminders(); throw VerificationError.failed("写入失败被忽略") }
         catch let e as VerificationError { throw e } catch {}
         let after = await failed.snapshot()

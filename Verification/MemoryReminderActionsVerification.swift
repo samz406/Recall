@@ -37,15 +37,16 @@ enum MemoryReminderActionsVerification {
         let reopened = try verificationStore(storage: storage, deferMaintenance: true), snapshot = await reopened.snapshot()
         try expect(snapshot.dismissedExperienceIDs == ["experience:synthetic"] && !snapshot.experienceHintsEnabled,
             "重启丢失了关闭记录或重复追加了相同 ID")
-        let backup = storage.stateURL.appendingPathExtension("backup")
-        try FileManager.default.moveItem(at: storage.stateURL, to: backup)
-        try FileManager.default.createDirectory(at: storage.stateURL, withIntermediateDirectories: false)
+        let lockURL = storage.rootURL.appendingPathComponent("archive.lock")
+        if FileManager.default.fileExists(atPath: lockURL.path) { try FileManager.default.removeItem(at: lockURL) }
+        try FileManager.default.createDirectory(at: lockURL, withIntermediateDirectories: false)
         do { try await store.dismissExperience(id: "experience:must-fail"); throw Failure(message: "不可写路径被当作保存成功") }
         catch is Failure { throw Failure(message: "不可写路径被当作保存成功") } catch {}
         do { try await store.setExperienceHints(enabled: true); throw Failure(message: "设置写入失败没有上报") }
         catch is Failure { throw Failure(message: "设置写入失败没有上报") } catch {}
         let failed = await store.snapshot()
         try expect(failed.dismissedExperienceIDs == snapshot.dismissedExperienceIDs && !failed.experienceHintsEnabled, "写入失败留下了虚假的内存状态")
+        try FileManager.default.removeItem(at: lockURL)
     }
     private static func reminderPersistence() async throws {
         let now = Date(timeIntervalSince1970: floor(Date.now.timeIntervalSince1970))
@@ -62,9 +63,9 @@ enum MemoryReminderActionsVerification {
         try await store.updateReminder(row)
         let reopened = try verificationStore(storage: storage, deferMaintenance: true), saved = await reopened.snapshot()
         try expect(saved.reminders == [row] && row.sourceCaptureIDs.isEmpty, "手动提醒因没有截图来源而丢失或状态未保存")
-        let backup = storage.stateURL.appendingPathExtension("backup")
-        try FileManager.default.moveItem(at: storage.stateURL, to: backup)
-        try FileManager.default.createDirectory(at: storage.stateURL, withIntermediateDirectories: false)
+        let lockURL = storage.rootURL.appendingPathComponent("archive.lock")
+        if FileManager.default.fileExists(atPath: lockURL.path) { try FileManager.default.removeItem(at: lockURL) }
+        try FileManager.default.createDirectory(at: lockURL, withIntermediateDirectories: false)
         var changed = row; changed.status = .completed
         do { try await store.updateReminder(changed); throw Failure(message: "写入失败被当作完成成功") }
         catch is Failure { throw Failure(message: "写入失败被当作完成成功") } catch {}

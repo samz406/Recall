@@ -5,11 +5,19 @@ import Foundation
 public struct InterpretedEvidence: Sendable {
     /// One readable piece of material. `id` is what the answer cites; `sourceIDs` are the records behind it.
     public struct Entry: Sendable {
-        var id: UUID
-        var day: Date
-        var label: String
-        var text: String
-        var sourceIDs: [UUID]
+        package var id: UUID
+        package var day: Date
+        package var label: String
+        package var text: String
+        package var sourceIDs: [UUID]
+
+        package init(id: UUID, day: Date, label: String, text: String, sourceIDs: [UUID]) {
+            self.id = id
+            self.day = day
+            self.label = label
+            self.text = text
+            self.sourceIDs = sourceIDs
+        }
 
         /// The shape the answer model and the check read: a record whose text is the interpreted content.
         var record: CaptureRecord {

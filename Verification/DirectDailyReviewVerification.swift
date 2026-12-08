@@ -476,6 +476,10 @@ enum DirectDailyReviewVerification {
         var checkpoints = archive["dailyReviewCheckpoints"] as! [[String: Any]]
         for i in checkpoints.indices { checkpoints[i]["createdAt"] = ISO8601DateFormatter().string(from: Date.now.addingTimeInterval(-8 * 86_400)) }
         archive["dailyReviewCheckpoints"] = checkpoints
+        for suffix in ["", "-wal", "-shm"] {
+            let dbFile = URL(fileURLWithPath: f.storage.primaryDatabaseURL.path + suffix)
+            if FileManager.default.fileExists(atPath: dbFile.path) { try? FileManager.default.removeItem(at: dbFile) }
+        }
         try JSONSerialization.data(withJSONObject: archive).write(to: f.storage.stateURL)
         let expired = try verificationStore(storage: f.storage), fresh = Model()
         let regenerated = try await generate(f, model: fresh, store: expired, limits: DailyReviewLimits(inputBytes: 18_000))

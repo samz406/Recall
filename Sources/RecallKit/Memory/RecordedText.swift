@@ -2,16 +2,16 @@ import Foundation
 
 /// 保留每条原始消息的说话人；句号/分号之后仍属于同一人，下一行无标记则恢复未知。
 /// 不通过来源应用名猜测说话人，也不把“手动截图”当成用户输入。
-struct RecordedText: Sendable {
-    enum Speaker: Sendable { case user, other, unknown, unattributed }
+package struct RecordedText: Sendable {
+    package enum Speaker: Sendable, Equatable { case user, other, unknown, unattributed }
 
-    struct Segment: Sendable {
-        let text: String
-        let speaker: Speaker
-        let ordinal: Int
+    package struct Segment: Sendable {
+        package let text: String
+        package let speaker: Speaker
+        package let ordinal: Int
     }
 
-    static func segments(in record: CaptureRecord) -> [Segment] {
+    package static func segments(in record: CaptureRecord) -> [Segment] {
         var result: [Segment] = []
         for rawLine in record.ocrText.components(separatedBy: .newlines) {
             var line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)

@@ -27,19 +27,39 @@ let package = Package(
             dependencies: ["CSQLite"],
             path: "Sources/RecallKit"
         ),
+        .target(
+            name: "RecallAppCore",
+            dependencies: ["RecallKit"],
+            path: "Sources/RecallAppCore"
+        ),
         .executableTarget(
             name: "RecallApp",
-            dependencies: ["RecallKit"],
+            dependencies: ["RecallKit", "RecallAppCore"],
             path: "Sources/RecallApp"
+        ),
+        .executableTarget(
+            name: "RecallAppVerifier",
+            dependencies: ["RecallKit", "RecallAppCore"],
+            path: "VerificationApp"
         ),
         .executableTarget(
             name: "RecallCLI",
             dependencies: ["RecallKit"],
             path: "Sources/RecallCLI"
         ),
+        .target(
+            name: "RecallEvalCore",
+            dependencies: ["RecallKit"],
+            path: "Evaluation/Core"
+        ),
+        .executableTarget(
+            name: "RecallEval",
+            dependencies: ["RecallEvalCore", "RecallKit"],
+            path: "Evaluation/CLI"
+        ),
         .executableTarget(
             name: "RecallVerifier",
-            dependencies: ["RecallKit"],
+            dependencies: ["RecallKit", "RecallEvalCore"],
             path: "Verification"
         )
     ]

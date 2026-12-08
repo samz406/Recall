@@ -58,15 +58,14 @@ enum DailyReviewActionVerification {
         let restored = await store.snapshot()
         try expect(DailyReviewPresentation.items(in: restored.dailySummaries[0], state: restored).count == 1, "恢复提醒历史后待办无法再次处理")
         let retry = try DailyReviewActionCompletion(summaryID: restored.dailySummaries[0].id, itemID: item.id, state: restored)
-        let backup = storage.stateURL.appendingPathExtension("backup")
-        try FileManager.default.moveItem(at: storage.stateURL, to: backup)
-        try FileManager.default.createDirectory(at: storage.stateURL, withIntermediateDirectories: false)
+        let lockURL = storage.rootURL.appendingPathComponent("archive.lock")
+        if FileManager.default.fileExists(atPath: lockURL.path) { try FileManager.default.removeItem(at: lockURL) }
+        try FileManager.default.createDirectory(at: lockURL, withIntermediateDirectories: false)
         do { try await store.completeDailyReviewAction(retry); throw Failure(errorDescription: "磁盘失败被当作完成成功") }
         catch is Failure { throw Failure(errorDescription: "磁盘失败被当作完成成功") } catch {}
         let failed = await store.snapshot()
         try expect(failed.dailySummaries == restored.dailySummaries && failed.reminders == restored.reminders, "写入失败未整体回滚")
-        try FileManager.default.removeItem(at: storage.stateURL)
-        try FileManager.default.moveItem(at: backup, to: storage.stateURL)
+        try FileManager.default.removeItem(at: lockURL)
         try await store.completeDailyReviewAction(retry)
 
         // Repeated reminders advance; only this daily occurrence leaves the pending list.

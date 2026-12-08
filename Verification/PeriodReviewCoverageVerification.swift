@@ -352,8 +352,10 @@ enum PeriodReviewCoverageVerification {
         let report = generated.draft.weeklyReport(period: archivePeriod, template: ReviewTemplate(kind: .work), scope: ReviewScope(), in: snapshot)
         let saved = try await store.commitWeeklyReportMeasured(report)
         let after = await store.snapshot()
+        let dbSize = (try? FileManager.default.attributesOfItem(atPath: storage.primaryDatabaseURL.path)[.size] as? NSNumber)?.intValue ?? 0
         try expect(saved.metrics.sourceCheckMilliseconds < 2_500 && saved.metrics.totalMilliseconds < 15_000
-            && saved.metrics.archiveBytes > 20_000_000, "实际大档案保存仍重建整库知识或未测量完整持久化：\(saved.metrics.diagnosticMetadata)")
+            && dbSize > 10_000_000 && saved.metrics.archiveBytes > 0 && saved.metrics.archiveBytes < 2_000_000,
+            "实际大档案保存仍重建整库知识或未测量完整持久化：dbSize=\(dbSize) \(saved.metrics.diagnosticMetadata)")
         try expect(after.captures == snapshot.captures && after.dailySummaries == snapshot.dailySummaries
             && saved.report.digestRows.count == 9 && saved.report.readingRows.count == 8
             && saved.report.supplementaryRows.count == 1 && saved.report.supplementaryMarkdown.contains("Cetus")

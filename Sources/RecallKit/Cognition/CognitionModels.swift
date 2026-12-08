@@ -143,10 +143,10 @@ public struct CognitiveThread: Identifiable, Codable, Hashable, Sendable {
     }
 }
 
-/// 用户本人对某个对象的判断、假设、决定或计划。
+/// 用户本人对某个对象的判断、假设、决定、计划或可复用的原则/经验。
 public struct StanceSnapshot: Identifiable, Codable, Hashable, Sendable {
     public enum Kind: String, Codable, CaseIterable, Sendable {
-        case judgment, assumption, decision, plan
+        case judgment, assumption, decision, plan, principle
 
         public var title: String {
             switch self {
@@ -154,6 +154,7 @@ public struct StanceSnapshot: Identifiable, Codable, Hashable, Sendable {
             case .assumption: RecallLocalization.both("假设", "Assumption")
             case .decision: RecallLocalization.both("决定", "Decision")
             case .plan: RecallLocalization.both("计划", "Plan")
+            case .principle: RecallLocalization.both("原则与经验", "Principle / Lesson")
             }
         }
     }
@@ -319,11 +320,13 @@ public struct ConceptNode: Identifiable, Codable, Hashable, Sendable {
     }
 }
 
-/// 认知层对外的唯一输出单元。所有信号描述“记录里”的现象，附原文依据，并以可回答的问题结尾。
+/// 认知层对外的唯一输出单元。所有信号描述“记录里”的现象，附原文依据，并给出克制的判断抓手或可回答的问题。
 public struct CognitiveSignal: Identifiable, Codable, Hashable, Sendable {
     public enum Kind: String, Codable, CaseIterable, Identifiable, Sendable {
         case openLoop
         case recurringBlocker
+        case architecturalChurn
+        case principleCandidate
         case attentionDrift
         case stanceShift
         case bridge
@@ -336,10 +339,12 @@ public struct CognitiveSignal: Identifiable, Codable, Hashable, Sendable {
             switch self {
             case .openLoop: RecallLocalization.both("长期未决的问题", "Long-open question")
             case .recurringBlocker: RecallLocalization.both("反复出现的受阻", "Recurring blocker")
-            case .attentionDrift: RecallLocalization.both("目标与记录分布变化", "Goal & focus shift")
+            case .architecturalChurn: RecallLocalization.both("高频返工未收敛", "Recurring rework")
+            case .principleCandidate: RecallLocalization.both("可沉淀的原则与经验", "Principle / lesson to keep")
+            case .attentionDrift: RecallLocalization.both("重心与记录分布变化", "Focus & record shift")
             case .stanceShift: RecallLocalization.both("观点或判断变化", "Stance shift")
             case .bridge: RecallLocalization.both("跨领域潜在联系", "Cross-domain bridge")
-            case .untestedAssumption: RecallLocalization.both("值得检验的问题", "Question worth testing")
+            case .untestedAssumption: RecallLocalization.both("值得检验的前提", "Assumption worth testing")
             case .reentryBrief: RecallLocalization.both("重新进入简报", "Re-entry brief")
             }
         }
@@ -348,6 +353,8 @@ public struct CognitiveSignal: Identifiable, Codable, Hashable, Sendable {
             switch self {
             case .openLoop: "questionmark.bubble"
             case .recurringBlocker: "exclamationmark.arrow.trianglehead.2.clockwise.rotate.90"
+            case .architecturalChurn: "arrow.triangle.2.circlepath.circle"
+            case .principleCandidate: "bookmark.circle"
             case .attentionDrift: "safari"
             case .stanceShift: "arrow.left.arrow.right"
             case .bridge: "point.3.connected.trianglepath.dotted"
@@ -358,9 +365,9 @@ public struct CognitiveSignal: Identifiable, Codable, Hashable, Sendable {
 
         public var column: ThinkingColumn {
             switch self {
-            case .openLoop, .recurringBlocker, .untestedAssumption: .openQuestions
+            case .openLoop, .recurringBlocker, .architecturalChurn, .untestedAssumption: .openQuestions
             case .attentionDrift, .stanceShift: .shifting
-            case .bridge, .reentryBrief: .connections
+            case .principleCandidate, .bridge, .reentryBrief: .connections
             }
         }
     }
@@ -372,9 +379,9 @@ public struct CognitiveSignal: Identifiable, Codable, Hashable, Sendable {
 
         public var title: String {
             switch self {
-            case .openQuestions: RecallLocalization.both("仍在想的问题", "Open Questions")
-            case .shifting: RecallLocalization.both("正在变化的", "What's Changing")
-            case .connections: RecallLocalization.both("可能的联系", "Possible Connections")
+            case .openQuestions: RecallLocalization.both("待收敛与深想", "Needs Convergence")
+            case .shifting: RecallLocalization.both("重心与判断演进", "Shifts & Evolution")
+            case .connections: RecallLocalization.both("可沉淀与关联", "Lessons & Bridges")
             }
         }
     }
@@ -410,8 +417,11 @@ public struct CognitiveSignal: Identifiable, Codable, Hashable, Sendable {
     public var stanceIDs: [UUID]
     public var conceptIDs: [String]
     public var topicIDs: [UUID]
+    public var topicLabels: [String]
     public var targetGoalClaimID: UUID?
     public var stanceRelation: StanceRelation?
+    public var suggestedPrinciple: String?
+    public var suggestedPrincipleKind: MemoryClaimKind?
     public var score: Double
     public var inputStamp: String
     public var createdAt: Date
@@ -434,8 +444,11 @@ public struct CognitiveSignal: Identifiable, Codable, Hashable, Sendable {
         stanceIDs: [UUID] = [],
         conceptIDs: [String] = [],
         topicIDs: [UUID] = [],
+        topicLabels: [String] = [],
         targetGoalClaimID: UUID? = nil,
         stanceRelation: StanceRelation? = nil,
+        suggestedPrinciple: String? = nil,
+        suggestedPrincipleKind: MemoryClaimKind? = nil,
         score: Double,
         inputStamp: String,
         createdAt: Date = .now,
@@ -447,24 +460,63 @@ public struct CognitiveSignal: Identifiable, Codable, Hashable, Sendable {
         self.kind = kind
         self.subkind = subkind
         self.subjectKey = subjectKey
-        self.headline = String(headline.trimmingCharacters(in: .whitespacesAndNewlines).prefix(40))
-        self.body = String(body.trimmingCharacters(in: .whitespacesAndNewlines).prefix(120))
-        self.question = String(question.trimmingCharacters(in: .whitespacesAndNewlines).prefix(120))
-        self.whyShown = String(whyShown.trimmingCharacters(in: .whitespacesAndNewlines).prefix(160))
+        self.headline = String(headline.trimmingCharacters(in: .whitespacesAndNewlines).prefix(48))
+        self.body = String(body.trimmingCharacters(in: .whitespacesAndNewlines).prefix(180))
+        self.question = String(question.trimmingCharacters(in: .whitespacesAndNewlines).prefix(140))
+        self.whyShown = String(whyShown.trimmingCharacters(in: .whitespacesAndNewlines).prefix(180))
         self.evidence = evidence
         self.counterEvidence = counterEvidence
         self.threadIDs = threadIDs
         self.stanceIDs = stanceIDs
         self.conceptIDs = conceptIDs
         self.topicIDs = topicIDs
+        self.topicLabels = topicLabels
         self.targetGoalClaimID = targetGoalClaimID
         self.stanceRelation = stanceRelation
+        self.suggestedPrinciple = suggestedPrinciple
+        self.suggestedPrincipleKind = suggestedPrincipleKind
         self.score = score
         self.inputStamp = inputStamp
         self.createdAt = createdAt
         self.expiresAt = expiresAt
         self.state = state
         self.answeredCaptureID = answeredCaptureID
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, kind, subkind, subjectKey, headline, body, question, whyShown
+        case evidence, counterEvidence, threadIDs, stanceIDs, conceptIDs, topicIDs, topicLabels
+        case targetGoalClaimID, stanceRelation, suggestedPrinciple, suggestedPrincipleKind
+        case score, inputStamp, createdAt, expiresAt, state, answeredCaptureID
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(UUID.self, forKey: .id)
+        kind = try c.decode(Kind.self, forKey: .kind)
+        subkind = try c.decodeIfPresent(String.self, forKey: .subkind)
+        subjectKey = try c.decode(String.self, forKey: .subjectKey)
+        headline = try c.decode(String.self, forKey: .headline)
+        body = try c.decode(String.self, forKey: .body)
+        question = try c.decode(String.self, forKey: .question)
+        whyShown = try c.decode(String.self, forKey: .whyShown)
+        evidence = try c.decodeIfPresent([MemoryEvidence].self, forKey: .evidence) ?? []
+        counterEvidence = try c.decodeIfPresent([MemoryEvidence].self, forKey: .counterEvidence) ?? []
+        threadIDs = try c.decodeIfPresent([UUID].self, forKey: .threadIDs) ?? []
+        stanceIDs = try c.decodeIfPresent([UUID].self, forKey: .stanceIDs) ?? []
+        conceptIDs = try c.decodeIfPresent([String].self, forKey: .conceptIDs) ?? []
+        topicIDs = try c.decodeIfPresent([UUID].self, forKey: .topicIDs) ?? []
+        topicLabels = try c.decodeIfPresent([String].self, forKey: .topicLabels) ?? []
+        targetGoalClaimID = try c.decodeIfPresent(UUID.self, forKey: .targetGoalClaimID)
+        stanceRelation = try c.decodeIfPresent(StanceRelation.self, forKey: .stanceRelation)
+        suggestedPrinciple = try c.decodeIfPresent(String.self, forKey: .suggestedPrinciple)
+        suggestedPrincipleKind = try c.decodeIfPresent(MemoryClaimKind.self, forKey: .suggestedPrincipleKind)
+        score = try c.decode(Double.self, forKey: .score)
+        inputStamp = try c.decode(String.self, forKey: .inputStamp)
+        createdAt = try c.decode(Date.self, forKey: .createdAt)
+        expiresAt = try c.decode(Date.self, forKey: .expiresAt)
+        state = try c.decode(State.self, forKey: .state)
+        answeredCaptureID = try c.decodeIfPresent(UUID.self, forKey: .answeredCaptureID)
     }
 
     public var sourceIDs: [UUID] {
@@ -708,7 +760,7 @@ public struct SignalFeedbackStats: Codable, Hashable, Sendable {
 /// 仅记录时间戳与类型，不存任何文本，用于统计最近 7 天北极星指标。
 public struct CognitionActionEvent: Codable, Hashable, Identifiable, Sendable {
     public enum ActionKind: String, Codable, Sendable {
-        case answered, convertedToReminder, updatedGoal, confirmedStanceShift, helpful
+        case answered, convertedToReminder, updatedGoal, confirmedStanceShift, helpful, promotedPrinciple
     }
     public var id: UUID
     public var action: ActionKind
@@ -720,6 +772,88 @@ public struct CognitionActionEvent: Codable, Hashable, Identifiable, Sendable {
         self.action = action
         self.signalKind = signalKind
         self.createdAt = createdAt
+    }
+}
+
+/// 主动思考台实时检索到的本地历史对照（纯本地毫秒级，零网络调用）。
+public struct ThoughtReflectionContext: Equatable, Sendable {
+    public struct HistoricalHit: Identifiable, Equatable, Sendable {
+        public var id: String { "\(evidence.captureID.uuidString)|\(evidence.fragment)" }
+        public var topicTitle: String?
+        public var evidence: MemoryEvidence
+        public var matchReason: String
+
+        public init(topicTitle: String?, evidence: MemoryEvidence, matchReason: String) {
+            self.topicTitle = topicTitle
+            self.evidence = evidence
+            self.matchReason = matchReason
+        }
+    }
+
+    public struct TopicAnchor: Identifiable, Equatable, Sendable {
+        public var id: UUID
+        public var title: String
+        public var lastSummary: String
+        public var lastDate: Date?
+        public var statusLabel: String
+
+        public init(id: UUID, title: String, lastSummary: String, lastDate: Date?, statusLabel: String) {
+            self.id = id
+            self.title = title
+            self.lastSummary = lastSummary
+            self.lastDate = lastDate
+            self.statusLabel = statusLabel
+        }
+    }
+
+    public var query: String
+    public var matchingPrinciples: [MemoryClaim]
+    public var relatedTopics: [TopicAnchor]
+    public var relatedThreads: [CognitiveThread]
+    public var relatedStances: [StanceSnapshot]
+    public var relatedEvidences: [HistoricalHit]
+
+    public init(
+        query: String,
+        matchingPrinciples: [MemoryClaim] = [],
+        relatedTopics: [TopicAnchor] = [],
+        relatedThreads: [CognitiveThread] = [],
+        relatedStances: [StanceSnapshot] = [],
+        relatedEvidences: [HistoricalHit] = []
+    ) {
+        self.query = query
+        self.matchingPrinciples = matchingPrinciples
+        self.relatedTopics = relatedTopics
+        self.relatedThreads = relatedThreads
+        self.relatedStances = relatedStances
+        self.relatedEvidences = relatedEvidences
+    }
+
+    public var isEmpty: Bool {
+        matchingPrinciples.isEmpty && relatedTopics.isEmpty && relatedThreads.isEmpty && relatedStances.isEmpty && relatedEvidences.isEmpty
+    }
+}
+
+/// 用户明确点击「对照历史推演 / 挑刺」后生成的结构化反馈（模型输出须逐字核对历史依据，离线或失败时自动回退本地对照）。
+public struct ThoughtCritiqueResult: Equatable, Sendable {
+    public var summary: String
+    public var tensionOrBlindSpot: String
+    public var suggestedNextStep: String
+    public var citedQuotes: [String]
+    public var usedModel: Bool
+
+    public init(
+        summary: String,
+        tensionOrBlindSpot: String,
+        suggestedNextStep: String,
+        citedQuotes: [String] = [],
+        usedModel: Bool = false
+    ) {
+        self.summary = summary
+        self.tensionOrBlindSpot = tensionOrBlindSpot
+        self.suggestedNextStep = suggestedNextStep
+        self.citedQuotes = citedQuotes
+        self.usedModel = usedModel
     }
 }
 

@@ -96,6 +96,10 @@ enum ReviewFlowVerification {
         let reopenedState = await reopened.snapshot()
         try expect(MatterMemoryEngine().files(in: reopenedState).count == 1, "重启又读回了旧错误主题")
         legacy.memoryKnowledgeSettings.automaticOrganization = true
+        for suffix in ["", "-wal", "-shm"] {
+            let dbFile = URL(fileURLWithPath: storage.primaryDatabaseURL.path + suffix)
+            if FileManager.default.fileExists(atPath: dbFile.path) { try? FileManager.default.removeItem(at: dbFile) }
+        }
         try encoder.encode(legacy).write(to: storage.stateURL, options: .atomic)
         let migrated = try verificationStore(storage: storage)
         let migratedState = await migrated.snapshot()

@@ -106,13 +106,10 @@ enum InternationalWorkflowVerification {
         let before = await store.snapshot()
         var replacement = before.llmConfiguration
         replacement.baseURLString = "https://new.invalid/v1"; replacement.apiKey = "synthetic-new-key"
-        let original = storage.rootURL.appendingPathComponent("preserved-state.json")
-        try FileManager.default.moveItem(at: storage.stateURL, to: original)
-        defer {
-            try? FileManager.default.removeItem(at: storage.stateURL)
-            try? FileManager.default.moveItem(at: original, to: storage.stateURL)
-        }
-        try FileManager.default.createDirectory(at: storage.stateURL, withIntermediateDirectories: false)
+        let lockURL = storage.rootURL.appendingPathComponent("archive.lock")
+        if FileManager.default.fileExists(atPath: lockURL.path) { try FileManager.default.removeItem(at: lockURL) }
+        defer { try? FileManager.default.removeItem(at: lockURL) }
+        try FileManager.default.createDirectory(at: lockURL, withIntermediateDirectories: false)
         do {
             try await store.updateLLMConfiguration(replacement)
             throw VerificationError.failed("A failed configuration write was accepted")

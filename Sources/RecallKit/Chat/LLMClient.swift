@@ -123,7 +123,7 @@ public struct LLMConfiguration: Codable, Hashable, Sendable {
 }
 
 public enum LLMRequestPurpose: Equatable, Sendable {
-    case chat, chatPlanning, answerVerification, dailySummary, reviewSynthesis, reviewAudit, weeklySelection, weeklyComposition, weeklyAudit, memoryLookup, summaryFeedback, summaryFeedbackAudit, captureUnderstanding, captureUnderstandingAudit, reminderDiscovery, reminderDiscoveryAudit, personaInsight, personalMemoryRefinement, cognitionRefinement, cognitionBridge
+    case chat, chatPlanning, answerVerification, dailySummary, reviewSynthesis, reviewAudit, weeklySelection, weeklyComposition, weeklyAudit, memoryLookup, summaryFeedback, summaryFeedbackAudit, captureUnderstanding, captureUnderstandingAudit, reminderDiscovery, reminderDiscoveryAudit, personaInsight, personalMemoryRefinement, cognitionRefinement, cognitionBridge, cognitionReflection
 }
 
 public struct LLMRequest: Sendable {
@@ -824,6 +824,7 @@ public struct CompatibleLLM: LLMResponding {
             case .personalMemoryRefinement: role = "将用户明确输入的个人背景整理为独立陈述句、判定分类并检查与已有条目的近义合并关系，不编造事实"
             case .cognitionRefinement: role = "从已核对的本人账本片段中规范化未决问题、判断与前后观点关系，所有输出必须附逐字原文依据，不推断人格"
             case .cognitionBridge: role = "根据两个不同领域概念及其原文片段，提出一句克制、可检验的潜在联系问题，必须引用两侧原文，不做无根据拔高"
+            case .cognitionReflection: role = "对照用户本人的历史原话与已确认原则，对用户当下正在思考的判断提供克制、有依据的压力测试与下一步抓手，不编造事实、不诊断人格"
             default: role = "根据模板整理周回顾正文"
             }
             let evidence: String

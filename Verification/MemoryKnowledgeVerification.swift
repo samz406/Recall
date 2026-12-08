@@ -196,6 +196,10 @@ enum MemoryKnowledgeVerification {
         let oldVersion = SHA256.hash(data: try encoder.encode(recent) + encoder.encode([MatterCorrection]())).map { String(format: "%02x", $0) }.joined()
         report.sourceVersions = [recent.id: oldVersion]
         state.weeklyReports = [report]
+        for suffix in ["", "-wal", "-shm"] {
+            let dbFile = URL(fileURLWithPath: storage.primaryDatabaseURL.path + suffix)
+            if FileManager.default.fileExists(atPath: dbFile.path) { try? FileManager.default.removeItem(at: dbFile) }
+        }
         try encoder.encode(state).write(to: storage.stateURL, options: .atomic)
         let reloaded = try verificationStore(storage: storage)
         _ = try await reloaded.prune()

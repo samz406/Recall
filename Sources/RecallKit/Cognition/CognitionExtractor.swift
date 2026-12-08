@@ -37,7 +37,59 @@ public enum CognitionExtractor {
 
     private static func cognitionHintSignature(_ hint: DailyCognitionHint?) -> String {
         guard let hint else { return "" }
-        return "\(hint.openQuestion ?? "")|\(hint.stanceKind?.rawValue ?? "")|\(hint.stanceStatement ?? "")|\(hint.mentionedAlternatives.map(String.init) ?? "")|\(hint.concepts.joined(separator: ","))"
+        return "\(hint.openQuestion ?? "")|\(hint.stanceKind?.rawValue ?? "")|\(hint.stanceStatement ?? "")|\(hint.mentionedAlternatives.map(String.init) ?? "")|\(hint.concepts.joined(separator: ","))|\(hint.principleCandidate ?? "")"
+    }
+
+    /// 过滤 UI 控件计数残片（如“已选 0位，最多 6位”）、尾部冒号截断句（如“先不部署：”）以及发给 AI 助手的无理据超短指令。
+    public static func isNoiseOrFragmentQuote(_ raw: String) -> Bool {
+        let trimmed = raw
+            .replacingOccurrences(of: "\r\n", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count >= 4 else { return true }
+        let lower = trimmed.lowercased()
+
+        // 1. 截断残片：以冒号结尾且字数很短（如“先不部署：”“内容如下：”）
+        if (trimmed.hasSuffix("：") || trimmed.hasSuffix(":")) && trimmed.count <= 14 {
+            return true
+        }
+        // 2. UI 表单/选择计数残片（如“已选 0位，最多 6位”“共 12 条”“已选 0/6”）
+        let uiChromePatterns = [
+            #"^已选\s*\d+\s*[位个人项条]?(?:[，,/\s]*最多\s*\d+\s*[位个人项条]?)?$"#,
+            #"^共\s*\d+\s*[条项个页人位]$"#,
+            #"^第\s*\d+\s*[页条项](?:\s*/\s*\d+)?$"#,
+            #"^\d+\s*/\s*\d+$"#,
+            #"^(?:selected|showing)\s*\d+\s*(?:of|/)\s*\d+$"#
+        ]
+        if uiChromePatterns.contains(where: { trimmed.range(of: $0, options: [.regularExpression, .caseInsensitive]) != nil }) {
+            return true
+        }
+        // 3. 给 AI 助手/协作方的超短单步祈使指令（无因果或取舍说明）
+        let shortCommands = [
+            "先不部署", "暂不部署", "先跳过", "先这样", "继续", "重试一下", "改一下", "换一个",
+            "帮我看下", "看下这个", "先不改", "先不动", "先等等", "好的", "可以", "收到"
+        ]
+        if trimmed.count <= 9 && shortCommands.contains(where: { lower == $0 || lower.hasPrefix($0 + "：") || lower.hasPrefix($0 + ":") }) {
+            return true
+        }
+        return false
+    }
+
+    /// 识别已沉淀的确定性踩坑铁律、环境规则或跨任务协作边界（如“Shadowsocks has to be running, or GitHub pulls will fail”）。
+    /// 这类表述本身已经是结论/经验，应进入「可沉淀的原则与经验」，而不是被误归类为“未决受阻”。
+    public static func isSettledGotchaOrPrinciple(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count >= 10, !isNoiseOrFragmentQuote(trimmed) else { return false }
+        let lower = trimmed.lowercased()
+        // 明确的环境/前置铁律（英文 + 中文）
+        let gotchaPatterns = [
+            #"has to be running.*(?:or|otherwise).*(?:fail|error|timeout)"#,
+            #"must be (?:running|enabled|configured).*(?:or|otherwise)"#,
+            #"(?:必须|一定得|需要先).{2,24}(?:否则|不然|要不然).{2,24}(?:失败|报错|超时|不可用|无法)"#,
+            #"(?:不要|禁止|绝不|一律不|以后不要|统一).{2,30}"#,
+            #"(?:原则是|铁律是|踩坑|经验是|约定是|以后都|一律按|默认关闭|默认必须)"#
+        ]
+        return gotchaPatterns.contains { lower.range(of: $0, options: .regularExpression) != nil }
     }
 
     public static func containsPromptInjection(_ text: String) -> Bool {
@@ -83,7 +135,7 @@ public enum CognitionExtractor {
 
             // 2. 严格个人归属门禁：reference 或非本人条目绝不进入问题线、受阻或观点快照
             guard unit.isPersonalUserOwned else { continue }
-            let userEvidences = unit.userEvidences
+            let userEvidences = unit.userEvidences.filter { !Self.isNoiseOrFragmentQuote($0.quote) }
             guard !userEvidences.isEmpty else { continue }
 
             // 2a. 检查是否回答/解决了已有的未决问题，或验证了此前的假设
@@ -100,6 +152,7 @@ public enum CognitionExtractor {
                 if let hint = unit.cognitionHint {
                     if let rawQ = hint.openQuestion,
                        let cleanQ = sanitizedText(rawQ, maxLength: 60, minLength: 5),
+                       !Self.isNoiseOrFragmentQuote(cleanQ),
                        !Self.isResolutionStatement(cleanQ),
                        let primaryEv = userEvidences.first {
                         var formatted = cleanQ
@@ -140,9 +193,12 @@ public enum CognitionExtractor {
                 }
             }
 
-            // 2c. 阻塞抽取（用于跨主题 recurringBlocker 检测）
+            // 2c. 系统性阻塞抽取（仅收取明确具象阻塞且非已沉淀铁律的证据，不再用空泛“推进受阻”跨主题凑盘）
             if Self.isBlockedUnit(unit) {
                 for evidence in userEvidences {
+                    guard !Self.isSettledGotchaOrPrinciple(evidence.quote) else { continue }
+                    guard Self.quoteIndicatesBlocker(evidence.quote)
+                        || (userEvidences.count == 1 && Self.isBlockedStatus(unit.status)) else { continue }
                     if let blockerCat = classifyBlocker(quote: evidence.quote, detail: unit.detail, status: unit.status) {
                         let blockerQuestion = RecallLocalization.both(
                             "如何消除「\(blockerCat)」带来的反复阻塞？",
@@ -164,7 +220,7 @@ public enum CognitionExtractor {
                 }
             }
 
-            // 2d. 观点 / 假设 / 决定 / 计划快照抽取（优先读取结构化 cognitionHint，离线或旧账本回退关键词规则）
+            // 2d. 观点 / 假设 / 决定 / 计划 / 原则快照抽取（优先读取结构化 cognitionHint，离线或旧账本回退规则）
             if let hint = unit.cognitionHint {
                 if let stanceKind = hint.stanceKind,
                    let rawStmt = hint.stanceStatement,
@@ -186,9 +242,59 @@ public enum CognitionExtractor {
                         extractedCount += 1
                     }
                 }
+                if let rawPrinciple = hint.principleCandidate,
+                   let cleanPrinciple = sanitizedText(rawPrinciple, maxLength: 160, minLength: 8),
+                   let primaryEv = userEvidences.first {
+                    if let principleStance = buildStanceSnapshot(
+                        statement: cleanPrinciple,
+                        kind: .principle,
+                        mentionedAlternatives: nil,
+                        evidence: primaryEv,
+                        unit: unit,
+                        topicUUID: topicUUID,
+                        topicTitle: topicTitle,
+                        day: summaryDay,
+                        summaryID: summary.id
+                    ) {
+                        mergeStance(principleStance, into: &state.cognition)
+                        extractedCount += 1
+                    }
+                } else {
+                    for evidence in userEvidences where Self.isSettledGotchaOrPrinciple(evidence.quote) {
+                        if let principleStance = buildStanceSnapshot(
+                            statement: evidence.quote,
+                            kind: .principle,
+                            mentionedAlternatives: nil,
+                            evidence: evidence,
+                            unit: unit,
+                            topicUUID: topicUUID,
+                            topicTitle: topicTitle,
+                            day: summaryDay,
+                            summaryID: summary.id
+                        ) {
+                            mergeStance(principleStance, into: &state.cognition)
+                            extractedCount += 1
+                        }
+                    }
+                }
             } else {
                 for evidence in userEvidences {
-                    if let stance = extractStance(
+                    if Self.isSettledGotchaOrPrinciple(evidence.quote) {
+                        if let principleStance = buildStanceSnapshot(
+                            statement: evidence.quote,
+                            kind: .principle,
+                            mentionedAlternatives: nil,
+                            evidence: evidence,
+                            unit: unit,
+                            topicUUID: topicUUID,
+                            topicTitle: topicTitle,
+                            day: summaryDay,
+                            summaryID: summary.id
+                        ) {
+                            mergeStance(principleStance, into: &state.cognition)
+                            extractedCount += 1
+                        }
+                    } else if let stance = extractStance(
                         from: evidence,
                         unit: unit,
                         topicUUID: topicUUID,
@@ -404,16 +510,29 @@ public enum CognitionExtractor {
         resolutionMarkers.contains { text.localizedCaseInsensitiveContains($0) }
     }
 
+    private static func isBlockedStatus(_ status: String) -> Bool {
+        ["blocked", "受阻", "卡住", "卡住了"].contains(status.lowercased())
+    }
+
+    private static func quoteIndicatesBlocker(_ quote: String) -> Bool {
+        let lower = quote.lowercased()
+        let hints = [
+            "阻塞", "受阻", "卡在", "卡住", "没法继续", "无法推进", "一直在等", "等待审批", "缺少权限",
+            "权限", "证书", "签名", "沙盒", "接口未就绪", "等待回复", "等排期", "复现不了", "定位不到", "方案未定"
+        ]
+        return hints.contains { lower.contains($0) }
+    }
+
     private static func isBlockedUnit(_ unit: LedgerUnit) -> Bool {
-        let lower = unit.status.lowercased()
-        if ["blocked", "受阻", "卡住", "卡住了"].contains(lower) { return true }
+        if isBlockedStatus(unit.status) { return true }
         let combined = unit.detail + " " + unit.userEvidences.map(\.quote).joined(separator: " ")
         let blockerHints = ["阻塞", "受阻", "卡在", "卡住", "没法继续", "无法推进", "一直在等", "等待审批", "缺少权限"]
         return blockerHints.contains { combined.localizedCaseInsensitiveContains($0) }
     }
 
     static func extractQuestion(from quote: String, topicTitle: String?) -> String? {
-        guard let clean = sanitizedText(quote, maxLength: 160, minLength: 5) else { return nil }
+        guard let clean = sanitizedText(quote, maxLength: 160, minLength: 5),
+              !isNoiseOrFragmentQuote(clean) else { return nil }
         guard questionMarkers.contains(where: { clean.localizedCaseInsensitiveContains($0) }) else { return nil }
         // 取包含疑问线索的子句，避免逗号前的进展或假设流水账稀释问题主干
         let subclauses = clean.components(separatedBy: CharacterSet(charactersIn: "。；;，,\n"))
@@ -448,8 +567,18 @@ public enum CognitionExtractor {
     }
 
     private static func classifyBlocker(quote: String, detail: String, status: String) -> String? {
-        let text = (quote + " " + detail).lowercased()
-        guard sanitizedText(text, maxLength: 300, minLength: 4) != nil else { return nil }
+        guard !isNoiseOrFragmentQuote(quote),
+              !isSettledGotchaOrPrinciple(quote),
+              sanitizedText(quote, maxLength: 300, minLength: 6) != nil else {
+            return nil
+        }
+        // 优先在原话 quote 中定位具象根因；仅当 quote 明确含阻塞词时才参考 detail，避免无关引用被连坐归类
+        let text = (quoteIndicatesBlocker(quote) ? (quote + " " + detail) : quote).lowercased()
+        // 瞬时单次网络超时/连接错误不作为长期跨月“未决阻塞”
+        let transientNetworkMarkers = ["timed out", "timeout", "connection reset", "connection refused", "econnreset", "conection error", "connection error"]
+        if transientNetworkMarkers.contains(where: { quote.lowercased().contains($0) }) {
+            return nil
+        }
         if ["依赖", "对方", "接口未就绪", "等待回复", "等排期", "上游", "联调", "审批"].contains(where: text.contains) {
             return RecallLocalization.both("外部依赖与等待确认", "External dependency")
         }
@@ -462,9 +591,7 @@ public enum CognitionExtractor {
         if ["缺少数据", "信息不足", "复现不了", "原因不明", "定位不到"].contains(where: text.contains) {
             return RecallLocalization.both("信息或复现条件不足", "Insufficient data")
         }
-        if ["blocked", "受阻", "卡住"].contains(status.lowercased()) {
-            return RecallLocalization.both("推进受阻", "Execution blocked")
-        }
+        // 严禁空泛的“推进受阻”兜底类别跨主题合并
         return nil
     }
 

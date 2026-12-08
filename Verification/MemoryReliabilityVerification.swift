@@ -23,24 +23,29 @@ enum MemoryReliabilityVerification {
         let storage = try storage(); defer { try? FileManager.default.removeItem(at: storage.rootURL) }
         let store = try verificationStore(storage: storage), source = record("Synthetic Atlas release test, not yet deployed")
         try await store.addCapture(source)
+        try await store.retryArchiveBackup()
         let backups = ArchiveReliability.backups(storage)
         try expect(backups.count == 1 && backups[0].captureCount == 1, "A valid latest mirror was not created")
-        try FileManager.default.removeItem(at: storage.stateURL)
+        try FileManager.default.removeItem(at: storage.primaryDatabaseURL)
+        for suffix in ["-wal", "-shm"] {
+            let side = URL(fileURLWithPath: storage.primaryDatabaseURL.path + suffix)
+            if FileManager.default.fileExists(atPath: side.path) { try? FileManager.default.removeItem(at: side) }
+        }
         do { _ = try verificationStore(storage: storage); throw Failure(errorDescription: "Missing primary silently became blank memory") }
         catch ArchiveReliabilityError.missingPrimary {}
         try ArchiveReliability.restore(backups[0], storage: storage)
         do { _ = try ArchiveReliability.decode(Data("{}".utf8)); throw Failure(errorDescription: "Incomplete JSON became blank memory") }
         catch ArchiveReliabilityError.invalidArchive {}
         let damaged = Data("{broken-primary".utf8)
-        try damaged.write(to: storage.stateURL, options: .atomic)
+        try damaged.write(to: storage.primaryDatabaseURL, options: .atomic)
         do { _ = try verificationStore(storage: storage); throw Failure(errorDescription: "A corrupt archive was opened as blank memory") }
-        catch is DecodingError {}
-        try expect(try Data(contentsOf: storage.stateURL) == damaged, "Failed startup overwrote the damaged file")
+        catch ArchiveReliabilityError.invalidArchive {}
+        try expect(try Data(contentsOf: storage.primaryDatabaseURL) == damaged, "Failed startup overwrote the damaged file")
         try ArchiveReliability.restore(backups[0], storage: storage)
         let recovered = try verificationStore(storage: storage)
         try expect(await recovered.snapshot().captures.map(\.id) == [source.id], "Verified backup did not restore records")
         let isolated = try FileManager.default.contentsOfDirectory(at: storage.rootURL.appendingPathComponent("Damaged Archives"), includingPropertiesForKeys: nil)
-        try expect(isolated.count == 1 && (try Data(contentsOf: isolated[0])) == damaged, "Damaged bytes were not preserved before recovery")
+        try expect(isolated.contains(where: { (try? Data(contentsOf: $0)) == damaged }), "Damaged bytes were not preserved before recovery")
         let mirror = storage.rootURL.appendingPathComponent("Recovery/" + ArchiveReliability.backups(storage)[0].id)
         try Data("{}".utf8).write(to: mirror)
         try expect(ArchiveReliability.backups(storage).isEmpty, "Checksum-damaged backup was offered for recovery")
@@ -53,7 +58,7 @@ enum MemoryReliabilityVerification {
         var source = record("Synthetic private token to delete")
         source.imageRelativePath = try storage.saveScreenshot(Data("synthetic-png".utf8), captureID: source.id)
         try await store.addCapture(source)
-        let old = try Data(contentsOf: storage.stateURL)
+        let old = try Data(contentsOf: storage.primaryDatabaseURL)
         let legacy = storage.rootURL.appendingPathComponent("recall-state.backup-synthetic.json")
         try old.write(to: legacy)
         try await store.clearAllMemoryData()
@@ -61,7 +66,7 @@ enum MemoryReliabilityVerification {
         try expect(!FileManager.default.fileExists(atPath: storage.screenshotURL(relativePath: source.imageRelativePath!).path), "Screenshot survived a successful clear-all")
         let backup = ArchiveReliability.backups(storage)[0]
         try expect(backup.captureCount == 0, "A pre-deletion restore point survived clear-all")
-        try Data("broken".utf8).write(to: storage.stateURL)
+        try Data("broken".utf8).write(to: storage.primaryDatabaseURL)
         try ArchiveReliability.restore(backup, storage: storage)
         let reopened = try verificationStore(storage: storage)
         try expect(await reopened.snapshot().captures.isEmpty, "Recovery resurrected a deleted record")

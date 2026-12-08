@@ -14,8 +14,28 @@ extension FileMemoryStore {
     }
     public func recoveryBackups() -> [ArchiveBackup] { ArchiveReliability.backups(storage) }
     public func retryArchiveBackup() throws {
-        // A normal state write creates a fresh mirror and cannot reintroduce an old source.
-        try persistReviewState()
+        guard pendingLegacyCredential == nil else { throw CredentialError.unavailable }
+        guard let db = archiveStore else {
+            try persistReviewState()
+            return
+        }
+        try ArchiveReliability.exclusive(storage) {
+            backupPending = try !ArchiveReliability.refreshSQLiteMirror(from: db, storage: storage)
+        }
+    }
+
+    public func exportPortableJSON(
+        to outputURL: URL,
+        includeColdRecognitions: Bool = true,
+        onProgress: (@Sendable (Int, Int) -> Void)? = nil
+    ) throws -> PortableJSONExportReport {
+        guard pendingLegacyCredential == nil else { throw CredentialError.unavailable }
+        return try SQLiteArchiveMigration.exportPortableJSON(
+            storage: storage,
+            to: outputURL,
+            includeColdRecognitions: includeColdRecognitions,
+            onProgress: onProgress
+        )
     }
     func queueDeletedScreenshots(_ paths: [String]) {
         let deleted = paths.map { "Recently Deleted/Screenshots/" + URL(fileURLWithPath: $0).lastPathComponent }

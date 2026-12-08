@@ -8,6 +8,9 @@ struct RecallVerifier {
         UserDefaults.standard.set("zh-Hans", forKey: RecallLocalization.languageKey)
 
         do {
+            try SQLiteIntelligenceIndexVerification.run()
+            try await SQLiteAuthoritativeStoreVerification.run()
+            try await EvalSmokeVerification.run()
             try await CognitionVerification.run()
             try await InternationalWorkflowVerification.run()
             try await KanoImprovementsVerification.run()
@@ -1882,14 +1885,11 @@ struct RecallVerifier {
         try await store.addMessage(ConversationMessage(role: .user, content: "保存失败时应保留的消息"))
         try await store.updateConversationSummary("保存失败时应保留的上下文", coveredMessageCount: 1)
         let beforeFailure = await store.conversationSnapshot()
-        let backup = root.appendingPathComponent("state-backup.json")
+        let lockURL = storage.rootURL.appendingPathComponent("archive.lock")
         do {
-            try FileManager.default.moveItem(at: storage.stateURL, to: backup)
-            defer {
-                try? FileManager.default.removeItem(at: storage.stateURL)
-                try? FileManager.default.moveItem(at: backup, to: storage.stateURL)
-            }
-            try FileManager.default.createDirectory(at: storage.stateURL, withIntermediateDirectories: false)
+            if FileManager.default.fileExists(atPath: lockURL.path) { try FileManager.default.removeItem(at: lockURL) }
+            defer { try? FileManager.default.removeItem(at: lockURL) }
+            try FileManager.default.createDirectory(at: lockURL, withIntermediateDirectories: false)
             var didFail = false
             do { _ = try await store.clearConversation() } catch { didFail = true }
             let failed = await store.conversationSnapshot()

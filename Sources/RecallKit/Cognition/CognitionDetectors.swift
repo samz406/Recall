@@ -57,13 +57,16 @@ public enum CognitionDetectors {
         let snapshot = state
         let allowedIDs = context.allowedIDs
         let disabled = Set(snapshot.cognition.settings.disabledKinds)
+        let legacyGenericBlockerKey = "blocker:\(DailyKnowledgeEngine.topicKey("推进受阻"))"
         state.cognition.signals.removeAll { signal in
             if signal.expiresAt <= now { return true }
             if disabled.contains(signal.kind) { return true }
             if snapshot.cognition.isSuppressed(subjectKey: signal.subjectKey) { return true }
+            if signal.kind == .recurringBlocker && signal.subjectKey == legacyGenericBlockerKey { return true }
             let src = signal.sourceIDs
             if src.isEmpty || !Set(src).isSubset(of: allowedIDs) { return true }
-            if signal.kind != .reentryBrief && Set(signal.evidence.map(\.captureID)).count < 2 { return true }
+            let minCaptures = (signal.kind == .reentryBrief || signal.kind == .principleCandidate) ? 1 : 2
+            if Set(signal.evidence.map(\.captureID)).count < minCaptures { return true }
             let liveStamp = inputStamp(for: Array(Set(signal.evidence.map(\.captureID) + signal.counterEvidence.map(\.captureID))), using: context)
             return liveStamp.isEmpty || liveStamp != signal.inputStamp
         }
@@ -91,6 +94,12 @@ public enum CognitionDetectors {
 
         if !disabled.contains(.openLoop) {
             candidates += detectOpenLoops(in: state, context: context, now: now, calendar: calendar)
+        }
+        if !disabled.contains(.architecturalChurn) {
+            candidates += detectArchitecturalChurn(in: state, context: context, now: now, calendar: calendar)
+        }
+        if !disabled.contains(.principleCandidate) {
+            candidates += detectPrincipleCandidates(in: state, context: context, now: now, calendar: calendar)
         }
         if !disabled.contains(.recurringBlocker) {
             candidates += detectRecurringBlockers(in: state, context: context, now: now, calendar: calendar)
@@ -121,7 +130,7 @@ public enum CognitionDetectors {
             candidates += bridges
         }
 
-        // 统一质量准入门槛（§7）：>= 2 独立 captureID、个人类必须全为 user 发言、未被抑制、未与现有可见信号同主体重复
+        // 统一质量准入门槛（§7）：独立 captureID、个人类必须全为 user 发言、未被抑制、未与现有可见信号同主体重复
         let existingKeys = Set(state.cognition.signals.filter { $0.isVisible(at: now) || $0.state == .answered }.map { "\($0.kind.rawValue)|\($0.subjectKey)" })
         let admitted = candidates.filter { candidate in
             guard passesAdmissionGates(candidate, in: state) else { return false }
@@ -129,7 +138,7 @@ public enum CognitionDetectors {
             return !existingKeys.contains(compositeKey)
         }
 
-        // 按分数排序并执行每周配额与自动降频规则
+        // 按分数排序并执行每周配额、类型多样性上限与自动降频规则
         let sevenDaysAgo = now.addingTimeInterval(-7 * 86_400)
         let recentCount = state.cognition.signals.filter { $0.createdAt >= sevenDaysAgo && $0.kind != .reentryBrief }.count
         let remainingWeeklyBudget = max(0, state.cognition.settings.weeklySignalLimit - recentCount)
@@ -148,9 +157,14 @@ public enum CognitionDetectors {
             if stats.isAutoThrottled {
                 if signal.score < 1.15 || (perKindAccepted[signal.kind] ?? 0) >= 1 { continue }
             }
-            if signal.kind == .bridge {
-                let recentBridges = state.cognition.signals.filter { $0.kind == .bridge && $0.createdAt >= sevenDaysAgo }.count
-                if recentBridges + (perKindAccepted[.bridge] ?? 0) >= 1 { continue }
+            // 同类多样性护栏：bridge / recurringBlocker / architecturalChurn 每周最多 1 条，防止单一类型霸榜挤占名额
+            if signal.kind == .bridge || signal.kind == .recurringBlocker || signal.kind == .architecturalChurn {
+                let recentSameKind = state.cognition.signals.filter { $0.kind == signal.kind && $0.createdAt >= sevenDaysAgo }.count
+                if recentSameKind + (perKindAccepted[signal.kind] ?? 0) >= 1 { continue }
+            }
+            if signal.kind == .principleCandidate {
+                let recentPrinciples = state.cognition.signals.filter { $0.kind == .principleCandidate && $0.createdAt >= sevenDaysAgo }.count
+                if recentPrinciples + (perKindAccepted[.principleCandidate] ?? 0) >= 2 { continue }
             }
             accepted.append(signal)
             perKindAccepted[signal.kind, default: 0] += 1
@@ -182,10 +196,11 @@ public enum CognitionDetectors {
             return false
         }
         let distinctCaptures = Set(signal.evidence.map(\.captureID))
-        guard distinctCaptures.count >= 2 else { return false }
+        let minCaptures = signal.kind == .principleCandidate ? 1 : 2
+        guard distinctCaptures.count >= minCaptures else { return false }
 
         let distinctDays = Set(signal.evidence.map { LocalDay($0.eventAt ?? $0.recordedAt) })
-        if signal.kind != .stanceShift && distinctDays.count < 2 {
+        if signal.kind != .stanceShift && signal.kind != .principleCandidate && distinctDays.count < 2 {
             return false
         }
         if signal.kind != .bridge {
@@ -252,6 +267,7 @@ public enum CognitionDetectors {
                 "Mentioned across \(thread.mentionDays.count) distinct days spanning \(span) days without a resolution."
             )
 
+            let openLoopTopics = thread.topicIDs.compactMap { state.topicRegistry.topic(id: $0)?.title }
             results.append(CognitiveSignal(
                 kind: .openLoop,
                 subjectKey: subjectKey,
@@ -263,6 +279,7 @@ public enum CognitionDetectors {
                 counterEvidence: counter,
                 threadIDs: [thread.id],
                 topicIDs: thread.topicIDs,
+                topicLabels: openLoopTopics,
                 score: score,
                 inputStamp: stamp,
                 createdAt: now,
@@ -272,68 +289,354 @@ public enum CognitionDetectors {
         return results
     }
 
-    // MARK: - A2. 反复出现的受阻 (recurringBlocker)
+    // MARK: - A2. 反复出现的受阻 (recurringBlocker) — 半衰期衰减 + 隐式销账 + 具象根因分类
 
     public static func detectRecurringBlockers(in state: RecallState, now: Date, calendar: Calendar) -> [CognitiveSignal] {
-        let context = makeContext(in: state, includeUserEntries: false)
+        let context = makeContext(in: state, includeUserEntries: true)
         return detectRecurringBlockers(in: state, context: context, now: now, calendar: calendar)
     }
 
     static func detectRecurringBlockers(in state: RecallState, context: DetectorContext, now: Date, calendar: Calendar) -> [CognitiveSignal] {
         let stats = state.cognition.feedbackStats[CognitiveSignal.Kind.recurringBlocker.rawValue] ?? SignalFeedbackStats()
         let allowedIDs = context.allowedIDs
+        let freshCutoff = now.addingTimeInterval(-21 * 86_400)
         var results: [CognitiveSignal] = []
 
         for thread in state.cognition.threads where thread.origin == .recurringBlocker && thread.isActiveOpen(at: now) {
-            guard thread.topicIDs.count >= 2,
-                  thread.mentionDays.count >= 2,
-                  let category = thread.blockerCategory,
-                  let lastDate = thread.lastMentionDate,
-                  now.timeIntervalSince(lastDate) <= 45 * 86_400 else { continue }
+            guard let category = thread.blockerCategory,
+                  DailyKnowledgeEngine.topicKey(category) != DailyKnowledgeEngine.topicKey("推进受阻") else { continue }
 
-            let userEvidences = thread.evidence.filter { $0.speaker == "user" && allowedIDs.contains($0.captureID) }
-            guard Set(userEvidences.map(\.captureID)).count >= 2 else { continue }
+            // 1. 半衰期过滤（仅保留近 21 天内、非噪音、非已沉淀铁律的本人阻塞证据，彻底杜绝 50 天前僵尸报错复活）
+            // 2. 隐式销账：若该证据所属主题已标记完成，或后续日子有同关键词的推进/完成记录，视为已跨过
+            let freshUnresolvedEvidences = thread.evidence.filter { ev in
+                guard ev.speaker == "user",
+                      allowedIDs.contains(ev.captureID),
+                      !CognitionExtractor.isNoiseOrFragmentQuote(ev.quote),
+                      !CognitionExtractor.isSettledGotchaOrPrinciple(ev.quote) else { return false }
+                let evDate = ev.eventAt ?? ev.recordedAt
+                guard evDate >= freshCutoff else { return false }
+                return !isBlockerEvidenceImplicitlyResolved(ev, in: state, context: context, calendar: calendar)
+            }
+            guard Set(freshUnresolvedEvidences.map(\.captureID)).count >= 2 else { continue }
 
-            let topicNames = thread.topicIDs.compactMap { state.topicRegistry.topic(id: $0)?.title }.prefix(2).joined(separator: "、")
-            let selectedEvidences = selectDistinctDayEvidences(userEvidences, limit: 4)
+            let survivingDays = Set(freshUnresolvedEvidences.map { LocalDay($0.eventAt ?? $0.recordedAt, timeZone: calendar.timeZone) })
+            guard survivingDays.count >= 2 else { continue }
+
+            // 反查存活证据实际归属的主题，要求仍跨越 >= 2 个独立未完成主题
+            var survivingTopicIDs: [UUID] = []
+            for ev in freshUnresolvedEvidences {
+                if let matchedRow = context.userEntries.first(where: { $0.evidence.captureID == ev.captureID }),
+                   let tid = matchedRow.topicID,
+                   !isTopicClosed(state.topicRegistry.topic(id: tid)),
+                   !survivingTopicIDs.contains(tid) {
+                    survivingTopicIDs.append(tid)
+                }
+            }
+            if survivingTopicIDs.count < 2 {
+                let fallbackTopics = thread.topicIDs.filter { !isTopicClosed(state.topicRegistry.topic(id: $0)) }
+                if survivingTopicIDs.isEmpty && fallbackTopics.count >= 2 {
+                    survivingTopicIDs = fallbackTopics
+                }
+            }
+            guard survivingTopicIDs.count >= 2 else { continue }
+
+            let topicLabels = survivingTopicIDs.compactMap { state.topicRegistry.topic(id: $0)?.title }
+            let selectedEvidences = selectDistinctDayEvidences(freshUnresolvedEvidences, limit: 4)
             let stamp = inputStamp(for: selectedEvidences.map(\.captureID), using: context)
             guard !stamp.isEmpty else { continue }
 
-            let score = 1.15 + Double(thread.topicIDs.count) * 0.2 + stats.scoreBoost - stats.noveltyThresholdDelta
-            let topicDisplay = topicNames.isEmpty ? "\(thread.topicIDs.count) 个主题" : topicNames
+            // 调低阻塞分值上限，防止压死真正高价值的返工/观点变化/原则提炼信号
+            let score = 0.96 + min(0.32, Double(survivingTopicIDs.count) * 0.1) + stats.scoreBoost - stats.noveltyThresholdDelta
+            let topicDisplay = topicLabels.isEmpty ? "\(survivingTopicIDs.count) 个主题" : topicLabels.prefix(3).joined(separator: "、")
             let body = RecallLocalization.both(
-                "记录里「\(category)」在 \(thread.topicIDs.count) 个不同主题（\(topicDisplay)）出现了 \(thread.mentionDays.count) 天。",
-                "In your records, '\(category)' appeared across \(thread.topicIDs.count) topics (\(topicDisplay)) on \(thread.mentionDays.count) days."
+                "近三周记录里，\(topicDisplay)等 \(survivingTopicIDs.count) 个主题在 \(survivingDays.count) 天反复卡在「\(category)」。",
+                "Over the last 3 weeks, \(survivingTopicIDs.count) topics (\(topicDisplay)) hit '\(category)' across \(survivingDays.count) days."
             )
-            let question = RecallLocalization.both(
-                "这些受阻背后有没有同一个可以先打通的前置条件？",
-                "Do these blockers share one prerequisite you could resolve first?"
-            )
+            let question = blockerSpecificQuestion(for: category)
             let why = RecallLocalization.both(
-                "同类受阻跨越了 \(thread.topicIDs.count) 个独立主题，累计记录 \(thread.mentionDays.count) 天。",
-                "Same blocker category crossed \(thread.topicIDs.count) distinct topics over \(thread.mentionDays.count) days."
+                "仅统计近 21 天未隐式销账的同类具象阻塞：跨越 \(survivingTopicIDs.count) 个未完成主题、\(survivingDays.count) 天。",
+                "Filtered to unresolved blockers from the last 21 days across \(survivingTopicIDs.count) active topics and \(survivingDays.count) days."
             )
 
             results.append(CognitiveSignal(
                 kind: .recurringBlocker,
                 subjectKey: "blocker:\(DailyKnowledgeEngine.topicKey(category))",
-                headline: RecallLocalization.both("多处受阻于「\(category)」", "Recurring blocker: \(category)"),
+                headline: RecallLocalization.both("多处卡在「\(category)」", "Recurring blocker: \(category)"),
                 body: body,
                 question: question,
                 whyShown: why,
                 evidence: selectedEvidences,
                 threadIDs: [thread.id],
-                topicIDs: thread.topicIDs,
+                topicIDs: survivingTopicIDs,
+                topicLabels: topicLabels,
                 score: score,
                 inputStamp: stamp,
                 createdAt: now,
-                expiresAt: now.addingTimeInterval(21 * 86_400)
+                expiresAt: now.addingTimeInterval(14 * 86_400)
             ))
         }
         return results
     }
 
-    // MARK: - B. 目标与注意力偏离 (attentionDrift) + 月度认知快照
+    private static func blockerSpecificQuestion(for category: String) -> String {
+        if category.contains("环境") || category.contains("权限") || category.lowercased().contains("environment") {
+            return RecallLocalization.both(
+                "要不要把这套环境/权限前置条件固化成一条长期规则，避免下次从头踩坑？",
+                "Should you capture these environment prerequisites as a reusable rule so you don't hit them again?"
+            )
+        }
+        if category.contains("外部") || category.contains("依赖") || category.lowercased().contains("external") {
+            return RecallLocalization.both(
+                "多条线都在等外部配合，适合集中做一次对齐，还是先把不依赖对方的部分拆出来推进？",
+                "Multiple threads are waiting on others — batch a follow-up, or split out the independent work first?"
+            )
+        }
+        if category.contains("方案") || category.lowercased().contains("decision") {
+            return RecallLocalization.both(
+                "这几处卡顿都在等方案定调，是缺一个关键边界判断，还是可以先定最小验证版本？",
+                "Are these stalls waiting on one boundary decision, or can you ship a minimal check first?"
+            )
+        }
+        return RecallLocalization.both(
+            "这几处卡点能否拆出一个可复用的前置排查清单，避免下次再重复耗时？",
+            "Can you extract a small checklist from these stalls to avoid repeating the same debug loop?"
+        )
+    }
+
+    private static func isTopicClosed(_ topic: Topic?) -> Bool {
+        guard let lifecycle = topic?.lifecycle else { return false }
+        return lifecycle == .done || lifecycle == .archived
+    }
+
+    private static func isBlockerEvidenceImplicitlyResolved(
+        _ ev: MemoryEvidence,
+        in state: RecallState,
+        context: DetectorContext,
+        calendar: Calendar
+    ) -> Bool {
+        let evDay = calendar.startOfDay(for: ev.eventAt ?? ev.recordedAt)
+        let evTerms = Set(QuestionTerms.topicTerms(ev.quote))
+        let originRow = context.userEntries.first { $0.evidence.captureID == ev.captureID }
+        let originTopicID = originRow?.topicID
+        if let tid = originTopicID, isTopicClosed(state.topicRegistry.topic(id: tid)) {
+            return true
+        }
+        // 后续日期同主题出现明确完成或同词项的推进记录，且非 blocked，视为已隐式跨过该卡点
+        for row in context.userEntries {
+            let rowDay = calendar.startOfDay(for: row.day)
+            guard rowDay > evDay else { continue }
+            let sameTopic = (originTopicID != nil && row.topicID == originTopicID)
+            guard sameTopic else { continue }
+            let lowerStatus = row.status.lowercased()
+            if ["blocked", "受阻", "卡住", "卡住了"].contains(lowerStatus) { continue }
+            let rowTerms = Set(QuestionTerms.topicTerms(row.title + " " + row.detail + " " + row.evidence.quote))
+            let overlap = evTerms.intersection(rowTerms).count
+            if (CognitionExtractor.isCompletedStatus(row.status) || CognitionExtractor.isResolutionStatement(row.detail + " " + row.evidence.quote)) && overlap >= 1 {
+                return true
+            }
+            if ["progressed", "completed", "done"].contains(lowerStatus) && overlap >= 2 {
+                return true
+            }
+        }
+        return false
+    }
+
+    // MARK: - A3. 高频返工未收敛 (architecturalChurn)
+
+    public static func detectArchitecturalChurn(in state: RecallState, now: Date, calendar: Calendar) -> [CognitiveSignal] {
+        let context = makeContext(in: state, includeUserEntries: true)
+        return detectArchitecturalChurn(in: state, context: context, now: now, calendar: calendar)
+    }
+
+    static func detectArchitecturalChurn(in state: RecallState, context: DetectorContext, now: Date, calendar: Calendar) -> [CognitiveSignal] {
+        let stats = state.cognition.feedbackStats[CognitiveSignal.Kind.architecturalChurn.rawValue] ?? SignalFeedbackStats()
+        let windowStart = calendar.date(byAdding: .day, value: -21, to: calendar.startOfDay(for: now)) ?? now.addingTimeInterval(-21 * 86_400)
+        let recentEntries = context.userEntries.filter {
+            $0.day >= windowStart
+                && $0.day <= now.addingTimeInterval(86_400)
+                && !CognitionExtractor.isNoiseOrFragmentQuote($0.evidence.quote)
+        }
+        guard recentEntries.count >= 3 else { return [] }
+
+        let reworkMarkers = [
+            "修复", "重构", "返工", "还是", "依然", "置灰", "异常", "报错", "回退", "改回",
+            "重试", "调整", "冲突", "未解决", "卡住", "排查", "补丁", "兜底", "又出现", "还没收",
+            "fix", "bug", "rework", "retry", "revert", "broken", "still failing"
+        ]
+
+        let grouped = Dictionary(grouping: recentEntries) { row -> String in
+            if let tid = row.topicID { return "topic:\(tid.uuidString)" }
+            let key = DailyKnowledgeEngine.topicKey(row.topicTitle ?? row.title)
+            return key.isEmpty ? "" : "title:\(key)"
+        }
+
+        var results: [CognitiveSignal] = []
+        for (groupKey, rows) in grouped where !groupKey.isEmpty {
+            let sorted = rows.sorted { $0.day < $1.day }
+            guard let latest = sorted.last else { continue }
+            if CognitionExtractor.isCompletedStatus(latest.status) { continue }
+            if let tid = latest.topicID, isTopicClosed(state.topicRegistry.topic(id: tid)) { continue }
+
+            let distinctDays = Array(Set(sorted.map { LocalDay($0.day, timeZone: calendar.timeZone) })).sorted { $0.sortKey < $1.sortKey }
+            guard distinctDays.count >= 3 else { continue }
+
+            let reworkRows = sorted.filter { row in
+                let text = (row.title + " " + row.detail + " " + row.evidence.quote).lowercased()
+                return reworkMarkers.contains(where: text.contains) || ["blocked", "inprogress"].contains(row.status.lowercased())
+            }
+            let reworkDays = Set(reworkRows.map { LocalDay($0.day, timeZone: calendar.timeZone) })
+            guard reworkDays.count >= 2 else { continue }
+
+            let selectedEvidences = selectDistinctDayEvidences(reworkRows.map(\.evidence), limit: 4)
+            guard Set(selectedEvidences.map(\.captureID)).count >= 2,
+                  Set(selectedEvidences.map { LocalDay($0.eventAt ?? $0.recordedAt, timeZone: calendar.timeZone) }).count >= 2 else { continue }
+            let stamp = inputStamp(for: selectedEvidences.map(\.captureID), using: context)
+            guard !stamp.isEmpty else { continue }
+
+            let topicTitle = latest.topicID.flatMap { state.topicRegistry.topic(id: $0)?.title }
+                ?? latest.topicTitle
+                ?? latest.title
+            let spanDays = max(1, calendar.dateComponents([.day], from: sorted.first!.day, to: latest.day).day ?? 1)
+            let dateLabels = distinctDays.suffix(3).map { "\($0.month)/\($0.day)" }.joined(separator: "、")
+
+            let body = RecallLocalization.both(
+                "记录里「\(String(topicTitle.prefix(20)))」近 \(spanDays) 天里在 \(dateLabels) 连续修改与排障 \(distinctDays.count) 天仍未收敛。",
+                "In your records, '\(String(topicTitle.prefix(22)))' saw repeated fixes across \(distinctDays.count) days (\(dateLabels)) without converging."
+            )
+            let question = RecallLocalization.both(
+                "这几次反复修补都在动同一块逻辑，是该停下来收拢一下底层边界，还是先定一个“做到这里就算收尾”的标准？",
+                "These repeated patches keep touching the same area — worth simplifying the boundary, or setting a clear done line?"
+            )
+            let why = RecallLocalization.both(
+                "同一未完成主题在近 21 天跨 \(distinctDays.count) 天反复修改/排障（其中 \(reworkDays.count) 天含修复或返工线索）。",
+                "Same open topic had rework/fix records across \(distinctDays.count) distinct days in the last 21 days."
+            )
+            let score = 1.32 + min(0.28, Double(distinctDays.count - 3) * 0.1) + stats.scoreBoost - stats.noveltyThresholdDelta
+
+            results.append(CognitiveSignal(
+                kind: .architecturalChurn,
+                subjectKey: "churn:\(groupKey)",
+                headline: RecallLocalization.both("高频返工：\(String(topicTitle.prefix(18)))", "Recurring rework: \(String(topicTitle.prefix(20)))"),
+                body: body,
+                question: question,
+                whyShown: why,
+                evidence: selectedEvidences,
+                topicIDs: latest.topicID.map { [$0] } ?? [],
+                topicLabels: [topicTitle],
+                score: score,
+                inputStamp: stamp,
+                createdAt: now,
+                expiresAt: now.addingTimeInterval(14 * 86_400)
+            ))
+        }
+        return results
+    }
+
+    // MARK: - A4. 可沉淀的隐性原则与踩坑经验 (principleCandidate)
+
+    public static func detectPrincipleCandidates(in state: RecallState, now: Date, calendar: Calendar) -> [CognitiveSignal] {
+        let context = makeContext(in: state, includeUserEntries: true)
+        return detectPrincipleCandidates(in: state, context: context, now: now, calendar: calendar)
+    }
+
+    static func detectPrincipleCandidates(in state: RecallState, context: DetectorContext, now: Date, calendar: Calendar) -> [CognitiveSignal] {
+        let stats = state.cognition.feedbackStats[CognitiveSignal.Kind.principleCandidate.rawValue] ?? SignalFeedbackStats()
+        let allowedIDs = context.allowedIDs
+
+        // 已有「关于我」原则/偏好/经验文本，避免重复推荐已沉淀规则
+        let existingClaims = state.memoryKnowledge.claims.filter {
+            $0.usable(at: now) && [.constraint, .workflow, .preference, .habit, .experience].contains($0.kind)
+        }
+        let existingKeys = Set(existingClaims.map { DailyKnowledgeEngine.topicKey($0.content) })
+        let existingTermSets = existingClaims.map { Set(QuestionTerms.topicTerms($0.content)) }
+
+        let principleStances = state.cognition.stances.filter { stance in
+            stance.kind == .principle
+                && stance.supersededBy == nil
+                && !stance.evidence.isEmpty
+                && stance.evidence.allSatisfy { $0.speaker == "user" && allowedIDs.contains($0.captureID) && !CognitionExtractor.isNoiseOrFragmentQuote($0.quote) }
+        }.sorted { $0.day.sortKey == $1.day.sortKey ? $0.createdAt > $1.createdAt : $0.day.sortKey > $1.day.sortKey }
+
+        var results: [CognitiveSignal] = []
+        var seenNormKeys = Set<String>()
+
+        for stance in principleStances {
+            let normKey = DailyKnowledgeEngine.topicKey(stance.statement)
+            guard normKey.count >= 4,
+                  !existingKeys.contains(normKey),
+                  seenNormKeys.insert(normKey).inserted else { continue }
+
+            let stmtTerms = Set(QuestionTerms.topicTerms(stance.statement))
+            let alreadyCovered = existingTermSets.contains { existingTerms in
+                guard !stmtTerms.isEmpty, !existingTerms.isEmpty else { return false }
+                let overlap = Double(stmtTerms.intersection(existingTerms).count) / Double(min(stmtTerms.count, existingTerms.count))
+                return overlap >= 0.72
+            }
+            if alreadyCovered { continue }
+
+            // 优先附带同一主题或相同关键词的另一条支撑证据（如“git push timed out”+“Shadowsocks has to be running”）
+            var evidences = stance.evidence.filter { $0.speaker == "user" && allowedIDs.contains($0.captureID) }
+            if let relatedRow = context.userEntries.first(where: { row in
+                guard row.evidence.captureID != evidences.first?.captureID,
+                      !CognitionExtractor.isNoiseOrFragmentQuote(row.evidence.quote) else { return false }
+                let rowTerms = Set(QuestionTerms.topicTerms(row.title + " " + row.evidence.quote))
+                let sameTopic = stance.topicID != nil && row.topicID == stance.topicID
+                return (sameTopic && stmtTerms.intersection(rowTerms).count >= 1) || stmtTerms.intersection(rowTerms).count >= 2
+            }) {
+                evidences.append(relatedRow.evidence)
+            }
+            evidences = deduplicateEvidences(evidences)
+            guard !evidences.isEmpty else { continue }
+            let stamp = inputStamp(for: evidences.map(\.captureID), using: context)
+            guard !stamp.isEmpty else { continue }
+
+            let lower = stance.statement.lowercased()
+            let isEnvGotcha = ["running", "fail", "error", "timeout", "踩坑", "否则", "不然", "代理", "权限", "证书", "配置", "shadowsocks", "github"].contains(where: lower.contains)
+            let suggestedKind: MemoryClaimKind = isEnvGotcha ? .workflow : .constraint
+            let badgePrefix = isEnvGotcha
+                ? RecallLocalization.both("可沉淀的踩坑经验", "Reusable gotcha")
+                : RecallLocalization.both("可沉淀的协作/工程原则", "Reusable principle")
+            let dayStr = "\(stance.day.month)/\(stance.day.day)"
+            let shortStmt = String(stance.statement.prefix(70))
+            let body = RecallLocalization.both(
+                "记录里你在 \(dayStr) 明确写下结论：「\(shortStmt)」，尚未收入「关于我」。",
+                "On \(dayStr) you noted a clear rule: '\(shortStmt)', which isn't saved in About Me yet."
+            )
+            let question = RecallLocalization.both(
+                "要不要一键收入「关于我」，让后续问答与外部只读协作工具（MCP）自动遵循这条经验？",
+                "Promote this into About Me so future Ask queries and read-only MCP clients follow it automatically?"
+            )
+            let why = RecallLocalization.both(
+                "从你本人的踩坑结论或纠偏边界中提炼，且尚未收录在「关于我」长期记忆中。",
+                "Distilled from your explicit gotcha or steering boundary and not yet stored in About Me."
+            )
+            let score = (evidences.count >= 2 ? 1.36 : 1.18) + stats.scoreBoost - stats.noveltyThresholdDelta
+            let topicTitle = stance.topicID.flatMap { state.topicRegistry.topic(id: $0)?.title } ?? stance.subjectLabel
+
+            results.append(CognitiveSignal(
+                kind: .principleCandidate,
+                subkind: isEnvGotcha ? "envGotcha" : "steeringPrinciple",
+                subjectKey: "principle:\(normKey)",
+                headline: "\(badgePrefix)：\(String(topicTitle.prefix(16)))",
+                body: body,
+                question: question,
+                whyShown: why,
+                evidence: Array(evidences.prefix(3)),
+                stanceIDs: [stance.id],
+                topicIDs: stance.topicID.map { [$0] } ?? [],
+                topicLabels: topicTitle.isEmpty ? [] : [topicTitle],
+                suggestedPrinciple: stance.statement,
+                suggestedPrincipleKind: suggestedKind,
+                score: score,
+                inputStamp: stamp,
+                createdAt: now,
+                expiresAt: now.addingTimeInterval(30 * 86_400)
+            ))
+        }
+        return results
+    }
+
+    // MARK: - B. 目标与注意力偏离 (attentionDrift) + 免预设重心漂移 + 月度认知快照
 
     public static func detectAttentionDrift(in state: RecallState, now: Date, calendar: Calendar) -> [CognitiveSignal] {
         let context = makeContext(in: state, includeUserEntries: true)
@@ -344,11 +647,6 @@ public enum CognitionDetectors {
         let stats = state.cognition.feedbackStats[CognitiveSignal.Kind.attentionDrift.rawValue] ?? SignalFeedbackStats()
         let allowedRecords = context.allowedRecords
 
-        let explicitGoals = state.memoryKnowledge.claims.filter {
-            $0.kind == .goal && $0.explicit && $0.usable(at: now)
-        }
-        guard !explicitGoals.isEmpty else { return [] }
-
         let recentStart = calendar.date(byAdding: .day, value: -14, to: calendar.startOfDay(for: now)) ?? now
         let baselineStart = calendar.date(byAdding: .day, value: -42, to: calendar.startOfDay(for: now)) ?? now
 
@@ -358,7 +656,11 @@ public enum CognitionDetectors {
 
         guard baselineEntries.count >= 4, recentEntries.count >= 2 else { return [] }
 
-        // 统计非目标增长最多的主题
+        let explicitGoals = state.memoryKnowledge.claims.filter {
+            $0.kind == .goal && $0.explicit && $0.usable(at: now)
+        }
+
+        // 1. 优先对比已确认的显式目标
         var results: [CognitiveSignal] = []
         for goal in explicitGoals {
             let goalLabel = extractCoreGoalLabel(from: goal.content)
@@ -415,6 +717,7 @@ public enum CognitionDetectors {
                 "Computed by comparing confirmed goal records in the last 14 days against the preceding 28-day baseline."
             )
             let score = 1.25 + (baseShare - recentShare) + stats.scoreBoost - stats.noveltyThresholdDelta
+            let labels = [goalLabel, rising?.title].compactMap { $0 }.filter { !$0.isEmpty }
 
             results.append(CognitiveSignal(
                 kind: .attentionDrift,
@@ -425,12 +728,97 @@ public enum CognitionDetectors {
                 whyShown: why,
                 evidence: Array(evidences.prefix(4)),
                 counterEvidence: Array(counter),
+                topicLabels: labels,
                 targetGoalClaimID: goal.id,
                 score: score,
                 inputStamp: stamp,
                 createdAt: now,
                 expiresAt: now.addingTimeInterval(14 * 86_400)
             ))
+        }
+
+        // 2. 免预设目标的自然重心漂移：未设置显式目标（或无显式目标触发）时，自动比对前四周主力主题 vs 近两周投入迁移
+        if results.isEmpty {
+            let baseByTopic = Dictionary(grouping: baselineEntries) { row -> String in
+                if let tid = row.topicID { return "topic:\(tid.uuidString)" }
+                return "title:\(DailyKnowledgeEngine.topicKey(row.topicTitle ?? row.title))"
+            }
+            let recentByTopic = Dictionary(grouping: recentEntries) { row -> String in
+                if let tid = row.topicID { return "topic:\(tid.uuidString)" }
+                return "title:\(DailyKnowledgeEngine.topicKey(row.topicTitle ?? row.title))"
+            }
+
+            let dominantDropped = baseByTopic
+                .filter { key, list in
+                    guard !key.isEmpty, list.count >= 3 else { return false }
+                    if let tid = list.last?.topicID, isTopicClosed(state.topicRegistry.topic(id: tid)) { return false }
+                    if let last = list.last, CognitionExtractor.isCompletedStatus(last.status) { return false }
+                    let baseShare = Double(list.count) / Double(baselineEntries.count)
+                    let recentShare = Double(recentByTopic[key]?.count ?? 0) / Double(recentEntries.count)
+                    return baseShare >= 0.25 && recentShare <= baseShare * 0.4 && (baseShare - recentShare) >= 0.2
+                }
+                .sorted { $0.value.count > $1.value.count }
+                .first
+
+            if let (dropKey, dropList) = dominantDropped,
+               let dropTitle = dropList.last?.topicTitle ?? dropList.last?.title {
+                let risingEntry = recentByTopic
+                    .filter { $0.key != dropKey && !$0.key.isEmpty && $0.value.count >= 2 }
+                    .sorted { lhs, rhs in
+                        let lg = lhs.value.count - (baseByTopic[lhs.key]?.count ?? 0)
+                        let rg = rhs.value.count - (baseByTopic[rhs.key]?.count ?? 0)
+                        if lg != rg { return lg > rg }
+                        if lhs.value.count != rhs.value.count { return lhs.value.count > rhs.value.count }
+                        return lhs.key < rhs.key
+                    }
+                    .first
+
+                if let (_, riseList) = risingEntry,
+                   let riseTitle = riseList.last?.topicTitle ?? riseList.last?.title,
+                   let baseEv = dropList.last?.evidence,
+                   let riseEv = riseList.last?.evidence {
+                    let evidences: [MemoryEvidence] = deduplicateEvidences([baseEv, riseEv])
+                    let distinctCaptures = Set(evidences.map { $0.captureID })
+                    let distinctDays = Set(evidences.map { LocalDay($0.eventAt ?? $0.recordedAt, timeZone: calendar.timeZone) })
+                    if distinctCaptures.count >= 2, distinctDays.count >= 2 {
+                        let baseShare = Double(dropList.count) / Double(baselineEntries.count)
+                        let recentShare = Double(recentByTopic[dropKey]?.count ?? 0) / Double(recentEntries.count)
+                        let stamp = inputStamp(for: evidences.map { $0.captureID }, using: context)
+                        if !stamp.isEmpty {
+                            let basePct = Int((baseShare * 100).rounded())
+                            let recentPct = Int((recentShare * 100).rounded())
+                            let body = RecallLocalization.both(
+                                "前四周你的记录分布里「\(String(dropTitle.prefix(16)))」占 \(basePct)%，近两周降至 \(recentPct)%；重心已明显转向「\(String(riseTitle.prefix(16)))」。",
+                                "'\(String(dropTitle.prefix(18)))' dropped from \(basePct)% in the prior 4 weeks to \(recentPct)% recently, shifting toward '\(String(riseTitle.prefix(18)))'."
+                            )
+                            let question = RecallLocalization.both(
+                                "这是有意切换阶段重心，还是「\(String(dropTitle.prefix(16)))」被突发事务打断了？",
+                                "Was this an intentional phase shift, or was '\(String(dropTitle.prefix(18)))' interrupted?"
+                            )
+                            let why = RecallLocalization.both(
+                                "无需预设目标：直接对比近两周与前四周本人记录分布的显著迁移（仅统计记录分布）。",
+                                "Detected organically by comparing personal record distribution over the last 14 days vs the prior 28 days."
+                            )
+                            results.append(CognitiveSignal(
+                                kind: .attentionDrift,
+                                subkind: "organicFocusShift",
+                                subjectKey: "organic_drift:\(dropKey)",
+                                headline: RecallLocalization.both("重心迁移：\(String(dropTitle.prefix(10))) → \(String(riseTitle.prefix(10)))", "Focus shift: \(String(dropTitle.prefix(10))) → \(String(riseTitle.prefix(10)))"),
+                                body: body,
+                                question: question,
+                                whyShown: why,
+                                evidence: evidences,
+                                topicIDs: [dropList.last?.topicID, riseList.last?.topicID].compactMap { $0 }.memoryUnique(),
+                                topicLabels: [dropTitle, riseTitle],
+                                score: 1.18 + (baseShare - recentShare) * 0.5 + stats.scoreBoost - stats.noveltyThresholdDelta,
+                                inputStamp: stamp,
+                                createdAt: now,
+                                expiresAt: now.addingTimeInterval(14 * 86_400)
+                            ))
+                        }
+                    }
+                }
+            }
         }
         return results
     }
@@ -1226,6 +1614,168 @@ public enum CognitionDetectors {
         return nil
     }
 
+    /// 主动思考台实时本地历史对照：100% 本地毫秒级检索，不调模型、不发网络请求。
+    /// 当用户写下正在纠结的想法或判断时，立刻摊开：① 相关的「关于我」原则/目标；② 关联主题停在哪；③ 相关历史原话、未决问题与过往判断。
+    public static func buildReflectionContext(
+        for draft: String,
+        in state: RecallState,
+        now: Date = .now
+    ) -> ThoughtReflectionContext {
+        let trimmed = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count >= 2 else { return ThoughtReflectionContext(query: trimmed) }
+
+        let context = makeContext(in: state, includeUserEntries: true)
+        let allowedIDs = context.allowedIDs
+        let queryTerms = Set(QuestionTerms.topicTerms(trimmed))
+        let lowerQuery = trimmed.lowercased()
+
+        func relevanceScore(for text: String) -> Int {
+            let terms = Set(QuestionTerms.topicTerms(text))
+            var score = queryTerms.intersection(terms).count * 2
+            if !lowerQuery.isEmpty && text.lowercased().contains(lowerQuery) {
+                score += 4
+            } else {
+                for term in queryTerms where term.count >= 2 && text.lowercased().contains(term.lowercased()) {
+                    score += 1
+                }
+            }
+            return score
+        }
+
+        // 1. 匹配「关于我」中有效的原则、边界、偏好与目标（directive 来源不在 EvidenceAccess 普通记录里，按 AboutMeLexicon 同口径校验未删除且未排除）
+        let invalidCorrectionIDs = Set(state.matterCorrections.filter { $0.kind == .notMine || $0.kind == .inaccurate }.flatMap(\.evidenceIDs))
+        let excludedBundles = state.privacy.excludedBundleIdentifiers
+        let allowedClaimSourceIDs = Set(state.captures.lazy.filter {
+            !invalidCorrectionIDs.contains($0.id) && !excludedBundles.contains($0.sourceBundleIdentifier ?? "")
+        }.map(\.id))
+        let activePersonalClaims = state.memoryKnowledge.claims.filter {
+            $0.kind.isPersonal
+                && $0.usable(at: now)
+                && state.memoryKnowledgeSettings.references($0)
+                && ($0.sourceIDs.isEmpty || Set($0.sourceIDs).isSubset(of: allowedClaimSourceIDs))
+        }
+        let scoredClaims = activePersonalClaims.compactMap { claim -> (MemoryClaim, Int)? in
+            let s = relevanceScore(for: claim.content)
+            return s > 0 ? (claim, s) : nil
+        }.sorted { lhs, rhs in
+            lhs.1 == rhs.1 ? lhs.0.updatedAt > rhs.0.updatedAt : lhs.1 > rhs.1
+        }
+        let matchingPrinciples = Array(scoredClaims.prefix(4).map(\.0))
+
+        // 2. 匹配关联主题及其最新停止点
+        var topicAnchors: [(ThoughtReflectionContext.TopicAnchor, Int)] = []
+        for topic in state.topicRegistry.topics where !topic.isProject {
+            let topicRows = context.userEntries.filter {
+                $0.topicID == topic.id || DailyKnowledgeEngine.topicKey($0.topicTitle ?? "") == DailyKnowledgeEngine.topicKey(topic.title)
+            }
+            let latestRow = topicRows.last
+            let combinedParts: [String] = [
+                topic.title,
+                topic.aliases.joined(separator: " "),
+                latestRow?.title ?? "",
+                latestRow?.detail ?? ""
+            ]
+            let combined = combinedParts.joined(separator: " ")
+            let s = relevanceScore(for: combined)
+            guard s >= 2 else { continue }
+            let summaryText = latestRow.map {
+                let d = $0.detail.trimmingCharacters(in: .whitespacesAndNewlines)
+                return d.isEmpty ? $0.title : "\($0.title)：\(String(d.prefix(70)))"
+            } ?? RecallLocalization.both("暂无近期整理条目", "No recent organized entry")
+            let statusLabel: String = {
+                switch topic.lifecycle {
+                case .done: return RecallLocalization.both("已做完", "Done")
+                case .archived: return RecallLocalization.both("已归档", "Archived")
+                case .dormant: return RecallLocalization.both("已搁置", "Dormant")
+                case .active:
+                    let st = latestRow?.status.lowercased() ?? ""
+                    if ["blocked", "受阻", "卡住"].contains(st) { return RecallLocalization.both("卡住了", "Blocked") }
+                    return RecallLocalization.both("推进中", "Active")
+                }
+            }()
+            topicAnchors.append((
+                ThoughtReflectionContext.TopicAnchor(
+                    id: topic.id,
+                    title: topic.title,
+                    lastSummary: summaryText,
+                    lastDate: latestRow?.day ?? topic.lastEventAt,
+                    statusLabel: statusLabel
+                ),
+                s
+            ))
+        }
+        let relatedTopics = topicAnchors
+            .sorted { $0.1 == $1.1 ? ($0.0.lastDate ?? .distantPast) > ($1.0.lastDate ?? .distantPast) : $0.1 > $1.1 }
+            .prefix(3)
+            .map(\.0)
+
+        // 3. 匹配相关未决问题线与历史判断/原则快照
+        let relatedThreads = state.cognition.threads
+            .filter { thread in
+                thread.origin != .recurringBlocker
+                    && thread.isActiveOpen(at: now)
+                    && Set(thread.sourceIDs).isSubset(of: allowedIDs)
+            }
+            .compactMap { thread -> (CognitiveThread, Int)? in
+                let s = relevanceScore(for: thread.question + " " + thread.evidence.map(\.quote).joined(separator: " "))
+                return s >= 2 ? (thread, s) : nil
+            }
+            .sorted { $0.1 > $1.1 }
+            .prefix(3)
+            .map(\.0)
+
+        let relatedStances = state.cognition.stances
+            .filter { stance in
+                stance.supersededBy == nil
+                    && !stance.evidence.isEmpty
+                    && Set(stance.sourceIDs).isSubset(of: allowedIDs)
+            }
+            .compactMap { stance -> (StanceSnapshot, Int)? in
+                let s = relevanceScore(for: stance.subjectLabel + " " + stance.statement)
+                return s >= 2 ? (stance, s) : nil
+            }
+            .sorted { $0.1 == $1.1 ? $0.0.day.sortKey > $1.0.day.sortKey : $0.1 > $1.1 }
+            .prefix(4)
+            .map(\.0)
+
+        // 4. 匹配历史本人原话依据（排除 UI 噪音碎片）
+        var seenCaptures = Set<UUID>()
+        let scoredRows = context.userEntries
+            .filter { !CognitionExtractor.isNoiseOrFragmentQuote($0.evidence.quote) }
+            .compactMap { row -> (ThoughtReflectionContext.HistoricalHit, Int)? in
+                let s = relevanceScore(for: (row.topicTitle ?? "") + " " + row.title + " " + row.evidence.quote)
+                guard s >= 2 else { return nil }
+                let reason = row.topicTitle.map { RecallLocalization.both("来自主题「\($0)」", "From topic '\($0)'") }
+                    ?? RecallLocalization.both("历史相关原话", "Related past note")
+                return (
+                    ThoughtReflectionContext.HistoricalHit(
+                        topicTitle: row.topicTitle,
+                        evidence: row.evidence,
+                        matchReason: reason
+                    ),
+                    s
+                )
+            }
+            .sorted { $0.1 == $1.1 ? ($0.0.evidence.eventAt ?? $0.0.evidence.recordedAt) > ($1.0.evidence.eventAt ?? $1.0.evidence.recordedAt) : $0.1 > $1.1 }
+
+        var relatedEvidences: [ThoughtReflectionContext.HistoricalHit] = []
+        for (hit, _) in scoredRows {
+            if seenCaptures.insert(hit.evidence.captureID).inserted {
+                relatedEvidences.append(hit)
+                if relatedEvidences.count >= 5 { break }
+            }
+        }
+
+        return ThoughtReflectionContext(
+            query: trimmed,
+            matchingPrinciples: matchingPrinciples,
+            relatedTopics: Array(relatedTopics),
+            relatedThreads: Array(relatedThreads),
+            relatedStances: Array(relatedStances),
+            relatedEvidences: relatedEvidences
+        )
+    }
+
     /// 数据稀疏提示：不硬凑信号，给出预计还需记录的天数。
     public static func sparseDataReadiness(in state: RecallState, now: Date = .now, calendar: Calendar = .current) -> (isReady: Bool, recordedDays: Int, estimatedDaysRemaining: Int) {
         let allowedIDs = Set(EvidenceAccess.records(state).map(\.id))
@@ -1262,7 +1812,11 @@ public enum CognitionDetectors {
         for summary in state.dailySummaries {
             if !summary.ledger.isEmpty {
                 for entry in summary.ledger where entry.ownedByUser && [.matter, .preference, .agreement].contains(entry.kind) {
-                    guard let quote = entry.quotes.first(where: { $0.speaker == "user" && $0.sourceIDs.contains(where: { allowedRecords[$0] != nil }) }),
+                    guard let quote = entry.quotes.first(where: {
+                        $0.speaker == "user"
+                            && $0.sourceIDs.contains(where: { allowedRecords[$0] != nil })
+                            && !CognitionExtractor.isNoiseOrFragmentQuote($0.text)
+                    }),
                           let cid = quote.sourceIDs.first(where: { allowedRecords[$0] != nil }),
                           let record = allowedRecords[cid] else { continue }
                     let resolvedTopic = entry.topicID.flatMap { state.topicRegistry.topic(id: $0) }

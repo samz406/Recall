@@ -48,16 +48,15 @@ enum PeriodReviewDeletionVerification {
             throw Failure(errorDescription: "后台晚到的保存恢复了已删除回顾")
         } catch WeeklyReviewError.changedSources {}
         let safe = await store.snapshot()
-        let backup = storage.stateURL.appendingPathExtension("delete-backup")
-        try FileManager.default.moveItem(at: storage.stateURL, to: backup)
-        try FileManager.default.createDirectory(at: storage.stateURL, withIntermediateDirectories: false)
+        let lockURL = storage.rootURL.appendingPathComponent("archive.lock")
+        if FileManager.default.fileExists(atPath: lockURL.path) { try FileManager.default.removeItem(at: lockURL) }
+        try FileManager.default.createDirectory(at: lockURL, withIntermediateDirectories: false)
         do { _ = try await store.deleteWeeklyReport(id: sameName.id); throw Failure(errorDescription: "删除写入失败却返回成功") }
         catch is Failure { throw Failure(errorDescription: "删除写入失败却返回成功") } catch {}
         let failed = await store.snapshot()
         try expect(failed.weeklyReports == safe.weeklyReports && failed.recentlyDeletedMemories.count == safe.recentlyDeletedMemories.count,
             "删除失败没有恢复列表与最近删除")
-        try FileManager.default.removeItem(at: storage.stateURL)
-        try FileManager.default.moveItem(at: backup, to: storage.stateURL)
+        try FileManager.default.removeItem(at: lockURL)
         _ = try await store.deleteWeeklyReport(id: sameName.id)
         print("PASS: period-review deletion removes the exact stale/duplicate record, preserves sources, survives maintenance/reopen, supports restore, blocks late saves and rolls back write failures")
     }

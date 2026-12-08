@@ -73,27 +73,28 @@ enum PeriodReviewLatencyVerification {
         let applied = try await maintenance.value
         let ids = await store.indexedCaptureIDs(matching: "Atlas"), dirty = await store.memoryIndexNeedsRebuild()
         try expect(applied && !dirty && Set(ids) == Set(expected.captures.map(\.id)), "后台整理未完成索引或丢失来源")
-        let bytes = try Data(contentsOf: storage.stateURL)
+        let genBefore = try SQLiteArchiveStore(databaseURL: storage.primaryDatabaseURL, readOnly: true).readWriteGeneration()
         _ = try await store.organizeMemoryInBackground(pruningExpired: true)
-        let repeatedBytes = try Data(contentsOf: storage.stateURL)
-        try expect(bytes == repeatedBytes, "未变化的空闲档案仍然重复整理和写入")
+        let genAfter = try SQLiteArchiveStore(databaseURL: storage.primaryDatabaseURL, readOnly: true).readWriteGeneration()
+        try expect(genBefore == genAfter, "未变化的空闲档案仍然重复整理和写入")
         print("PASS: foreground snapshot/source checks remained available during parked background work (\(Int(Date.now.timeIntervalSince(began) * 1000)) ms including resumed maintenance)")
     }
     private static func cancellationAndLateCompletion() async throws {
         let (storage, store) = try fixture()
         defer { try? FileManager.default.removeItem(at: storage.rootURL) }
-        let bytes = try Data(contentsOf: storage.stateURL), gate = Gate()
+        let genBefore = try SQLiteArchiveStore(databaseURL: storage.primaryDatabaseURL, readOnly: true).readWriteGeneration()
+        let gate = Gate()
         let maintenance = Task { try await store.organizeMemoryInBackground(force: true, onPreparing: { await gate.park() }) }
         await gate.wait(); maintenance.cancel()
         let cancelled = try await LocalOperation.run(stage: "合成取消", timeout: .seconds(2)) {
             do { _ = try await maintenance.value; return false } catch is CancellationError { return true }
         }
-        let cancelledBytes = try Data(contentsOf: storage.stateURL)
-        try expect(cancelled && cancelledBytes == bytes, "取消后台任务仍然等待或写入档案")
+        let genCancelled = try SQLiteArchiveStore(databaseURL: storage.primaryDatabaseURL, readOnly: true).readWriteGeneration()
+        try expect(cancelled && genCancelled == genBefore, "取消后台任务仍然等待或写入档案")
         await gate.release()
         _ = await store.snapshot()
-        let lateBytes = try Data(contentsOf: storage.stateURL)
-        try expect(lateBytes == bytes, "后台迟到结果覆盖了已取消的操作")
+        let genLate = try SQLiteArchiveStore(databaseURL: storage.primaryDatabaseURL, readOnly: true).readWriteGeneration()
+        try expect(genLate == genBefore, "后台迟到结果覆盖了已取消的操作")
     }
     private static func concurrentWriteWins() async throws {
         let (storage, store) = try fixture()
@@ -128,15 +129,16 @@ enum PeriodReviewLatencyVerification {
     private static func snapshotsDoNotRecomputeArchive() async throws {
         let (storage, store) = try fixture(count: 180, large: true)
         defer { try? FileManager.default.removeItem(at: storage.rootURL) }
-        let bytes = try Data(contentsOf: storage.stateURL), started = Date.now
+        let genBefore = try SQLiteArchiveStore(databaseURL: storage.primaryDatabaseURL, readOnly: true).readWriteGeneration(), started = Date.now
+        let dbSize = (try? Data(contentsOf: storage.primaryDatabaseURL).count) ?? 0
         let expected = await store.snapshot()
         for _ in 0..<100 { _ = await store.snapshot() }
         for _ in 0..<3 { _ = try await store.validateDailyDerivedReviewMeasured(expected) }
         let elapsed = Int(Date.now.timeIntervalSince(started) * 1000)
         let paths = try await store.prune()
         try expect(elapsed < 2_000 && paths.isEmpty, "重复读取或来源核对仍然重新编码原文：\(elapsed)ms")
-        let idleBytes = try Data(contentsOf: storage.stateURL)
-        try expect(idleBytes == bytes, "空闲保留检查仍触发全库重建或保存")
-        print("PASS: 100 snapshots + 3 source checks over \(bytes.count) archive bytes completed in \(elapsed) ms, idle prune left disk unchanged")
+        let genAfter = try SQLiteArchiveStore(databaseURL: storage.primaryDatabaseURL, readOnly: true).readWriteGeneration()
+        try expect(genAfter == genBefore, "空闲保留检查仍触发全库重建或保存")
+        print("PASS: 100 snapshots + 3 source checks over \(dbSize) archive bytes completed in \(elapsed) ms, idle prune left disk unchanged")
     }
 }

@@ -283,7 +283,7 @@ public final class MemoryAssistant: Sendable {
             for record in extracted.uncovered {
                 // Legacy manual text fixtures without textOrigin/screenshot/OCR recognition stay readable offline,
                 // while all screenOCR / screenshot captures remain strictly unexpanded.
-                if record.textOrigin == nil, record.imageRelativePath == nil, record.recognition == nil,
+                if record.textOrigin == nil, record.imageRelativePath == nil, !record.hadRecognitionData,
                    record.eventTemplate == .manualMoment {
                     let clean = privacyEngine.redact(
                         String(ExtractiveMemoryResponder.stripInternalAnnotations(record.correctedText ?? record.ocrText).prefix(600))
