@@ -58,11 +58,18 @@ public enum CognitionDetectors {
         let allowedIDs = context.allowedIDs
         let disabled = Set(snapshot.cognition.settings.disabledKinds)
         let legacyGenericBlockerKey = "blocker:\(DailyKnowledgeEngine.topicKey("推进受阻"))"
+        let blockerFreshCutoff = now.addingTimeInterval(-21 * 86_400)
         state.cognition.signals.removeAll { signal in
             if signal.expiresAt <= now { return true }
             if disabled.contains(signal.kind) { return true }
             if snapshot.cognition.isSuppressed(subjectKey: signal.subjectKey) { return true }
-            if signal.kind == .recurringBlocker && signal.subjectKey == legacyGenericBlockerKey { return true }
+            if signal.kind == .recurringBlocker {
+                if signal.subjectKey == legacyGenericBlockerKey || signal.headline.hasPrefix("多处受阻于") {
+                    return true
+                }
+                let hasFreshEvidence = signal.evidence.contains { ($0.eventAt ?? $0.recordedAt) >= blockerFreshCutoff }
+                if !hasFreshEvidence { return true }
+            }
             let src = signal.sourceIDs
             if src.isEmpty || !Set(src).isSubset(of: allowedIDs) { return true }
             let minCaptures = (signal.kind == .reentryBrief || signal.kind == .principleCandidate) ? 1 : 2

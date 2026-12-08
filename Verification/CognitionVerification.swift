@@ -1128,13 +1128,50 @@ enum CognitionVerification {
         cogSettings.enabled = true
         cogSettings.weeklySignalLimit = 8
         state.cognition.settings = cogSettings
+        // 模拟旧版 V1 已落盘的 processedLedgerVersions 与旧版「多处受阻于」僵尸信号，验证升级后无需手工重算即可自动迁移清理
+        for summary in summaries {
+            state.cognition.processedLedgerVersions[summary.id.uuidString] = "legacy-v1-hash-" + summary.id.uuidString
+        }
+        state.cognition.lastDetectorRunAt = now.addingTimeInterval(-3600)
+        let legacyEv1 = try makeEvidence(capture: zombieTimeout, in: state)
+        let legacyEv2 = try makeEvidence(capture: uiNoise, in: state)
+        let legacyStamp = CognitionDetectors.inputStamp(for: [zombieTimeout.id, uiNoise.id], in: state)
+        state.cognition.signals = [
+            CognitiveSignal(
+                kind: .recurringBlocker,
+                subjectKey: "blocker:\(DailyKnowledgeEngine.topicKey("推进受阻"))",
+                headline: "多处受阻于「推进受阻」",
+                body: "记录里「推进受阻」在 2 个不同主题出现了 2 天。",
+                question: "这些受阻背后有没有同一个可以先打通的前置条件？",
+                whyShown: "legacy v1",
+                evidence: [legacyEv1, legacyEv2],
+                score: 1.8,
+                inputStamp: legacyStamp,
+                createdAt: now.addingTimeInterval(-3600),
+                expiresAt: now.addingTimeInterval(20 * 86_400)
+            ),
+            CognitiveSignal(
+                kind: .recurringBlocker,
+                subjectKey: "blocker:\(DailyKnowledgeEngine.topicKey("环境与权限限制"))",
+                headline: "多处受阻于「环境与权限限制」",
+                body: "记录里「环境与权限限制」在 2 个不同主题出现了 2 天。",
+                question: "这些受阻背后有没有同一个可以先打通的前置条件？",
+                whyShown: "legacy v1",
+                evidence: [legacyEv1, legacyEv2],
+                score: 1.5,
+                inputStamp: legacyStamp,
+                createdAt: now.addingTimeInterval(-3600),
+                expiresAt: now.addingTimeInterval(20 * 86_400)
+            )
+        ]
 
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
         try encoder.encode(state).write(to: storage.stateURL)
 
         let store = try verificationStore(storage: storage, deferMaintenance: true)
-        _ = try await store.processCognition(forceDetectors: true, now: now, calendar: cal)
+        // 不传 forceDetectors，验证普通启动路径也能自动触发 V1 -> V2 迁移与旧卡清理
+        _ = try await store.processCognition(forceDetectors: false, now: now, calendar: cal)
         let snap = await store.snapshot()
 
         // 验收 1：严禁出现“推进受阻”垃圾桶信号，且瞬时超时与噪音残片不生成 recurringBlocker

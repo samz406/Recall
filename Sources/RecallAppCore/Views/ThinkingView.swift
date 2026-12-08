@@ -60,6 +60,9 @@ struct ThinkingView: View {
             ThoughtComposerSheet(context: ctx)
                 .environmentObject(model)
         }
+        .onAppear {
+            model.runCognitionIfNeeded()
+        }
     }
 
     private var onboardingCard: some View {
@@ -349,6 +352,21 @@ private struct ActiveThinkingBenchCard: View {
                     .font(.system(size: 14, weight: .semibold))
                     .foregroundStyle(RecallPalette.text)
                 Spacer()
+                Button {
+                    model.rebuildCognitionNow()
+                } label: {
+                    if model.isRunningCognition {
+                        ProgressView().controlSize(.mini)
+                    } else {
+                        Label(t("重新分析", "Refresh"), systemImage: "arrow.clockwise")
+                            .font(.caption)
+                    }
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(RecallPalette.secondary)
+                .disabled(model.isRunningCognition || !model.state.cognition.settings.isRunningAllowed)
+                .help(t("按最新规则从每日账本重新整理思考脉络", "Rebuild thinking signals from daily ledgers"))
+
                 Button {
                     onOpenFullSheet(draft)
                 } label: {
@@ -1032,6 +1050,9 @@ struct TodayCognitiveSignalCard: View {
         .sheet(item: $sheetContext) { ctx in
             ThoughtComposerSheet(context: ctx)
                 .environmentObject(model)
+        }
+        .onAppear {
+            model.runCognitionIfNeeded()
         }
     }
 }

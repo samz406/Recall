@@ -8,6 +8,7 @@ public enum CognitionExtractor {
     public static func ledgerVersion(for summary: DailySummary, in state: RecallState) -> String {
         let recordsByID = Dictionary(uniqueKeysWithValues: EvidenceAccess.records(state).map { ($0.id, $0) })
         var parts: [String] = [
+            "cognition-extractor-v2",
             summary.id.uuidString,
             String(Int(summary.day.timeIntervalSince1970))
         ]
