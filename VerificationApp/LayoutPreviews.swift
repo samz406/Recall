@@ -109,7 +109,7 @@ enum RecallLayoutPreviews {
         while model.isBuildingMatters { try await Task.sleep(for: .milliseconds(10)) }
         let defaults = UserDefaults(suiteName: "im.recall.synthetic-layout")!
         defer { defaults.removePersistentDomain(forName: "im.recall.synthetic-layout") }
-        let names = ["global-search", "global-search-results", "global-search-dates", "global-search-calendar", "archive-recovery", "archive-safety", "record-retention", "preferences", "first-moment", "sample", "daily", "daily-long", "daily-calendar", "daily-calendar-missing", "daily-calendar-empty", "topics", "topic-detail", "period", "period-stale", "period-work", "period-work-sources", "period-work-empty", "review-schedule", "review-schedule-saving", "knowledge", "knowledge-empty", "knowledge-many", "knowledge-persona", "knowledge-persona-kept", "knowledge-persona-paused", "knowledge-persona-failed", "persona-evidence", "rules", "reminders", "reminder-new", "reminder-source-manual", "reminder-source-manual-long", "reminder-source-missing", "reminder-source-single", "reminder-source-multiple", "reminder-calendar", "reminder-history", "reminder-history-hover", "reminder-history-empty", "timeline", "settings", "appearance", "appearance-compact", "model-editor", "model-editor-new", "model-editor-success", "model-editor-failure", "chat", "chat-empty", "chat-busy", "chat-sources", "chat-commands", "navigation", "navigation-timeline-detail", "today", "today-offline", "settings-sensitive", "last-time"]
+        let names = ["global-search", "global-search-results", "global-search-dates", "global-search-calendar", "archive-recovery", "archive-safety", "record-retention", "preferences", "first-moment", "sample", "daily", "daily-long", "daily-calendar", "daily-calendar-missing", "daily-calendar-empty", "topics", "topic-detail", "period", "period-stale", "period-updating", "period-stale-updating", "period-work", "period-work-sources", "period-work-empty", "review-schedule", "review-schedule-saving", "knowledge", "knowledge-empty", "knowledge-many", "knowledge-persona", "knowledge-persona-kept", "knowledge-persona-paused", "knowledge-persona-failed", "persona-evidence", "rules", "reminders", "reminder-new", "reminder-source-manual", "reminder-source-manual-long", "reminder-source-missing", "reminder-source-single", "reminder-source-multiple", "reminder-calendar", "reminder-history", "reminder-history-hover", "reminder-history-empty", "timeline", "settings", "appearance", "appearance-compact", "model-editor", "model-editor-new", "model-editor-success", "model-editor-failure", "chat", "chat-empty", "chat-busy", "chat-sources", "chat-commands", "navigation", "navigation-timeline-detail", "today", "today-offline", "settings-sensitive", "last-time"]
         for mode in ["wide", "narrow", "dark", "english"] {
             UserDefaults.standard.set(mode == "english" ? "en" : "zh-Hans", forKey: RecallLocalization.languageKey)
             let width: CGFloat = mode == "narrow" ? 780 : 1050
@@ -119,7 +119,15 @@ enum RecallLayoutPreviews {
                 let saved = model.state
                 let savedThinking = model.isThinking
                 let savedReportSelection = model.weeklyReportToOpen
-                if name == "period-stale" { model.weeklyReportToOpen = model.state.weeklyReports.last?.id }
+                let savedTasks = model.tasks
+                if name.hasPrefix("period-stale") { model.weeklyReportToOpen = model.state.weeklyReports.last?.id }
+                if name == "period-updating" { model.weeklyReportToOpen = model.state.weeklyReports.first?.id }
+                if name.hasSuffix("updating"), let report = model.state.weeklyReports.first(where: { $0.id == model.weeklyReportToOpen }) {
+                    var task = RecallTaskStatus(kind: "周期回顾", target: report.period.label, phase: "正在核对来源")
+                    task.weeklyVersionKey = report.versionKey
+                    task.startedAt = .now.addingTimeInterval(-24)
+                    model.tasks = [task]
+                }
                 if name.hasPrefix("period-work"), var report = model.state.weeklyReports.first, var note = report.items.first,
                    var excerpt = note.excerpts.first {
                     let proof = CaptureRecord(eventTemplate: .workCheckpoint, contentHash: "synthetic-source-note",
@@ -192,6 +200,7 @@ enum RecallLayoutPreviews {
                 model.state = saved
                 model.isThinking = savedThinking
                 model.weeklyReportToOpen = savedReportSelection
+                model.tasks = savedTasks
             }
         }
         print("PASS: rendered \(names.count * 4) native SwiftUI page previews (wide, minimum detail width, compact settings and dark appearance)")

@@ -98,7 +98,6 @@ struct WeeklyReviewView: View {
     @State private var lastSelectedVersionKey: String?
     /// The composer's choice when today has records but no daily review.
     @State private var excludesToday = false
-    var scrollToReport: () -> Void = {}
 
     private var selectedPeriod: ReviewPeriod {
         if periodKind != .custom { return .make(periodKind, at: rangeNow) }
@@ -203,9 +202,12 @@ struct WeeklyReviewView: View {
         .onChange(of: model.weeklyReportToOpen) { _, id in
             if !hasInitializedSelection { hasInitializedSelection = true }
             if selectedID != id { selectedID = id }
-            if id != nil {
-                if showsComposer { showsComposer = false }
-                DispatchQueue.main.async { scrollToReport() }
+        }
+        .onChange(of: model.navigationRevision) { _, _ in
+            if case .review(let id) = model.destination, model.weeklyReviewsListSnapshot().byID[id] != nil {
+                showsComposer = false
+                dateFilter = nil
+                selectReport(id)
             }
         }
         .sheet(isPresented: $showsTemplates) { ReviewTemplateSheet(template: template) { saved in template = saved }.environmentObject(model) }
@@ -661,6 +663,7 @@ struct WeeklyReviewView: View {
                     ProgressView().controlSize(.small)
                     Text(task.isCancelling ? RecallLocalization.both("正在取消", "Cancelling") :
                         updating ? RecallLocalization.both("正在更新回顾", "Updating review") : RecallLocalization.both("正在生成回顾", "Generating review"))
+                        .help(task.phase)
                     TimelineView(.periodic(from: task.startedAt, by: 1)) { context in
                         let seconds = max(0, Int(context.date.timeIntervalSince(task.startedAt)))
                         Text(RecallLocalization.both("已用时 \(seconds) 秒", "\(seconds)s elapsed"))
@@ -751,6 +754,7 @@ struct WeeklyReviewView: View {
     private func reportBody(_ report: WeeklyReport, detail: ReviewPresentationCache.WeeklyDetailSnapshot,
                             group: ReviewVersionGroup?) -> some View {
         let activity = activity(for: report.versionKey)
+        let hasRetry = if case .task(let task) = activity, task.state == .failed { model.canRetryTask(task) } else { false }
         return VStack(alignment: .leading, spacing: 16) {
             reportHeading(report, detail: detail, group: group)
             if let activity {
@@ -762,7 +766,7 @@ struct WeeklyReviewView: View {
                     .font(.callout).foregroundStyle(RecallPalette.warning)
                 if activity?.isPending == true {
                     reviewSkeleton
-                } else {
+                } else if !hasRetry {
                     Button(RecallLocalization.both("更新回顾", "Update review")) { regenerate(report) }
                         .buttonStyle(.borderedProminent)
                         .disabled(!model.state.privacy.cloudUseEnabled || model.state.llmConfiguration.provider == .localOnly

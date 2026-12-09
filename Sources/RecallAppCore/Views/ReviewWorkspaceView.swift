@@ -155,6 +155,7 @@ private struct DualReviewPaneHost: NSViewRepresentable {
 
     func makeNSView(context: Context) -> DualReviewContainerNSView {
         let container = DualReviewContainerNSView()
+        container.identifier = NSUserInterfaceItemIdentifier("recall.review-panes")
         container.sync(
             showWeekly: showWeekly,
             mountDaily: mountDaily,
@@ -328,7 +329,9 @@ struct ReviewPeriodPicker: View {
     var body: some View {
         HStack(spacing: 2) {
             segment(RecallLocalization.both("按天", "Daily"), selected: !isPeriod) { isPeriod = false }
+                .accessibilityIdentifier("recall.review-daily")
             segment(RecallLocalization.both("按周", "Weekly"), selected: isPeriod) { isPeriod = true }
+                .accessibilityIdentifier("recall.review-weekly")
         }
         .padding(2)
         .background(RecallPalette.selected, in: RoundedRectangle(cornerRadius: 8, style: .continuous))

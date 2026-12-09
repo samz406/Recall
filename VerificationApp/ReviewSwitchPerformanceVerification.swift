@@ -49,18 +49,18 @@ extension RecallLayoutPreviews {
             throw ReviewSwitchFailure(message: "初始按天回顾页面未完成渲染; ax=\(axTexts)")
         }
 
-        guard let picker = findPeriodSegmentedControl(in: host) else {
-            throw ReviewSwitchFailure(message: "未找到按天/按周切换控件")
+        guard let panes = findReviewPaneHost(in: host) else {
+            throw ReviewSwitchFailure(message: "未找到保活的回顾面板")
         }
 
-        selectSegment(1, on: picker)
+        try pressPeriodButton(weekly: true, in: host)
         drainMainQueueAndLayout(host)
         guard findAccessibleText(in: host, containing: "本周围绕多项合成主线完成阶段性交付"),
               !findAccessibleText(in: host, containing: "当天主线集中在合成主线项目") else {
             throw ReviewSwitchFailure(message: "切换到按周后可见内容或隐藏状态不正确")
         }
 
-        selectSegment(0, on: picker)
+        try pressPeriodButton(weekly: false, in: host)
         drainMainQueueAndLayout(host)
         guard findAccessibleText(in: host, containing: "当天主线集中在合成主线项目"),
               !findAccessibleText(in: host, containing: "本周围绕多项合成主线完成阶段性交付") else {
@@ -76,16 +76,18 @@ extension RecallLayoutPreviews {
         var toDailySamples: [Double] = []
 
         for iteration in 0..<10 {
-            guard let activePicker = findPeriodSegmentedControl(in: host), activePicker === picker else {
-                throw ReviewSwitchFailure(message: "第 \(iteration) 轮切换控件被销毁重建")
+            guard findReviewPaneHost(in: host) === panes else {
+                throw ReviewSwitchFailure(message: "第 \(iteration) 轮切换销毁重建了回顾面板")
             }
+            let weeklyButton = try periodButton(weekly: true, in: host)
             let t0 = clock.now
-            selectSegment(1, on: activePicker)
+            try press(weeklyButton)
             drainMainQueueAndLayout(host)
             let toWeeklyMs = durationMs(from: t0, to: clock.now)
 
+            let dailyButton = try periodButton(weekly: false, in: host)
             let t1 = clock.now
-            selectSegment(0, on: activePicker)
+            try press(dailyButton)
             drainMainQueueAndLayout(host)
             let toDailyMs = durationMs(from: t1, to: clock.now)
 
@@ -126,7 +128,7 @@ extension RecallLayoutPreviews {
         // deleting all weekly reports while on Daily must immediately remove the old report when switching to Weekly.
         model.state.weeklyReports.removeAll()
         model.weeklyReportToOpen = nil
-        selectSegment(1, on: picker)
+        try pressPeriodButton(weekly: true, in: host)
         drainMainQueueAndLayout(host)
         guard model.weeklyReviewsListSnapshot().groups.isEmpty,
               !findAccessibleText(in: host, containing: "本周围绕多项合成主线完成阶段性交付") else {
@@ -137,7 +139,7 @@ extension RecallLayoutPreviews {
         // Deleting all daily summaries while on Weekly must immediately remove the old summary when switching back to Daily.
         model.state.dailySummaries.removeAll()
         model.dailyToOpen = nil
-        selectSegment(0, on: picker)
+        try pressPeriodButton(weekly: false, in: host)
         drainMainQueueAndLayout(host)
         guard model.dailyReviewsListSnapshot().summaries.isEmpty,
               !findAccessibleText(in: host, containing: "当天主线集中在合成主线项目") else {
@@ -161,24 +163,47 @@ extension RecallLayoutPreviews {
     }
 
     @MainActor
-    private static func selectSegment(_ index: Int, on control: NSSegmentedControl) {
-        control.selectedSegment = index
-        if let action = control.action {
-            NSApp.sendAction(action, to: control.target, from: control)
+    private static func pressPeriodButton(weekly: Bool, in host: NSView) throws {
+        try press(periodButton(weekly: weekly, in: host))
+    }
+
+    @MainActor
+    private static func press(_ button: any NSAccessibilityProtocol) throws {
+        guard button.accessibilityPerformPress() else {
+            throw ReviewSwitchFailure(message: "回顾切换按钮未响应")
         }
     }
 
     @MainActor
-    private static func findPeriodSegmentedControl(in view: NSView) -> NSSegmentedControl? {
-        if let segmented = view as? NSSegmentedControl, segmented.segmentCount == 2, !segmented.isHidden {
-            let l0 = segmented.label(forSegment: 0) ?? ""
-            let l1 = segmented.label(forSegment: 1) ?? ""
-            if (l0.contains("按天") || l0.contains("Daily")) && (l1.contains("按周") || l1.contains("Weekly")) {
-                return segmented
+    private static func periodButton(weekly: Bool, in host: NSView) throws -> any NSAccessibilityProtocol {
+        let id = weekly ? "recall.review-weekly" : "recall.review-daily"
+        let label = weekly ? RecallLocalization.both("按周", "Weekly") : RecallLocalization.both("按天", "Daily")
+        var visited: Set<ObjectIdentifier> = []
+        func search(_ object: Any) -> (any NSAccessibilityProtocol)? {
+            guard visited.insert(ObjectIdentifier(object as AnyObject)).inserted else { return nil }
+            if let ax = object as? any NSAccessibilityProtocol {
+                if ax.accessibilityRole() == .button,
+                   ax.accessibilityIdentifier() == id || ax.accessibilityLabel() == label { return ax }
+                for child in ax.accessibilityChildren() ?? [] {
+                    if let found = search(child) { return found }
+                }
             }
+            if let view = object as? NSView {
+                for child in view.subviews where !child.isHidden {
+                    if let found = search(child) { return found }
+                }
+            }
+            return nil
         }
-        for subview in view.subviews where !subview.isHidden {
-            if let hit = findPeriodSegmentedControl(in: subview) { return hit }
+        guard let button = search(host) else { throw ReviewSwitchFailure(message: "未找到回顾切换按钮：\(label)") }
+        return button
+    }
+
+    @MainActor
+    private static func findReviewPaneHost(in view: NSView) -> NSView? {
+        if view.identifier?.rawValue == "recall.review-panes" { return view }
+        for child in view.subviews where !child.isHidden {
+            if let found = findReviewPaneHost(in: child) { return found }
         }
         return nil
     }
