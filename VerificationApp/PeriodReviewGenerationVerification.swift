@@ -348,7 +348,7 @@ extension RecallLayoutPreviews {
         }
         let changedRange = ReviewPeriod(start: period.start.addingTimeInterval(60), end: period.end, timeZoneIdentifier: period.timeZoneIdentifier)
         batch.generateWeeklyReview(period: changedRange, template: reading.template, scope: reading.scope, requiredReportID: reading.id)
-        guard batch.runningWeeklyVersionKey == reading.versionKey else {
+        guard batch.tasks.contains(where: { $0.isRunning && $0.weeklyVersionKey == reading.versionKey }) else {
             throw PeriodGenerationFailure(errorDescription: "周期范围变化后，任务丢失了原回顾的内联状态")
         }
         try await wait(batch)
