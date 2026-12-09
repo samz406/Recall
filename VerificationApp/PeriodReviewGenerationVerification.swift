@@ -346,6 +346,16 @@ extension RecallLayoutPreviews {
               batch.state.weeklyReports.filter({ !$0.isReadable }).count == 2 else {
             throw PeriodGenerationFailure(errorDescription: "批量更新重复补日、抢走当前阅读项、或没有保留历史版本")
         }
+        let changedRange = ReviewPeriod(start: period.start.addingTimeInterval(60), end: period.end, timeZoneIdentifier: period.timeZoneIdentifier)
+        batch.generateWeeklyReview(period: changedRange, template: reading.template, scope: reading.scope, requiredReportID: reading.id)
+        guard batch.runningWeeklyVersionKey == reading.versionKey else {
+            throw PeriodGenerationFailure(errorDescription: "周期范围变化后，任务丢失了原回顾的内联状态")
+        }
+        try await wait(batch)
+        guard let changed = batch.state.weeklyReports.first(where: { $0.period == changedRange && $0.template.id == reading.template.id }),
+              batch.weeklyReportToOpen == changed.id else {
+            throw PeriodGenerationFailure(errorDescription: "周期范围变化后，阅读中的回顾没有切到刚保存的结果")
+        }
 
         // 5. Today already has a morning review, then afternoon records arrive: backfill refreshes today (preserving old version) before period synthesis.
         let todayStart = calendar.startOfDay(for: .now)

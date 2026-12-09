@@ -42,6 +42,7 @@ package final class RecallAppModel: ObservableObject {
     package struct QueuedWeeklyReview: Identifiable, Equatable {
         package var id: String { versionKey }
         package var versionKey: String { WeeklyReport.versionKey(period: period, template: template, scope: scope) }
+        var presentationKey: String { originalVersionKey ?? versionKey }
         package let period: ReviewPeriod
         package let template: ReviewTemplate
         package let scope: ReviewScope
@@ -50,6 +51,7 @@ package final class RecallAppModel: ObservableObject {
         var requiredReportID: UUID?
         var backfillDays: Set<Date>?
         var fillsCurrentGaps = false
+        var originalVersionKey: String?
     }
 
     /// A period review the user asked for once the listed daily reviews exist.
@@ -62,6 +64,8 @@ package final class RecallAppModel: ObservableObject {
         package var schedule: ReviewSchedule? = nil
         var requiredReportID: UUID? = nil
         var versionKey: String { WeeklyReport.versionKey(period: period, template: template, scope: scope) }
+        var originalVersionKey: String?
+        var presentationKey: String { originalVersionKey ?? versionKey }
     }
 
     struct WeeklyReviewDraft {

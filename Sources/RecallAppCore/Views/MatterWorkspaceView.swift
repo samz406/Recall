@@ -52,7 +52,7 @@ struct MatterWorkspaceView: View {
     }
 
     private func computeTopicsProjection() -> TopicsProjection {
-        let searched = search.isEmpty ? model.matterFiles : model.matterFiles.filter(matchesSearch)
+        let searched = search.isEmpty ? model.matterFiles : model.matterFiles.filter { matchesSearch($0) }
         let rawSplit = TopicListPresentation.sections(searched, registry: model.state.topicRegistry)
         let orderedActive = TopicListPresentation.orderedActive(rawSplit.active)
         let sortedActive = orderedActive.focused + orderedActive.quiet
@@ -2629,7 +2629,7 @@ private enum TopicProse {
         }
         let tail = current.trimmingCharacters(in: .whitespacesAndNewlines)
         if !tail.isEmpty { sentences.append(tail) }
-        return sentences.flatMap(splitGapClause)
+        return sentences.flatMap { splitGapClause($0) }
     }
 
     static func attributed(_ text: String) -> AttributedString {

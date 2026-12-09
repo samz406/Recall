@@ -9,8 +9,8 @@ import RecallKit
 @Observable
 @MainActor
 package final class ChatStreamState {
-    package var isThinking = false
-    package var typingMessageContent = ""
+    var isThinking = false
+    var typingMessageContent = ""
 
     package init() {}
 }
@@ -20,12 +20,12 @@ package final class ChatStreamState {
 @MainActor
 package final class ChatSessionController {
     package let streamState = ChatStreamState()
-    package var chatStatusMessage: String?
-    package var chatScope = MemoryQueryScope.all
-    package var chatSessions: [ConversationSessionSummary] = []
-    package var chatEvidenceCount: Int?
-    package var deletedConversationUndo: DeletedConversationUndoSnapshot?
-    package var pendingChatContinuation: RecallAppModel.PendingChatContinuation?
+    var chatStatusMessage: String?
+    var chatScope = MemoryQueryScope.all
+    var chatSessions: [ConversationSessionSummary] = []
+    var chatEvidenceCount: Int?
+    var deletedConversationUndo: DeletedConversationUndoSnapshot?
+    var pendingChatContinuation: RecallAppModel.PendingChatContinuation?
 
     @ObservationIgnored var chatTask: Task<Void, Never>?
     @ObservationIgnored var chatRequestID = UUID()

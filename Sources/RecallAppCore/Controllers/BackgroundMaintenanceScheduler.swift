@@ -26,7 +26,7 @@ package final class BackgroundMaintenanceScheduler {
         let action: @MainActor () async -> Void
     }
 
-    package private(set) var isPaused = false
+    private(set) var isPaused = false
     @ObservationIgnored private var tasks: [JobID: Task<Void, Never>] = [:]
     @ObservationIgnored private var registrations: [JobID: Registration] = [:]
 

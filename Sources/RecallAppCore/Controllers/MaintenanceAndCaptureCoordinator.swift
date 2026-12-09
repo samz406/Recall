@@ -9,16 +9,16 @@ import RecallKit
 @MainActor
 package final class MaintenanceAndCaptureCoordinator {
     package let scheduler = BackgroundMaintenanceScheduler()
-    package var isRecording = false
+    var isRecording = false
     var enterKeyMonitorStatus: GlobalEnterKeyRecorderStatus = .disabled
-    package var archiveBackupPending = false
-    package var pendingFileCleanupCount = 0
-    package var isClearingAllData = false
-    package var isOrganizingMemory = false
-    package var memoryMaintenanceMessage: String?
-    package var tasks: [RecallTaskStatus] = []
-    package var taskRetryActions: [UUID: () -> Void] = [:]
-    package var diagnosticEntries: [RecallDiagnosticEntry] = []
+    var archiveBackupPending = false
+    var pendingFileCleanupCount = 0
+    var isClearingAllData = false
+    var isOrganizingMemory = false
+    var memoryMaintenanceMessage: String?
+    var tasks: [RecallTaskStatus] = []
+    var taskRetryActions: [UUID: () -> Void] = [:]
+    var diagnosticEntries: [RecallDiagnosticEntry] = []
 
     @ObservationIgnored let enterKeyRecorder = GlobalEnterKeyRecorder()
     @ObservationIgnored var memoryMaintenanceTask: Task<Void, Never>?

@@ -20,18 +20,18 @@ enum DailySummaryReason {
 @Observable
 @MainActor
 package final class ReviewOrchestrator {
-    package var isGeneratingDailySummary = false
-    package var generatingDailyReviewDay: Date?
-    package var isGeneratingWeeklyReview = false
-    package var runningWeeklyVersionKey: String?
-    package var queuedWeeklyReviews: [RecallAppModel.QueuedWeeklyReview] = []
-    package var weeklyReviewMessage: String?
-    package var savingReviewScheduleIDs: Set<UUID> = []
-    package var deletingWeeklyReportIDs: Set<UUID> = []
-    package var generatingTopicID: String?
-    package var pendingPeriodReview: RecallAppModel.PendingPeriodReview?
-    package var completingSummaryActionIDs: Set<UUID> = []
-    package var dailyReviewActionMessages: [UUID: String] = [:]
+    var isGeneratingDailySummary = false
+    var generatingDailyReviewDay: Date?
+    var isGeneratingWeeklyReview = false
+    var runningWeeklyVersionKey: String?
+    var queuedWeeklyReviews: [RecallAppModel.QueuedWeeklyReview] = []
+    var weeklyReviewMessage: String?
+    var savingReviewScheduleIDs: Set<UUID> = []
+    var deletingWeeklyReportIDs: Set<UUID> = []
+    var generatingTopicID: String?
+    var pendingPeriodReview: RecallAppModel.PendingPeriodReview?
+    var completingSummaryActionIDs: Set<UUID> = []
+    var dailyReviewActionMessages: [UUID: String] = [:]
 
     @ObservationIgnored var automaticTopicSummaryBudget = 3
     @ObservationIgnored let topicReviewResponderOverride: (any LLMResponding)?
@@ -41,6 +41,7 @@ package final class ReviewOrchestrator {
     @ObservationIgnored var topicReviewStatusID: UUID?
 
     @ObservationIgnored var weeklyReviewTask: Task<Void, Never>?
+    @ObservationIgnored var weeklyOutputVersionKey: String?
     @ObservationIgnored var weeklyReviewStatusID: UUID?
     @ObservationIgnored var weeklyReviewMetrics: DailyReviewMetrics?
     @ObservationIgnored var weeklyWakeObserver: NSObjectProtocol?
@@ -70,21 +71,30 @@ package final class ReviewOrchestrator {
 @MainActor
 extension RecallAppModel {
     package func weeklyQueuePosition(for versionKey: String) -> Int? {
-        queuedWeeklyReviews.firstIndex(where: { $0.versionKey == versionKey }).map { $0 + 1 }
+        queuedWeeklyReviews.firstIndex(where: { $0.versionKey == versionKey || $0.presentationKey == versionKey }).map { $0 + 1 }
     }
 
     package func cancelQueuedWeeklyReview(versionKey: String) {
-        queuedWeeklyReviews.removeAll { $0.versionKey == versionKey }
+        queuedWeeklyReviews.removeAll { $0.versionKey == versionKey || $0.presentationKey == versionKey }
     }
 
     func clearQueuedWeeklyReviews() {
         queuedWeeklyReviews.removeAll()
     }
 
+    private func weeklyOriginalVersionKey(_ id: UUID?) -> String? {
+        id.flatMap { id in state.weeklyReports.first(where: { $0.id == id })?.versionKey }
+    }
+
     private func enqueueWeeklyReview(_ request: QueuedWeeklyReview) {
-        guard runningWeeklyVersionKey != request.versionKey,
-              pendingPeriodReview?.versionKey != request.versionKey,
-              weeklyQueuePosition(for: request.versionKey) == nil else { return }
+        var request = request
+        request.originalVersionKey = weeklyOriginalVersionKey(request.requiredReportID)
+        let keys = [request.versionKey, request.presentationKey]
+        guard !keys.contains(where: {
+            runningWeeklyVersionKey == $0 || reviewOrchestrator.weeklyOutputVersionKey == $0
+                || pendingPeriodReview?.versionKey == $0 || pendingPeriodReview?.presentationKey == $0
+                || weeklyQueuePosition(for: $0) != nil
+        }) else { return }
         queuedWeeklyReviews.append(request)
     }
 
@@ -104,7 +114,9 @@ extension RecallAppModel {
                               replacing: UUID? = nil, schedule: ReviewSchedule? = nil, isRetry: Bool = false,
                               requiredReportID: UUID? = nil) {
         let versionKey = WeeklyReport.versionKey(period: period, template: template, scope: scope)
-        if let requiredReportID, !state.weeklyReports.contains(where: { $0.id == requiredReportID }) { return }
+        let originalKey = weeklyOriginalVersionKey(requiredReportID)
+        if requiredReportID != nil, originalKey == nil { return }
+        let presentationKey = originalKey ?? versionKey
         if isGeneratingWeeklyReview || isGeneratingDailySummary || generatingTopicID != nil || pendingPeriodReview != nil {
             guard schedule == nil else {
                 weeklyReviewMessage = "另一份回顾正在生成，完成后可以继续。"
@@ -114,13 +126,14 @@ extension RecallAppModel {
                 replacing: replacing, isRetry: isRetry, requiredReportID: requiredReportID))
             return
         }
-        queuedWeeklyReviews.removeAll { $0.versionKey == versionKey }
+        cancelQueuedWeeklyReview(versionKey: versionKey)
         isGeneratingWeeklyReview = true
-        runningWeeklyVersionKey = versionKey
+        runningWeeklyVersionKey = presentationKey
+        reviewOrchestrator.weeklyOutputVersionKey = versionKey
         memoryMaintenanceTask?.cancel()
         weeklyReviewMessage = nil
         // Retrying reuses this session's verified synthesis (memory only) and redoes just the failed part.
-        let taskID = beginTask("周期回顾", target: period.label, phase: "准备记录", weeklyVersionKey: versionKey, retry: { [weak self] in
+        let taskID = beginTask("周期回顾", target: period.label, phase: "准备记录", weeklyVersionKey: presentationKey, retry: { [weak self] in
             self?.generateWeeklyReview(period: period, template: template, scope: scope, replacing: replacing,
                 isRetry: true, requiredReportID: requiredReportID)
         })
@@ -131,6 +144,7 @@ extension RecallAppModel {
             defer {
                 isGeneratingWeeklyReview = false
                 runningWeeklyVersionKey = nil
+                reviewOrchestrator.weeklyOutputVersionKey = nil
                 weeklyReviewTask = nil
                 weeklyReviewStatusID = nil
                 weeklyReviewMetrics = nil
@@ -204,7 +218,8 @@ extension RecallAppModel {
                         foregroundWeeklyReview = nil
                         weeklyReportToOpen = saved.id
                     } else if foregroundWeeklyReview == nil,
-                              openVersionKey == saved.versionKey || (weeklyReportToOpen == nil && requiredReportID == nil) {
+                              openVersionKey == presentationKey || openVersionKey == saved.versionKey
+                                || (weeklyReportToOpen == nil && requiredReportID == nil) {
                         weeklyReportToOpen = saved.id
                     }
                 }
@@ -532,6 +547,8 @@ extension RecallAppModel {
         announcesNotice: Bool = true,
         requiredReportID: UUID? = nil
     ) {
+        let originalKey = weeklyOriginalVersionKey(requiredReportID)
+        if requiredReportID != nil, originalKey == nil { return }
         let calendar = Calendar.current
         let now = Date.now
         let today = calendar.startOfDay(for: now)
@@ -556,7 +573,8 @@ extension RecallAppModel {
             return
         }
         pendingPeriodReview = PendingPeriodReview(period: period, template: template, scope: scope, days: actionable,
-            replacing: replacing, schedule: schedule, requiredReportID: requiredReportID)
+            replacing: replacing, schedule: schedule, requiredReportID: requiredReportID,
+            originalVersionKey: originalKey)
         weeklyReviewMessage = actionable == [today] && !refreshDays.isEmpty
             ? RecallLocalization.both("正在将今天的新记录更新到今日回顾，完成后自动生成这份回顾。", "Updating today's daily review with the latest records; the period review will follow automatically.")
             : RecallLocalization.both("正在补生成 \(actionable.count) 天的每日回顾，完成后自动生成这份回顾。", "Generating \(actionable.count) missing daily reviews; the period review will follow automatically.")
