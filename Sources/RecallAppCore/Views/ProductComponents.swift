@@ -306,10 +306,45 @@ struct RecallTaskHistory: View {
                 .font(.caption).foregroundStyle(RecallPalette.secondary)
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 12) {
-                    if model.tasks.isEmpty { Text(RecallLocalization.text("暂时没有任务")).foregroundStyle(RecallPalette.secondary) }
+                    if let message = model.weeklyReviewMessage, !message.isEmpty {
+                        Text(message).font(.caption).foregroundStyle(RecallPalette.secondary)
+                    }
+                    if let pending = model.pendingPeriodReview {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(pending.template.name + " · " + pending.period.readingLabel).font(.subheadline)
+                                Text(RecallLocalization.both("等待每日回顾补齐", "Waiting for daily reviews"))
+                                    .font(.caption).foregroundStyle(RecallPalette.secondary)
+                            }
+                            Spacer()
+                            Button(RecallLocalization.both("取消周期回顾", "Cancel period review")) { model.cancelPendingPeriodReview() }
+                        }
+                    }
+                    if !model.queuedWeeklyReviews.isEmpty {
+                        HStack {
+                            Text(RecallLocalization.both("排队中", "Queued")).font(.subheadline.weight(.semibold))
+                            Spacer()
+                            Button(RecallLocalization.both("清空排队", "Clear queue")) { model.clearQueuedWeeklyReviews() }
+                        }
+                        ForEach(model.queuedWeeklyReviews) { request in
+                            HStack {
+                                Text(request.template.name + " · " + request.period.readingLabel).font(.caption)
+                                Spacer()
+                                Button(RecallLocalization.text("取消")) { model.cancelQueuedWeeklyReview(versionKey: request.versionKey) }
+                            }
+                        }
+                        Divider()
+                    }
+                    if model.tasks.isEmpty && model.queuedWeeklyReviews.isEmpty && model.pendingPeriodReview == nil {
+                        Text(RecallLocalization.text("暂时没有任务")).foregroundStyle(RecallPalette.secondary)
+                    }
                     ForEach(model.tasks) { task in
                         VStack(alignment: .leading, spacing: 8) {
-                            RecallTaskStatusView(task: task)
+                            if task.isRunning, task.weeklyVersionKey != nil {
+                                RecallTaskStatusView(task: task, cancel: model.cancelWeeklyReview)
+                            } else {
+                                RecallTaskStatusView(task: task)
+                            }
                             if let target = task.destination, destinationExists(target) {
                                 Button(RecallLocalization.text("查看结果")) { model.destination = target }
                             }

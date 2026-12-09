@@ -8,13 +8,13 @@ import RecallKit
 @Observable
 @MainActor
 package final class ReminderCoordinator {
-    package var proposedReminderCount = 0
-    package var reminderDiscoveryStatus: ReminderDiscoveryStatus = .idle
-    package var reminderDiscoveryProgress = ReminderDiscoveryProgress(completedRecords: 0, totalRecords: 0, phase: "准备记录")
-    package var reminderDeliveryStates: [UUID: ReminderDeliveryState] = [:]
-    package var reminderNotificationsAllowed: Bool?
-    package var isUpdatingReminderHistory = false
-    package var completingReminderIDs: Set<UUID> = []
+    var proposedReminderCount = 0
+    var reminderDiscoveryStatus: ReminderDiscoveryStatus = .idle
+    var reminderDiscoveryProgress = ReminderDiscoveryProgress(completedRecords: 0, totalRecords: 0, phase: "准备记录")
+    var reminderDeliveryStates: [UUID: ReminderDeliveryState] = [:]
+    var reminderNotificationsAllowed: Bool?
+    var isUpdatingReminderHistory = false
+    var completingReminderIDs: Set<UUID> = []
 
     /// One catch-up popup per reminder occurrence for this launch.
     @ObservationIgnored var deliveredOverdueKeys: Set<String> = []

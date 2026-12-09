@@ -8,6 +8,15 @@ struct RecallVerifier {
         UserDefaults.standard.set("zh-Hans", forKey: RecallLocalization.languageKey)
 
         do {
+            if CommandLine.arguments.suffix(2).elementsEqual(["--only", "period-review"]) {
+                try PeriodReviewPresentationVerification.run()
+                try await PeriodReviewDeletionVerification.run()
+                try await PeriodReviewCoverageVerification.run()
+                try await PeriodReviewEvidenceVerification.run()
+                try await ReviewCancellationVerification.run()
+                try await ReviewRecoveryVerification.run()
+                return
+            }
             try SQLiteIntelligenceIndexVerification.run()
             try await SQLiteAuthoritativeStoreVerification.run()
             try await EvalSmokeVerification.run()

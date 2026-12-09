@@ -160,6 +160,24 @@ public struct ReviewPeriod: Codable, Equatable, Sendable {
     public var label: String {
         ReviewPeriodFormattingCache.shared.label(start: start, end: end, timeZoneIdentifier: timeZoneIdentifier)
     }
+    /// The stored interval is half-open. A midnight end belongs to the preceding reading day.
+    public var inclusiveEnd: Date {
+        end > start && calendar.startOfDay(for: end) == end ? end.addingTimeInterval(-1) : end
+    }
+    public var readingLabel: String {
+        let calendar = calendar
+        let lastDay = inclusiveEnd
+        var full = Date.FormatStyle().year().month(.abbreviated).day().locale(RecallLocalization.locale)
+        full.timeZone = calendar.timeZone
+        full.calendar = calendar
+        var short = Date.FormatStyle().month(.abbreviated).day().locale(RecallLocalization.locale)
+        short.timeZone = calendar.timeZone
+        short.calendar = calendar
+        if calendar.isDate(start, inSameDayAs: lastDay) { return start.formatted(full) }
+        let lastLabel = calendar.isDate(start, equalTo: lastDay, toGranularity: .year)
+            ? lastDay.formatted(short) : lastDay.formatted(full)
+        return start.formatted(full) + " — " + lastLabel
+    }
     /// Month and day only, for narrow lists. A boundary that lands on midnight belongs to the previous day.
     public var compactLabel: String {
         ReviewPeriodFormattingCache.shared.compactRangeLabel(start: start, end: end, timeZoneIdentifier: timeZoneIdentifier)
@@ -248,6 +266,8 @@ public struct ReviewItem: Codable, Identifiable, Equatable, Sendable {
     public var memberTopicIDs: [String]? = nil
     public var consolidatedRequiredIDs: [UUID]? = nil
     public var locallyGrouped: Bool? = nil
+    /// Stable local topic supported by the daily evidence. Absent on older or ambiguous items.
+    public var reviewTopicID: UUID? = nil
     public init(id: String, title: String, category: ReviewCategory, section: ReviewSection, previous: ReviewExcerpt?,
                 excerpts: [ReviewExcerpt], featuredIDs: [UUID], nextAction: String?, nextActionSourceIDs: [UUID],
                 narrative: ReviewNarrative? = nil, memberTopicIDs: [String]? = nil,

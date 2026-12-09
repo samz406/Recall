@@ -47,6 +47,12 @@ enum PeriodReviewDeletionVerification {
             _ = try await store.commitWeeklyReport(original, now: now.addingTimeInterval(3))
             throw Failure(errorDescription: "后台晚到的保存恢复了已删除回顾")
         } catch WeeklyReviewError.changedSources {}
+        var regenerated = original
+        regenerated.id = UUID()
+        do {
+            _ = try await store.commitWeeklyReportMeasured(regenerated, requiringExistingReport: original.id, now: now.addingTimeInterval(3))
+            throw Failure(errorDescription: "历史批量更新使用新 ID 恢复了已删除的回顾")
+        } catch WeeklyReviewError.changedSources {}
         let safe = await store.snapshot()
         let lockURL = storage.rootURL.appendingPathComponent("archive.lock")
         if FileManager.default.fileExists(atPath: lockURL.path) { try FileManager.default.removeItem(at: lockURL) }

@@ -70,6 +70,14 @@ enum RecallLayoutPreviews {
     }
     static func run() async throws {
         let args = CommandLine.arguments
+        if args.suffix(2).elementsEqual(["--only", "period-review"]) {
+            NSApp.setActivationPolicy(.regular)
+            NSApp.activate(ignoringOtherApps: true)
+            try await verifyPeriodReviewDeletion()
+            try await verifyPeriodReviewGeneration()
+            try await verifyReviewSwitchPerformance()
+            return
+        }
         if let onlyIndex = args.firstIndex(of: "--only"), args.count > onlyIndex + 1, args[onlyIndex + 1] == "review-switch" {
             NSApp.setActivationPolicy(.regular)
             NSApp.activate(ignoringOtherApps: true)
@@ -85,31 +93,33 @@ enum RecallLayoutPreviews {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         NSApp.setActivationPolicy(.regular)
         NSApp.activate(ignoringOtherApps: true)
-        try await RecallChatInput.verifyKeyboardBehavior()
-        try await verifyAppearanceAndConnection()
-        try await verifyReminderHistoryActions()
-        try await verifyReminderDiscoveryActions()
-        try await verifyTimelineLoading()
-        try await verifyChatSources()
-        try await verifyGlobalSearchWorkspace()
-        try await verifyMemoryReminderActions()
-        try await verifyDailyReviewAction()
-        try await verifyPeriodReviewDeletion()
-        try await verifyTopicCompletionAction()
-        try await verifyMemoryExperienceActions()
-        try await verifyAutomaticTopicSummary()
-        try await verifyReviewScheduleSave()
-        try await verifyDailyReviewGeneration()
-        try await verifyPersonaProfileActions()
-        try await verifyPeriodReviewGeneration()
-        try await verifyMemoryReliabilityEntries()
-        try await verifyReviewSwitchPerformance()
+        if !args.contains("--layouts-only") {
+            try await RecallChatInput.verifyKeyboardBehavior()
+            try await verifyAppearanceAndConnection()
+            try await verifyReminderHistoryActions()
+            try await verifyReminderDiscoveryActions()
+            try await verifyTimelineLoading()
+            try await verifyChatSources()
+            try await verifyGlobalSearchWorkspace()
+            try await verifyMemoryReminderActions()
+            try await verifyDailyReviewAction()
+            try await verifyPeriodReviewDeletion()
+            try await verifyTopicCompletionAction()
+            try await verifyMemoryExperienceActions()
+            try await verifyAutomaticTopicSummary()
+            try await verifyReviewScheduleSave()
+            try await verifyDailyReviewGeneration()
+            try await verifyPersonaProfileActions()
+            try await verifyPeriodReviewGeneration()
+            try await verifyMemoryReliabilityEntries()
+            try await verifyReviewSwitchPerformance()
+        }
         let model = try RecallAppModel(previewState: try await fixture())
         defer { try? FileManager.default.removeItem(at: model.storage.rootURL) }
         while model.isBuildingMatters { try await Task.sleep(for: .milliseconds(10)) }
         let defaults = UserDefaults(suiteName: "im.recall.synthetic-layout")!
         defer { defaults.removePersistentDomain(forName: "im.recall.synthetic-layout") }
-        let names = ["global-search", "global-search-results", "global-search-dates", "global-search-calendar", "archive-recovery", "archive-safety", "record-retention", "preferences", "first-moment", "sample", "daily", "daily-long", "daily-calendar", "daily-calendar-missing", "daily-calendar-empty", "topics", "topic-detail", "period", "period-stale", "period-work", "period-work-sources", "period-work-empty", "review-schedule", "review-schedule-saving", "knowledge", "knowledge-empty", "knowledge-many", "knowledge-persona", "knowledge-persona-kept", "knowledge-persona-paused", "knowledge-persona-failed", "persona-evidence", "rules", "reminders", "reminder-new", "reminder-source-manual", "reminder-source-manual-long", "reminder-source-missing", "reminder-source-single", "reminder-source-multiple", "reminder-calendar", "reminder-history", "reminder-history-hover", "reminder-history-empty", "timeline", "settings", "appearance", "appearance-compact", "model-editor", "model-editor-new", "model-editor-success", "model-editor-failure", "chat", "chat-empty", "chat-busy", "chat-sources", "chat-commands", "navigation", "navigation-timeline-detail", "today", "today-offline", "settings-sensitive", "last-time"]
+        let names = ["global-search", "global-search-results", "global-search-dates", "global-search-calendar", "archive-recovery", "archive-safety", "record-retention", "preferences", "first-moment", "sample", "daily", "daily-long", "daily-calendar", "daily-calendar-missing", "daily-calendar-empty", "topics", "topic-detail", "period", "period-stale", "period-updating", "period-stale-updating", "period-work", "period-work-sources", "period-work-empty", "review-schedule", "review-schedule-saving", "knowledge", "knowledge-empty", "knowledge-many", "knowledge-persona", "knowledge-persona-kept", "knowledge-persona-paused", "knowledge-persona-failed", "persona-evidence", "rules", "reminders", "reminder-new", "reminder-source-manual", "reminder-source-manual-long", "reminder-source-missing", "reminder-source-single", "reminder-source-multiple", "reminder-calendar", "reminder-history", "reminder-history-hover", "reminder-history-empty", "timeline", "settings", "appearance", "appearance-compact", "model-editor", "model-editor-new", "model-editor-success", "model-editor-failure", "chat", "chat-empty", "chat-busy", "chat-sources", "chat-commands", "navigation", "navigation-timeline-detail", "today", "today-offline", "settings-sensitive", "last-time"]
         for mode in ["wide", "narrow", "dark", "english"] {
             UserDefaults.standard.set(mode == "english" ? "en" : "zh-Hans", forKey: RecallLocalization.languageKey)
             let width: CGFloat = mode == "narrow" ? 780 : 1050
@@ -119,7 +129,15 @@ enum RecallLayoutPreviews {
                 let saved = model.state
                 let savedThinking = model.isThinking
                 let savedReportSelection = model.weeklyReportToOpen
-                if name == "period-stale" { model.weeklyReportToOpen = model.state.weeklyReports.last?.id }
+                let savedTasks = model.tasks
+                if name.hasPrefix("period-stale") { model.weeklyReportToOpen = model.state.weeklyReports.last?.id }
+                if name == "period-updating" { model.weeklyReportToOpen = model.state.weeklyReports.first?.id }
+                if name.hasSuffix("updating"), let report = model.state.weeklyReports.first(where: { $0.id == model.weeklyReportToOpen }) {
+                    var task = RecallTaskStatus(kind: "周期回顾", target: report.period.label, phase: "正在核对来源")
+                    task.weeklyVersionKey = report.versionKey
+                    task.startedAt = .now.addingTimeInterval(-24)
+                    model.tasks = [task]
+                }
                 if name.hasPrefix("period-work"), var report = model.state.weeklyReports.first, var note = report.items.first,
                    var excerpt = note.excerpts.first {
                     let proof = CaptureRecord(eventTemplate: .workCheckpoint, contentHash: "synthetic-source-note",
@@ -192,6 +210,7 @@ enum RecallLayoutPreviews {
                 model.state = saved
                 model.isThinking = savedThinking
                 model.weeklyReportToOpen = savedReportSelection
+                model.tasks = savedTasks
             }
         }
         print("PASS: rendered \(names.count * 4) native SwiftUI page previews (wide, minimum detail width, compact settings and dark appearance)")

@@ -237,6 +237,7 @@ public struct PeriodReviewFromDaily: Sendable {
 
             var syncedEntry = entry
             syncedEntry.knowledge.topic = canonicalTopic
+            syncedEntry.knowledge.topicID = resolvedTopic?.id
             syncedEntry.knowledge.status = effectiveStatus
             byID[id] = syncedEntry
 
@@ -498,6 +499,8 @@ public struct PeriodReviewFromDaily: Sendable {
         for (originalIndex, item) in draft.items.enumerated() {
             var ids: [String] = []
             var distinctDays: Set<Date> = []
+            var ownedTopics: Set<UUID> = []
+            var hasUnresolvedOwnedTopic = false
             var bestStatusRank = 0
             for evidence in item.evidence {
                 guard let entry = prepared.entries[evidence.id] else { continue }
@@ -510,6 +513,10 @@ public struct PeriodReviewFromDaily: Sendable {
                 }
                 if statusRank > bestStatusRank { bestStatusRank = statusRank }
                 let own = entry.knowledge.ownedByUser && entry.knowledge.kind != .reference
+                if own {
+                    if let topic = entry.knowledge.topicID { ownedTopics.insert(topic) }
+                    else { hasUnresolvedOwnedTopic = true }
+                }
                 let id = CaptureUnderstandingEngine.digest(evidence.id + evidence.quote + entry.sources.map(\.uuidString).sorted().joined())
                 facts[id] = ModelReviewFact(id: id, title: entry.item.title, detail: evidence.quote,
                     attribution: own ? "speaker=user" : "speaker=unknown",
@@ -525,6 +532,7 @@ public struct PeriodReviewFromDaily: Sendable {
             }
             let uniqueFactIDs = Array(Set(ids)).sorted()
             let built = ModelReviewItem(section: item.section, title: item.title, detail: item.detail, factIDs: uniqueFactIDs,
+                topicID: !hasUnresolvedOwnedTopic && ownedTopics.count == 1 ? ownedTopics.first : nil,
                 kind: own ? nil : "reference", ownedByUser: own, category: found.count == 1 ? found.first : nil)
             ranked.append((built, distinctDays.count, bestStatusRank, uniqueFactIDs.count, originalIndex))
         }

@@ -323,7 +323,41 @@ extension RecallLayoutPreviews {
             throw PeriodGenerationFailure(errorDescription: "排队串行生成结果不正确，或已取消项仍被生成")
         }
 
-        // 4. Today already has a morning review, then afternoon records arrive: backfill refreshes today (preserving old version) before period synthesis.
+        // 4. Two stale reviews share a missing day. Batch refresh fills it once and keeps another review selected.
+        var batchState = gapped
+        var stalePersonal = saved; stalePersonal.id = UUID(); stalePersonal.invalidate()
+        var staleWork = stalePersonal; staleWork.id = UUID(); staleWork.template = workTemplate
+        var reading = saved; reading.id = UUID(); reading.template = projectTemplate
+        batchState.weeklyReports = [reading, stalePersonal, staleWork]
+        let batchResponder = ChainModel(emptyBody: false)
+        let batch = try RecallAppModel(previewState: batchState, dailyReviewResponder: batchResponder)
+        defer { try? FileManager.default.removeItem(at: batch.storage.rootURL) }
+        batch.state = await batch.store.snapshot()
+        batch.weeklyReportToOpen = reading.id
+        batch.updateWeeklyReviews([stalePersonal.id, staleWork.id, staleWork.id])
+        guard batch.pendingPeriodReview != nil, batch.queuedWeeklyReviews.count == 1 else {
+            throw PeriodGenerationFailure(errorDescription: "批量更新没有串行安排共享的补生成任务")
+        }
+        try await wait(batch)
+        let batchCounts = await batchResponder.counts()
+        guard batchCounts.daily == 1, batchCounts.period == 2,
+              batch.weeklyReportToOpen == reading.id,
+              batch.state.weeklyReports.filter({ $0.isReadable && $0.id != reading.id }).count == 2,
+              batch.state.weeklyReports.filter({ !$0.isReadable }).count == 2 else {
+            throw PeriodGenerationFailure(errorDescription: "批量更新重复补日、抢走当前阅读项、或没有保留历史版本")
+        }
+        let changedRange = ReviewPeriod(start: period.start.addingTimeInterval(60), end: period.end, timeZoneIdentifier: period.timeZoneIdentifier)
+        batch.generateWeeklyReview(period: changedRange, template: reading.template, scope: reading.scope, requiredReportID: reading.id)
+        guard batch.tasks.contains(where: { $0.isRunning && $0.weeklyVersionKey == reading.versionKey }) else {
+            throw PeriodGenerationFailure(errorDescription: "周期范围变化后，任务丢失了原回顾的内联状态")
+        }
+        try await wait(batch)
+        guard let changed = batch.state.weeklyReports.first(where: { $0.period == changedRange && $0.template.id == reading.template.id }),
+              batch.weeklyReportToOpen == changed.id else {
+            throw PeriodGenerationFailure(errorDescription: "周期范围变化后，阅读中的回顾没有切到刚保存的结果")
+        }
+
+        // 5. Today already has a morning review, then afternoon records arrive: backfill refreshes today (preserving old version) before period synthesis.
         let todayStart = calendar.startOfDay(for: .now)
         let morningTime = min(Date.now.addingTimeInterval(-120), todayStart.addingTimeInterval(60))
         let afternoonTime = Date.now.addingTimeInterval(-30)

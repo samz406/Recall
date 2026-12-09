@@ -306,8 +306,8 @@ enum CognitionVerification {
             ], captures: [cap]))
         }
 
-        // 最近两周（1-5天前，落在 12 月）：4 条全是客厅家装选材，Recall 发布占比降至 0%
-        for d in [5, 4, 2, 1] {
+        // Use Dec 2–5 so day-only archive normalization cannot move a Shanghai midnight into November on a UTC runner.
+        for d in [4, 3, 2, 1] {
             let day = makeDay(d, from: now, calendar: cal)
             let cap = makeCapture(createdAt: day, text: "对比客厅家装选材木地板样品 \(d)")
             snap.captures.append(cap)
@@ -508,7 +508,22 @@ enum CognitionVerification {
         try expect(primaryBytes.range(of: Data("vector_blob".utf8)) == nil && primaryBytes.range(of: Data("nl-contextual".utf8)) == nil, "概念向量绝不能写入主权威库 recall.sqlite")
 
         let bridges = snap.cognition.signals.filter { $0.kind == .bridge }
-        try expect(bridges.count == 1, "跨项目高相似未共现概念对每周应生成最多 1 条 bridge 信号，实际 \(bridges.count)")
+        try expect(bridges.count <= 1, "跨项目概念每周最多生成一条联系")
+        // The system embedding backend can differ by runner. Use known vectors to test the positive detector path.
+        var bridgeState = snap
+        bridgeState.cognition.shownBridgeKeys = []
+        let work = ConceptNode(id: "synthetic-work", label: topicWork.title, topicIDs: [topicWork.id],
+            projectIDs: [projWork.id], categories: ["work"], firstSeen: LocalDay(cw.createdAt), lastSeen: LocalDay(cw.createdAt),
+            evidence: [try makeEvidence(capture: cw, in: snap)])
+        let learning = ConceptNode(id: "synthetic-learning", label: topicLearn.title, topicIDs: [topicLearn.id],
+            projectIDs: [projLearn.id], categories: ["learning"], firstSeen: LocalDay(cl.createdAt), lastSeen: LocalDay(cl.createdAt),
+            evidence: [try makeEvidence(capture: cl, in: snap)])
+        bridgeState.cognition.concepts = [work, learning]
+        let vectors = Dictionary(uniqueKeysWithValues: [work, learning].map {
+            ($0.id, ConceptVectorRecord(conceptID: $0.id, sourceIDs: $0.sourceIDs, provider: "fixture", vector: [1, 0]))
+        })
+        let controlled = await CognitionDetectors.detectBridges(in: bridgeState, vectors: vectors, responder: nil, now: now, calendar: .current)
+        try expect(controlled.count == 1, "具备高相似度且未共现的跨项目概念应生成一条联系")
 
         // 清除认知数据后信号、概念与 SQLite 向量全部清空，但原始记录保留
         try await store.clearCognitionData()

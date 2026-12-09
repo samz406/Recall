@@ -64,7 +64,9 @@ package struct TodayWorkspaceView: View {
         .onChange(of: model.navigationRevision) { _, _ in followDestination() }
         .onReceive(NotificationCenter.default.publisher(for: .recallOpenReminders)) { _ in tab = TodayTab.reminders.rawValue }
         .onChange(of: model.reviewsRequested) { _, requested in if requested { tab = TodayTab.reviews.rawValue } }
-        .onPreferenceChange(ReminderPageSubtitlePreference.self) { reminderSubtitle = $0 }
+        .onPreferenceChange(ReminderPageSubtitlePreference.self) { [subtitle = $reminderSubtitle] value in
+            subtitle.wrappedValue = value
+        }
         .sheet(item: $quickProgressDraft) { draft in
             QuickProgressSheet(draft: draft, recentTopics: recentTopicTitles) { note in
                 await model.saveManualMatter(note)

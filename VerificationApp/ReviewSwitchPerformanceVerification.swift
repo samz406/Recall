@@ -49,6 +49,10 @@ extension RecallLayoutPreviews {
             throw ReviewSwitchFailure(message: "初始按天回顾页面未完成渲染; ax=\(axTexts)")
         }
 
+        guard let panes = findReviewPaneHost(in: host) else {
+            throw ReviewSwitchFailure(message: "未找到保活的回顾面板")
+        }
+
         guard let picker = findPeriodSegmentedControl(in: host) else {
             throw ReviewSwitchFailure(message: "未找到按天/按周切换控件")
         }
@@ -74,24 +78,35 @@ extension RecallLayoutPreviews {
         let clock = ContinuousClock()
         var toWeeklySamples: [Double] = []
         var toDailySamples: [Double] = []
+        var renderSamples: [Double] = []
 
         for iteration in 0..<10 {
-            guard let activePicker = findPeriodSegmentedControl(in: host), activePicker === picker else {
-                throw ReviewSwitchFailure(message: "第 \(iteration) 轮切换控件被销毁重建")
+            guard findReviewPaneHost(in: host) === panes,
+                  findPeriodSegmentedControl(in: host) === picker else {
+                throw ReviewSwitchFailure(message: "第 \(iteration) 轮切换销毁重建了回顾面板")
             }
             let t0 = clock.now
-            selectSegment(1, on: activePicker)
-            drainMainQueueAndLayout(host)
+            selectSegment(1, on: picker)
             let toWeeklyMs = durationMs(from: t0, to: clock.now)
+            guard isVisiblePeriod(weekly: true, in: panes) else {
+                throw ReviewSwitchFailure(message: "按周未立即切到已经加载的面板")
+            }
+            drainMainQueueAndLayout(host)
+            let weeklyRender = durationMs(from: t0, to: clock.now)
 
             let t1 = clock.now
-            selectSegment(0, on: activePicker)
-            drainMainQueueAndLayout(host)
+            selectSegment(0, on: picker)
             let toDailyMs = durationMs(from: t1, to: clock.now)
+            guard isVisiblePeriod(weekly: false, in: panes) else {
+                throw ReviewSwitchFailure(message: "按天未立即切到已经加载的面板")
+            }
+            drainMainQueueAndLayout(host)
+            let dailyRender = durationMs(from: t1, to: clock.now)
 
             if iteration >= 2 {
                 toWeeklySamples.append(toWeeklyMs)
                 toDailySamples.append(toDailyMs)
+                renderSamples.append(contentsOf: [weeklyRender, dailyRender])
             }
         }
 
@@ -109,8 +124,9 @@ extension RecallLayoutPreviews {
         let maxToDaily = sortedDaily.last ?? 0
 
         print(String(
-            format: "PERF [review-switch]: toWeekly p50=%.2fms avg=%.2fms max=%.2fms | toDaily p50=%.2fms avg=%.2fms max=%.2fms | samples=%d",
-            medianToWeekly, avgToWeekly, maxToWeekly, medianToDaily, avgToDaily, maxToDaily, toWeeklySamples.count
+            format: "PERF [review-switch]: pane reveal toWeekly p50=%.2fms avg=%.2fms max=%.2fms | toDaily p50=%.2fms avg=%.2fms max=%.2fms | with forced display avg=%.2fms | samples=%d",
+            medianToWeekly, avgToWeekly, maxToWeekly, medianToDaily, avgToDaily, maxToDaily,
+            renderSamples.reduce(0, +) / Double(max(1, renderSamples.count)), toWeeklySamples.count
         ))
 
         guard medianToWeekly < 10.0, medianToDaily < 10.0, avgToWeekly < 16.0, avgToDaily < 16.0 else {
@@ -127,6 +143,10 @@ extension RecallLayoutPreviews {
         model.state.weeklyReports.removeAll()
         model.weeklyReportToOpen = nil
         selectSegment(1, on: picker)
+        if isVisiblePeriod(weekly: true, in: panes),
+           findAccessibleText(in: host, containing: "本周围绕多项合成主线完成阶段性交付") {
+            throw ReviewSwitchFailure(message: "快速切换暴露了已删除的周期回顾")
+        }
         drainMainQueueAndLayout(host)
         guard model.weeklyReviewsListSnapshot().groups.isEmpty,
               !findAccessibleText(in: host, containing: "本周围绕多项合成主线完成阶段性交付") else {
@@ -181,6 +201,22 @@ extension RecallLayoutPreviews {
             if let hit = findPeriodSegmentedControl(in: subview) { return hit }
         }
         return nil
+    }
+
+    @MainActor
+    private static func findReviewPaneHost(in view: NSView) -> NSView? {
+        if view.identifier?.rawValue == "recall.review-panes" { return view }
+        for child in view.subviews where !child.isHidden {
+            if let found = findReviewPaneHost(in: child) { return found }
+        }
+        return nil
+    }
+
+    @MainActor
+    private static func isVisiblePeriod(weekly: Bool, in host: NSView) -> Bool {
+        guard let day = host.subviews.first(where: { $0.identifier?.rawValue == "recall.daily-review-pane" }),
+              let week = host.subviews.first(where: { $0.identifier?.rawValue == "recall.weekly-review-pane" }) else { return false }
+        return day.isHidden == weekly && week.isHidden != weekly
     }
 
     @MainActor
