@@ -136,15 +136,25 @@ private final class RecallThinScroller: NSScroller {
 }
 
 struct RecallListChoice: View {
+    struct Status {
+        let title: String
+        let color: Color
+
+        init(_ title: String, color: Color) {
+            self.title = title
+            self.color = color
+        }
+    }
+
     let title: String
     let detail: String
     let selected: Bool
     var warning: String? = nil
     var isRunning = false
     var isQueued = false
-    /// `plain` drops the border and summary line on unselected rows, so a long
-    /// list reads as text instead of a wall of boxes. Selection stays visible.
+    /// Plain rows show a single-line summary and reserve the rounded outline for selection.
     var plain = false
+    var status: Status? = nil
     let action: () -> Void
     var body: some View {
         Button(action: action) {
@@ -160,6 +170,15 @@ struct RecallListChoice: View {
                         RecallStatusBadge(title: RecallLocalization.both("排队中", "Queued"), tone: .neutral, compact: true)
                     } else if let warning {
                         RecallStatusBadge(title: warning, warning: true)
+                    }
+                    if let status {
+                        Spacer(minLength: 0)
+                        HStack(spacing: 4) {
+                            Circle().fill(status.color).frame(width: 5, height: 5)
+                                .accessibilityHidden(true)
+                            Text(status.title).font(.caption2).lineLimit(1)
+                        }
+                        .foregroundStyle(status.color).fixedSize()
                     }
                 }
                 Text(RecallLocalization.text(detail))
@@ -187,6 +206,12 @@ struct RecallSwitchRow: View {
 }
 
 extension View {
+    func recallReviewCardSurface() -> some View {
+        let shape = RoundedRectangle(cornerRadius: 14)
+        return background(RecallPalette.surface, in: shape)
+            .overlay(shape.strokeBorder(RecallPalette.border, lineWidth: 1).allowsHitTesting(false))
+    }
+
     func recallSurface(padding: CGFloat = 20) -> some View {
         self.padding(padding).frame(maxWidth: .infinity, alignment: .leading)
             .background(RecallPalette.surface, in: RoundedRectangle(cornerRadius: 12))

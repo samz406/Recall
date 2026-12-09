@@ -414,8 +414,7 @@ private struct DailySummaryCard: View {
             }
         }
         .padding(isExpanded ? 24 : 15)
-        .background(RecallPalette.surface, in: RoundedRectangle(cornerRadius: 14))
-        .overlay(RoundedRectangle(cornerRadius: 14).stroke(RecallPalette.border, lineWidth: 1).allowsHitTesting(false))
+        .recallReviewCardSurface()
         .transition(.opacity.combined(with: .move(edge: .top)))
     }
 

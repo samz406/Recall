@@ -9,54 +9,6 @@ private struct WeeklyListSection: Identifiable {
     let groups: [ReviewVersionGroup]
 }
 
-private struct WeeklyReviewRowStatus {
-    let title: String
-    let color: Color
-
-    init(_ title: String, color: Color) {
-        self.title = title
-        self.color = color
-    }
-}
-
-private struct WeeklyReviewHistoryRow: View {
-    let title: String
-    let subtitle: String
-    let selected: Bool
-    let status: WeeklyReviewRowStatus?
-    let action: () -> Void
-
-    var body: some View {
-        Button(action: action) {
-            HStack(alignment: .top, spacing: 6) {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(title).font(.system(size: 14, weight: .semibold)).monospacedDigit()
-                    Text(RecallLocalization.text(subtitle)).font(.caption)
-                        .foregroundStyle(RecallPalette.secondary).lineLimit(1)
-                }
-                Spacer(minLength: 0)
-                if let status {
-                    HStack(spacing: 4) {
-                        Circle().fill(status.color).frame(width: 5, height: 5)
-                        Text(status.title).font(.caption2).lineLimit(1)
-                    }
-                    .foregroundStyle(status.color).padding(.top, 2)
-                }
-            }
-            .padding(.horizontal, 10)
-            .frame(minHeight: 54)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(selected ? RecallPalette.selected : .clear, in: RoundedRectangle(cornerRadius: 7))
-            .overlay(alignment: .leading) {
-                if selected { Capsule().fill(RecallPalette.accent).frame(width: 3, height: 32) }
-            }
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityAddTraits(selected ? .isSelected : [])
-    }
-}
-
 @MainActor
 private extension View {
     func weeklyActivityStyle() -> some View {
@@ -199,31 +151,28 @@ struct WeeklyReviewView: View {
 
     private func workspace(snapshot: ReviewPresentationCache.WeeklyListSnapshot, sections: [WeeklyListSection],
                            report: WeeklyReport?, draft: RecallAppModel.WeeklyReviewDraft?) -> some View {
-        GeometryReader { viewport in
-            let width = viewport.size.width
-            let listWidth: CGFloat = width >= 1000 ? 280 : width >= 820 ? 256 : 224
-            HStack(spacing: 0) {
-                historyList(snapshot: snapshot, sections: sections, selected: report, draft: draft)
-                    .frame(width: listWidth)
-                    .background(RecallPalette.sidebar)
-                Divider()
-                reader(snapshot: snapshot, report: report, draft: draft, horizontalPadding: width >= 1000 ? 36 : 24)
-            }
+        HStack(alignment: .top, spacing: 18) {
+            historyList(snapshot: snapshot, sections: sections, selected: report, draft: draft)
+                .frame(width: 214)
+            reader(snapshot: snapshot, report: report, draft: draft)
         }
+        .padding(.horizontal, 24)
+        .padding(.bottom, 16)
     }
 
     private func reader(snapshot: ReviewPresentationCache.WeeklyListSnapshot, report: WeeklyReport?,
-                        draft: RecallAppModel.WeeklyReviewDraft?, horizontalPadding: CGFloat) -> some View {
+                        draft: RecallAppModel.WeeklyReviewDraft?) -> some View {
         ScrollView {
             readerContent(snapshot: snapshot, report: report, draft: draft)
-                .frame(maxWidth: 840, alignment: .leading)
-                .padding(.horizontal, horizontalPadding)
-                .padding(.vertical, 20)
-                .frame(maxWidth: .infinity, alignment: .center)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(24)
+                .recallReviewCardSurface()
+                .frame(maxWidth: 888, alignment: .leading)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.bottom, 24)
                 .background(RecallThinScrollerConfigurator())
         }
         .clipped()
-        .background(RecallPalette.surface)
         .id(report?.id)
     }
 
@@ -307,7 +256,7 @@ struct WeeklyReviewView: View {
                 }
                 .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
             }
-            .padding(.horizontal, 14).padding(.vertical, 8)
+            .padding(.vertical, 4)
             .confirmationDialog(RecallLocalization.both("更新 \(batchUpdateIDs.count) 份回顾？", "Update \(batchUpdateIDs.count) reviews?"),
                                 isPresented: $showsBatchConfirmation,
                                 titleVisibility: .visible) {
@@ -320,13 +269,12 @@ struct WeeklyReviewView: View {
                 Text(RecallLocalization.both("将依次补齐所需的每日回顾并更新。可在「处理任务」中查看和取消。",
                                              "Missing daily reviews will be filled before each update. View or cancel jobs in Tasks."))
             }
-            Divider()
             ScrollViewReader { proxy in
                 ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 2) {
+                    LazyVStack(alignment: .leading, spacing: 8) {
                         if let draft {
-                            WeeklyReviewHistoryRow(title: draft.period.compactLabel, subtitle: draft.template.name,
-                                                   selected: true, status: statusLabel(key: draft.versionKey), action: {})
+                            RecallListChoice(title: draft.period.compactLabel, detail: draft.template.name,
+                                             selected: true, plain: true, status: statusLabel(key: draft.versionKey), action: {})
                                 .id("draft:" + draft.versionKey)
                         }
                         ForEach(sections.filter { !$0.groups.isEmpty }) { section in
@@ -337,7 +285,7 @@ struct WeeklyReviewView: View {
                                 .font(.caption).foregroundStyle(RecallPalette.secondary).padding(8)
                         }
                     }
-                    .padding(.horizontal, 8).padding(.bottom, 14)
+                    .padding(.bottom, 14)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .background(RecallThinScrollerConfigurator())
                 }
@@ -375,8 +323,8 @@ struct WeeklyReviewView: View {
                         .padding(.horizontal, 8).padding(.top, 8).padding(.bottom, 2)
                 }
                 let meta = snapshot.rowMeta[item.id]
-                WeeklyReviewHistoryRow(title: meta?.title ?? item.period.compactLabel, subtitle: meta?.detail ?? item.displayName,
-                    selected: selectedKey == group.id, status: statusLabel(key: group.id, report: item, warning: meta?.warning)) {
+                RecallListChoice(title: meta?.title ?? item.period.compactLabel, detail: meta?.detail ?? item.displayName,
+                    selected: selectedKey == group.id, plain: true, status: statusLabel(key: group.id, report: item, warning: meta?.warning)) {
                     selectReport(item.id)
                 }
                 .id(group.id)
@@ -657,7 +605,7 @@ struct WeeklyReviewView: View {
         return nil
     }
 
-    private func statusLabel(key: String, report: WeeklyReport? = nil, warning: String? = nil) -> WeeklyReviewRowStatus? {
+    private func statusLabel(key: String, report: WeeklyReport? = nil, warning: String? = nil) -> RecallListChoice.Status? {
         switch activity(for: key) {
         case .task(let task) where task.isRunning:
             if task.isCancelling { return .init(RecallLocalization.both("取消中", "Cancelling"), color: RecallPalette.secondary) }
@@ -768,7 +716,7 @@ struct WeeklyReviewView: View {
             Text(RecallLocalization.text("你的第一份回顾，从这里开始")).font(.title3.weight(.semibold))
             Text(RecallLocalization.text("选一个用途和时间范围，Recall 会回看本人事项与保存的内容。记录线索会单独标明，不会被写成你完成的工作、形成的偏好或已经学会的技能。"))
                 .foregroundStyle(RecallPalette.secondary).fixedSize(horizontal: false, vertical: true)
-        }.padding(32).frame(maxWidth: .infinity, alignment: .leading).reviewSurface()
+        }
     }
 
     private func reportBody(_ report: WeeklyReport, detail: ReviewPresentationCache.WeeklyDetailSnapshot,
