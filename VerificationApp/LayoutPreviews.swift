@@ -70,6 +70,14 @@ enum RecallLayoutPreviews {
     }
     static func run() async throws {
         let args = CommandLine.arguments
+        if args.suffix(2).elementsEqual(["--only", "period-review"]) {
+            NSApp.setActivationPolicy(.regular)
+            NSApp.activate(ignoringOtherApps: true)
+            try await verifyPeriodReviewDeletion()
+            try await verifyPeriodReviewGeneration()
+            try await verifyReviewSwitchPerformance()
+            return
+        }
         if let onlyIndex = args.firstIndex(of: "--only"), args.count > onlyIndex + 1, args[onlyIndex + 1] == "review-switch" {
             NSApp.setActivationPolicy(.regular)
             NSApp.activate(ignoringOtherApps: true)
