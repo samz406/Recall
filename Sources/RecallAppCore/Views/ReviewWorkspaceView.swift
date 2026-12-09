@@ -10,6 +10,7 @@ final class ReviewWorkspaceBridge: ObservableObject {
     @Published var dailyHasInitializedSelection = false
     @Published var dailyConfirmingRegeneration = false
     @Published var weeklyActivationRevision: UInt64 = 0
+    fileprivate weak var paneHost: DualReviewContainerNSView?
 }
 
 /// One place for time-based reading, with saved content before generation controls.
@@ -115,7 +116,9 @@ private struct ReviewWorkspaceToolbar: View {
 
     var body: some View {
         HStack(spacing: 16) {
-            ReviewPeriodPicker(isPeriod: $period).fixedSize()
+            ReviewPeriodPicker(isPeriod: $period) { weekly in
+                bridge.paneHost?.revealPreparedPane(showWeekly: weekly, dataRevision: model.todayInputsRevision)
+            }.fixedSize()
             Spacer()
             if period {
                 let count = model.weeklyReviewsListSnapshot().groups.count
@@ -156,6 +159,7 @@ private struct DualReviewPaneHost: NSViewRepresentable {
     func makeNSView(context: Context) -> DualReviewContainerNSView {
         let container = DualReviewContainerNSView()
         container.identifier = NSUserInterfaceItemIdentifier("recall.review-panes")
+        bridge.paneHost = container
         container.sync(
             showWeekly: showWeekly,
             mountDaily: mountDaily,
@@ -190,6 +194,14 @@ private final class DualReviewContainerNSView: NSView {
     private var weeklyDirtyWhileHidden = false
     private var appliedColorScheme: ColorScheme?
     private weak var appliedModel: RecallAppModel?
+
+    func revealPreparedPane(showWeekly: Bool, dataRevision: UInt64) {
+        // Never reveal a retained pane until the SwiftUI host has refreshed changed sources.
+        guard dataRevision == lastDataRevision, let dailyHost, let weeklyHost,
+              showWeekly ? !weeklyDirtyWhileHidden : !dailyDirtyWhileHidden else { return }
+        if dailyHost.isHidden != showWeekly { dailyHost.isHidden = showWeekly }
+        if weeklyHost.isHidden == showWeekly { weeklyHost.isHidden = !showWeekly }
+    }
 
     override func layout() {
         super.layout()
@@ -226,6 +238,7 @@ private final class DualReviewContainerNSView: NSView {
 
         if mountDaily && dailyHost == nil {
             let host = NSHostingView(rootView: makeDailyRoot(revision: dataRevision, colorScheme: colorScheme, model: model, bridge: bridge))
+            host.identifier = NSUserInterfaceItemIdentifier("recall.daily-review-pane")
             host.frame = bounds
             host.autoresizingMask = [.width, .height]
             host.isHidden = showWeekly
@@ -236,21 +249,13 @@ private final class DualReviewContainerNSView: NSView {
 
         if mountWeekly && weeklyHost == nil {
             let host = NSHostingView(rootView: makeWeeklyRoot(revision: dataRevision, colorScheme: colorScheme, model: model, bridge: bridge))
+            host.identifier = NSUserInterfaceItemIdentifier("recall.weekly-review-pane")
             host.frame = bounds
             host.autoresizingMask = [.width, .height]
             host.isHidden = !showWeekly
             addSubview(host)
             weeklyHost = host
             weeklyDirtyWhileHidden = false
-        }
-
-        let hideDaily = showWeekly
-        if dailyHost?.isHidden != hideDaily {
-            dailyHost?.isHidden = hideDaily
-        }
-        let hideWeekly = !showWeekly
-        if weeklyHost?.isHidden != hideWeekly {
-            weeklyHost?.isHidden = hideWeekly
         }
 
         if !showWeekly, let existing = dailyHost, (envChanged || dailyDirtyWhileHidden) {
@@ -263,6 +268,8 @@ private final class DualReviewContainerNSView: NSView {
             existing.layoutSubtreeIfNeeded()
             weeklyDirtyWhileHidden = false
         }
+        if dailyHost?.isHidden != showWeekly { dailyHost?.isHidden = showWeekly }
+        if weeklyHost?.isHidden != !showWeekly { weeklyHost?.isHidden = !showWeekly }
     }
 
     private func makeDailyRoot(revision: UInt64, colorScheme: ColorScheme, model: RecallAppModel, bridge: ReviewWorkspaceBridge) -> DailyHostedRoot {
@@ -325,6 +332,7 @@ private struct WeeklyHostedRoot: View {
 /// A native segmented control keeps keyboard navigation and selection in sync with the retained panes.
 struct ReviewPeriodPicker: NSViewRepresentable {
     @Binding var isPeriod: Bool
+    var revealPreparedPane: ((Bool) -> Void)? = nil
 
     func makeCoordinator() -> Coordinator { Coordinator(selection: $isPeriod) }
 
@@ -341,6 +349,7 @@ struct ReviewPeriodPicker: NSViewRepresentable {
 
     func updateNSView(_ control: NSSegmentedControl, context: Context) {
         context.coordinator.selection = $isPeriod
+        context.coordinator.revealPreparedPane = revealPreparedPane
         let day = RecallLocalization.both("按天", "Daily")
         let week = RecallLocalization.both("按周", "Weekly")
         if control.label(forSegment: 0) != day { control.setLabel(day, forSegment: 0) }
@@ -353,11 +362,14 @@ struct ReviewPeriodPicker: NSViewRepresentable {
     @MainActor
     final class Coordinator: NSObject {
         var selection: Binding<Bool>
+        var revealPreparedPane: ((Bool) -> Void)?
         init(selection: Binding<Bool>) { self.selection = selection }
 
         @objc func selectPeriod(_ sender: NSSegmentedControl) {
             let isWeekly = sender.selectedSegment == 1
-            if selection.wrappedValue != isWeekly { selection.wrappedValue = isWeekly }
+            guard selection.wrappedValue != isWeekly else { return }
+            revealPreparedPane?(isWeekly)
+            selection.wrappedValue = isWeekly
         }
     }
 }
