@@ -11,7 +11,8 @@ enum PeriodReviewPresentationVerification {
         try overviewPreservationAndCleanExport()
         try todayCoverage()
         try versionGroups()
-        print("PASS: 4 period-review presentation scenarios (empty work body, coherent model overview & clean export, today coverage, version grouping)")
+        try readingDatesAndConnections()
+        print("PASS: period-review presentation, date boundaries, and evidence-based connections to past reviews")
     }
 
     /// Built through the archive's decoder, the same path saved reports take.
@@ -157,5 +158,42 @@ enum PeriodReviewPresentationVerification {
         unrelatedGroup.sourceIDs = [UUID()]
         state.topicGroups = [unrelatedGroup]
         try expect(WeeklyReviewEngine.sourcesUnchanged(dailyReport, in: state), "无关的全局主题分组变更误伤了已保存的周期回顾")
+    }
+
+    static func readingDatesAndConnections() throws {
+        let timeZone = "Asia/Shanghai"
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: timeZone)!
+        let start = calendar.date(from: DateComponents(year: 2026, month: 12, day: 1))!
+        let end = calendar.date(byAdding: .day, value: 1, to: start)!
+        let previousStart = calendar.date(byAdding: .day, value: -7, to: start)!
+        let currentPeriod = ReviewPeriod(start: start, end: end, timeZoneIdentifier: timeZone)
+        let previousPeriod = ReviewPeriod(start: previousStart, end: start, timeZoneIdentifier: timeZone)
+        try expect(calendar.isDate(currentPeriod.inclusiveEnd, inSameDayAs: start)
+            && calendar.component(.month, from: previousPeriod.inclusiveEnd) == 11,
+            "阅读日期包含了零点的排他结束日")
+        try expect(!currentPeriod.readingLabel.contains("00:00") && !currentPeriod.readingLabel.contains("—"),
+            "单日回顾仍展示精确时间或重复日期")
+
+        let template = ReviewTemplate(kind: .personal)
+        let topic = Topic(title: "合成迁移事项")
+        let registry = TopicRegistry(topics: [topic])
+        var currentItem = item(.progress, "合成迁移已验收")
+        currentItem.reviewTopicID = topic.id
+        var previousItem = item(.open, "合成迁移等待反馈")
+        previousItem.reviewTopicID = topic.id
+        previousItem.excerpts[0].status = .blocked
+        let current = report(template, items: [currentItem, item(.open, "合成历史问题")], period: currentPeriod)
+        let previous = report(template, items: [previousItem, item(.open, "合成历史问题")], period: previousPeriod)
+        var invalid = previous; invalid.id = UUID(); invalid.invalidate()
+        let overlap = report(template, items: [previousItem], period: currentPeriod)
+        let links = PeriodReviewConnection.find(for: current, among: [invalid, overlap, previous], registry: registry)
+        try expect(links.count == 2 && links.allSatisfy { $0.priorReportID == previous.id }
+            && links.first?.previousStatus == .blocked && links.first?.currentStatus == .completed,
+            "关联未命中稳定主题与历史同名条目，或没有保留前后记录状态")
+        var stale = current; stale.invalidate()
+        try expect(PeriodReviewConnection.find(for: stale, among: [previous], registry: registry).isEmpty
+            && PeriodReviewConnection.find(for: current, among: [invalid, overlap], registry: registry).isEmpty,
+            "来源失效或同一周期的内容进入了跨期关联")
     }
 }

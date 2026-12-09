@@ -124,6 +124,7 @@ package struct RecallRootView: View {
                 section = .today
             case .review(let id):
                 returnSection = section
+                model.foregroundWeeklyReview = nil
                 model.weeklyReportToOpen = id
                 section = .today
             case .reminder:
@@ -163,8 +164,9 @@ package struct RecallRootView: View {
             section = .today
         }
         .onReceive(NotificationCenter.default.publisher(for: .recallOpenWeeklyReview)) { note in
-            if let id = note.userInfo?["weeklyReportID"] as? String { model.weeklyReportToOpen = UUID(uuidString: id); model.reviewsRequested = true }
-            section = .today
+            if let raw = note.userInfo?["weeklyReportID"] as? String, let id = UUID(uuidString: raw) {
+                model.destination = .review(id)
+            }
         }
         .onReceive(NotificationCenter.default.publisher(for: .recallOpenDailyReview)) { note in
             if let id = note.userInfo?["dailySummaryID"] as? String, let uuid = UUID(uuidString: id) {

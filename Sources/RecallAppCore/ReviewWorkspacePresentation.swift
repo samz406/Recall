@@ -65,7 +65,6 @@ package final class ReviewPresentationCache {
 
     package struct WeeklyDetailSnapshot {
         package let displayName: String
-        package let periodLabel: String
         package let glanceSentence: String?
         package let refreshedPeriod: ReviewPeriod
         package let gaps: PeriodReviewFromDaily.DayGaps
@@ -76,6 +75,7 @@ package final class ReviewPresentationCache {
         package let collapsedReferenceRows: [ReviewDigestRow]
         package let supplementaryCount: Int
         package let coveredDayCount: Int
+        package let relatedReviews: [PeriodReviewConnection]
     }
 
     fileprivate var dailyList: (key: StateKey, snapshot: DailyListSnapshot)?
@@ -374,7 +374,6 @@ extension RecallAppModel {
 
         let detail = ReviewPresentationCache.WeeklyDetailSnapshot(
             displayName: report.displayName,
-            periodLabel: report.period.label,
             glanceSentence: glanceSentence,
             refreshedPeriod: refreshed,
             gaps: gaps,
@@ -384,7 +383,8 @@ extension RecallAppModel {
             rowsBySection: rowsBySection,
             collapsedReferenceRows: collapsedReferenceRows,
             supplementaryCount: supplementaryCount,
-            coveredDayCount: report.coveredDayCount
+            coveredDayCount: report.coveredDayCount,
+            relatedReviews: PeriodReviewConnection.find(for: report, among: state.weeklyReports, registry: state.topicRegistry)
         )
         reviewPresentationCache.weeklyDetails[report.id] = detail
         return detail

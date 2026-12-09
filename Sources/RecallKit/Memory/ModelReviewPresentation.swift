@@ -70,10 +70,12 @@ public extension ModelReviewResult {
                     eventTimeKnown: false)
             }
             let prefix = item.kind == "reference" && item.ownedByUser == false ? "reference:model:" : "model:"
-            return ReviewItem(id: prefix + CaptureUnderstandingEngine.digest(item.section + item.title + item.factIDs.joined()),
+            var row = ReviewItem(id: prefix + CaptureUnderstandingEngine.digest(item.section + item.title + item.factIDs.joined()),
                 title: item.title, category: item.category.flatMap(ReviewCategory.init(rawValue:))
                     ?? (template.kind.requiresWorkScope ? .work : template.kind == .learning ? .learning : .unclassified),
                 section: section, previous: nil, excerpts: excerpts, featuredIDs: excerpts.map(\.id), nextAction: nil, nextActionSourceIDs: [], narrative: ReviewNarrative(title: item.title, summary: item.detail, evidenceIDs: excerpts.map(\.id)))
+            row.reviewTopicID = item.topicID
+            return row
         }
         var report = WeeklyReport(createdAt: now, updatedAt: now, period: period, template: template, scope: scope,
             items: rows, sourceVersions: sourceVersions, modelAssisted: true)

@@ -81,25 +81,37 @@ extension RecallAppModel {
         queuedWeeklyReviews.removeAll()
     }
 
+    private func enqueueWeeklyReview(_ request: QueuedWeeklyReview) {
+        guard runningWeeklyVersionKey != request.versionKey,
+              pendingPeriodReview?.versionKey != request.versionKey,
+              weeklyQueuePosition(for: request.versionKey) == nil else { return }
+        queuedWeeklyReviews.append(request)
+    }
+
+    package func updateWeeklyReviews(_ ids: [UUID]) {
+        guard state.privacy.cloudUseEnabled, state.llmConfiguration.provider != .localOnly else { return }
+        let groups = weeklyReviewsListSnapshot().groupByReportID
+        for id in ids {
+            guard let report = groups[id]?.latest, report.id == id, !report.isReadable else { continue }
+            enqueueWeeklyReview(QueuedWeeklyReview(period: report.period, template: report.template,
+                scope: report.scope, replacing: nil, isRetry: false,
+                requiredReportID: report.id, fillsCurrentGaps: true))
+        }
+        processNextWeeklyReviewIfReady()
+    }
+
     package func generateWeeklyReview(period: ReviewPeriod, template: ReviewTemplate, scope: ReviewScope,
-                              replacing: UUID? = nil, schedule: ReviewSchedule? = nil, isRetry: Bool = false) {
+                              replacing: UUID? = nil, schedule: ReviewSchedule? = nil, isRetry: Bool = false,
+                              requiredReportID: UUID? = nil) {
         let versionKey = WeeklyReport.versionKey(period: period, template: template, scope: scope)
-        if isGeneratingWeeklyReview || isGeneratingDailySummary || generatingTopicID != nil {
+        if let requiredReportID, !state.weeklyReports.contains(where: { $0.id == requiredReportID }) { return }
+        if isGeneratingWeeklyReview || isGeneratingDailySummary || generatingTopicID != nil || pendingPeriodReview != nil {
             guard schedule == nil else {
                 weeklyReviewMessage = "另一份回顾正在生成，完成后可以继续。"
                 return
             }
-            if runningWeeklyVersionKey == versionKey || queuedWeeklyReviews.contains(where: { $0.versionKey == versionKey }) {
-                return
-            }
-            queuedWeeklyReviews.append(QueuedWeeklyReview(
-                versionKey: versionKey,
-                period: period,
-                template: template,
-                scope: scope,
-                replacing: replacing,
-                isRetry: isRetry
-            ))
+            enqueueWeeklyReview(QueuedWeeklyReview(period: period, template: template, scope: scope,
+                replacing: replacing, isRetry: isRetry, requiredReportID: requiredReportID))
             return
         }
         queuedWeeklyReviews.removeAll { $0.versionKey == versionKey }
@@ -109,7 +121,8 @@ extension RecallAppModel {
         weeklyReviewMessage = nil
         // Retrying reuses this session's verified synthesis (memory only) and redoes just the failed part.
         let taskID = beginTask("周期回顾", target: period.label, phase: "准备记录", weeklyVersionKey: versionKey, retry: { [weak self] in
-            self?.generateWeeklyReview(period: period, template: template, scope: scope, replacing: replacing, isRetry: true)
+            self?.generateWeeklyReview(period: period, template: template, scope: scope, replacing: replacing,
+                isRetry: true, requiredReportID: requiredReportID)
         })
         let scheduledTrigger = schedule?.effectiveTrigger(at: .now)
         weeklyReviewStatusID = taskID
@@ -166,7 +179,8 @@ extension RecallAppModel {
                       SummaryFeedbackLearning.revision(in: current) == SummaryFeedbackLearning.revision(in: snapshot) else { throw WeeklyReviewError.changedSources }
                 updateReviewTask(taskID, progress: ReviewGenerationProgress(.saving, detail: "核对完成，正在保存回顾。"))
                 let saveStarted = Date.now
-                let outcome = try await store.commitWeeklyReportMeasured(report, replacing: replacing, schedule: schedule, categories: snapshot.reviewCategories)
+                let outcome = try await store.commitWeeklyReportMeasured(report, replacing: replacing, schedule: schedule,
+                    categories: snapshot.reviewCategories, requiringExistingReport: requiredReportID)
                 let saved = outcome.report
                 let publishing = Date.now
                 state = await store.snapshot()
@@ -185,8 +199,14 @@ extension RecallAppModel {
                 metadata["sourceNotes"] = String(result.items.filter { $0.kind == "reference" }.count)
                 recordDiagnostic(.info, source: "WeeklyReview", message: "周期回顾处理统计", metadata: metadata)
                 let openVersionKey = weeklyReportToOpen.flatMap { id in state.weeklyReports.first(where: { $0.id == id })?.versionKey }
-                if schedule == nil, (queuedWeeklyReviews.isEmpty || openVersionKey == nil || openVersionKey == saved.versionKey) {
-                    weeklyReportToOpen = saved.id
+                if schedule == nil {
+                    if foregroundWeeklyReview?.versionKey == saved.versionKey {
+                        foregroundWeeklyReview = nil
+                        weeklyReportToOpen = saved.id
+                    } else if foregroundWeeklyReview == nil,
+                              openVersionKey == saved.versionKey || (weeklyReportToOpen == nil && requiredReportID == nil) {
+                        weeklyReportToOpen = saved.id
+                    }
                 }
                 let unverified = result.coverage.unverifiedItemCount ?? 0
                 let uncertain = result.coverage.isPartial
@@ -337,6 +357,8 @@ extension RecallAppModel {
         do {
             let deleted = try await store.deleteWeeklyReport(id: id)
             state = await store.snapshot()
+            queuedWeeklyReviews.removeAll { $0.requiredReportID == id }
+            if pendingPeriodReview?.requiredReportID == id { cancelPendingPeriodReview() }
             archiveBackupPending = await store.backupPending
             if let deleted { deletionUndoNotice = deleted }
             if weeklyReportToOpen == id { weeklyReportToOpen = nil }
@@ -507,7 +529,8 @@ extension RecallAppModel {
         scope: ReviewScope,
         replacing: UUID? = nil,
         schedule: ReviewSchedule? = nil,
-        announcesNotice: Bool = true
+        announcesNotice: Bool = true,
+        requiredReportID: UUID? = nil
     ) {
         let calendar = Calendar.current
         let now = Date.now
@@ -515,17 +538,25 @@ extension RecallAppModel {
         let normalized = Set(days.map { calendar.startOfDay(for: $0) }).filter { $0 <= now }
         let periodGaps = PeriodReviewFromDaily.gaps(in: state, period: period, now: max(period.end, now))
         let missingDays = normalized.filter { state.dailyReview(on: $0, calendar: calendar) == nil }
-        let refreshDays = normalized.filter { $0 == today && state.dailyReview(on: $0, calendar: calendar) != nil && periodGaps.todayStale }
+        let uncovered = Set(periodGaps.allMissingDays.map { calendar.startOfDay(for: $0) })
+        let refreshDays = normalized.intersection(uncovered).subtracting(missingDays)
         let actionable = missingDays.union(refreshDays)
         guard !actionable.isEmpty else {
-            generateWeeklyReview(period: period, template: template, scope: scope, replacing: replacing, schedule: schedule)
+            generateWeeklyReview(period: period, template: template, scope: scope, replacing: replacing,
+                schedule: schedule, requiredReportID: requiredReportID)
             return
         }
         guard state.privacy.cloudUseEnabled else {
             if announcesNotice { noticeMessage = "请先允许发送脱敏文本，再补生成这些天的每日回顾。" }
             return
         }
-        pendingPeriodReview = PendingPeriodReview(period: period, template: template, scope: scope, days: actionable, replacing: replacing, schedule: schedule)
+        if schedule == nil, isGeneratingDailySummary || isGeneratingWeeklyReview || generatingTopicID != nil || pendingPeriodReview != nil {
+            enqueueWeeklyReview(QueuedWeeklyReview(period: period, template: template, scope: scope,
+                replacing: replacing, isRetry: false, requiredReportID: requiredReportID, backfillDays: normalized))
+            return
+        }
+        pendingPeriodReview = PendingPeriodReview(period: period, template: template, scope: scope, days: actionable,
+            replacing: replacing, schedule: schedule, requiredReportID: requiredReportID)
         weeklyReviewMessage = actionable == [today] && !refreshDays.isEmpty
             ? RecallLocalization.both("正在将今天的新记录更新到今日回顾，完成后自动生成这份回顾。", "Updating today's daily review with the latest records; the period review will follow automatically.")
             : RecallLocalization.both("正在补生成 \(actionable.count) 天的每日回顾，完成后自动生成这份回顾。", "Generating \(actionable.count) missing daily reviews; the period review will follow automatically.")
@@ -540,6 +571,7 @@ extension RecallAppModel {
     }
     func cancelPendingPeriodReview() {
         pendingPeriodReview = nil; weeklyReviewMessage = nil
+        processNextWeeklyReviewIfReady()
     }
     /// Runs the queued period review once no requested day is still waiting or running.
     func continuePendingPeriodReviewIfReady() {
@@ -557,7 +589,8 @@ extension RecallAppModel {
             weeklyReviewMessage = RecallLocalization.both("有 \(failed.count) 天的每日回顾未能生成，已用现有的每日回顾继续生成。",
                 "\(failed.count) daily reviews could not be generated; continuing with the existing ones.")
         }
-        generateWeeklyReview(period: pending.period, template: pending.template, scope: pending.scope, replacing: pending.replacing, schedule: pending.schedule)
+        generateWeeklyReview(period: pending.period, template: pending.template, scope: pending.scope,
+            replacing: pending.replacing, schedule: pending.schedule, requiredReportID: pending.requiredReportID)
     }
     package func backfillDailyReviews(_ days: [Date]) {
         let calendar = Calendar.current
@@ -758,14 +791,22 @@ extension RecallAppModel {
             clearQueuedWeeklyReviews()
             return
         }
-        let next = queuedWeeklyReviews.removeFirst()
-        generateWeeklyReview(
-            period: next.period,
-            template: next.template,
-            scope: next.scope,
-            replacing: next.replacing,
-            isRetry: next.isRetry
-        )
+        while !queuedWeeklyReviews.isEmpty {
+            let next = queuedWeeklyReviews.removeFirst()
+            if let required = next.requiredReportID,
+               !state.weeklyReports.contains(where: { $0.id == required }) { continue }
+            if next.fillsCurrentGaps || next.backfillDays != nil {
+                // A previous request may already have filled overlapping days.
+                let days = next.backfillDays.map { Array($0) }
+                    ?? PeriodReviewFromDaily.gaps(in: state, period: next.period).allMissingDays
+                backfillThenGenerateWeeklyReview(days: days, period: next.period, template: next.template,
+                    scope: next.scope, replacing: next.replacing, announcesNotice: false, requiredReportID: next.requiredReportID)
+            } else {
+                generateWeeklyReview(period: next.period, template: next.template, scope: next.scope,
+                    replacing: next.replacing, isRetry: next.isRetry, requiredReportID: next.requiredReportID)
+            }
+            return
+        }
     }
 
 

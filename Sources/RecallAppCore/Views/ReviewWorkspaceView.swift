@@ -82,12 +82,6 @@ struct ReviewWorkspaceView: View {
                 hasMountedDaily = true
             }
         }
-        .onChange(of: model.weeklyReportToOpen) { _, id in
-            if id != nil {
-                if !hasMountedWeekly { hasMountedWeekly = true }
-                if !period { period = true }
-            }
-        }
         .onChange(of: model.reviewTopicToOpen) { _, id in
             if id != nil {
                 if !hasMountedWeekly { hasMountedWeekly = true }
@@ -115,6 +109,7 @@ struct ReviewWorkspaceView: View {
 }
 
 private struct ReviewWorkspaceToolbar: View {
+    @EnvironmentObject private var model: RecallAppModel
     @Binding var period: Bool
     @ObservedObject var bridge: ReviewWorkspaceBridge
 
@@ -122,7 +117,17 @@ private struct ReviewWorkspaceToolbar: View {
         HStack(spacing: 16) {
             ReviewPeriodPicker(isPeriod: $period)
             Spacer()
-            if !period {
+            if period {
+                let count = model.weeklyReviewsListSnapshot().groups.count
+                Text(RecallLocalization.both("已保存 \(count) 份", "\(count) saved"))
+                    .font(.caption)
+                    .foregroundStyle(RecallPalette.secondary)
+                Button { bridge.composing = true } label: {
+                    Label(RecallLocalization.both("新建回顾", "New review"), systemImage: "plus")
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+            } else {
                 DailySummariesActionBar(
                     selectedID: $bridge.dailySelectedID,
                     selectedDate: $bridge.dailySelectedDate,
@@ -132,7 +137,7 @@ private struct ReviewWorkspaceToolbar: View {
             }
         }
         .padding(.horizontal, 24)
-        .padding(.vertical, 10)
+        .padding(.vertical, 8)
     }
 }
 
@@ -301,14 +306,11 @@ private struct WeeklyHostedRoot: View {
     let revision: UInt64
     var body: some View {
         let _ = revision
-        VStack(alignment: .leading, spacing: 0) {
-            WeeklyReviewView(
-                showsComposer: $bridge.composing,
-                activationRevision: bridge.weeklyActivationRevision,
-                dataRevision: revision
-            )
-            .padding(24)
-        }
+        WeeklyReviewView(
+            showsComposer: $bridge.composing,
+            activationRevision: bridge.weeklyActivationRevision,
+            dataRevision: revision
+        )
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .environmentObject(model)
         .tint(RecallPalette.accent)

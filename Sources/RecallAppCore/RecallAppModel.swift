@@ -40,13 +40,16 @@ package final class RecallAppModel: ObservableObject {
     }
 
     package struct QueuedWeeklyReview: Identifiable, Equatable {
-        package let id = UUID()
-        package let versionKey: String
+        package var id: String { versionKey }
+        package var versionKey: String { WeeklyReport.versionKey(period: period, template: template, scope: scope) }
         package let period: ReviewPeriod
         package let template: ReviewTemplate
         package let scope: ReviewScope
         package let replacing: UUID?
         package let isRetry: Bool
+        var requiredReportID: UUID?
+        var backfillDays: Set<Date>?
+        var fillsCurrentGaps = false
     }
 
     /// A period review the user asked for once the listed daily reviews exist.
@@ -57,6 +60,15 @@ package final class RecallAppModel: ObservableObject {
         package let days: Set<Date>
         package var replacing: UUID? = nil
         package var schedule: ReviewSchedule? = nil
+        var requiredReportID: UUID? = nil
+        var versionKey: String { WeeklyReport.versionKey(period: period, template: template, scope: scope) }
+    }
+
+    struct WeeklyReviewDraft {
+        let period: ReviewPeriod
+        let template: ReviewTemplate
+        let scope: ReviewScope
+        var versionKey: String { WeeklyReport.versionKey(period: period, template: template, scope: scope) }
     }
 
     package struct PendingChatContinuation: Equatable {
@@ -172,6 +184,7 @@ package final class RecallAppModel: ObservableObject {
     @Published var knowledgeToOpen: UUID?
     @Published var reviewTopicToOpen: String?
     @Published package var weeklyReportToOpen: UUID?
+    @Published var foregroundWeeklyReview: WeeklyReviewDraft?
 
     @Published package private(set) var matterFiles: [MatterFile] = [] {
         didSet {

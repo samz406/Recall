@@ -7,10 +7,67 @@ private struct WeeklyListSection: Identifiable {
     let id: String
     let title: String
     let groups: [ReviewVersionGroup]
-    let showsTitle: Bool
 }
 
-/// Lives inside the workspace's single clipped scroll area; no floating title/overlay.
+private struct WeeklyReviewRowStatus {
+    let title: String
+    let color: Color
+
+    init(_ title: String, color: Color) {
+        self.title = title
+        self.color = color
+    }
+}
+
+private struct WeeklyReviewHistoryRow: View {
+    let title: String
+    let subtitle: String
+    let selected: Bool
+    let status: WeeklyReviewRowStatus?
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            HStack(alignment: .top, spacing: 6) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(title).font(.system(size: 14, weight: .semibold)).monospacedDigit()
+                    Text(RecallLocalization.text(subtitle)).font(.caption)
+                        .foregroundStyle(RecallPalette.secondary).lineLimit(1)
+                }
+                Spacer(minLength: 0)
+                if let status {
+                    HStack(spacing: 4) {
+                        Circle().fill(status.color).frame(width: 5, height: 5)
+                        Text(status.title).font(.caption2).lineLimit(1)
+                    }
+                    .foregroundStyle(status.color).padding(.top, 2)
+                }
+            }
+            .padding(.horizontal, 10)
+            .frame(minHeight: 54)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(selected ? RecallPalette.selected : .clear, in: RoundedRectangle(cornerRadius: 7))
+            .overlay(alignment: .leading) {
+                if selected { Capsule().fill(RecallPalette.accent).frame(width: 3, height: 32) }
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+}
+
+@MainActor
+private extension View {
+    func weeklyActivityStyle() -> some View {
+        self.font(.callout)
+            .buttonStyle(.borderless)
+            .padding(.horizontal, 12).padding(.vertical, 9)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(RecallPalette.selected, in: RoundedRectangle(cornerRadius: 8))
+    }
+}
+
 struct WeeklyReviewView: View {
     @EnvironmentObject private var model: RecallAppModel
     @State private var template = ReviewTemplate(kind: .personal)
@@ -22,7 +79,12 @@ struct WeeklyReviewView: View {
     @State private var scope = ReviewScope()
     @State private var selectedID: UUID?
     @State private var hasInitializedSelection = false
-    @State private var historyCount = 8
+    @State private var showsThemedReviews = true
+    @State private var showsDateFilter = false
+    @State private var dateFilter: ClosedRange<Date>?
+    @State private var filterStart = Calendar.current.date(byAdding: .month, value: -1, to: .now) ?? .now
+    @State private var filterEnd = Date.now
+    @State private var batchUpdateIDs: [UUID] = []
     @Binding var showsComposer: Bool
     var activationRevision: UInt64 = 0
     var dataRevision: UInt64 = 0
@@ -61,144 +123,42 @@ struct WeeklyReviewView: View {
         return listSnapshot.defaultReportID.flatMap { listSnapshot.byID[$0] }
     }
     private var allTemplates: [ReviewTemplate] { ReviewTemplate.builtIns + model.state.reviewTemplates }
-    private func weeklyTaskMatches(_ task: RecallTaskStatus, versionKey: String, periodLabel: String) -> Bool {
-        if let key = task.weeklyVersionKey { return key == versionKey }
-        return task.target == periodLabel
-    }
-    private func visibleWeeklyTask(for currentReport: WeeklyReport?, in groups: [ReviewVersionGroup]) -> RecallTaskStatus? {
-        let candidates = model.tasks.filter {
-            $0.kind == "周期回顾" && ($0.isRunning || $0.state == .failed || $0.state == .partial)
-        }
-        guard !candidates.isEmpty else { return nil }
-        if let currentReport {
-            if let direct = candidates.first(where: { weeklyTaskMatches($0, versionKey: currentReport.versionKey, periodLabel: currentReport.period.label) }) {
-                return direct
-            }
-            // Only show an unrelated task here when it is creating a brand-new review not yet in the sidebar.
-            let knownKeys = Set(groups.map(\.id))
-            let knownLabels = Set(groups.map(\.latest.period.label))
-            return candidates.first { task in
-                if let key = task.weeklyVersionKey { return !knownKeys.contains(key) }
-                return !knownLabels.contains(task.target)
-            }
-        }
-        return candidates.first
-    }
     var body: some View {
         let _ = dataRevision
-        let listSnapshot = model.weeklyReviewsListSnapshot()
-        let groups = listSnapshot.groups
-        let currentReport = resolvedReport(in: listSnapshot)
-        let runningWeeklyTask = model.tasks.first(where: { $0.kind == "周期回顾" && $0.isRunning })
-        let displayedTask = visibleWeeklyTask(for: currentReport, in: groups)
-        let sections = weeklyListSections(groups)
-        let orderedGroups = sections.flatMap(\.groups)
-        let selectedGroupIndex = currentReport.flatMap { report in
-            orderedGroups.firstIndex { $0.versions.contains { $0.id == report.id } }
-        }
-        let visibleLimit = max(historyCount, (selectedGroupIndex ?? -1) + 1)
-        let listSections = visibleWeeklySections(sections, limit: visibleLimit)
-        HStack(alignment: .top, spacing: 18) {
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 8) {
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack(spacing: 6) {
-                            Text(RecallLocalization.both("已保存 \(groups.count) 份", "\(groups.count) saved"))
-                                .font(.caption)
-                                .foregroundStyle(RecallPalette.secondary)
-                                .lineLimit(1)
-                                .minimumScaleFactor(0.8)
-                            Spacer(minLength: 4)
-                            Button(RecallLocalization.both("写一份回顾", "Create a review")) { showsComposer = true }
-                                .buttonStyle(.borderedProminent)
-                                .controlSize(.small)
-                                .fixedSize()
-                        }
-                        if !model.queuedWeeklyReviews.isEmpty {
-                            Button(RecallLocalization.both("清空排队（\(model.queuedWeeklyReviews.count)）", "Clear queue (\(model.queuedWeeklyReviews.count))")) {
-                                model.clearQueuedWeeklyReviews()
-                            }
-                            .buttonStyle(.plain)
-                            .font(.caption)
-                            .foregroundStyle(RecallPalette.accent)
-                        }
-                    }.padding(.bottom, 4)
-                    ForEach(listSections) { section in
-                        if section.showsTitle {
-                            Text(section.title)
-                                .font(.caption.weight(.medium))
-                                .foregroundStyle(RecallPalette.secondary)
-                                .padding(.top, 6)
-                        }
-                        ForEach(section.groups) { group in
-                            let item = group.latest
-                            let meta = listSnapshot.rowMeta[item.id]
-                            let selected = currentReport.map { listSnapshot.groupByReportID[$0.id]?.id == group.id } ?? false
-                            let isGroupRunning = runningWeeklyTask.map { weeklyTaskMatches($0, versionKey: group.id, periodLabel: item.period.label) } ?? false
-                            let isGroupQueued = !isGroupRunning && model.weeklyQueuePosition(for: group.id) != nil
-                            RecallListChoice(
-                                title: meta?.title ?? item.period.compactLabel,
-                                detail: meta?.detail ?? item.displayName,
-                                selected: selected,
-                                warning: meta?.warning,
-                                isRunning: isGroupRunning,
-                                isQueued: isGroupQueued
-                            ) {
-                                if !hasInitializedSelection { hasInitializedSelection = true }
-                                selectedID = item.id
-                            }
+        let snapshot = model.weeklyReviewsListSnapshot()
+        let draft = model.foregroundWeeklyReview
+        let report = draft == nil ? resolvedReport(in: snapshot) : nil
+        let sections = weeklyListSections(snapshot.groups)
+        GeometryReader { viewport in
+            HStack(spacing: 0) {
+                historyList(snapshot: snapshot, sections: sections, selected: report, draft: draft)
+                    .frame(width: viewport.size.width >= 1000 ? 280 : viewport.size.width >= 820 ? 256 : 224)
+                    .background(RecallPalette.sidebar)
+                Divider()
+                ScrollView {
+                    Group {
+                        if let draft {
+                            draftBody(draft)
+                        } else if let report {
+                            reportBody(report, detail: model.weeklyReportDetailSnapshot(for: report),
+                                       group: snapshot.groupByReportID[report.id])
+                        } else if snapshot.groups.isEmpty {
+                            emptyState
+                        } else {
+                            Text(RecallLocalization.both("从左侧选择一份回顾", "Choose a review on the left"))
+                                .font(.headline).foregroundStyle(RecallPalette.secondary)
                         }
                     }
-                    if orderedGroups.count > visibleLimit {
-                        Button(RecallLocalization.text("更早的回顾")) { historyCount = visibleLimit + 20 }
-                    }
-                    utilityActions.padding(.top, 4)
+                    .frame(maxWidth: 840, alignment: .leading)
+                    .padding(.horizontal, viewport.size.width >= 1000 ? 36 : 24)
+                    .padding(.vertical, 20)
+                    .frame(maxWidth: .infinity, alignment: .center)
+                    .background(RecallThinScrollerConfigurator())
                 }
+                .clipped()
+                .background(RecallPalette.surface)
+                .id(report?.id)
             }
-            .frame(width: 236)
-            .clipped()
-            .background(RecallThinScrollerConfigurator())
-            ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    if let task = displayedTask {
-                        RecallTaskStatusView(task: task, cancel: model.cancelWeeklyReview, compact: true,
-                                             showDetails: { model.showsTaskHistory = true })
-                    }
-                    if let message = model.weeklyReviewMessage, !message.isEmpty {
-                        HStack(spacing: 10) {
-                            Text(message).font(.caption).foregroundStyle(RecallPalette.secondary)
-                            if model.pendingPeriodReview != nil {
-                                Button(RecallLocalization.both("不再自动生成", "Don't generate afterwards")) { model.cancelPendingPeriodReview() }
-                                    .buttonStyle(.plain).font(.caption).foregroundStyle(RecallPalette.accent)
-                            }
-                        }
-                    }
-                    if let currentReport {
-                        let detail = model.weeklyReportDetailSnapshot(for: currentReport)
-                        let runningOtherGroup: ReviewVersionGroup? = runningWeeklyTask.flatMap { task in
-                            guard !weeklyTaskMatches(task, versionKey: currentReport.versionKey, periodLabel: currentReport.period.label) else { return nil }
-                            return groups.first { weeklyTaskMatches(task, versionKey: $0.id, periodLabel: $0.latest.period.label) }
-                        }
-                        reportBody(
-                            currentReport,
-                            detail: detail,
-                            group: listSnapshot.groupByReportID[currentReport.id],
-                            runningOtherGroup: runningOtherGroup
-                        )
-                    } else if !model.isGeneratingWeeklyReview {
-                        if model.state.weeklyReports.isEmpty { emptyState }
-                        else {
-                            VStack(alignment: .leading, spacing: 12) {
-                                Image(systemName: "doc.text").font(.title).foregroundStyle(RecallPalette.accent)
-                                Text(RecallLocalization.both("从左侧选择一份回顾", "Choose a review on the left")).font(.headline)
-                            }.padding(32).frame(maxWidth: .infinity, alignment: .leading).reviewSurface()
-                        }
-                    }
-                }.padding(.bottom, 24)
-            }
-            .clipped()
-            .background(RecallThinScrollerConfigurator())
-            .id(currentReport?.id)
         }
         .sheet(isPresented: $showsComposer) {
             let range = period
@@ -264,62 +224,169 @@ struct WeeklyReviewView: View {
         } message: { _ in Text(RecallLocalization.text("原始记录会保留。这份回顾会进入最近删除，七天内可以恢复。")) }
     }
 
-    private func weeklyListSections(_ groups: [ReviewVersionGroup], now: Date = .now) -> [WeeklyListSection] {
-        let themes = groups.filter { $0.latest.template.kind != .personal }.sorted(by: newerWeeklyGroup)
-        let personal = groups.filter { $0.latest.template.kind == .personal }
-        var buckets: [[ReviewVersionGroup]] = [[], [], []]
-        for group in personal {
-            buckets[weeklyTimeBucket(group.latest.period, now: now)].append(group)
+    private func weeklyListSections(_ groups: [ReviewVersionGroup]) -> [WeeklyListSection] {
+        let calendar = Calendar.current
+        let filtered = groups.filter { group in
+            guard let dateFilter else { return true }
+            let start = calendar.startOfDay(for: dateFilter.lowerBound)
+            let end = calendar.date(byAdding: .day, value: 1, to: calendar.startOfDay(for: dateFilter.upperBound)) ?? dateFilter.upperBound
+            return group.latest.period.end > start && group.latest.period.start < end
+        }.sorted {
+            if $0.latest.period.end != $1.latest.period.end { return $0.latest.period.end > $1.latest.period.end }
+            return $0.latest.createdAt > $1.latest.createdAt
         }
-        let titles = [
-            RecallLocalization.both("本周", "This week"),
-            RecallLocalization.both("上周", "Last week"),
-            RecallLocalization.both("更早", "Earlier")
+        return [
+            WeeklyListSection(id: "period", title: RecallLocalization.both("周期回顾", "Period reviews"),
+                              groups: filtered.filter { !isThemed($0) }),
+            WeeklyListSection(id: "themes", title: RecallLocalization.both("主题回顾", "Themed reviews"),
+                              groups: filtered.filter(isThemed))
         ]
-        let ids = ["this-week", "last-week", "earlier"]
-        var sections: [WeeklyListSection] = []
-        for index in 0..<3 {
-            let items = buckets[index].sorted(by: newerWeeklyGroup)
-            if !items.isEmpty {
-                sections.append(WeeklyListSection(id: ids[index], title: titles[index], groups: items, showsTitle: false))
+    }
+
+    private func isThemed(_ group: ReviewVersionGroup) -> Bool {
+        group.latest.template.kind != .personal || group.latest.scope.useSelectedTopics
+    }
+
+    private func reportMonth(_ report: WeeklyReport) -> String {
+        let calendar = report.period.calendar
+        var format = Date.FormatStyle().year().month(.wide).locale(RecallLocalization.locale)
+        format.timeZone = calendar.timeZone
+        return report.period.inclusiveEnd.formatted(format)
+    }
+
+    private func historyList(snapshot: ReviewPresentationCache.WeeklyListSnapshot, sections: [WeeklyListSection],
+                             selected: WeeklyReport?, draft: RecallAppModel.WeeklyReviewDraft?) -> some View {
+        let eligibleIDs = sections.flatMap(\.groups).compactMap { group -> UUID? in
+            guard !group.latest.isReadable, model.weeklyQueuePosition(for: group.id) == nil,
+                  model.runningWeeklyVersionKey != group.id, model.pendingPeriodReview?.versionKey != group.id else { return nil }
+            return group.latest.id
+        }
+        return VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 8) {
+                Button { showsDateFilter.toggle() } label: {
+                    Label(RecallLocalization.both("日期", "Dates"), systemImage: "calendar")
+                }
+                .buttonStyle(.borderless)
+                .foregroundStyle(dateFilter == nil ? RecallPalette.secondary : RecallPalette.accent)
+                .popover(isPresented: $showsDateFilter, arrowEdge: .bottom) { dateFilterControls }
+                if dateFilter != nil {
+                    Button { dateFilter = nil } label: { Image(systemName: "xmark.circle.fill") }
+                        .buttonStyle(.plain).help(RecallLocalization.both("清除日期筛选", "Clear date filter"))
+                        .accessibilityLabel(RecallLocalization.both("清除日期筛选", "Clear date filter"))
+                }
+                Spacer(minLength: 0)
+                Menu {
+                    Button(RecallLocalization.both("更新待更新回顾（\(eligibleIDs.count)）", "Update stale reviews (\(eligibleIDs.count))")) {
+                        batchUpdateIDs = eligibleIDs
+                    }
+                    .disabled(eligibleIDs.isEmpty || !model.state.privacy.cloudUseEnabled || model.state.llmConfiguration.provider == .localOnly)
+                    Divider()
+                    Button(RecallLocalization.text("调整输出格式")) { showsTemplates = true }
+                    Button(RecallLocalization.text("定时生成")) { showsSchedules = true }
+                } label: {
+                    Image(systemName: "ellipsis")
+                        .accessibilityLabel(RecallLocalization.both("回顾选项", "Review options"))
+                }
+                .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+            }
+            .padding(.horizontal, 14).padding(.vertical, 8)
+            .confirmationDialog(RecallLocalization.both("更新 \(batchUpdateIDs.count) 份回顾？", "Update \(batchUpdateIDs.count) reviews?"),
+                                isPresented: Binding(get: { !batchUpdateIDs.isEmpty }, set: { if !$0 { batchUpdateIDs = [] } }),
+                                titleVisibility: .visible) {
+                Button(RecallLocalization.both("加入更新队列", "Queue updates")) {
+                    model.updateWeeklyReviews(batchUpdateIDs)
+                    batchUpdateIDs = []
+                }
+                Button(RecallLocalization.text("取消"), role: .cancel) { batchUpdateIDs = [] }
+            } message: {
+                Text(RecallLocalization.both("将依次补齐所需的每日回顾并更新。可在「处理任务」中查看和取消。",
+                                             "Missing daily reviews will be filled before each update. View or cancel jobs in Tasks."))
+            }
+            Divider()
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 2) {
+                        if let draft {
+                            WeeklyReviewHistoryRow(title: draft.period.compactLabel, subtitle: draft.template.name,
+                                                   selected: true, status: statusLabel(key: draft.versionKey), action: {})
+                                .id("draft:" + draft.versionKey)
+                        }
+                        ForEach(sections.filter { !$0.groups.isEmpty }) { section in
+                            if section.id == "themes" {
+                                Button { showsThemedReviews.toggle() } label: {
+                                    Label(section.title, systemImage: showsThemedReviews ? "chevron.down" : "chevron.right")
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                }
+                                .buttonStyle(.plain).font(.caption.weight(.semibold))
+                                .foregroundStyle(RecallPalette.secondary).padding(.horizontal, 8).padding(.top, 12)
+                                .accessibilityValue(showsThemedReviews ? RecallLocalization.both("已展开", "Expanded") : RecallLocalization.both("已折叠", "Collapsed"))
+                            } else {
+                                Text(section.title).font(.caption.weight(.semibold))
+                                    .foregroundStyle(RecallPalette.secondary).padding(.horizontal, 8).padding(.top, 10)
+                            }
+                            if section.id != "themes" || showsThemedReviews {
+                                ForEach(Array(section.groups.enumerated()), id: \.element.id) { index, group in
+                                    let month = reportMonth(group.latest)
+                                    if index == 0 || reportMonth(section.groups[index - 1].latest) != month {
+                                        Text(month).font(.caption).foregroundStyle(RecallPalette.secondary)
+                                            .padding(.horizontal, 8).padding(.top, 8).padding(.bottom, 2)
+                                    }
+                                    let item = group.latest
+                                    let meta = snapshot.rowMeta[item.id]
+                                    WeeklyReviewHistoryRow(title: meta?.title ?? item.period.compactLabel,
+                                        subtitle: meta?.detail ?? item.displayName, selected: selected?.versionKey == group.id,
+                                        status: statusLabel(key: group.id, report: item, warning: meta?.warning)) {
+                                        selectReport(item.id)
+                                    }
+                                    .id(group.id)
+                                }
+                            }
+                        }
+                        if sections.allSatisfy({ $0.groups.isEmpty }), dateFilter != nil {
+                            Text(RecallLocalization.both("所选日期内没有回顾", "No reviews in this date range"))
+                                .font(.caption).foregroundStyle(RecallPalette.secondary).padding(8)
+                        }
+                    }
+                    .padding(.horizontal, 8).padding(.bottom, 14)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(RecallThinScrollerConfigurator())
+                }
+                .clipped()
+                .onChange(of: draft?.versionKey) { _, key in
+                    if let key { proxy.scrollTo("draft:" + key, anchor: .top) }
+                }
+                .onChange(of: selected?.versionKey) { _, key in
+                    if let key { proxy.scrollTo(key) }
+                }
             }
         }
-        if !themes.isEmpty {
-            sections.append(WeeklyListSection(
-                id: "themes",
-                title: RecallLocalization.both("主题回顾", "Themed reviews"),
-                groups: themes,
-                showsTitle: false
-            ))
+    }
+
+    private var dateFilterControls: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            DatePicker(RecallLocalization.both("开始日期", "Start date"), selection: $filterStart, displayedComponents: .date)
+            DatePicker(RecallLocalization.both("结束日期", "End date"), selection: $filterEnd, in: filterStart..., displayedComponents: .date)
+            HStack {
+                Button(RecallLocalization.both("全部日期", "All dates")) { dateFilter = nil; showsDateFilter = false }
+                Spacer()
+                Button(RecallLocalization.both("应用筛选", "Apply filter")) {
+                    guard filterStart <= filterEnd else { return }
+                    dateFilter = filterStart...filterEnd
+                    showsDateFilter = false
+                }.buttonStyle(.borderedProminent)
+            }
         }
-        let showTitles = sections.count > 1
-        return sections.map { WeeklyListSection(id: $0.id, title: $0.title, groups: $0.groups, showsTitle: showTitles) }
+        .padding(16).frame(width: 270)
+        .onChange(of: filterStart) { _, start in if filterEnd < start { filterEnd = start } }
     }
 
-    private func newerWeeklyGroup(_ lhs: ReviewVersionGroup, _ rhs: ReviewVersionGroup) -> Bool {
-        if lhs.latest.period.end != rhs.latest.period.end { return lhs.latest.period.end > rhs.latest.period.end }
-        return lhs.latest.createdAt > rhs.latest.createdAt
-    }
-
-    private func weeklyTimeBucket(_ period: ReviewPeriod, now: Date) -> Int {
-        let calendar = period.calendar
-        guard let thisWeek = calendar.dateInterval(of: .weekOfYear, for: now) else { return 2 }
-        if period.end > thisWeek.start && period.start < thisWeek.end { return 0 }
-        let lastStart = calendar.date(byAdding: .day, value: -7, to: thisWeek.start) ?? thisWeek.start
-        if period.end > lastStart && period.start < thisWeek.start { return 1 }
-        return 2
-    }
-
-    private func visibleWeeklySections(_ sections: [WeeklyListSection], limit: Int) -> [WeeklyListSection] {
-        var remaining = max(limit, 0)
-        var visible: [WeeklyListSection] = []
-        for section in sections {
-            if remaining <= 0 { break }
-            let groups = Array(section.groups.prefix(remaining))
-            remaining -= groups.count
-            visible.append(WeeklyListSection(id: section.id, title: section.title, groups: groups, showsTitle: section.showsTitle))
+    private func selectReport(_ id: UUID) {
+        model.foregroundWeeklyReview = nil
+        hasInitializedSelection = true
+        selectedID = id
+        if let group = model.weeklyReviewsListSnapshot().groupByReportID[id], isThemed(group) {
+            showsThemedReviews = true
         }
-        return visible
     }
 
     private func syncSelectionOnActivate(in listSnapshot: ReviewPresentationCache.WeeklyListSnapshot) {
@@ -356,25 +423,6 @@ struct WeeklyReviewView: View {
         showsComposer = true
         // Consume navigation intent: revisiting the ordinary tab must not inherit it.
         model.reviewTopicToOpen = nil
-    }
-    private var introduction: some View {
-        ViewThatFits(in: .horizontal) {
-            HStack(alignment: .top, spacing: 20) { introductionText; Spacer(); utilityActions }
-            VStack(alignment: .leading, spacing: 16) { introductionText; utilityActions }
-        }
-    }
-    private var introductionText: some View {
-        VStack(alignment: .leading, spacing: 7) {
-            Text(RecallLocalization.text("把一段时间，整理成一份回顾。")).font(.title2.weight(.semibold))
-            Text(RecallLocalization.text("按周、按月或选择日期，找回值得记住的变化。"))
-                .foregroundStyle(RecallPalette.secondary).fixedSize(horizontal: false, vertical: true)
-        }
-    }
-    private var utilityActions: some View {
-        Menu {
-            Button(RecallLocalization.text("调整输出格式")) { showsTemplates = true }
-            Button(RecallLocalization.text("定时生成")) { showsSchedules = true }
-        } label: { Label(RecallLocalization.both("回顾选项", "Review options"), systemImage: "ellipsis") }.menuStyle(.borderlessButton).fixedSize()
     }
     private func composer(range: ReviewPeriod, preview: ReviewRangePreview) -> some View {
         VStack(alignment: .leading, spacing: 18) {
@@ -512,8 +560,7 @@ struct WeeklyReviewView: View {
                     onlyTodayStale ? "直接用已有回顾" : "只用已有的 \(reviewed) 天",
                     onlyTodayStale ? "Use existing reviews" : "Use \(reviewed) existing days"
                 )) {
-                    model.generateWeeklyReview(period: range, template: template, scope: scope)
-                    showsComposer = false
+                    submitDraft(range, missing: [])
                 }.controlSize(.large).fixedSize()
                     .disabled(model.isBuildingMatters || eligibleTopicCount == 0)
             }
@@ -521,8 +568,7 @@ struct WeeklyReviewView: View {
         }
     }
     private func primaryGenerateButton(range: ReviewPeriod, eligibleTopicCount: Int, missing: [Date], onlyTodayStale: Bool = false) -> some View {
-        let canQueueDirectly = missing.isEmpty
-        let busyWithOther = model.isGeneratingWeeklyReview || model.isGeneratingDailySummary || model.generatingTopicID != nil
+        let busyWithOther = model.isGeneratingWeeklyReview || model.isGeneratingDailySummary || model.generatingTopicID != nil || model.pendingPeriodReview != nil
         return Button {
             let now = Date.now
             let effectiveRange: ReviewPeriod
@@ -533,9 +579,7 @@ struct WeeklyReviewView: View {
                 effectiveRange = range
             }
             let liveMissing = effectiveRange.isValid ? PeriodReviewFromDaily.gaps(in: model.state, period: effectiveRange, now: now).allMissingDays : missing
-            if liveMissing.isEmpty { model.generateWeeklyReview(period: effectiveRange, template: template, scope: scope) }
-            else { model.backfillThenGenerateWeeklyReview(days: liveMissing, period: effectiveRange, template: template, scope: scope) }
-            showsComposer = false
+            submitDraft(effectiveRange, missing: liveMissing)
         } label: {
             let title: String
             if missing.isEmpty {
@@ -550,10 +594,151 @@ struct WeeklyReviewView: View {
                 .padding(.horizontal, 8).frame(minHeight: 30)
         }
             .buttonStyle(.borderedProminent).controlSize(.large).frame(minHeight: 44).fixedSize()
-            .disabled((!canQueueDirectly && model.isGeneratingWeeklyReview) || model.isBuildingMatters || !range.isValid
-                      || (missing.isEmpty && eligibleTopicCount == 0) || (!canQueueDirectly && model.pendingPeriodReview != nil)
+            .disabled(model.isBuildingMatters || !range.isValid || (missing.isEmpty && eligibleTopicCount == 0)
                       || (!missing.isEmpty && !model.state.privacy.cloudUseEnabled))
     }
+    private func submitDraft(_ period: ReviewPeriod, missing: [Date]) {
+        let draft = RecallAppModel.WeeklyReviewDraft(period: period, template: template, scope: scope)
+        if let group = model.weeklyReviewsListSnapshot().groups.first(where: { $0.id == draft.versionKey }) {
+            dateFilter = nil
+            selectReport(group.latest.id)
+        } else {
+            model.foregroundWeeklyReview = draft
+        }
+        if missing.isEmpty {
+            model.generateWeeklyReview(period: period, template: template, scope: scope)
+        } else {
+            model.backfillThenGenerateWeeklyReview(days: missing, period: period, template: template, scope: scope)
+        }
+        showsComposer = false
+    }
+
+    private enum ReviewActivity {
+        case task(RecallTaskStatus)
+        case fillingDays
+        case queued(Int)
+
+        var isPending: Bool {
+            switch self {
+            case .task(let task): task.isRunning
+            case .fillingDays, .queued: true
+            }
+        }
+    }
+
+    private func activity(for key: String) -> ReviewActivity? {
+        let task = model.tasks.first { $0.weeklyVersionKey == key }
+        if let task, task.isRunning { return .task(task) }
+        if model.pendingPeriodReview?.versionKey == key { return .fillingDays }
+        if let position = model.weeklyQueuePosition(for: key) { return .queued(position) }
+        if let task, task.state == .failed || task.state == .cancelled { return .task(task) }
+        return nil
+    }
+
+    private func statusLabel(key: String, report: WeeklyReport? = nil, warning: String? = nil) -> WeeklyReviewRowStatus? {
+        switch activity(for: key) {
+        case .task(let task) where task.isRunning:
+            if task.isCancelling { return .init(RecallLocalization.both("取消中", "Cancelling"), color: RecallPalette.secondary) }
+            return .init(report == nil ? RecallLocalization.both("生成中", "Generating") : RecallLocalization.both("更新中", "Updating"),
+                         color: RecallPalette.accent)
+        case .task(let task) where task.state == .failed:
+            return .init(RecallLocalization.both("失败", "Failed"), color: RecallPalette.warning)
+        case .fillingDays:
+            return .init(RecallLocalization.both("补回顾中", "Filling days"), color: RecallPalette.accent)
+        case .queued:
+            return .init(RecallLocalization.both("排队中", "Queued"), color: RecallPalette.secondary)
+        default:
+            if let warning { return .init(warning, color: RecallPalette.warning) }
+            return nil
+        }
+    }
+
+    @ViewBuilder private func activityBar(_ activity: ReviewActivity, key: String, updating: Bool) -> some View {
+        switch activity {
+        case .task(let task):
+            if task.isRunning {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text(task.isCancelling ? RecallLocalization.both("正在取消", "Cancelling") :
+                        updating ? RecallLocalization.both("正在更新回顾", "Updating review") : RecallLocalization.both("正在生成回顾", "Generating review"))
+                    TimelineView(.periodic(from: task.startedAt, by: 1)) { context in
+                        let seconds = max(0, Int(context.date.timeIntervalSince(task.startedAt)))
+                        Text(RecallLocalization.both("已用时 \(seconds) 秒", "\(seconds)s elapsed"))
+                            .font(.caption.monospacedDigit()).foregroundStyle(RecallPalette.secondary)
+                    }
+                    Spacer(minLength: 0)
+                    taskDetailsButton
+                    Button(RecallLocalization.text("取消")) { model.cancelWeeklyReview() }.disabled(task.isCancelling)
+                }.weeklyActivityStyle()
+            } else if task.state == .failed {
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.circle").foregroundStyle(RecallPalette.warning)
+                    Text(task.phase).fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 0)
+                    taskDetailsButton
+                    if model.canRetryTask(task) {
+                        Button(RecallLocalization.text("重试")) { model.retryTask(task.id) }
+                            .disabled(model.isGeneratingDailySummary || model.isGeneratingWeeklyReview || model.generatingTopicID != nil)
+                    }
+                }.weeklyActivityStyle()
+            } else if !updating {
+                Label(RecallLocalization.both("已取消生成", "Generation cancelled"), systemImage: "xmark.circle")
+                    .weeklyActivityStyle()
+            }
+        case .fillingDays:
+            HStack(spacing: 8) {
+                ProgressView().controlSize(.small)
+                Text(RecallLocalization.both("正在补齐每日回顾", "Filling missing daily reviews"))
+                Spacer(minLength: 0)
+                taskDetailsButton
+                Button(RecallLocalization.text("取消")) { model.cancelPendingPeriodReview() }
+            }.weeklyActivityStyle()
+        case .queued(let position):
+            HStack(spacing: 8) {
+                Label(RecallLocalization.both("排队中 · 第 \(position) 位", "Queued · #\(position)"), systemImage: "clock")
+                Spacer(minLength: 0)
+                taskDetailsButton
+                Button(RecallLocalization.both("取消排队", "Remove from queue")) { model.cancelQueuedWeeklyReview(versionKey: key) }
+            }.weeklyActivityStyle()
+        }
+    }
+
+    private var taskDetailsButton: some View {
+        Button(RecallLocalization.both("详情", "Details")) { model.showsTaskHistory = true }
+    }
+
+    private func draftBody(_ draft: RecallAppModel.WeeklyReviewDraft) -> some View {
+        let activity = activity(for: draft.versionKey)
+        return VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                reportTitle(draft.template.name)
+                Spacer(minLength: 12)
+                Button(RecallLocalization.both("返回回顾列表", "Back to saved reviews")) { model.foregroundWeeklyReview = nil }
+                    .buttonStyle(.borderless)
+            }
+            Text(draft.period.readingLabel).font(.subheadline).foregroundStyle(RecallPalette.secondary)
+            if let activity {
+                activityBar(activity, key: draft.versionKey, updating: false)
+            } else {
+                Text(RecallLocalization.both("这份回顾尚未生成。", "This review has not been generated."))
+                    .foregroundStyle(RecallPalette.secondary)
+            }
+            if activity?.isPending == true { reviewSkeleton }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var reviewSkeleton: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            ForEach([1.0, 0.82, 0.9, 0.55, 0.92, 0.72], id: \.self) { fraction in
+                Capsule().fill(RecallPalette.border).scaleEffect(x: CGFloat(fraction), y: 1, anchor: .leading)
+                    .frame(height: 7)
+            }
+        }
+        .padding(.vertical, 16)
+        .accessibilityHidden(true)
+    }
+
     private var emptyState: some View {
         VStack(alignment: .leading, spacing: 14) {
             Image(systemName: "book.closed").font(.system(size: 30, weight: .light)).foregroundStyle(RecallPalette.accent)
@@ -563,106 +748,58 @@ struct WeeklyReviewView: View {
         }.padding(32).frame(maxWidth: .infinity, alignment: .leading).reviewSurface()
     }
 
-    private func reportBody(
-        _ report: WeeklyReport,
-        detail: ReviewPresentationCache.WeeklyDetailSnapshot,
-        group: ReviewVersionGroup?,
-        runningOtherGroup: ReviewVersionGroup? = nil
-    ) -> some View {
-        VStack(alignment: .leading, spacing: 16) {
+    private func reportBody(_ report: WeeklyReport, detail: ReviewPresentationCache.WeeklyDetailSnapshot,
+                            group: ReviewVersionGroup?) -> some View {
+        let activity = activity(for: report.versionKey)
+        return VStack(alignment: .leading, spacing: 16) {
             reportHeading(report, detail: detail, group: group)
-            let isCurrentRunning = model.runningWeeklyVersionKey == report.versionKey
-            let queuePosition = model.weeklyQueuePosition(for: report.versionKey)
-            let anotherTaskRunning = (model.isGeneratingWeeklyReview && !isCurrentRunning)
-                || model.isGeneratingDailySummary || model.generatingTopicID != nil
-            if report.isReadable, (report.dailySynthesisVersion ?? 0) < PeriodReviewFromDaily.synthesisVersion {
-                VStack(alignment: .leading, spacing: 8) {
-                    Text(RecallLocalization.both("这份回顾由旧版规则生成，可重新生成，按完整每日回顾整理。", "This review used earlier rules. Regenerate it from the complete daily reviews."))
-                        .font(.callout).foregroundStyle(RecallPalette.secondary)
-                    if let queuePosition {
-                        HStack(spacing: 10) {
-                            Text(RecallLocalization.both("已加入生成队列（第 \(queuePosition) 位）", "Queued (#\(queuePosition))"))
-                                .font(.caption).foregroundStyle(RecallPalette.secondary)
-                            Button(RecallLocalization.both("取消排队", "Remove from queue")) {
-                                model.cancelQueuedWeeklyReview(versionKey: report.versionKey)
-                            }.buttonStyle(.bordered).controlSize(.small)
-                        }
-                    } else {
-                        Button(RecallLocalization.text(isCurrentRunning ? "正在生成…" : (anotherTaskRunning ? "加入生成队列" : "重新生成（保留原版本）"))) { regenerate(report) }
-                            .buttonStyle(.bordered).disabled(isCurrentRunning)
-                    }
-                }
-            }
-            if report.isReadable, let notice = report.modelCoverage?.notice {
-                Label(notice, systemImage: "info.circle").font(.callout).foregroundStyle(RecallPalette.secondary)
+            if let activity {
+                activityBar(activity, key: report.versionKey, updating: true)
             }
             if !report.isReadable {
-                VStack(alignment: .leading, spacing: 12) {
-                    Label(RecallLocalization.text("部分来源已删除或更正，这份回顾需要更新。"), systemImage: "exclamationmark.circle")
-                    Text(RecallLocalization.text("失效内容已隐藏，避免重新显示你删除或更正的信息。")).font(.caption)
-                    let waitingForDaily = detail.gaps.reviewedDayCount == 0
-                    if waitingForDaily {
-                        Text(RecallLocalization.text("这段时间还没有每日回顾。周期回顾基于每日回顾生成，请先点上方“补生成这几天”。")).font(.caption)
-                    }
-                    if let queuePosition {
-                        HStack(spacing: 12) {
-                            Label(
-                                RecallLocalization.both("已加入生成队列（第 \(queuePosition) 位），前一份完成后自动开始。", "Queued (#\(queuePosition)). Starts automatically when the current review finishes."),
-                                systemImage: "clock"
-                            )
-                            .font(.callout)
-                            .foregroundStyle(RecallPalette.text)
-                            Button(RecallLocalization.both("取消排队", "Remove from queue")) {
-                                model.cancelQueuedWeeklyReview(versionKey: report.versionKey)
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-                        }
-                    } else {
-                        Button(RecallLocalization.text(isCurrentRunning ? "正在生成…" : (anotherTaskRunning ? "加入生成队列" : "重新生成（保留原版本）"))) {
-                            regenerate(report)
-                        }
+                Label(RecallLocalization.both("来源已变化，旧正文已隐藏。", "Sources changed. The previous text is hidden."),
+                      systemImage: "exclamationmark.circle")
+                    .font(.callout).foregroundStyle(RecallPalette.warning)
+                if activity?.isPending == true {
+                    reviewSkeleton
+                } else {
+                    Button(RecallLocalization.both("更新回顾", "Update review")) { regenerate(report) }
                         .buttonStyle(.borderedProminent)
-                        .disabled(isCurrentRunning || waitingForDaily)
-                    }
-                    if let runningOtherGroup {
-                        HStack(spacing: 8) {
-                            Text(RecallLocalization.both(
-                                "另一份回顾（\(runningOtherGroup.latest.period.label)）正在生成。",
-                                "Another review (\(runningOtherGroup.latest.period.label)) is generating."
-                            ))
-                            .font(.caption)
-                            .foregroundStyle(RecallPalette.secondary)
-                            Button(RecallLocalization.both("查看进度", "View progress")) {
-                                if !hasInitializedSelection { hasInitializedSelection = true }
-                                selectedID = runningOtherGroup.latest.id
-                            }
-                            .buttonStyle(.plain)
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(RecallPalette.accent)
-                        }
-                    }
-                }.padding(16).frame(maxWidth: .infinity, alignment: .leading)
-                    .foregroundStyle(RecallPalette.warning).background(RecallPalette.warning.opacity(0.1), in: RoundedRectangle(cornerRadius: 10))
-            } else if let edited = report.editedMarkdown {
-                MarkdownDocumentView(markdown: edited).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
-                    .font(.system(size: 15)).lineSpacing(7)
-                DisclosureGroup(RecallLocalization.text("查看自动整理的小结")) { reportSections(report, detail: detail).padding(.top, 18) }
-            } else if detail.hasNoBody {
-                emptyBodyCard(report, detail: detail)
-            } else {
-                if !detail.readingOverview.isEmpty {
-                    overviewCard(detail.readingOverview)
+                        .disabled(!model.state.privacy.cloudUseEnabled || model.state.llmConfiguration.provider == .localOnly
+                                  || (detail.gaps.reviewedDayCount == 0 && detail.gaps.allMissingDays.isEmpty))
                 }
-                reportSections(report, detail: detail)
+            } else {
+                if (report.dailySynthesisVersion ?? 0) < PeriodReviewFromDaily.synthesisVersion,
+                   activity?.isPending != true {
+                    Text(RecallLocalization.both("可用完整的每日回顾重新整理此版本。", "You can regenerate this version from the complete daily reviews."))
+                        .font(.caption).foregroundStyle(RecallPalette.secondary)
+                }
+                if let notice = report.modelCoverage?.notice {
+                    Label(notice, systemImage: "info.circle").font(.callout).foregroundStyle(RecallPalette.secondary)
+                }
+                if let edited = report.editedMarkdown {
+                    MarkdownDocumentView(markdown: edited).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+                        .font(.system(size: 15)).lineSpacing(7)
+                    DisclosureGroup(RecallLocalization.text("查看自动整理的小结")) { reportSections(report, detail: detail).padding(.top, 12) }
+                } else if detail.hasNoBody {
+                    emptyBodyCard(report, detail: detail)
+                } else {
+                    if !detail.readingOverview.isEmpty { overviewCard(detail.readingOverview) }
+                    reportSections(report, detail: detail)
+                }
+                if !detail.hasNoBody {
+                    relatedReviews(detail.relatedReviews)
+                    SummaryFeedbackFooter(reportID: report.id) { .period(report) }
+                }
             }
-            if report.isReadable && !detail.hasNoBody {
-                SummaryFeedbackFooter(reportID: report.id) { .period(report) }
-            }
-            Text("创建于 \(report.createdAt.formatted(date: .abbreviated, time: .shortened))")
+            Text(RecallLocalization.both("创建于 \(report.createdAt.formatted(date: .abbreviated, time: .shortened))",
+                                         "Created \(report.createdAt.formatted(date: .abbreviated, time: .shortened))"))
                 .font(.caption).foregroundStyle(RecallPalette.secondary)
-        }.padding(28).reviewSurface()
+                .help(report.period.label)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
+
     /// Shown instead of an empty body: why nothing was written and what to do next.
     private func emptyBodyCard(_ report: WeeklyReport, detail: ReviewPresentationCache.WeeklyDetailSnapshot) -> some View {
         let gaps = detail.gaps
@@ -696,12 +833,20 @@ struct WeeklyReviewView: View {
         }
         if !missing.isEmpty {
             Button(RecallLocalization.both("补生成 \(missing.count) 天并重新生成", "Fill \(missing.count) days and regenerate")) {
-                model.backfillThenGenerateWeeklyReview(days: missing, period: report.period, template: report.template, scope: report.scope)
+                model.backfillThenGenerateWeeklyReview(days: missing, period: report.period, template: report.template,
+                                                       scope: report.scope, requiredReportID: report.id)
             }.disabled(model.isGeneratingDailySummary || model.isGeneratingWeeklyReview || model.pendingPeriodReview != nil)
         }
         if report.template.kind != .personal {
             Button(RecallLocalization.both("改用「我的一周」生成", "Use “My week” instead")) {
-                model.generateWeeklyReview(period: report.period, template: ReviewTemplate(kind: .personal), scope: report.scope)
+                let personal = ReviewTemplate(kind: .personal)
+                let key = WeeklyReport.versionKey(period: report.period, template: personal, scope: report.scope)
+                if let existing = model.weeklyReviewsListSnapshot().groups.first(where: { $0.id == key }) {
+                    selectReport(existing.latest.id)
+                } else {
+                    model.foregroundWeeklyReview = RecallAppModel.WeeklyReviewDraft(period: report.period, template: personal, scope: report.scope)
+                }
+                model.generateWeeklyReview(period: report.period, template: personal, scope: report.scope)
             }.disabled(model.isGeneratingWeeklyReview || model.isGeneratingDailySummary)
         }
     }
@@ -712,60 +857,29 @@ struct WeeklyReviewView: View {
     ) -> some View {
         let refreshed = detail.refreshedPeriod
         let gaps = detail.gaps
-        let metaLine: String = {
-            guard report.isReadable else { return detail.periodLabel }
-            if detail.hasNoBody {
-                let extra = detail.supplementaryCount == 0 ? "" : RecallLocalization.both(" · \(detail.supplementaryCount) 条相关记录", " · \(detail.supplementaryCount) related records")
-                return detail.periodLabel + " · " + RecallLocalization.both("暂无正文", "No body") + extra
-            }
-            let editedSuffix = report.editedMarkdown == nil ? "" : RecallLocalization.both(" · 已编辑", " · Edited")
-            let primaryCount = detail.readingRows.count - detail.collapsedReferenceRows.count
-            let countPart: String
-            if !detail.collapsedReferenceRows.isEmpty && primaryCount > 0 {
-                countPart = RecallLocalization.both(
-                    "\(primaryCount) 项主线 · \(detail.collapsedReferenceRows.count) 条资料记录 · 涵盖 \(detail.coveredDayCount) 个记录日",
-                    "\(primaryCount) highlights · \(detail.collapsedReferenceRows.count) source notes · \(detail.coveredDayCount) recorded days"
-                )
-            } else {
-                countPart = RecallLocalization.both(
-                    "\(detail.readingRows.count) 项内容 · 涵盖 \(detail.coveredDayCount) 个记录日",
-                    "\(detail.readingRows.count) items · \(detail.coveredDayCount) recorded days"
-                )
-            }
-            return detail.periodLabel + " · " + countPart + editedSuffix
-        }()
         return VStack(alignment: .leading, spacing: 8) {
             ViewThatFits(in: .horizontal) {
                 HStack(alignment: .center, spacing: 12) {
-                    reportTitle(detail.displayName, symbol: report.template.kind.symbol)
+                    reportTitle(detail.displayName)
                     Spacer(minLength: 12)
                     reportActions(report, detail: detail, group: group)
                 }
                 VStack(alignment: .leading, spacing: 8) {
-                    reportTitle(detail.displayName, symbol: report.template.kind.symbol)
+                    reportTitle(detail.displayName)
                     reportActions(report, detail: detail, group: group)
                 }
             }
-            Text(metaLine)
-                .font(.footnote.monospacedDigit())
-                .foregroundStyle(RecallPalette.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-            if let glanceSentence = detail.glanceSentence {
-                DisclosureGroup {
-                    Text(glanceSentence)
-                        .font(.caption)
-                        .foregroundStyle(RecallPalette.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .textSelection(.enabled)
-                        .padding(.top, 4)
-                } label: {
-                    Text(RecallLocalization.both("记录条数与来源", "Record counts and sources"))
-                        .font(.caption)
-                        .foregroundStyle(RecallPalette.secondary)
+            Text(report.period.readingLabel)
+                .font(.subheadline.monospacedDigit()).foregroundStyle(RecallPalette.secondary)
+            if report.isReadable {
+                Button { materials = report } label: {
+                    Label(RecallLocalization.both("查看记录与来源", "View records and sources"), systemImage: "chevron.right")
                 }
-                .font(.caption)
+                .buttonStyle(.plain).font(.caption).foregroundStyle(RecallPalette.secondary)
+                .help(detail.glanceSentence ?? "")
             }
-            if gaps.hasActionableGaps && !detail.hasNoBody {
+            if gaps.hasActionableGaps, report.isReadable, !detail.hasNoBody,
+               activity(for: report.versionKey)?.isPending != true {
                 HStack(spacing: 12) {
                     Text(gaps.headline)
                         .font(.caption)
@@ -775,7 +889,8 @@ struct WeeklyReviewView: View {
                         ? RecallLocalization.both("补上今天并重新生成", "Include today and regenerate")
                         : RecallLocalization.both("补生成 \(gaps.allMissingDays.count) 天并重新生成", "Fill \(gaps.allMissingDays.count) days and regenerate")
                     Button(buttonTitle) {
-                        model.backfillThenGenerateWeeklyReview(days: gaps.allMissingDays, period: refreshed, template: report.template, scope: report.scope)
+                        model.backfillThenGenerateWeeklyReview(days: gaps.allMissingDays, period: refreshed, template: report.template,
+                                                           scope: report.scope, requiredReportID: report.id)
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
@@ -791,22 +906,15 @@ struct WeeklyReviewView: View {
         group: ReviewVersionGroup?
     ) -> some View {
         HStack(spacing: 8) {
-            if !detail.hasNoBody {
-                Button { editing = report } label: { Label(RecallLocalization.text("编辑"), systemImage: "pencil") }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .disabled(!report.isReadable)
-                Button { exporting = report } label: { Label(RecallLocalization.text("复制与导出"), systemImage: "square.and.arrow.up") }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .disabled(!report.isReadable)
+            if report.isReadable && !detail.hasNoBody {
+                Button(RecallLocalization.text("编辑")) { editing = report }.buttonStyle(.borderless)
+                Button(RecallLocalization.both("导出", "Export")) { exporting = report }.buttonStyle(.borderless)
             }
             if let group, group.versions.count > 1 {
                 Menu {
                     ForEach(group.versions) { version in
                         Button {
-                            if !hasInitializedSelection { hasInitializedSelection = true }
-                            selectedID = version.id
+                            selectReport(version.id)
                         } label: {
                             let title = RecallLocalization.both("第 \(group.number(of: version.id) ?? 1) 版", "Version \(group.number(of: version.id) ?? 1)")
                                 + " · " + version.period.end.formatted(date: .abbreviated, time: .shortened)
@@ -815,56 +923,39 @@ struct WeeklyReviewView: View {
                         }
                     }
                 } label: {
-                    Label(RecallLocalization.both("第 \(group.number(of: report.id) ?? 1)/\(group.versions.count) 版", "v\(group.number(of: report.id) ?? 1)/\(group.versions.count)"),
-                          systemImage: "clock.arrow.circlepath")
+                    Text(RecallLocalization.both("第 \(group.number(of: report.id) ?? 1)/\(group.versions.count) 版", "v\(group.number(of: report.id) ?? 1)/\(group.versions.count)"))
                 }
-                .menuStyle(.borderedButton)
-                .controlSize(.small)
-                .fixedSize()
+                .menuStyle(.borderlessButton).fixedSize()
             }
             Menu {
-                Button(RecallLocalization.both("查看来源与相关记录", "View sources and related records")) { materials = report }.disabled(!report.isReadable)
                 if report.isReadable {
+                    Button(RecallLocalization.text("重新生成（保留原版本）")) { regenerate(report) }
+                        .disabled(activity(for: report.versionKey)?.isPending == true || !model.state.privacy.cloudUseEnabled)
                     Divider()
-                    if let pos = model.weeklyQueuePosition(for: report.versionKey) {
-                        Button(RecallLocalization.both("取消排队（第 \(pos) 位）", "Remove from queue (#\(pos))")) {
-                            model.cancelQueuedWeeklyReview(versionKey: report.versionKey)
-                        }
-                    } else {
-                        let isCurrentRunning = model.runningWeeklyVersionKey == report.versionKey
-                        let anotherRunning = (model.isGeneratingWeeklyReview && !isCurrentRunning) || model.isGeneratingDailySummary || model.generatingTopicID != nil
-                        Button(RecallLocalization.text(anotherRunning ? "加入生成队列" : "重新生成（保留原版本）")) { regenerate(report) }
-                            .disabled(isCurrentRunning)
-                    }
                 }
                 Button(RecallLocalization.text(group.map { $0.versions.count > 1 } == true ? "删除这个版本" : "删除回顾"), role: .destructive) { deleting = report }
                     .accessibilityIdentifier("delete-period-review-" + report.id.uuidString)
             } label: {
-                Label(RecallLocalization.both("更多", "More"), systemImage: "ellipsis")
+                Image(systemName: "ellipsis").accessibilityLabel(RecallLocalization.both("更多", "More"))
             }
-            .menuStyle(.borderedButton)
-            .controlSize(.small)
-            .fixedSize()
+            .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
             .disabled(model.deletingWeeklyReportIDs.contains(report.id))
             if model.deletingWeeklyReportIDs.contains(report.id) { ProgressView().controlSize(.small) }
         }
         .fixedSize()
     }
 
-    private func reportTitle(_ title: String, symbol: String) -> some View {
-        Label(title, systemImage: symbol)
-            .font(.title3.weight(.semibold))
-            .lineLimit(1)
+    private func reportTitle(_ title: String) -> some View {
+        Text(title).font(.largeTitle.weight(.semibold))
+            .accessibilityAddTraits(.isHeader)
     }
 
     private func overviewCard(_ raw: String) -> some View {
         let reading = overviewReading(raw)
         return VStack(alignment: .leading, spacing: 8) {
-            if let title = reading.title {
-                Text(title)
-                    .font(.subheadline.weight(.medium))
-                    .foregroundStyle(RecallPalette.secondary)
-            }
+            Text(reading.title ?? RecallLocalization.both("本期概览", "Period overview"))
+                .font(.headline.weight(.semibold))
+                .accessibilityAddTraits(.isHeader)
             if reading.points.count >= 2 {
                 VStack(alignment: .leading, spacing: 6) {
                     ForEach(Array(reading.points.enumerated()), id: \.offset) { _, point in
@@ -888,9 +979,7 @@ struct WeeklyReviewView: View {
             }
         }
         .textSelection(.enabled)
-        .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(RecallPalette.selected.opacity(0.55), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
     }
 
     private func overviewReading(_ raw: String) -> (title: String?, body: String, points: [String]) {
@@ -920,9 +1009,10 @@ struct WeeklyReviewView: View {
         let targetPeriod = refreshedPeriod(for: report)
         let gaps = PeriodReviewFromDaily.gaps(in: model.state, period: targetPeriod)
         if !gaps.allMissingDays.isEmpty, model.state.privacy.cloudUseEnabled {
-            model.backfillThenGenerateWeeklyReview(days: gaps.allMissingDays, period: targetPeriod, template: report.template, scope: report.scope)
+            model.backfillThenGenerateWeeklyReview(days: gaps.allMissingDays, period: targetPeriod, template: report.template,
+                                                   scope: report.scope, requiredReportID: report.id)
         } else {
-            model.generateWeeklyReview(period: targetPeriod, template: report.template, scope: report.scope, replacing: nil)
+            model.generateWeeklyReview(period: targetPeriod, template: report.template, scope: report.scope, requiredReportID: report.id)
         }
     }
     private func reportSections(_ report: WeeklyReport, detail: ReviewPresentationCache.WeeklyDetailSnapshot) -> some View {
@@ -980,6 +1070,47 @@ struct WeeklyReviewView: View {
             PeriodCognitionSectionView(report: report)
         }
     }
+    @ViewBuilder private func relatedReviews(_ links: [PeriodReviewConnection]) -> some View {
+        if !links.isEmpty {
+            VStack(alignment: .leading, spacing: 10) {
+                Text(RecallLocalization.both("与过去的关联", "Connections to past reviews"))
+                    .font(.headline.weight(.semibold)).accessibilityAddTraits(.isHeader)
+                ForEach(links) { link in
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(link.currentTitle).font(.callout.weight(.medium))
+                        if link.priorTitle != link.currentTitle {
+                            Text(link.priorTitle).font(.callout).foregroundStyle(RecallPalette.secondary)
+                        }
+                        if let previous = link.previousStatus, let current = link.currentStatus, previous != current {
+                            Text(statusTitle(previous) + " → " + statusTitle(current))
+                                .font(.caption).foregroundStyle(RecallPalette.secondary)
+                        } else if link.previousSection != link.currentSection {
+                            Text(link.previousSectionTitle + " → " + link.currentSectionTitle)
+                                .font(.caption).foregroundStyle(RecallPalette.secondary)
+                        }
+                        Button {
+                            dateFilter = nil
+                            selectReport(link.priorReportID)
+                        } label: {
+                            Label(link.priorPeriod.compactLabel + " · " + link.priorReportTitle, systemImage: "arrow.up.left")
+                        }
+                        .buttonStyle(.plain).font(.caption).foregroundStyle(RecallPalette.accent)
+                    }
+                }
+            }
+        }
+    }
+
+    private func statusTitle(_ status: WorkEpisodeStatus) -> String {
+        switch status {
+        case .explored: RecallLocalization.both("记录线索", "Recorded")
+        case .progressed: RecallLocalization.both("有进展", "Progressed")
+        case .completed: RecallLocalization.both("已完成", "Completed")
+        case .pending: RecallLocalization.both("待处理", "Pending")
+        case .blocked: RecallLocalization.both("受阻", "Blocked")
+        }
+    }
+
     private func reviewItem(_ row: ReviewDigestRow, report: WeeklyReport) -> some View {
         let spanText = itemDateSpanLabel(row.item, report: report)
         let sourceCount = row.item.sourceIDs.count
@@ -1287,6 +1418,7 @@ private struct ReviewMaterialsSheet: View {
             || $0.narrative?.summary.localizedCaseInsensitiveContains(query) == true) } ?? []
         VStack(alignment: .leading, spacing: 18) {
             HStack { Text(RecallLocalization.text("本期整理依据")).font(.title2.bold()); Spacer(); Button(RecallLocalization.text("完成")) { dismiss() } }
+            if let report { Text(report.period.label).font(.caption).foregroundStyle(RecallPalette.secondary) }
             Text(RecallLocalization.text("这里保留本期的候选材料与完整过程，包含未进入回顾正文的零碎记录；材料标题不代表已确认的真实事项。"))
                 .foregroundStyle(RecallPalette.secondary).fixedSize(horizontal: false, vertical: true)
             TextField(RecallLocalization.text("搜索材料标题"), text: $query).textFieldStyle(.roundedBorder)

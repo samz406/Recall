@@ -1556,9 +1556,13 @@ public actor FileMemoryStore {
 
     public func commitWeeklyReportMeasured(_ submitted: WeeklyReport, replacing id: UUID? = nil,
                                           schedule expected: ReviewSchedule? = nil, categories: [String: ReviewCategory]? = nil,
+                                          requiringExistingReport requiredReportID: UUID? = nil,
                                           now: Date = .now) throws -> (report: WeeklyReport, metrics: WeeklyReviewSaveMetrics) {
         let started = Date.now
         try Task.checkCancellation()
+        if let requiredReportID, !state.weeklyReports.contains(where: { $0.id == requiredReportID }) {
+            throw WeeklyReviewError.changedSources
+        }
         guard state.weeklyReports.contains(where: { $0.id == submitted.id })
                 || !state.recentlyDeletedMemories.contains(where: { $0.weeklyReports?.contains(where: { $0.id == submitted.id }) == true }) else {
             throw WeeklyReviewError.changedSources

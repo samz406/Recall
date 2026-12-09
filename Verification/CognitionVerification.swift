@@ -306,8 +306,8 @@ enum CognitionVerification {
             ], captures: [cap]))
         }
 
-        // 最近两周（1-5天前，落在 12 月）：4 条全是客厅家装选材，Recall 发布占比降至 0%
-        for d in [5, 4, 2, 1] {
+        // Use Dec 2–5 so day-only archive normalization cannot move a Shanghai midnight into November on a UTC runner.
+        for d in [4, 3, 2, 1] {
             let day = makeDay(d, from: now, calendar: cal)
             let cap = makeCapture(createdAt: day, text: "对比客厅家装选材木地板样品 \(d)")
             snap.captures.append(cap)
