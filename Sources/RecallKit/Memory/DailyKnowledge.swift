@@ -68,22 +68,59 @@ public struct DailyKnowledgeEngine: Sendable {
                     topicID: knowledge.topicID, reminderID: knowledge.reminderID, explicitCommitment: knowledge.explicitCommitment, condition: knowledge.condition, sourceVersions: knowledge.sourceVersions)
             }
             // Carry `topicID` / `reminderID` onto deduplicated ledger entries so period synthesis keeps exact identity links.
+            // Also absorb same-day highlights that describe the exact same topic and subset of captures with
+            // slightly different wording, keeping all quotes (and edited highlight prose) so nothing is lost
+            // and concurrent edit fingerprints still observe any change to display items.
+            var absorbedHighlightIDs = Set<UUID>()
             for idx in ledgerEntries.indices {
-                if let matched = highlights.first(where: { h in
-                    ledgerEntries[idx].item.id == h.item.id || (ledgerEntries[idx].knowledge.topic == h.knowledge.topic
-                        && ledgerEntries[idx].item.title == h.item.title
-                        && Set(ledgerEntries[idx].sources) == Set(h.sources))
-                }) {
-                    if ledgerEntries[idx].knowledge.topicID == nil { ledgerEntries[idx].knowledge.topicID = matched.knowledge.topicID }
-                    if ledgerEntries[idx].knowledge.reminderID == nil { ledgerEntries[idx].knowledge.reminderID = matched.knowledge.reminderID }
+                let entryTopicKey = ledgerEntries[idx].knowledge.topic.map(Self.topicKey)
+                let entrySources = Set(ledgerEntries[idx].sources)
+                for highlight in highlights where !absorbedHighlightIDs.contains(highlight.item.id) {
+                    let sameID = ledgerEntries[idx].item.id == highlight.item.id
+                    let highlightSources = Set(highlight.sources)
+                    let sameTopicIdentity: Bool = {
+                        if let lid = ledgerEntries[idx].knowledge.topicID, let hid = highlight.knowledge.topicID {
+                            return lid == hid
+                        }
+                        guard let lKey = entryTopicKey, !lKey.isEmpty,
+                              let hKey = highlight.knowledge.topic.map(Self.topicKey), !hKey.isEmpty else {
+                            return false
+                        }
+                        return lKey == hKey
+                    }()
+                    let sameExactRecord = ledgerEntries[idx].knowledge.topic == highlight.knowledge.topic
+                        && ledgerEntries[idx].item.title == highlight.item.title
+                        && entrySources == highlightSources
+                    let sameDaySameSourceTopic = sameTopicIdentity
+                        && ledgerEntries[idx].knowledge.kind == highlight.knowledge.kind
+                        && ledgerEntries[idx].knowledge.ownedByUser == highlight.knowledge.ownedByUser
+                        && !highlightSources.isEmpty && highlightSources.isSubset(of: entrySources)
+                    guard sameID || sameExactRecord || sameDaySameSourceTopic else { continue }
+                    if ledgerEntries[idx].knowledge.topicID == nil { ledgerEntries[idx].knowledge.topicID = highlight.knowledge.topicID }
+                    if ledgerEntries[idx].knowledge.reminderID == nil { ledgerEntries[idx].knowledge.reminderID = highlight.knowledge.reminderID }
+                    if ledgerEntries[idx].knowledge.explicitCommitment == nil { ledgerEntries[idx].knowledge.explicitCommitment = highlight.knowledge.explicitCommitment }
+                    if ledgerEntries[idx].knowledge.condition == nil { ledgerEntries[idx].knowledge.condition = highlight.knowledge.condition }
+                    var mergedQuotes = ledgerEntries[idx].knowledge.quotes
+                    for candidate in highlight.knowledge.quotes where !candidate.isEmpty && !mergedQuotes.contains(candidate) {
+                        mergedQuotes.append(candidate)
+                    }
+                    if highlight.item.title != ledgerEntries[idx].item.title, !highlight.item.title.isEmpty,
+                       !mergedQuotes.contains(highlight.item.title) {
+                        mergedQuotes.append(highlight.item.title)
+                    }
+                    if highlight.item.detail != ledgerEntries[idx].item.detail, !highlight.item.detail.isEmpty,
+                       !mergedQuotes.contains(highlight.item.detail) {
+                        mergedQuotes.append(highlight.item.detail)
+                    }
+                    ledgerEntries[idx].knowledge.quotes = mergedQuotes
                     ledgerEntries[idx].item.knowledge = ledgerEntries[idx].knowledge
+                    absorbedHighlightIDs.insert(highlight.item.id)
                 }
             }
             // The daily reading view and its ledger are written independently. A highlight missing
-            // from the ledger must still reach period synthesis. Only exact duplicates are removed;
-            // the model merges differently worded accounts without losing their sources.
+            // from the ledger must still reach period synthesis.
             return ledgerEntries + highlights.filter { highlight in
-                !ledgerEntries.contains { entry in
+                !absorbedHighlightIDs.contains(highlight.item.id) && !ledgerEntries.contains { entry in
                     entry.item.id == highlight.item.id || (entry.knowledge.topic == highlight.knowledge.topic
                         && entry.knowledge.kind == highlight.knowledge.kind
                         && entry.knowledge.ownedByUser == highlight.knowledge.ownedByUser

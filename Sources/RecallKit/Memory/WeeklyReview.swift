@@ -378,9 +378,25 @@ public struct WeeklyReport: Codable, Identifiable, Equatable, Sendable {
             lines += ["", readingOverview]
         }
         lines.append("")
+        let hasCustomNotesHeading = template.headings[ReviewSection.notes.rawValue]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+        let splitSourceNotes = !separatesSupplementaryRecords && !hasCustomNotesHeading
+        var deferredReferenceRows: [ReviewDigestRow] = []
         for section in template.sections {
             let rows = digest.filter { $0.item.section == section }
             guard !rows.isEmpty else { continue }
+            if section == .notes && splitSourceNotes {
+                let personalNotes = rows.filter { !$0.isSourceOnly }
+                deferredReferenceRows += rows.filter(\.isSourceOnly)
+                guard !personalNotes.isEmpty else { continue }
+                lines += ["## " + heading(section), ""]
+                for row in personalNotes {
+                    lines += ["### " + row.title, ""]
+                    if !row.summary.isEmpty { lines += [row.summary, ""] }
+                    if let action = row.action { lines += ["已明确的后续安排：" + action, ""] }
+                }
+                continue
+            }
             lines += ["## " + heading(section), ""]
             for row in rows {
                 let suffix = row.isSourceOnly ? RecallLocalization.both("（资料记录）", " (Source record)") : ""
@@ -388,6 +404,17 @@ public struct WeeklyReport: Codable, Identifiable, Equatable, Sendable {
                 if !row.summary.isEmpty { lines += [row.summary, ""] }
                 if let action = row.action { lines += ["已明确的后续安排：" + action, ""] }
             }
+        }
+        if !deferredReferenceRows.isEmpty {
+            lines += ["## " + RecallLocalization.both("留存的资料与参考", "Saved References & Notes"), ""]
+            for row in deferredReferenceRows {
+                if row.summary.isEmpty {
+                    lines.append("- **" + row.title + "**")
+                } else {
+                    lines.append("- **" + row.title + "**：" + row.summary)
+                }
+            }
+            lines.append("")
         }
         return lines.joined(separator: "\n")
     }

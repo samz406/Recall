@@ -71,23 +71,48 @@ extension PeriodReviewFromDaily {
         guard !ids.isEmpty else { return RepairOutcome(draft: original, unresolvedIDs: [], issue: nil) }
         // Replace whole affected conclusions, never leave their text attached to fewer sources.
         ids = Self.closure(ids, items: original.items)
+        let removedPrimary = original.items.contains { $0.section != "notes" && !ids.isDisjoint(with: $0.evidence.map(\.id)) }
         let rows = prepared.rows.filter { ids.contains($0.id) }
         var merged = original
         merged.items.removeAll { !ids.isDisjoint(with: $0.evidence.map(\.id)) }
         merged.coverage = (merged.coverage ?? []).filter { known.contains($0.id) && !ids.contains($0.id) }
         var unresolved: Set<String> = [], lastIssue: ModelValidationIssue?
+        var addedPrimary = false
+        var demotedTaint = false
+        struct ExistingItemIndex: Encodable {
+            var targetIndex: Int
+            var section: String
+            var title: String
+            var topic: String?
+        }
         // Bounded batches keep a long week's coverage receipt from exhausting one output.
         let batches = stride(from: 0, to: rows.count, by: 24).map { Array(rows[$0..<min($0 + 24, rows.count)]) }
         for (index, batch) in batches.enumerated() {
             let wanted = Set(batch.map(\.id))
-            let subset = Prepared(rows: batch, entries: prepared.entries.filter { wanted.contains($0.key) },
-                                  sourceVersions: prepared.sourceVersions, dayCount: Set(batch.map(\.date)).count)
+            let subset = Prepared(
+                rows: batch,
+                entries: prepared.entries.filter { wanted.contains($0.key) },
+                sourceVersions: prepared.sourceVersions,
+                dayCount: Set(batch.map(\.date)).count,
+                projectKeys: prepared.projectKeys.filter { wanted.contains($0.key) },
+                projectNames: prepared.projectNames,
+                ephemeralEligible: prepared.ephemeralEligible.intersection(wanted)
+            )
+            let existingCatalog: String = {
+                guard !merged.items.isEmpty else { return "" }
+                let catalog = merged.items.enumerated().map { idx, item -> ExistingItemIndex in
+                    let topic = item.evidence.compactMap { prepared.entries[$0.id]?.knowledge.topic }.first
+                    return ExistingItemIndex(targetIndex: idx, section: item.section, title: item.title, topic: topic)
+                }
+                guard let encoded = try? directReviewJSON(catalog) else { return "" }
+                return "\n已保留的主线条目目录（仅供归并去重，不要重述或重复新建同类条目）：\(encoded)\n若本次输入中某条记录实质上属于上面已有条目的早期进展或补充来源（同一项目与主题），不要重复新建 items，请在可选字段 attachments 中返回 {\"targetIndex\":对应编号,\"evidence\":[{\"id\":\"输入id\",\"quoteRef\":\"title\"}]}，并在 coverage 中标为 used。"
+            }()
             let question = instructions + """
 
             本次只补齐未通过核对的 \(batch.count) 条输入（第 \(index + 1)/\(batches.count) 组）。其余已通过的结论由程序保留，禁止重写整份回顾。
-            coverage 必须恰好覆盖本次输入的每个 id。used 必须同时在本次 items.evidence 引用该 id；outOfScope 仍须给出原文支持的 category/reason/quoteRef（或逐字 quote）。分类完全根据当前实际内容判断，不能沿用历史标签或为了通过检查排除工作。
-            overview 返回空字符串；items 只写本次资料可支持的完整结论，证据 id 只能来自本组，不添加新安排。优先使用 quoteRef=title/detail/q1/q2/…选择现有字段，不重复抄写原文；不能通过删除某条引用而保留仍依赖它的结论。
-            """ + Self.repairNotes(rejections, batch: wanted, missing: wanted.intersection(forcedIDs.union(
+            coverage 必须恰好覆盖本次输入的每个 id。used 必须同时在本次 items.evidence 或 attachments.evidence 中引用该 id；outOfScope 或 ephemeral 仍须给出原文支持的 category/reason/quoteRef（或逐字 quote）。分类完全根据当前实际内容判断，不能沿用历史标签或为了通过检查排除工作。
+            overview 返回空字符串；items 只写本次资料可支持且与已有条目不重复的完整结论，证据 id 只能来自本组，不添加新安排。优先使用 quoteRef=title/detail/q1/q2/…选择现有字段，不重复抄写原文；不能通过删除某条引用而保留仍依赖它的结论。
+            """ + existingCatalog + Self.repairNotes(rejections, batch: wanted, missing: wanted.intersection(forcedIDs.union(
                 includeMissingCoverage ? coverageIssueIDs(original, prepared: prepared, template: template) : [])))
             let detail = RecallLocalization.both(
                 "已保留 \(merged.items.count) 项，正在补齐 \(rows.count) 条待核对输入（\(index + 1)/\(batches.count) 组）。",
@@ -97,17 +122,53 @@ extension PeriodReviewFromDaily {
                 purpose: .reviewSynthesis, outputTokenLimit: min(8_000, max(2_000, batch.count * (detailLimit * 2 + 160)))), detail: detail, responder: responder)
             let start = Date.now
             defer { run.metrics.checkMilliseconds += Int(Date.now.timeIntervalSince(start) * 1000) }
+            let decoded: Draft
             let assessment: EvidenceAssessment
             do {
-                assessment = try assessEvidence(decodeOutput(text), prepared: subset, itemLimit: max(batch.count, 6),
+                decoded = try decodeOutput(text)
+                assessment = try assessEvidence(decoded, prepared: subset, itemLimit: max(batch.count, 6),
                     detailLimit: detailLimit, template: template, complete: true)
             } catch is PeriodReviewOutputFailure {
                 unresolved.formUnion(wanted); lastIssue = .format; continue
             } catch ModelReviewError.validation(let issue) {
                 unresolved.formUnion(wanted); lastIssue = issue; continue
             }
+            // Validate optional attachments against the batch rows and existing merged items.
+            let subsetRows = Dictionary(uniqueKeysWithValues: subset.rows.map { ($0.id, $0) })
+            var validAttachments: [(targetIndex: Int, evidence: [Draft.Evidence])] = []
+            var attachedIDs = Set<String>()
+            var badAttachmentIDs = Set<String>()
+            for attachment in decoded.attachments ?? [] {
+                guard merged.items.indices.contains(attachment.targetIndex), !attachment.evidence.isEmpty else {
+                    for proof in attachment.evidence {
+                        if let id = PeriodReviewEvidence.canonicalID(proof.id, rows: subsetRows) { badAttachmentIDs.insert(id) }
+                    }
+                    continue
+                }
+                var resolved: [Draft.Evidence] = []
+                var validAll = true
+                for proof in attachment.evidence {
+                    guard let id = PeriodReviewEvidence.canonicalID(proof.id, rows: subsetRows),
+                          let row = subsetRows[id],
+                          let quote = PeriodReviewEvidence.quote(proof.quote, reference: proof.quoteRef, row: row) else {
+                        validAll = false
+                        if let id = PeriodReviewEvidence.canonicalID(proof.id, rows: subsetRows) { badAttachmentIDs.insert(id) }
+                        continue
+                    }
+                    resolved.append(.init(id: id, quote: quote))
+                }
+                let combinedIDs = merged.items[attachment.targetIndex].evidence.map(\.id) + resolved.map(\.id)
+                if validAll && Self.mixedProjectNames(for: combinedIDs, prepared: prepared).count <= 1 {
+                    validAttachments.append((attachment.targetIndex, resolved))
+                    attachedIDs.formUnion(resolved.map(\.id))
+                } else {
+                    badAttachmentIDs.formUnion(resolved.map(\.id))
+                }
+            }
             // Keep every verified conclusion of this batch; drop only those touching a failed input.
-            var failed = assessment.unresolvedIDs.union(coverageIssueIDs(assessment.draft, prepared: subset, template: template))
+            var failed = assessment.unresolvedIDs
+                .union(badAttachmentIDs)
+                .union(coverageIssueIDs(assessment.draft, prepared: subset, template: template, additionalUsedIDs: attachedIDs))
             failed = Self.closure(failed, items: assessment.draft.items).intersection(wanted)
             var patch = assessment.draft
             patch.items.removeAll { !failed.isDisjoint(with: $0.evidence.map(\.id)) }
@@ -125,12 +186,34 @@ extension PeriodReviewFromDaily {
             } catch ModelReviewError.validation(let issue) {
                 unresolved.formUnion(wanted); lastIssue = issue; continue
             }
+            for item in patch.items where item.section != "notes" { addedPrimary = true }
+            let demotedInPatch = patch.items.filter { item in
+                item.section == "notes" && item.evidence.allSatisfy { proof in
+                    guard let entry = subset.entries[proof.id] else { return true }
+                    return !entry.knowledge.ownedByUser || entry.knowledge.kind == .reference
+                }
+            }
+            if !demotedInPatch.isEmpty,
+               Self.isOverviewTainted(merged.overview, demotedItems: demotedInPatch, prepared: prepared) {
+                demotedTaint = true
+            }
+            for (targetIndex, proofs) in validAttachments {
+                let keptProofs = proofs.filter { !failed.contains($0.id) }
+                guard !keptProofs.isEmpty else { continue }
+                var existingPairs = Set(merged.items[targetIndex].evidence.map { $0.id + "\u{1}" + $0.quote })
+                for proof in keptProofs where existingPairs.insert(proof.id + "\u{1}" + proof.quote).inserted {
+                    merged.items[targetIndex].evidence.append(proof)
+                }
+            }
             merged.items += patch.items
             merged.coverage = (merged.coverage ?? []) + (patch.coverage ?? [])
         }
-        // A repaired classification can invalidate the old overview. Use verified model headlines
-        // as a record index; all model-written detail and evidence remain in the body.
-        merged.overview = recordOverview(merged, prepared: prepared)
+        // Preserve the model's coherent overview when repair only attached omitted evidence or added
+        // notes/ephemeral receipts without replacing primary workstreams or tainting attribution.
+        if merged.overview.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || removedPrimary || addedPrimary || demotedTaint {
+            merged.overview = recordOverview(merged, prepared: prepared, template: template)
+        }
         return RepairOutcome(draft: merged, unresolvedIDs: unresolved, issue: lastIssue)
     }
 
@@ -152,31 +235,103 @@ extension PeriodReviewFromDaily {
         for rejection in rejections where !batch.isDisjoint(with: rejection.ids) || rejection.ids.isEmpty {
             let cited = rejection.ids.filter(batch.contains)
             let ids = cited.isEmpty ? "" : "（引用 " + cited.joined(separator: "、") + "）"
-            lines.append("- 上次写在 \(rejection.section) 的“\(rejection.title)”\(ids)未通过：\(rejection.issue.explanation)。\(rejection.issue.repairInstruction)")
+            let detail = rejection.customReason ?? "\(rejection.issue.explanation)。\(rejection.issue.repairInstruction)"
+            lines.append("- 上次写在 \(rejection.section) 的“\(rejection.title)”\(ids)未通过：\(detail)")
         }
         let rejected = Set(rejections.flatMap(\.ids))
         let uncovered = missing.subtracting(rejected).sorted()
         if !uncovered.isEmpty {
-            lines.append("- 以下输入上次没有对应的结论或 coverage：\(uncovered.joined(separator: "、"))。逐条核对后成文或给出有原文依据的 outOfScope。")
+            lines.append("- 以下输入上次没有对应的结论或 coverage：\(uncovered.joined(separator: "、"))。逐条核对后成文、通过 attachments 并入已有主线条目，或给出有原文依据的 outOfScope/ephemeral。")
         }
         guard !lines.isEmpty else { return "" }
         return "\n上次未通过的具体原因（逐条修正，不要重复同样的问题）：\n" + lines.prefix(24).joined(separator: "\n")
     }
 
-    func recordOverview(_ draft: Draft, prepared: Prepared) -> String {
+    func recordOverview(_ draft: Draft, prepared: Prepared, template: ReviewTemplate? = nil) -> String {
         func isSourceOnly(_ item: Draft.Item) -> Bool {
             item.evidence.allSatisfy { evidence in
                 guard let entry = prepared.entries[evidence.id] else { return true }
                 return !entry.knowledge.ownedByUser || entry.knowledge.kind == .reference
             }
         }
+        let categoryByRowID = Dictionary((draft.coverage ?? []).compactMap { receipt -> (String, String)? in
+            guard let category = receipt.category else { return nil }
+            return (receipt.id, category)
+        }, uniquingKeysWith: { first, _ in first })
+        func category(of item: Draft.Item) -> String {
+            let counts = item.evidence.compactMap { categoryByRowID[$0.id] ?? prepared.entries[$0.id]?.knowledge.category }
+            if counts.contains("personal") { return "personal" }
+            if counts.contains("learning") { return "learning" }
+            if counts.contains("work") { return "work" }
+            return "unclassified"
+        }
+        func rankScore(_ item: Draft.Item) -> (daySpan: Int, statusRank: Int, sourceCount: Int) {
+            var days = Set<Date>()
+            var bestStatus = 0
+            for proof in item.evidence {
+                guard let entry = prepared.entries[proof.id] else { continue }
+                days.insert(entry.summary.day)
+                let rank: Int = switch entry.knowledge.status {
+                case "completed", "blocked": 3
+                case "inProgress", "progressed": 2
+                case "pending": 1
+                default: 0
+                }
+                if rank > bestStatus { bestStatus = rank }
+            }
+            return (days.count, bestStatus, item.evidence.count)
+        }
         let primaryItems = draft.items.filter { $0.section != "notes" && !isSourceOnly($0) }
-        let selected = primaryItems.isEmpty ? draft.items : primaryItems
+        let base = primaryItems.isEmpty ? draft.items : primaryItems
+        let ranked = base.enumerated().sorted { lhs, rhs in
+            let l = rankScore(lhs.element), r = rankScore(rhs.element)
+            if l.daySpan != r.daySpan { return l.daySpan > r.daySpan }
+            if l.statusRank != r.statusRank { return l.statusRank > r.statusRank }
+            if l.sourceCount != r.sourceCount { return l.sourceCount > r.sourceCount }
+            return lhs.offset < rhs.offset
+        }.map(\.element)
+
+        // For personal weekly reviews ("我的一周"), balance work, personal life/health, and learning
+        // headlines instead of filling the entire 140-char overview with one project's dev items.
+        let ordered: [Draft.Item]
+        if template?.kind == .personal {
+            var buckets: [String: [Draft.Item]] = [:]
+            for item in ranked { buckets[category(of: item), default: []].append(item) }
+            var picked: [Draft.Item] = []
+            var pickedKeys = Set<String>()
+            func take(_ key: String, max count: Int) {
+                guard var list = buckets[key] else { return }
+                var taken = 0
+                while !list.isEmpty && taken < count {
+                    let next = list.removeFirst()
+                    let sig = next.section + "|" + next.title
+                    if pickedKeys.insert(sig).inserted {
+                        picked.append(next)
+                        taken += 1
+                    }
+                }
+                buckets[key] = list
+            }
+            take("work", max: 2)
+            take("personal", max: 1)
+            take("learning", max: 1)
+            for item in ranked {
+                let sig = item.section + "|" + item.title
+                if pickedKeys.insert(sig).inserted { picked.append(item) }
+            }
+            ordered = picked
+        } else {
+            ordered = ranked
+        }
+
         var headlines: [String] = []
-        for item in selected {
+        for item in ordered {
             let sourceOnly = isSourceOnly(item)
             let title = sourceOnly ? item.title + RecallLocalization.both("（资料）", " (source)") : item.title
-            if (headlines + [title]).joined(separator: "；").count > 140 { break }
+            if (headlines + [title]).joined(separator: "；").count > 140 {
+                if headlines.isEmpty { headlines.append(String(title.prefix(136))) }
+                continue
+            }
             headlines.append(title)
         }
         return headlines.isEmpty ? "" : RecallLocalization.both("本期重点：", "Period highlights: ") + headlines.joined(separator: "；") + "。"

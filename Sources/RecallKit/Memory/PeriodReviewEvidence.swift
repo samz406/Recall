@@ -87,6 +87,7 @@ extension PeriodReviewFromDaily {
         var section: String
         var ids: [String]
         var issue: ModelValidationIssue
+        var customReason: String? = nil
     }
     struct EvidenceAssessment: Sendable {
         var draft: Draft
@@ -101,7 +102,8 @@ extension PeriodReviewFromDaily {
                         template: ReviewTemplate?, complete: Bool) throws -> EvidenceAssessment {
         guard original.overview.count <= 160, original.items.count <= itemLimit else { throw ModelReviewError.validation(.structure) }
         let rows = Dictionary(uniqueKeysWithValues: prepared.rows.map { ($0.id, $0) })
-        var cleaned = original, invalid: Set<String> = [], kept: [Draft.Item] = [], rejected = 0, changedOwnership = false
+        var cleaned = original, invalid: Set<String> = [], kept: [Draft.Item] = [], rejected = 0
+        var demotedOwnershipItems: [Draft.Item] = []
         var firstIssue: ModelValidationIssue?, rejections: [Rejection] = []
         for item in original.items {
             do {
@@ -112,7 +114,9 @@ extension PeriodReviewFromDaily {
                     guard let entry = prepared.entries[evidence.id] else { return true }
                     return !entry.knowledge.ownedByUser || entry.knowledge.kind == .reference
                 }
-                changedOwnership = changedOwnership || (single.items[0].section != item.section && isUnownedReference)
+                if single.items[0].section != item.section && isUnownedReference {
+                    demotedOwnershipItems.append(single.items[0])
+                }
             } catch let error as ModelReviewError {
                 guard case .validation(let issue) = error else { throw error }
                 if firstIssue == nil { firstIssue = issue }
@@ -125,10 +129,14 @@ extension PeriodReviewFromDaily {
                         for row in prepared.rows where PeriodReviewEvidence.quote(proof.quote, reference: nil, row: row) != nil { candidates.insert(row.id) }
                     }
                 }
+                let mixedProjects = Self.mixedProjectNames(for: candidates.sorted(), prepared: prepared)
+                let customReason: String? = mixedProjects.count > 1
+                    ? "该条跨不同项目混写（\(mixedProjects.joined(separator: "、"))），请按各自项目拆分成独立条目。"
+                    : nil
                 // An unscoped or empty citation requires rechecking all input rows in bounded batches.
                 invalid.formUnion(candidates.isEmpty ? Set(rows.keys) : candidates)
                 rejections.append(Rejection(title: String(item.title.prefix(70)), section: item.section,
-                                            ids: candidates.sorted(), issue: issue))
+                                            ids: candidates.sorted(), issue: issue, customReason: customReason))
             }
         }
         cleaned.items = kept
@@ -136,13 +144,17 @@ extension PeriodReviewFromDaily {
             var value = receipt
             if let id = PeriodReviewEvidence.canonicalID(value.id, rows: rows), let row = rows[id] {
                 value.id = id
-                if value.disposition == "outOfScope", let quote = PeriodReviewEvidence.quote(value.quote ?? "", reference: value.quoteRef, row: row) {
+                if (value.disposition == "outOfScope" || value.disposition == "ephemeral"),
+                   let quote = PeriodReviewEvidence.quote(value.quote ?? "", reference: value.quoteRef, row: row) {
                     value.quote = quote; value.quoteRef = nil
                 }
             }
             return value
         }
-        if changedOwnership { cleaned.overview = recordOverview(cleaned, prepared: prepared) }
+        if !demotedOwnershipItems.isEmpty,
+           Self.isOverviewTainted(cleaned.overview, demotedItems: demotedOwnershipItems, prepared: prepared) {
+            cleaned.overview = recordOverview(cleaned, prepared: prepared, template: template)
+        }
         return EvidenceAssessment(draft: cleaned, unresolvedIDs: invalid, rejectedItems: rejected, firstIssue: firstIssue, rejections: rejections)
     }
 }

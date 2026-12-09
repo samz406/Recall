@@ -197,6 +197,7 @@ enum PeriodReviewCoverageVerification {
         try await verifyModelClassification(state, engine: engine)
         try await verifyStructuralFilters(state, engine: engine)
         try await verifyLiveCompletionTopicAliasAndMainlineOrdering(engine: engine)
+        try await verifyWeeklyQualityImprovements(engine: engine)
         // A selected mislabelled topic is not filtered with its historical personal category.
         let file = DailyKnowledgeEngine().matterFiles(in: state).first { $0.title == "Vega 地区列表" }!
         let scope = ReviewScope(topicIDs: [WeeklyReviewEngine.topicID(for: file)])
@@ -522,6 +523,553 @@ enum PeriodReviewCoverageVerification {
         } catch ModelReviewError.unavailable { }
         let calls = await noCloud.log().count
         try expect(calls == 0, "未授权时仍调用模型")
+    }
+
+    /// Verify all six weekly-summary quality upgrades end to end with synthetic fixtures:
+    /// 1) same-day highlight+ledger dedup while keeping fingerprint sensitivity;
+    /// 2) cross-project mashup rejection & repair split + project-clustered ordering;
+    /// 3) repair `attachments` merging omitted rows into existing items without losing coherent overview;
+    /// 4) strict `ephemeral` gate (accepts transient noise, rejects lazy drops of health/deliverables);
+    /// 5) demoted plan title prefix cleanup + untainted overview preservation + superseded-plan absorption;
+    /// 6) personal balanced fallback overview & separated reference section in exported Markdown.
+    private static func verifyWeeklyQualityImprovements(engine: PeriodReviewFromDaily) async throws {
+        var state = RecallState()
+        state.privacy.cloudUseEnabled = true
+
+        let projAlpha = Topic(id: UUID(), title: "AlphaProj", isProject: true)
+        let projBeta = Topic(id: UUID(), title: "BetaProj", isProject: true)
+        let topicAlphaUI = Topic(id: UUID(), title: "AlphaProj 界面重构", parentID: projAlpha.id)
+        let topicAlphaCore = Topic(id: UUID(), title: "AlphaProj 主题维护", parentID: projAlpha.id)
+        let topicBetaDesktop = Topic(id: UUID(), title: "BetaProj 桌面端", parentID: projBeta.id)
+        state.topicRegistry = TopicRegistry(topics: [projAlpha, projBeta, topicAlphaUI, topicAlphaCore, topicBetaDesktop])
+
+        let d1 = day(0), d2 = day(1), d3 = day(2)
+        func addCap(_ d: Date, _ hash: String, _ text: String) -> CaptureRecord {
+            let cap = CaptureRecord(eventTemplate: .workCheckpoint, createdAt: d.addingTimeInterval(3_600), contentHash: hash, ocrText: text)
+            state.captures.append(cap)
+            return cap
+        }
+        let cAlphaCoreEarly = addCap(d1, "q-ac-1", "提出 AlphaProj 主题维护六项建议，待实现")
+        let cAlphaCoreDone = addCap(d3, "q-ac-2", "AlphaProj 主题维护六项优化完成提交并通过检查")
+        let cAlphaUI = addCap(d2, "q-au-1", "AlphaProj 界面重构首屏收敛提交推送")
+        let cBetaDesktop = addCap(d2, "q-bd-1", "BetaProj 桌面端侧栏改造完成合并")
+        let cHealth = addCap(d1, "q-health-1", "高热就医判断肺炎并输液后居家观察")
+        let cLearning = addCap(d2, "q-learn-1", "完成认知归档三十个月整理并提交仓库")
+        let cNoise = addCap(d2, "q-noise-1", "浏览器页面返回 403 且目标服务不明")
+        let cRef = addCap(d3, "q-ref-1", "外部阅读资料谈及多渠道网关隔离隐私边界")
+        let cRefPlan = addCap(d3, "q-ref-plan-1", "外部建议把来源弹框改为要点摘录与缩略图核对")
+
+        func mkEntry(topic: Topic?, topicName: String?, kind: DailyItemKind, status: String, section: String,
+                     title: String, detail: String, owned: Bool, category: String, cap: CaptureRecord) -> (DailySummaryItem, DailyMatterLedgerEntry) {
+            var k = DailyItemKnowledge(topic: topicName ?? topic?.title, kind: kind, status: status, ownedByUser: owned, quotes: [cap.ocrText], category: category)
+            k.topicID = topic?.id
+            let item = DailySummaryItem(section: DailySummarySection(rawValue: section) ?? .progress, title: title, detail: detail, evidenceIDs: [cap.id], knowledge: k)
+            let ledger = DailyMatterLedgerEntry(topic: topicName ?? topic?.title, topicID: topic?.id, kind: kind, status: status, section: section,
+                title: title, detail: detail, ownedByUser: owned,
+                quotes: [DailyLedgerQuote(text: cap.ocrText, sourceIDs: [cap.id], speaker: owned ? "user" : "unknown")],
+                evidenceIDs: [cap.id], occurredAt: cap.createdAt, category: category)
+            return (item, ledger)
+        }
+
+        // Day 1: AlphaCore early proposal (also add slightly differently worded highlight on SAME capture to test same-day dedup!) + Health
+        let (aCore1Item, aCore1Ledger) = mkEntry(topic: topicAlphaCore, topicName: nil, kind: .matter, status: "pending", section: "actions",
+            title: "实施 AlphaProj 主题维护六项优化", detail: "提出 AlphaProj 主题维护六项建议，待实现。", owned: true, category: "work", cap: cAlphaCoreEarly)
+        var aCore1AltHighlight = aCore1Item
+        aCore1AltHighlight.id = UUID()
+        aCore1AltHighlight.title = "AlphaProj 主题维护提出六项建议"
+        aCore1AltHighlight.detail = "记录了 AlphaProj 主题维护六项优化建议与待办。"
+        let (healthItem, healthLedger) = mkEntry(topic: nil, topicName: "家庭健康观察", kind: .matter, status: "inProgress", section: "progress",
+            title: "高热肺炎输液后居家观察", detail: "高热就医判断肺炎并输液后居家观察。", owned: true, category: "personal", cap: cHealth)
+        var sum1 = DailySummary(day: d1, content: "d1", sourceCaptureIDs: [cAlphaCoreEarly.id, cHealth.id], todos: [], generationKind: .cloud, items: [aCore1AltHighlight, healthItem])
+        sum1.day = d1; sum1.items = [aCore1AltHighlight, healthItem]; sum1.ledger = [aCore1Ledger, healthLedger]
+
+        // Day 2: AlphaUI + BetaDesktop + Learning + Transient 403 noise
+        let (aUIItem, aUILedger) = mkEntry(topic: topicAlphaUI, topicName: nil, kind: .matter, status: "completed", section: "progress",
+            title: "AlphaProj 界面重构首屏完成提交", detail: "AlphaProj 界面重构首屏收敛提交推送。", owned: true, category: "work", cap: cAlphaUI)
+        let (bDeskItem, bDeskLedger) = mkEntry(topic: topicBetaDesktop, topicName: nil, kind: .matter, status: "completed", section: "progress",
+            title: "BetaProj 桌面端侧栏改造合入", detail: "BetaProj 桌面端侧栏改造完成合并。", owned: true, category: "work", cap: cBetaDesktop)
+        let (learnItem, learnLedger) = mkEntry(topic: nil, topicName: "长期认知归档", kind: .matter, status: "completed", section: "progress",
+            title: "完成三十个月认知归档入仓", detail: "完成认知归档三十个月整理并提交仓库。", owned: true, category: "learning", cap: cLearning)
+        let (noiseItem, noiseLedger) = mkEntry(topic: nil, topicName: "浏览器 403 报错", kind: .reference, status: "unknown", section: "insights",
+            title: "浏览器页面返回 403", detail: "浏览器页面返回 403 且目标服务不明。", owned: false, category: "work", cap: cNoise)
+        var sum2 = DailySummary(day: d2, content: "d2", sourceCaptureIDs: [cAlphaUI.id, cBetaDesktop.id, cLearning.id, cNoise.id], todos: [], generationKind: .cloud,
+            items: [aUIItem, bDeskItem, learnItem, noiseItem])
+        sum2.day = d2; sum2.items = [aUIItem, bDeskItem, learnItem, noiseItem]; sum2.ledger = [aUILedger, bDeskLedger, learnLedger, noiseLedger]
+
+        // Day 3: AlphaCore completed + Reference article + Reference suggestion
+        let (aCore2Item, aCore2Ledger) = mkEntry(topic: topicAlphaCore, topicName: nil, kind: .matter, status: "completed", section: "progress",
+            title: "AlphaProj 主题维护六项优化完成", detail: "AlphaProj 主题维护六项优化完成提交并通过检查。", owned: true, category: "work", cap: cAlphaCoreDone)
+        let (refItem, refLedger) = mkEntry(topic: nil, topicName: "多渠道网关资料", kind: .reference, status: "unknown", section: "insights",
+            title: "多渠道网关隔离隐私边界资料", detail: "外部阅读资料谈及多渠道网关隔离隐私边界。", owned: false, category: "learning", cap: cRef)
+        let (refPlanItem, refPlanLedger) = mkEntry(topic: nil, topicName: "来源弹框改版建议", kind: .reference, status: "unknown", section: "insights",
+            title: "来源弹框改为要点摘录建议", detail: "外部建议把来源弹框改为要点摘录与缩略图核对。", owned: false, category: "work", cap: cRefPlan)
+        var sum3 = DailySummary(day: d3, content: "d3", sourceCaptureIDs: [cAlphaCoreDone.id, cRef.id, cRefPlan.id], todos: [], generationKind: .cloud,
+            items: [aCore2Item, refItem, refPlanItem])
+        sum3.day = d3; sum3.items = [aCore2Item, refItem, refPlanItem]; sum3.ledger = [aCore2Ledger, refLedger, refPlanLedger]
+
+        state.dailySummaries = [sum1, sum2, sum3]
+
+        // 1) Same-day highlight+ledger semantic dedup (9 unique records, not 10) + fingerprint still observes highlight edit.
+        let prepared = try engine.prepare(in: state, period: period, template: ReviewTemplate(kind: .personal))
+        try expect(prepared.itemCount == 9, "同日同源同主题的 highlight 与 ledger 未合并去重：\(prepared.itemCount)")
+        var editedState = state
+        editedState.dailySummaries[0].items[0].detail += "用户补充更正。"
+        try expect(DailyKnowledgeEngine().fingerprint(in: state, includingHighlights: true)
+            != DailyKnowledgeEngine().fingerprint(in: editedState, includingHighlights: true),
+            "同日合并后修改每日展示内容未触发指纹更新")
+
+        // 2) End-to-end test:
+        //    - Pass 1: omits `cAlphaCoreEarly` (to test `attachments` merge in pass 2!),
+        //              returns a coherent overview, marks `cNoise` as `ephemeral`,
+        //              misplaces `cRefPlan` as `plans` with `"我将把来源弹框改为要点摘录"` (tests prefix cleanup & untainted overview!),
+        //              and keeps a stale `plans` item on `topicAlphaCore` alongside completed `progress`? (tested separately below).
+        //    - Pass 2 (`repairCoverage`): receives existing catalog and attaches `cAlphaCoreEarly` via `attachments` without duplicating items!
+        actor QualityProbe: LLMResponding {
+            enum Scenario { case attachAndEphemeral, crossProjectMashup, lazyEphemeralHealth, stalePlanAndBalancedFallback }
+            let scenario: Scenario
+            var requests: [LLMRequest] = []
+            init(_ scenario: Scenario) { self.scenario = scenario }
+            func log() -> [LLMRequest] { requests }
+            func answer(to request: LLMRequest) async throws -> LLMAnswer {
+                requests.append(request)
+                let rows = try JSONSerialization.jsonObject(with: Data(request.context[0].ocrText.utf8)) as! [[String: Any]]
+                func idOf(_ substr: String) -> String? {
+                    rows.first { ($0["title"] as? String)?.contains(substr) == true || ($0["detail"] as? String)?.contains(substr) == true }?["id"] as? String
+                }
+                if scenario == .attachAndEphemeral {
+                    if requests.count == 1 {
+                        let aCoreDone = idOf("六项优化完成")!
+                        let aUI = idOf("界面重构")!
+                        let bDesk = idOf("桌面端侧栏")!
+                        let health = idOf("肺炎并输液")!
+                        let learn = idOf("三十个月")!
+                        let noise = idOf("403")!
+                        let ref = idOf("多渠道网关")!
+                        let refPlan = idOf("要点摘录")!
+                        // Deliberately omit `cAlphaCoreEarly` so repair runs and attaches it!
+                        let out: [String: Any] = [
+                            "overview": "本周推进 AlphaProj 与 BetaProj 交付，完成认知归档，并处理高热肺炎输液观察。",
+                            "items": [
+                                ["section": "progress", "title": "AlphaProj 主题维护完成六项优化", "detail": "AlphaProj 主题维护六项优化完成提交并通过检查。", "evidence": [["id": aCoreDone, "quoteRef": "detail"]]],
+                                ["section": "progress", "title": "AlphaProj 界面重构首屏完成提交", "detail": "AlphaProj 界面重构首屏收敛提交推送。", "evidence": [["id": aUI, "quoteRef": "detail"]]],
+                                ["section": "progress", "title": "BetaProj 桌面端侧栏改造合入", "detail": "BetaProj 桌面端侧栏改造完成合并。", "evidence": [["id": bDesk, "quoteRef": "detail"]]],
+                                ["section": "progress", "title": "家庭健康经历包含高热肺炎输液观察", "detail": "高热就医判断肺炎并输液后居家观察。", "evidence": [["id": health, "quoteRef": "detail"]]],
+                                ["section": "progress", "title": "长期认知归档完成三十个月整理", "detail": "完成认知归档三十个月整理并提交仓库。", "evidence": [["id": learn, "quoteRef": "detail"]]],
+                                ["section": "notes", "title": "多渠道网关资料强调用网关隔离隐私", "detail": "外部阅读资料谈及多渠道网关隔离隐私边界。", "evidence": [["id": ref, "quoteRef": "detail"]]],
+                                ["section": "plans", "title": "我将把来源弹框改为要点摘录", "detail": "外部建议把来源弹框改为要点摘录与缩略图核对。", "evidence": [["id": refPlan, "quoteRef": "detail"]]]
+                            ],
+                            "coverage": [
+                                ["id": aCoreDone, "disposition": "used", "category": "work"],
+                                ["id": aUI, "disposition": "used", "category": "work"],
+                                ["id": bDesk, "disposition": "used", "category": "work"],
+                                ["id": health, "disposition": "used", "category": "personal"],
+                                ["id": learn, "disposition": "used", "category": "learning"],
+                                ["id": noise, "disposition": "ephemeral", "category": "work", "reason": "单次不明目标的瞬时 403 报错碎片", "quoteRef": "detail"],
+                                ["id": ref, "disposition": "used", "category": "learning"],
+                                ["id": refPlan, "disposition": "used", "category": "work"]
+                            ]
+                        ]
+                        return LLMAnswer(content: String(decoding: try JSONSerialization.data(withJSONObject: out), as: UTF8.self), citedCaptureIDs: [])
+                    } else {
+                        // Repair call: attach the omitted early AlphaCore row to targetIndex 0!
+                        let earlyID = rows[0]["id"] as! String
+                        let out: [String: Any] = [
+                            "overview": "",
+                            "items": [],
+                            "attachments": [
+                                ["targetIndex": 0, "evidence": [["id": earlyID, "quoteRef": "title"]]]
+                            ],
+                            "coverage": [
+                                ["id": earlyID, "disposition": "used", "category": "work"]
+                            ]
+                        ]
+                        return LLMAnswer(content: String(decoding: try JSONSerialization.data(withJSONObject: out), as: UTF8.self), citedCaptureIDs: [])
+                    }
+                } else if scenario == .crossProjectMashup {
+                    if requests.count == 1 {
+                        let aCoreEarly = idOf("六项建议")!
+                        let aCoreDone = idOf("六项优化完成")!
+                        let aUI = idOf("界面重构")!
+                        let bDesk = idOf("桌面端侧栏")!
+                        let health = idOf("肺炎并输液")!
+                        let learn = idOf("三十个月")!
+                        let noise = idOf("403")!
+                        let ref = idOf("多渠道网关")!
+                        let refPlan = idOf("要点摘录")!
+                        // Deliberately mash AlphaUI + BetaDesktop into ONE cross-project item!
+                        let out: [String: Any] = [
+                            "overview": "本周推进各条项目主线并兼顾家庭健康与认知归档。",
+                            "items": [
+                                ["section": "progress", "title": "AlphaProj 界面重构并完成 BetaProj 桌面端", "detail": "合并 AlphaProj 界面重构首屏收敛与 BetaProj 桌面端侧栏改造。", "evidence": [["id": aUI, "quoteRef": "detail"], ["id": bDesk, "quoteRef": "detail"]]],
+                                ["section": "progress", "title": "AlphaProj 主题维护完成六项优化", "detail": "AlphaProj 主题维护六项优化完成提交并通过检查。", "evidence": [["id": aCoreEarly, "quoteRef": "title"], ["id": aCoreDone, "quoteRef": "detail"]]],
+                                ["section": "progress", "title": "家庭健康经历包含高热肺炎输液观察", "detail": "高热就医判断肺炎并输液后居家观察。", "evidence": [["id": health, "quoteRef": "detail"]]],
+                                ["section": "progress", "title": "长期认知归档完成三十个月整理", "detail": "完成认知归档三十个月整理并提交仓库。", "evidence": [["id": learn, "quoteRef": "detail"]]],
+                                ["section": "notes", "title": "多渠道网关资料强调用网关隔离隐私", "detail": "外部阅读资料谈及多渠道网关隔离隐私边界。", "evidence": [["id": ref, "quoteRef": "detail"]]],
+                                ["section": "notes", "title": "来源弹框改为要点摘录建议", "detail": "外部建议把来源弹框改为要点摘录与缩略图核对。", "evidence": [["id": refPlan, "quoteRef": "detail"]]]
+                            ],
+                            "coverage": [
+                                ["id": aCoreEarly, "disposition": "used", "category": "work"],
+                                ["id": aCoreDone, "disposition": "used", "category": "work"],
+                                ["id": aUI, "disposition": "used", "category": "work"],
+                                ["id": bDesk, "disposition": "used", "category": "work"],
+                                ["id": health, "disposition": "used", "category": "personal"],
+                                ["id": learn, "disposition": "used", "category": "learning"],
+                                ["id": noise, "disposition": "ephemeral", "category": "work", "reason": "单次不明目标的瞬时 403 报错碎片", "quoteRef": "detail"],
+                                ["id": ref, "disposition": "used", "category": "learning"],
+                                ["id": refPlan, "disposition": "used", "category": "work"]
+                            ]
+                        ]
+                        return LLMAnswer(content: String(decoding: try JSONSerialization.data(withJSONObject: out), as: UTF8.self), citedCaptureIDs: [])
+                    } else {
+                        let aUI = idOf("界面重构")!
+                        let bDesk = idOf("桌面端侧栏")!
+                        let out: [String: Any] = [
+                            "overview": "",
+                            "items": [
+                                ["section": "progress", "title": "AlphaProj 界面重构首屏完成提交", "detail": "AlphaProj 界面重构首屏收敛提交推送。", "evidence": [["id": aUI, "quoteRef": "detail"]]],
+                                ["section": "progress", "title": "BetaProj 桌面端侧栏改造合入", "detail": "BetaProj 桌面端侧栏改造完成合并。", "evidence": [["id": bDesk, "quoteRef": "detail"]]]
+                            ],
+                            "coverage": [
+                                ["id": aUI, "disposition": "used", "category": "work"],
+                                ["id": bDesk, "disposition": "used", "category": "work"]
+                            ]
+                        ]
+                        return LLMAnswer(content: String(decoding: try JSONSerialization.data(withJSONObject: out), as: UTF8.self), citedCaptureIDs: [])
+                    }
+                } else if scenario == .lazyEphemeralHealth {
+                    // Lazy model tries to mark real health event as ephemeral! Local guard must reject it.
+                    let out: [String: Any] = [
+                        "overview": "本周推进项目开发。",
+                        "items": rows.compactMap { row -> [String: Any]? in
+                            let detail = row["detail"] as! String
+                            if detail.contains("肺炎") || detail.contains("403") { return nil }
+                            let isRef = (row["kind"] as! String).contains("reference")
+                            return ["section": isRef ? "notes" : "progress", "title": row["title"]!, "detail": detail, "evidence": [["id": row["id"]!, "quoteRef": "detail"]]]
+                        },
+                        "coverage": rows.map { row -> [String: Any] in
+                            let detail = row["detail"] as! String
+                            if detail.contains("肺炎") {
+                                return ["id": row["id"]!, "disposition": "ephemeral", "category": "personal", "reason": "尝试偷懒过滤健康事件", "quoteRef": "detail"]
+                            }
+                            if detail.contains("403") {
+                                return ["id": row["id"]!, "disposition": "ephemeral", "category": "work", "reason": "单次不明目标的瞬时 403 报错碎片", "quoteRef": "detail"]
+                            }
+                            return ["id": row["id"]!, "disposition": "used", "category": "work"]
+                        }
+                    ]
+                    return LLMAnswer(content: String(decoding: try JSONSerialization.data(withJSONObject: out), as: UTF8.self), citedCaptureIDs: [])
+                } else {
+                    // stalePlanAndBalancedFallback:
+                    // Emits BOTH completed `progress` and stale earlier `plans` on `topicAlphaCore`,
+                    // AND returns empty overview while demoting a reference item so `recordOverview` runs
+                    // category-balanced fallback on `.personal` through the real generation pipeline!
+                    let aCoreEarly = idOf("六项建议")!
+                    let aCoreDone = idOf("六项优化完成")!
+                    let aUI = idOf("界面重构")!
+                    let bDesk = idOf("桌面端侧栏")!
+                    let health = idOf("肺炎并输液")!
+                    let learn = idOf("三十个月")!
+                    let noise = idOf("403")!
+                    let ref = idOf("多渠道网关")!
+                    let refPlan = idOf("要点摘录")!
+                    let out: [String: Any] = [
+                        "overview": "",
+                        "items": [
+                            ["section": "progress", "title": "AlphaProj 主题维护完成六项优化", "detail": "AlphaProj 主题维护六项优化完成提交并通过检查。", "evidence": [["id": aCoreDone, "quoteRef": "detail"]]],
+                            ["section": "plans", "title": "实施 AlphaProj 主题维护六项优化", "detail": "提出 AlphaProj 主题维护六项建议，待实现。", "evidence": [["id": aCoreEarly, "quoteRef": "detail"]]],
+                            ["section": "progress", "title": "AlphaProj 界面重构首屏完成提交", "detail": "AlphaProj 界面重构首屏收敛提交推送。", "evidence": [["id": aUI, "quoteRef": "detail"]]],
+                            ["section": "progress", "title": "BetaProj 桌面端侧栏改造合入", "detail": "BetaProj 桌面端侧栏改造完成合并。", "evidence": [["id": bDesk, "quoteRef": "detail"]]],
+                            ["section": "progress", "title": "家庭健康经历包含高热肺炎输液观察", "detail": "高热就医判断肺炎并输液后居家观察。", "evidence": [["id": health, "quoteRef": "detail"]]],
+                            ["section": "progress", "title": "长期认知归档完成三十个月整理", "detail": "完成认知归档三十个月整理并提交仓库。", "evidence": [["id": learn, "quoteRef": "detail"]]],
+                            ["section": "notes", "title": "多渠道网关资料强调用网关隔离隐私", "detail": "外部阅读资料谈及多渠道网关隔离隐私边界。", "evidence": [["id": ref, "quoteRef": "detail"]]],
+                            ["section": "plans", "title": "我将把来源弹框改为要点摘录", "detail": "外部建议把来源弹框改为要点摘录与缩略图核对。", "evidence": [["id": refPlan, "quoteRef": "detail"]]]
+                        ],
+                        "coverage": [
+                            ["id": aCoreEarly, "disposition": "used", "category": "work"],
+                            ["id": aCoreDone, "disposition": "used", "category": "work"],
+                            ["id": aUI, "disposition": "used", "category": "work"],
+                            ["id": bDesk, "disposition": "used", "category": "work"],
+                            ["id": health, "disposition": "used", "category": "personal"],
+                            ["id": learn, "disposition": "used", "category": "learning"],
+                            ["id": noise, "disposition": "ephemeral", "category": "work", "reason": "单次不明目标的瞬时 403 报错碎片", "quoteRef": "detail"],
+                            ["id": ref, "disposition": "used", "category": "learning"],
+                            ["id": refPlan, "disposition": "used", "category": "work"]
+                        ]
+                    ]
+                    return LLMAnswer(content: String(decoding: try JSONSerialization.data(withJSONObject: out), as: UTF8.self), citedCaptureIDs: [])
+                }
+            }
+        }
+
+        let personalTemplate = ReviewTemplate(kind: .personal)
+
+        // Scenario A: repair attachments + ephemeral noise + demoted plan title cleanup + untainted overview + Markdown separation
+        let attachProbe = QualityProbe(.attachAndEphemeral)
+        let attachRes = try await engine.generate(in: state, period: period, template: personalTemplate, responder: attachProbe)
+        let attachLogs = await attachProbe.log()
+        try expect(attachLogs.count == 2 && attachLogs[1].question.contains("已保留的主线条目目录"),
+            "补齐请求未附带已保留条目目录供 attachments 归并")
+        try expect(attachRes.draft.items.count == 7,
+            "补齐 attachments 仍重复新建了条目，或误丢了其他条目：\(attachRes.draft.items.count)")
+        let mergedAlphaCore = attachRes.draft.items.first { $0.title.contains("主题维护完成六项优化") }
+        try expect(mergedAlphaCore?.factIDs.count == 2, "补齐的早期证据未并入已有主线条目")
+        try expect(attachRes.draft.overview == "本周推进 AlphaProj 与 BetaProj 交付，完成认知归档，并处理高热肺炎输液观察。",
+            "未受污染的连贯导语在补齐或无关资料降级时被机械覆盖：\(attachRes.draft.overview)")
+        try expect(attachRes.draft.coverage.archivedFragmentCount == 1 && !attachRes.draft.coverage.isPartial,
+            "瞬时 403 碎片未正常记为已归档折叠或被误标为 partial")
+        try expect(attachRes.draft.coverage.archivedFragments?.count == 1
+            && attachRes.draft.coverage.archivedFragments?.first?.reason.contains("403") == true
+            && attachRes.draft.coverage.archivedFragments?.first?.quote.contains("403") == true,
+            "已折叠碎片缺少可追溯的标题/原因/原文明细")
+        let demotedRefPlan = attachRes.draft.items.first { $0.title.contains("来源弹框") }
+        try expect(demotedRefPlan?.section == "notes" && demotedRefPlan?.title == "来源弹框改为要点摘录",
+            "降级进 notes 的计划条目仍残留“我将把…”承诺前缀：\(demotedRefPlan?.title ?? "nil")")
+        let personalReport = attachRes.draft.weeklyReport(period: period, template: personalTemplate, scope: ReviewScope(), in: state)
+        try expect(personalReport.markdown.contains("## 留存的资料与参考")
+            && personalReport.markdown.contains("- **多渠道网关资料强调用网关隔离隐私**：")
+            && !personalReport.markdown.contains("（资料记录）"),
+            "个人周报导出 Markdown 未将纯资料记录渲染为紧凑列表或仍重复拼接“（资料记录）”后缀")
+
+        // Scenario B: Cross-project mashup rejected & split + project-clustered ordering
+        let mashupProbe = QualityProbe(.crossProjectMashup)
+        let mashupRes = try await engine.generate(in: state, period: period, template: personalTemplate, responder: mashupProbe)
+        let mashupLogs = await mashupProbe.log()
+        try expect(mashupLogs.count == 2 && mashupLogs[1].question.contains("AlphaProj") && mashupLogs[1].question.contains("BetaProj"),
+            "跨不同项目硬拼条目未被本地校验拦截并点名项目拆开")
+        let progressTitles = mashupRes.draft.items.filter { $0.section == "progress" }.map(\.title)
+        let alphaIndices = progressTitles.enumerated().filter { $0.element.contains("AlphaProj") }.map(\.offset)
+        try expect(alphaIndices.count == 2 && abs(alphaIndices[0] - alphaIndices[1]) == 1,
+            "同项目子主题在栏目内未相邻聚拢排列：\(progressTitles)")
+
+        // Scenario C: Lazy model trying to drop health event as `ephemeral` is rejected (marked unverified, never archived as ephemeral)
+        let lazyProbe = QualityProbe(.lazyEphemeralHealth)
+        let lazyRes = try await engine.generate(in: state, period: period, template: personalTemplate, responder: lazyProbe)
+        try expect(lazyRes.draft.coverage.unverifiedItemCount == 1 && lazyRes.draft.coverage.archivedFragmentCount == 1,
+            "健康就医事件未被本地防偷懒门禁拦下，被允许当成 ephemeral 丢弃")
+
+        // Scenario D: Stale pre-completion plan on same topicID absorbed into completed progress + balanced personal fallback overview
+        let staleProbe = QualityProbe(.stalePlanAndBalancedFallback)
+        let staleRes = try await engine.generate(in: state, period: period, template: personalTemplate, responder: staleProbe)
+        try expect(!staleRes.draft.items.contains(where: { $0.section == "plans" }),
+            "已被后期 completed 进展覆盖的同主题早期计划未被自动折叠合并")
+        let absorbedAlpha = staleRes.draft.items.first { $0.title.contains("主题维护完成六项优化") }
+        try expect(absorbedAlpha?.factIDs.count == 2, "折叠旧计划时丢失了早期证据来源")
+        try expect(staleRes.draft.overview.contains("AlphaProj")
+            && staleRes.draft.overview.contains("肺炎")
+            && staleRes.draft.overview.contains("认知归档"),
+            "个人模板兜底导语未能均衡纳入工作、健康生活与学习认知主线：\(staleRes.draft.overview)")
+
+        // Scenario E: Local dev-tool workspace receipt attribution + weak project prefix inference (empty TopicRegistry) + Stage-2 editorial polish & lossless fallback
+        let devCap = CaptureRecord(eventTemplate: .workCheckpoint, createdAt: d1.addingTimeInterval(3_600),
+            sourceAppName: "Terminal", sourceBundleIdentifier: "com.apple.Terminal",
+            contentHash: "dev-receipt-1", ocrText: "统一设置页拆分完成，提交 e6c200c 并推送 origin/main", textOrigin: .screenOCR)
+        let devProposalCap = CaptureRecord(eventTemplate: .workCheckpoint, createdAt: d1.addingTimeInterval(4_000),
+            sourceAppName: "Orca", sourceBundleIdentifier: "app.orca.desktop",
+            contentHash: "dev-proposal-1", ocrText: "来源弹框改为要点摘录，当前只有设计建议，尚无实现", textOrigin: .screenOCR)
+        let slackCap = CaptureRecord(eventTemplate: .workCheckpoint, createdAt: d1.addingTimeInterval(4_400),
+            sourceAppName: "Slack", sourceBundleIdentifier: "com.tinyspeck.slackmacgap",
+            contentHash: "slack-1", ocrText: "同事说已提交 e6c200c 并推送 origin/main", textOrigin: .screenOCR)
+        try expect(DirectDailyReviewEngine.isLocalWorkspaceExecutionReceipt(source: devCap, text: devCap.ocrText),
+            "本机终端中的明确 commit/push 执行回执未被识别为工作区回执")
+        try expect(!DirectDailyReviewEngine.isLocalWorkspaceExecutionReceipt(source: devProposalCap, text: devProposalCap.ocrText),
+            "仅含设计建议且尚无实现的内容被误识别为执行回执")
+        try expect(!DirectDailyReviewEngine.isLocalWorkspaceExecutionReceipt(source: slackCap, text: slackCap.ocrText),
+            "聊天工具 Slack 中的他人消息被误识别为本机工作区执行回执")
+
+        var optState = RecallState()
+        optState.privacy.cloudUseEnabled = true
+        // Deliberately EMPTY TopicRegistry to test automatic weak project prefix inference (OmegaApp vs DeltaKit)
+        let o1 = CaptureRecord(eventTemplate: .workCheckpoint, createdAt: d1.addingTimeInterval(3_600),
+            sourceAppName: "Cursor", sourceBundleIdentifier: "com.todesktop.230313mzl4w4u92",
+            contentHash: "opt-o1", ocrText: "OmegaApp 侧栏改造提交 e6c200c 并推送 origin/main", textOrigin: .screenOCR)
+        let o2 = CaptureRecord(eventTemplate: .workCheckpoint, createdAt: d2.addingTimeInterval(3_600),
+            sourceAppName: "Terminal", sourceBundleIdentifier: "com.apple.Terminal",
+            contentHash: "opt-o2", ocrText: "OmegaApp 打包脚本仍待补充实机验收", textOrigin: .screenOCR)
+        let k1 = CaptureRecord(eventTemplate: .workCheckpoint, createdAt: d1.addingTimeInterval(7_200),
+            sourceAppName: "Terminal", sourceBundleIdentifier: "com.apple.Terminal",
+            contentHash: "opt-k1", ocrText: "DeltaKit 索引重构测试通过", textOrigin: .screenOCR)
+        let k2 = CaptureRecord(eventTemplate: .workCheckpoint, createdAt: d2.addingTimeInterval(7_200),
+            sourceAppName: "Terminal", sourceBundleIdentifier: "com.apple.Terminal",
+            contentHash: "opt-k2", ocrText: "DeltaKit 检索缓存优化完成合并", textOrigin: .screenOCR)
+        optState.captures = [o1, o2, k1, k2]
+
+        // Notice o1 is saved in DailySummary as legacy `ownedByUser = false, kind = .reference`!
+        // `prepare` must rescue it into user-owned `matter` because it is a Cursor commit/push receipt.
+        let (o1i, o1l) = mkEntry(topic: nil, topicName: "OmegaApp 侧栏改造", kind: .reference, status: "completed", section: "progress",
+            title: "OmegaApp 侧栏改造完成提交", detail: o1.ocrText, owned: false, category: "work", cap: o1)
+        let (k1i, k1l) = mkEntry(topic: nil, topicName: "DeltaKit 索引重构", kind: .matter, status: "completed", section: "progress",
+            title: "DeltaKit 索引重构测试通过", detail: k1.ocrText, owned: true, category: "work", cap: k1)
+        let (o2i, o2l) = mkEntry(topic: nil, topicName: "OmegaApp 打包验收", kind: .matter, status: "inProgress", section: "progress",
+            title: "OmegaApp 打包脚本待实机验收", detail: o2.ocrText, owned: true, category: "work", cap: o2)
+        let (k2i, k2l) = mkEntry(topic: nil, topicName: "DeltaKit 检索缓存", kind: .matter, status: "completed", section: "progress",
+            title: "DeltaKit 检索缓存优化完成", detail: k2.ocrText, owned: true, category: "work", cap: k2)
+        var os1 = DailySummary(day: d1, content: "os1", sourceCaptureIDs: [o1.id, k1.id], todos: [], generationKind: .cloud, items: [o1i, k1i])
+        os1.day = d1; os1.items = [o1i, k1i]; os1.ledger = [o1l, k1l]
+        var os2 = DailySummary(day: d2, content: "os2", sourceCaptureIDs: [o2.id, k2.id], todos: [], generationKind: .cloud, items: [o2i, k2i])
+        os2.day = d2; os2.items = [o2i, k2i]; os2.ledger = [o2l, k2l]
+        optState.dailySummaries = [os1, os2]
+
+        actor OptProbe: LLMResponding {
+            enum Mode { case polishMerge, polishBadDropFallback, inferredCrossProject }
+            let mode: Mode
+            var requests: [LLMRequest] = []
+            init(_ mode: Mode) { self.mode = mode }
+            func log() -> [LLMRequest] { requests }
+            func answer(to request: LLMRequest) async throws -> LLMAnswer {
+                requests.append(request)
+                if request.question.contains("编辑级去重合并与润色") {
+                    if mode == .polishBadDropFallback {
+                        // Intentionally omit index 2 to verify lossless guard falls back to Stage-1!
+                        let bad: [String: Any] = [
+                            "overview": "残缺润色",
+                            "items": [
+                                ["section": "progress", "title": "合并后仅保留部分条目", "detail": "故意漏掉索引以测试零丢失回退。", "sourceIndices": [0, 1]]
+                            ]
+                        ]
+                        return LLMAnswer(content: String(decoding: try JSONSerialization.data(withJSONObject: bad), as: UTF8.self), citedCaptureIDs: [])
+                    }
+                    // Merge overlapping OmegaApp progress(0) + plans(1) into one clean item, keep DeltaKit(2) intact
+                    let polished: [String: Any] = [
+                        "overview": "本周完成 OmegaApp 侧栏提交与打包准备，并推进 DeltaKit 索引及缓存优化。",
+                        "items": [
+                            ["section": "progress", "title": "OmegaApp 侧栏提交并推进打包验收", "detail": "完成侧栏改造提交推送，打包脚本待实机验收。", "sourceIndices": [0, 1]],
+                            ["section": "progress", "title": "DeltaKit 索引重构与检索缓存均完成", "detail": "索引重构测试通过，检索缓存优化完成合并。", "sourceIndices": [2]]
+                        ]
+                    ]
+                    return LLMAnswer(content: String(decoding: try JSONSerialization.data(withJSONObject: polished), as: UTF8.self), citedCaptureIDs: [])
+                }
+                let rows = try JSONSerialization.jsonObject(with: Data(request.context[0].ocrText.utf8)) as! [[String: Any]]
+                func idOf(_ s: String) -> String? {
+                    rows.first { ($0["title"] as? String)?.contains(s) == true || ($0["detail"] as? String)?.contains(s) == true }?["id"] as? String
+                }
+                if mode == .inferredCrossProject {
+                    if requests.count == 1 {
+                        let o1id = idOf("侧栏改造")!, o2id = idOf("打包")!, k1id = idOf("索引重构")!, k2id = idOf("检索缓存")!
+                        let out: [String: Any] = [
+                            "overview": "本周推进两个项目。",
+                            "items": [
+                                ["section": "progress", "title": "OmegaApp 侧栏与 DeltaKit 索引完成", "detail": "合并 OmegaApp 侧栏提交与 DeltaKit 索引测试通过。", "evidence": [["id": o1id, "quoteRef": "detail"], ["id": k1id, "quoteRef": "detail"]]],
+                                ["section": "progress", "title": "OmegaApp 打包脚本待实机验收", "detail": "OmegaApp 打包脚本仍待补充实机验收。", "evidence": [["id": o2id, "quoteRef": "detail"]]],
+                                ["section": "progress", "title": "DeltaKit 检索缓存优化完成", "detail": "DeltaKit 检索缓存优化完成合并。", "evidence": [["id": k2id, "quoteRef": "detail"]]]
+                            ],
+                            "coverage": rows.map { ["id": $0["id"]!, "disposition": "used", "category": "work"] }
+                        ]
+                        return LLMAnswer(content: String(decoding: try JSONSerialization.data(withJSONObject: out), as: UTF8.self), citedCaptureIDs: [])
+                    } else {
+                        let o1id = idOf("侧栏改造")!, k1id = idOf("索引重构")!
+                        let out: [String: Any] = [
+                            "overview": "",
+                            "items": [
+                                ["section": "progress", "title": "OmegaApp 侧栏改造完成提交", "detail": "OmegaApp 侧栏改造提交 e6c200c 并推送 origin/main。", "evidence": [["id": o1id, "quoteRef": "detail"]]],
+                                ["section": "progress", "title": "DeltaKit 索引重构测试通过", "detail": "DeltaKit 索引重构测试通过，准备后续合并。", "evidence": [["id": k1id, "quoteRef": "detail"]]]
+                            ],
+                            "coverage": [
+                                ["id": o1id, "disposition": "used", "category": "work"],
+                                ["id": k1id, "disposition": "used", "category": "work"]
+                            ]
+                        ]
+                        return LLMAnswer(content: String(decoding: try JSONSerialization.data(withJSONObject: out), as: UTF8.self), citedCaptureIDs: [])
+                    }
+                }
+                // Stage-1 emits overlapping `progress` + `plans` on `OmegaApp 打包验收` (cross-section topic overlap triggers Stage-2!)
+                let o1id = idOf("侧栏改造")!, o2id = idOf("打包")!, k1id = idOf("索引重构")!, k2id = idOf("检索缓存")!
+                let out: [String: Any] = [
+                    "overview": "初稿概览。",
+                    "items": [
+                        ["section": "progress", "title": "OmegaApp 侧栏提交并记录打包待验收", "detail": "完成侧栏改造提交推送，打包脚本待实机验收。", "evidence": [["id": o1id, "quoteRef": "detail"], ["id": o2id, "quoteRef": "detail"]]],
+                        ["section": "plans", "title": "完成 OmegaApp 打包脚本实机验收", "detail": "后续需要补充 OmegaApp 打包脚本的实机验收。", "evidence": [["id": o2id, "quoteRef": "detail"]]],
+                        ["section": "progress", "title": "DeltaKit 索引重构与缓存优化完成", "detail": "索引重构测试通过，检索缓存优化完成合并。", "evidence": [["id": k1id, "quoteRef": "detail"], ["id": k2id, "quoteRef": "detail"]]]
+                    ],
+                    "coverage": rows.map { ["id": $0["id"]!, "disposition": "used", "category": "work"] }
+                ]
+                return LLMAnswer(content: String(decoding: try JSONSerialization.data(withJSONObject: out), as: UTF8.self), citedCaptureIDs: [])
+            }
+        }
+
+        // E1: Inferred cross-project mashup rejected even with empty TopicRegistry, and Cursor receipt `o1` rescued as user-owned `progress` (not `reference`)!
+        let inferredProbe = OptProbe(.inferredCrossProject)
+        let inferredRes = try await engine.generate(in: optState, period: period, template: personalTemplate, responder: inferredProbe)
+        let inferredLogs = await inferredProbe.log()
+        try expect(inferredLogs.count == 2 && inferredLogs[1].question.contains("OmegaApp") && inferredLogs[1].question.contains("DeltaKit"),
+            "未手动建项目时，弱项目前缀未能拦截跨项目硬拼")
+        let rescuedOmega = inferredRes.draft.items.first { $0.title.contains("侧栏改造") }
+        try expect(rescuedOmega?.section == "progress" && rescuedOmega?.ownedByUser == true && rescuedOmega?.kind != "reference",
+            "历史每日回顾中的 Cursor 提交回执未被救回为本人进展")
+
+        // E2: Cross-section evidence subset dedup absorbs redundant `plans` citing `o2` already inside `progress`!
+        let subsetProbe = OptProbe(.polishMerge)
+        let subsetRes = try await engine.generate(in: optState, period: period, template: personalTemplate, responder: subsetProbe)
+        try expect(subsetRes.draft.items.count == 2 && !subsetRes.draft.items.contains(where: { $0.section == "plans" }),
+            "同证据子集跨栏目重复未在局部去重或 Stage-2 合并中消除：\(subsetRes.draft.items.count)")
+
+        // E3: Stage-2 triggers on cross-section topic overlap (distinct rows sharing same topic across progress+plans) and falls back cleanly on index loss!
+        var overlapState = optState
+        let o2PlanCap = CaptureRecord(eventTemplate: .workCheckpoint, createdAt: d2.addingTimeInterval(9_000),
+            sourceAppName: "Terminal", sourceBundleIdentifier: "com.apple.Terminal",
+            contentHash: "opt-o2-plan", ocrText: "下周安排 OmegaApp 打包脚本真机验收", textOrigin: .screenOCR)
+        overlapState.captures.append(o2PlanCap)
+        let (o2pi, o2pl) = mkEntry(topic: nil, topicName: "OmegaApp 打包验收", kind: .matter, status: "pending", section: "actions",
+            title: "安排 OmegaApp 打包脚本真机验收", detail: o2PlanCap.ocrText, owned: true, category: "work", cap: o2PlanCap)
+        overlapState.dailySummaries[1].items.append(o2pi)
+        overlapState.dailySummaries[1].ledger.append(o2pl)
+        overlapState.dailySummaries[1].sourceCaptureIDs.append(o2PlanCap.id)
+
+        actor PolishOverlapProbe: LLMResponding {
+            let dropIndex: Bool
+            var requests: [LLMRequest] = []
+            init(dropIndex: Bool) { self.dropIndex = dropIndex }
+            func log() -> [LLMRequest] { requests }
+            func answer(to request: LLMRequest) async throws -> LLMAnswer {
+                requests.append(request)
+                if request.question.contains("编辑级去重合并与润色") {
+                    if dropIndex {
+                        let bad: [String: Any] = [
+                            "overview": "残缺润色",
+                            "items": [["section": "progress", "title": "故意漏索引的润色条目", "detail": "故意漏掉原索引以验证安全回退。", "sourceIndices": [0, 1]]]
+                        ]
+                        return LLMAnswer(content: String(decoding: try JSONSerialization.data(withJSONObject: bad), as: UTF8.self), citedCaptureIDs: [])
+                    }
+                    let good: [String: Any] = [
+                        "overview": "本周完成 OmegaApp 侧栏提交并推进打包验收，同步交付 DeltaKit 索引与缓存优化。",
+                        "items": [
+                            ["section": "progress", "title": "OmegaApp 侧栏提交并推进打包真机验收", "detail": "侧栏改造已提交推送，打包脚本待下周真机验收。", "sourceIndices": [0, 1]],
+                            ["section": "progress", "title": "DeltaKit 索引重构与检索缓存均完成", "detail": "索引重构测试通过，检索缓存优化完成合并。", "sourceIndices": [2]]
+                        ]
+                    ]
+                    return LLMAnswer(content: String(decoding: try JSONSerialization.data(withJSONObject: good), as: UTF8.self), citedCaptureIDs: [])
+                }
+                let rows = try JSONSerialization.jsonObject(with: Data(request.context[0].ocrText.utf8)) as! [[String: Any]]
+                func idOf(_ s: String) -> String? {
+                    rows.first { ($0["title"] as? String)?.contains(s) == true || ($0["detail"] as? String)?.contains(s) == true }?["id"] as? String
+                }
+                let o1id = idOf("侧栏改造")!, o2id = idOf("仍待补充")!, o2pid = idOf("真机验收")!, k1id = idOf("索引重构")!, k2id = idOf("检索缓存")!
+                let out: [String: Any] = [
+                    "overview": "初稿概览。",
+                    "items": [
+                        ["section": "progress", "title": "OmegaApp 侧栏提交与打包进展", "detail": "侧栏提交推送，打包脚本仍待补充实机验收。", "evidence": [["id": o1id, "quoteRef": "detail"], ["id": o2id, "quoteRef": "detail"]]],
+                        ["section": "plans", "title": "下周完成 OmegaApp 打包真机验收", "detail": "下周安排 OmegaApp 打包脚本真机验收。", "evidence": [["id": o2pid, "quoteRef": "detail"]]],
+                        ["section": "progress", "title": "DeltaKit 索引重构与缓存优化完成", "detail": "索引重构测试通过，检索缓存优化完成合并。", "evidence": [["id": k1id, "quoteRef": "detail"], ["id": k2id, "quoteRef": "detail"]]]
+                    ],
+                    "coverage": rows.map { ["id": $0["id"]!, "disposition": "used", "category": "work"] }
+                ]
+                return LLMAnswer(content: String(decoding: try JSONSerialization.data(withJSONObject: out), as: UTF8.self), citedCaptureIDs: [])
+            }
+        }
+        let goodPolish = PolishOverlapProbe(dropIndex: false)
+        let goodPolishRes = try await engine.generate(in: overlapState, period: period, template: personalTemplate, responder: goodPolish)
+        let goodPolishCalls = await goodPolish.log().count
+        try expect(goodPolishCalls == 2 && goodPolishRes.draft.items.count == 2
+            && goodPolishRes.draft.items.first(where: { $0.title.contains("OmegaApp") })?.factIDs.count == 3
+            && goodPolishRes.draft.overview.contains("DeltaKit"),
+            "二阶段编辑去重未合并跨栏目重复条目、未保留全部证据或未更新导语")
+
+        let badPolish = PolishOverlapProbe(dropIndex: true)
+        let badPolishRes = try await engine.generate(in: overlapState, period: period, template: personalTemplate, responder: badPolish)
+        let badPolishCalls = await badPolish.log().count
+        try expect(badPolishCalls == 2 && badPolishRes.draft.items.count == 3 && badPolishRes.draft.overview == "初稿概览。",
+            "二阶段编辑润色丢索引时未安全回退至一阶段已核对初稿")
+
+        print("PASS: weekly quality improvements verified (same-day dedup, cross-project split & clustering, weak project inference, dev-tool receipt rescue, repair attachments, strict ephemeral gate & audit payload, demoted-plan title hygiene, superseded-plan absorption, Stage-2 lossless polish & fallback, balanced overview & compact reference Markdown)")
     }
 
 }

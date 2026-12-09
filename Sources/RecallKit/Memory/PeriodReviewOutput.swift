@@ -60,6 +60,13 @@ extension PeriodReviewFromDaily {
             object["items"] = items
         }
         if let receipt = object["coverage"] as? [String: Any], receipt["id"] != nil { object["coverage"] = [receipt] }
+        if let attachment = object["attachments"] as? [String: Any], attachment["targetIndex"] != nil { object["attachments"] = [attachment] }
+        if var attachments = object["attachments"] as? [[String: Any]] {
+            for i in attachments.indices {
+                if let evidence = attachments[i]["evidence"] as? [String: Any] { attachments[i]["evidence"] = [evidence] }
+            }
+            object["attachments"] = attachments
+        }
         do { return try JSONDecoder().decode(Draft.self, from: JSONSerialization.data(withJSONObject: object)) }
         catch let error as DecodingError {
             let path: [any CodingKey], reason: PeriodReviewOutputFailure.Reason
@@ -69,7 +76,7 @@ extension PeriodReviewFromDaily {
             case .dataCorrupted(let context): path = context.codingPath; reason = .syntax
             @unknown default: path = []; reason = .syntax
             }
-            let allowed = Set(["overview", "items", "section", "title", "detail", "evidence", "id", "quote", "quoteRef", "coverage", "disposition", "category", "reason"])
+            let allowed = Set(["overview", "items", "section", "title", "detail", "evidence", "id", "quote", "quoteRef", "coverage", "disposition", "category", "reason", "attachments", "targetIndex"])
             let field = path.map { key in key.intValue.map { "[\($0)]" } ?? (allowed.contains(key.stringValue) ? key.stringValue : "field") }.joined(separator: ".")
             throw PeriodReviewOutputFailure(reason: reason, field: field.isEmpty ? "root" : field)
         }

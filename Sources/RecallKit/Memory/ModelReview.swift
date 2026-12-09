@@ -18,6 +18,17 @@ public enum ModelReviewError: LocalizedError {
     }
 }
 
+public struct ArchivedReviewFragment: Codable, Hashable, Identifiable, Sendable {
+    public var id: String
+    public var title: String
+    public var reason: String
+    public var quote: String
+    public var date: String
+    public init(id: String, title: String, reason: String, quote: String, date: String) {
+        self.id = id; self.title = title; self.reason = reason; self.quote = quote; self.date = date
+    }
+}
+
 public struct ModelReviewCoverage: Codable, Hashable, Sendable {
     public var version: Int = 1
     public var sourceCount: Int
@@ -26,6 +37,10 @@ public struct ModelReviewCoverage: Codable, Hashable, Sendable {
     public var createdAt: Date = .now
     /// Period reviews: input items that still failed local checks after repair and were left out.
     public var unverifiedItemCount: Int? = nil
+    /// Period reviews: single-day ephemeral operational fragments explicitly archived out of the reading body with source quotes.
+    public var archivedFragmentCount: Int? = nil
+    /// Redacted audit log of archived ephemeral fragments so every filtered entry stays inspectable.
+    public var archivedFragments: [ArchivedReviewFragment]? = nil
     public var isPartial: Bool { uncertainBlockCount > 0 || (unverifiedItemCount ?? 0) > 0 }
     public var notice: String? {
         if let count = unverifiedItemCount, count > 0 {

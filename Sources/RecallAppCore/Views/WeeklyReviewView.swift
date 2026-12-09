@@ -1015,6 +1015,16 @@ struct WeeklyReviewView: View {
                     onFeedback: { model.summaryFeedbackTarget = .period(report, item: $0) }
                 )
             }
+            if let archived = report.modelCoverage?.archivedFragments, !archived.isEmpty {
+                ArchivedFragmentsDisclosureView(fragments: archived)
+            } else if let archivedCount = report.modelCoverage?.archivedFragmentCount, archivedCount > 0 {
+                Text(RecallLocalization.both(
+                    "已折叠 \(archivedCount) 条瞬时操作碎片，原始每日回顾均保留。",
+                    "\(archivedCount) ephemeral operational fragments folded; original daily reviews are preserved."
+                ))
+                .font(.caption)
+                .foregroundStyle(RecallPalette.secondary)
+            }
             if detail.supplementaryCount > 0 {
                 Button {
                     materials = report
@@ -1381,6 +1391,43 @@ private struct ReviewMaterialsSheet: View {
                         }.buttonStyle(.plain)
                     }
                     if rows.count > limit { Button(RecallLocalization.text("再显示 20 组材料")) { limit += 20 } }
+                    if let archived = report?.modelCoverage?.archivedFragments, !archived.isEmpty {
+                        let matchingArchived = archived.filter {
+                            query.isEmpty || $0.title.localizedCaseInsensitiveContains(query)
+                                || $0.reason.localizedCaseInsensitiveContains(query)
+                                || $0.quote.localizedCaseInsensitiveContains(query)
+                        }
+                        if !matchingArchived.isEmpty {
+                            Divider().padding(.vertical, 6)
+                            Text(RecallLocalization.both(
+                                "已折叠的瞬时操作碎片（\(matchingArchived.count) 条）",
+                                "Folded ephemeral fragments (\(matchingArchived.count))"
+                            ))
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(RecallPalette.secondary)
+                            ForEach(matchingArchived) { fragment in
+                                VStack(alignment: .leading, spacing: 5) {
+                                    HStack {
+                                        Text(fragment.title).font(.subheadline.weight(.medium))
+                                        Spacer(minLength: 8)
+                                        Text(fragment.date).font(.caption).foregroundStyle(RecallPalette.secondary)
+                                    }
+                                    if !fragment.reason.isEmpty {
+                                        Text(RecallLocalization.both("折叠原因：", "Reason: ") + fragment.reason)
+                                            .font(.caption).foregroundStyle(RecallPalette.secondary)
+                                    }
+                                    if !fragment.quote.isEmpty {
+                                        Text(fragment.quote)
+                                            .font(.caption).foregroundStyle(RecallPalette.secondary)
+                                            .lineLimit(3)
+                                    }
+                                }
+                                .padding(12)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .reviewSurface()
+                            }
+                        }
+                    }
                 }
             }.clipped()
         }.padding(28).frame(width: 720, height: 600)
@@ -1738,5 +1785,85 @@ private struct CollapsedReferenceRecordsView: View {
             Button(RecallLocalization.text("反馈这条内容")) { onFeedback(row.item) }
             Button(RecallLocalization.text("查看这条内容的来源")) { onOpenSources(row.item) }
         }
+    }
+}
+
+private struct ArchivedFragmentsDisclosureView: View {
+    let fragments: [ArchivedReviewFragment]
+    @State private var expanded = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Button {
+                withAnimation(.easeInOut(duration: 0.18)) { expanded.toggle() }
+            } label: {
+                HStack(spacing: 10) {
+                    Image(systemName: "line.3.horizontal.decrease.circle")
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundStyle(RecallPalette.secondary)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(RecallLocalization.both(
+                            "已折叠 \(fragments.count) 条瞬时操作碎片",
+                            "\(fragments.count) ephemeral fragments folded"
+                        ))
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundStyle(RecallPalette.text)
+                        Text(RecallLocalization.both(
+                            "无效请求、不明报错等操作碎屑不占正文，原始每日回顾完整保留",
+                            "Transient errors or incomplete ops kept out of the body; original daily reviews stay intact"
+                        ))
+                        .font(.caption)
+                        .foregroundStyle(RecallPalette.secondary)
+                    }
+                    Spacer(minLength: 8)
+                    Image(systemName: expanded ? "chevron.up" : "chevron.down")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(RecallPalette.secondary)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if expanded {
+                Divider()
+                VStack(alignment: .leading, spacing: 10) {
+                    ForEach(fragments) { fragment in
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                                Text(fragment.title)
+                                    .font(.system(size: 13.5, weight: .medium))
+                                    .foregroundStyle(RecallPalette.text)
+                                Spacer(minLength: 8)
+                                Text(fragment.date)
+                                    .font(.caption)
+                                    .monospacedDigit()
+                                    .foregroundStyle(RecallPalette.secondary)
+                            }
+                            if !fragment.reason.isEmpty {
+                                Text(RecallLocalization.both("折叠原因：", "Reason: ") + fragment.reason)
+                                    .font(.caption)
+                                    .foregroundStyle(RecallPalette.secondary)
+                            }
+                            if !fragment.quote.isEmpty {
+                                Text(fragment.quote)
+                                    .font(.caption)
+                                    .foregroundStyle(RecallPalette.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+                        .textSelection(.enabled)
+                    }
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 12)
+            }
+        }
+        .background(RecallPalette.selected.opacity(0.28), in: RoundedRectangle(cornerRadius: 12))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12)
+                .stroke(RecallPalette.border.opacity(0.6), lineWidth: 1)
+        )
     }
 }
