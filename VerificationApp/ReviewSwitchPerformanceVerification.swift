@@ -53,14 +53,18 @@ extension RecallLayoutPreviews {
             throw ReviewSwitchFailure(message: "未找到保活的回顾面板")
         }
 
-        try pressPeriodButton(weekly: true, in: host)
+        guard let picker = findPeriodSegmentedControl(in: host) else {
+            throw ReviewSwitchFailure(message: "未找到按天/按周切换控件")
+        }
+
+        selectSegment(1, on: picker)
         drainMainQueueAndLayout(host)
         guard findAccessibleText(in: host, containing: "本周围绕多项合成主线完成阶段性交付"),
               !findAccessibleText(in: host, containing: "当天主线集中在合成主线项目") else {
             throw ReviewSwitchFailure(message: "切换到按周后可见内容或隐藏状态不正确")
         }
 
-        try pressPeriodButton(weekly: false, in: host)
+        selectSegment(0, on: picker)
         drainMainQueueAndLayout(host)
         guard findAccessibleText(in: host, containing: "当天主线集中在合成主线项目"),
               !findAccessibleText(in: host, containing: "本周围绕多项合成主线完成阶段性交付") else {
@@ -76,18 +80,17 @@ extension RecallLayoutPreviews {
         var toDailySamples: [Double] = []
 
         for iteration in 0..<10 {
-            guard findReviewPaneHost(in: host) === panes else {
+            guard findReviewPaneHost(in: host) === panes,
+                  findPeriodSegmentedControl(in: host) === picker else {
                 throw ReviewSwitchFailure(message: "第 \(iteration) 轮切换销毁重建了回顾面板")
             }
-            let weeklyButton = try periodButton(weekly: true, in: host)
             let t0 = clock.now
-            try press(weeklyButton)
+            selectSegment(1, on: picker)
             drainMainQueueAndLayout(host)
             let toWeeklyMs = durationMs(from: t0, to: clock.now)
 
-            let dailyButton = try periodButton(weekly: false, in: host)
             let t1 = clock.now
-            try press(dailyButton)
+            selectSegment(0, on: picker)
             drainMainQueueAndLayout(host)
             let toDailyMs = durationMs(from: t1, to: clock.now)
 
@@ -128,7 +131,7 @@ extension RecallLayoutPreviews {
         // deleting all weekly reports while on Daily must immediately remove the old report when switching to Weekly.
         model.state.weeklyReports.removeAll()
         model.weeklyReportToOpen = nil
-        try pressPeriodButton(weekly: true, in: host)
+        selectSegment(1, on: picker)
         drainMainQueueAndLayout(host)
         guard model.weeklyReviewsListSnapshot().groups.isEmpty,
               !findAccessibleText(in: host, containing: "本周围绕多项合成主线完成阶段性交付") else {
@@ -139,7 +142,7 @@ extension RecallLayoutPreviews {
         // Deleting all daily summaries while on Weekly must immediately remove the old summary when switching back to Daily.
         model.state.dailySummaries.removeAll()
         model.dailyToOpen = nil
-        try pressPeriodButton(weekly: false, in: host)
+        selectSegment(0, on: picker)
         drainMainQueueAndLayout(host)
         guard model.dailyReviewsListSnapshot().summaries.isEmpty,
               !findAccessibleText(in: host, containing: "当天主线集中在合成主线项目") else {
@@ -163,40 +166,26 @@ extension RecallLayoutPreviews {
     }
 
     @MainActor
-    private static func pressPeriodButton(weekly: Bool, in host: NSView) throws {
-        try press(periodButton(weekly: weekly, in: host))
-    }
-
-    @MainActor
-    private static func press(_ button: any NSAccessibilityProtocol) throws {
-        guard button.accessibilityPerformPress() else {
-            throw ReviewSwitchFailure(message: "回顾切换按钮未响应")
+    private static func selectSegment(_ index: Int, on control: NSSegmentedControl) {
+        control.selectedSegment = index
+        if let action = control.action {
+            NSApp.sendAction(action, to: control.target, from: control)
         }
     }
 
     @MainActor
-    private static func periodButton(weekly: Bool, in host: NSView) throws -> any NSAccessibilityProtocol {
-        let id = weekly ? "recall.review-weekly" : "recall.review-daily"
-        let label = weekly ? RecallLocalization.both("按周", "Weekly") : RecallLocalization.both("按天", "Daily")
-        var visited: Set<ObjectIdentifier> = []
-        func search(_ object: Any) -> (any NSAccessibilityProtocol)? {
-            guard visited.insert(ObjectIdentifier(object as AnyObject)).inserted else { return nil }
-            if let ax = object as? any NSAccessibilityProtocol {
-                if ax.accessibilityRole() == .button,
-                   ax.accessibilityIdentifier() == id || ax.accessibilityLabel() == label { return ax }
-                for child in ax.accessibilityChildren() ?? [] {
-                    if let found = search(child) { return found }
-                }
+    private static func findPeriodSegmentedControl(in view: NSView) -> NSSegmentedControl? {
+        if let segmented = view as? NSSegmentedControl, segmented.segmentCount == 2, !segmented.isHidden {
+            let l0 = segmented.label(forSegment: 0) ?? ""
+            let l1 = segmented.label(forSegment: 1) ?? ""
+            if (l0.contains("按天") || l0.contains("Daily")) && (l1.contains("按周") || l1.contains("Weekly")) {
+                return segmented
             }
-            if let view = object as? NSView {
-                for child in view.subviews where !child.isHidden {
-                    if let found = search(child) { return found }
-                }
-            }
-            return nil
         }
-        guard let button = search(host) else { throw ReviewSwitchFailure(message: "未找到回顾切换按钮：\(label)") }
-        return button
+        for subview in view.subviews where !subview.isHidden {
+            if let hit = findPeriodSegmentedControl(in: subview) { return hit }
+        }
+        return nil
     }
 
     @MainActor

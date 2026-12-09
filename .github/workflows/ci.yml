@@ -40,7 +40,7 @@ jobs:
         run: swift run RecallVerifier
       - name: Render native page layouts
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: swift run RecallAppVerifier --layout-previews /tmp/recall-layout-previews
+        run: swift run RecallAppVerifier --layouts-only --layout-previews /tmp/recall-layout-previews
         timeout-minutes: 3
       - name: Upload page layout previews
         if: always()
@@ -80,7 +80,7 @@ jobs:
         run: swift run RecallVerifier
       - name: Render native page layouts with Xcode 16.2
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: swift run RecallAppVerifier --layout-previews /tmp/recall-compat-previews
+        run: swift run RecallAppVerifier --layouts-only --layout-previews /tmp/recall-compat-previews
         timeout-minutes: 3
       - name: Upload compatibility layouts
         if: always()

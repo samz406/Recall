@@ -115,7 +115,7 @@ private struct ReviewWorkspaceToolbar: View {
 
     var body: some View {
         HStack(spacing: 16) {
-            ReviewPeriodPicker(isPeriod: $period)
+            ReviewPeriodPicker(isPeriod: $period).fixedSize()
             Spacer()
             if period {
                 let count = model.weeklyReviewsListSnapshot().groups.count
@@ -322,32 +322,42 @@ private struct WeeklyHostedRoot: View {
     }
 }
 
-/// Daily / weekly switch. A segmented control is quieter than underlined text
-/// tabs and fits on the same line as the date picker.
-struct ReviewPeriodPicker: View {
+/// A native segmented control keeps keyboard navigation and selection in sync with the retained panes.
+struct ReviewPeriodPicker: NSViewRepresentable {
     @Binding var isPeriod: Bool
-    var body: some View {
-        HStack(spacing: 2) {
-            segment(RecallLocalization.both("按天", "Daily"), selected: !isPeriod) { isPeriod = false }
-                .accessibilityIdentifier("recall.review-daily")
-            segment(RecallLocalization.both("按周", "Weekly"), selected: isPeriod) { isPeriod = true }
-                .accessibilityIdentifier("recall.review-weekly")
-        }
-        .padding(2)
-        .background(RecallPalette.selected, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-        .accessibilityElement(children: .contain)
-        .accessibilityLabel(RecallLocalization.both("回顾范围", "Review range"))
+
+    func makeCoordinator() -> Coordinator { Coordinator(selection: $isPeriod) }
+
+    func makeNSView(context: Context) -> NSSegmentedControl {
+        let control = NSSegmentedControl(labels: ["", ""], trackingMode: .selectOne,
+            target: context.coordinator, action: #selector(Coordinator.selectPeriod(_:)))
+        control.controlSize = .small
+        control.segmentStyle = .rounded
+        control.selectedSegmentBezelColor = NSColor(RecallPalette.accent)
+        control.setWidth(64, forSegment: 0)
+        control.setWidth(64, forSegment: 1)
+        return control
     }
 
-    private func segment(_ title: String, selected: Bool, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Text(title)
-                .font(.system(size: 12, weight: .medium))
-                .frame(width: 64, height: 22)
-                .foregroundStyle(selected ? RecallPalette.onAccent : RecallPalette.text)
-                .background(selected ? RecallPalette.accent : Color.clear, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+    func updateNSView(_ control: NSSegmentedControl, context: Context) {
+        context.coordinator.selection = $isPeriod
+        let day = RecallLocalization.both("按天", "Daily")
+        let week = RecallLocalization.both("按周", "Weekly")
+        if control.label(forSegment: 0) != day { control.setLabel(day, forSegment: 0) }
+        if control.label(forSegment: 1) != week { control.setLabel(week, forSegment: 1) }
+        control.setAccessibilityLabel(RecallLocalization.both("回顾范围", "Review range"))
+        let segment = isPeriod ? 1 : 0
+        if control.selectedSegment != segment { control.selectedSegment = segment }
+    }
+
+    @MainActor
+    final class Coordinator: NSObject {
+        var selection: Binding<Bool>
+        init(selection: Binding<Bool>) { self.selection = selection }
+
+        @objc func selectPeriod(_ sender: NSSegmentedControl) {
+            let isWeekly = sender.selectedSegment == 1
+            if selection.wrappedValue != isWeekly { selection.wrappedValue = isWeekly }
         }
-        .buttonStyle(.plain)
-        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 }

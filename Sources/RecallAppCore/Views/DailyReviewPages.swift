@@ -118,7 +118,7 @@ struct DailySummariesView: View {
             if embedded {
                 if showsEmbeddedToolbar {
                     HStack(spacing: 16) {
-                        if let periodBinding { ReviewPeriodPicker(isPeriod: periodBinding) }
+                        if let periodBinding { ReviewPeriodPicker(isPeriod: periodBinding).fixedSize() }
                         Spacer()
                         DailySummariesActionBar(
                             selectedID: selectedIDBinding,
