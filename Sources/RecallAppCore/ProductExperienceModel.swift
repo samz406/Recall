@@ -38,8 +38,19 @@ package extension RecallAppModel {
     @discardableResult
     func setTopicLifecycle(id: String, fallbackTitle: String?, lifecycle: Topic.Lifecycle?) async -> Bool {
         let previous = state.topicRegistry.resolvedTopic(id: id, fallbackTitle: fallbackTitle)?.manualLifecycle
+        let observedEventDate: Date?
+        if lifecycle == .dormant {
+            let lookup = matterFileLookupTable()
+            observedEventDate = (lookup[id] ?? lookup[state.canonicalTopicID(id)])?.latest.date
+        } else {
+            observedEventDate = nil
+        }
         do {
-            try await store.setTopicLifecycle(id: id, fallbackTitle: fallbackTitle, lifecycle: lifecycle)
+            guard try await store.setTopicLifecycle(id: id, fallbackTitle: fallbackTitle, lifecycle: lifecycle,
+                                                    observedEventDate: observedEventDate) else {
+                noticeMessage = RecallLocalization.both("找不到这件事，请刷新后重试。", "Topic unavailable. Refresh and try again.")
+                return false
+            }
             state = await store.snapshot()
             applyTopicOverlayInPlace()
             let name = fallbackTitle ?? matterFiles.first(where: { state.canonicalTopicID($0.id) == state.canonicalTopicID(id) })?.title ?? ""

@@ -1171,6 +1171,8 @@ private struct TopicDetailContentView: View {
     @State private var hoveredTimelineID: UUID?
     @State private var dismissedMergeSuggestionIDs: Set<String> = []
     @State private var isMergingSuggestion = false
+    @State private var isShelving = false
+    @State private var shelvingFailed = false
 
     private var file: MatterFile? {
         let lookup = model.matterFileLookupTable()
@@ -1578,7 +1580,7 @@ private struct TopicDetailContentView: View {
             }
             if lifecycle == .active {
                 Button(t("先放下（已搁置）", "Shelve for now")) {
-                    Task { await model.setTopicLifecycle(id: file.id, fallbackTitle: file.title, lifecycle: .dormant) }
+                    shelve(file)
                 }
             }
             if lifecycle != .done {
@@ -1612,6 +1614,7 @@ private struct TopicDetailContentView: View {
         .menuStyle(.borderlessButton)
         .menuIndicator(.hidden)
         .fixedSize()
+        .disabled(isShelving)
         .help(t("点击更改主题状态或记录最新进展", "Change topic status or log an update"))
     }
 
@@ -2305,6 +2308,12 @@ private struct TopicDetailContentView: View {
                 Spacer(minLength: 0)
             }
 
+            if shelvingFailed && lifecycle == .active {
+                Label(t("未能放下这件事，请重试。", "Could not shelve this topic. Please retry."), systemImage: "exclamationmark.circle")
+                    .font(RecallTypography.annotation)
+                    .foregroundStyle(RecallPalette.warning)
+            }
+
             VStack(alignment: .leading, spacing: 8) {
                 if !prompts.isEmpty {
                     TopicFlowLayout(spacing: 6, lineSpacing: 6) {
@@ -2373,17 +2382,29 @@ private struct TopicDetailContentView: View {
         }
         .buttonStyle(.bordered)
         .controlSize(.regular)
-        .disabled(model.completingMatterIDs.contains(file.id))
+        .disabled(isShelving || model.completingMatterIDs.contains(file.id))
     }
 
     private func shelveButton(_ file: MatterFile) -> some View {
         Button {
-            Task { await model.setTopicLifecycle(id: file.id, fallbackTitle: file.title, lifecycle: .dormant) }
+            shelve(file)
         } label: {
-            Label(t("先放下", "Shelve"), systemImage: "pause")
+            Label(isShelving ? t("正在放下…", "Shelving…") : t("先放下", "Shelve"), systemImage: "pause")
         }
         .buttonStyle(.bordered)
         .controlSize(.regular)
+        .disabled(isShelving || model.completingMatterIDs.contains(file.id))
+    }
+
+    private func shelve(_ file: MatterFile) {
+        guard !isShelving, !model.completingMatterIDs.contains(file.id) else { return }
+        isShelving = true
+        shelvingFailed = false
+        Task {
+            let saved = await model.setTopicLifecycle(id: file.id, fallbackTitle: file.title, lifecycle: .dormant)
+            shelvingFailed = !saved
+            isShelving = false
+        }
     }
 
     private func submitQuickQuestion(for file: MatterFile) {

@@ -242,8 +242,15 @@ enum TopicRegistryVerification {
         try expect(state.topicRegistry.topic(forName: "帮助入口移除")?.title == "帮助中心入口清理", "旧名应能通过别名解析到新名称")
 
         // 先放一放（搁置）：不伪造完成更正，立即移出今天接着干，并进入已搁置分组。
-        try await store.setTopicLifecycle(id: file.id, fallbackTitle: "帮助中心入口清理", lifecycle: .dormant)
+        guard var displayed = files.first else { throw Failure(message: "缺少详情页主题") }
+        let observedEventDate = yesterday.addingTimeInterval(6 * 3600)
+        displayed.events[displayed.events.count - 1].eventAt = observedEventDate
+        let saved = try await store.setTopicLifecycle(id: file.id, fallbackTitle: "帮助中心入口清理", lifecycle: .dormant,
+                                                       observedEventDate: observedEventDate)
+        try expect(saved, "先放下应保存成功")
         state = await store.snapshot()
+        try expect(TopicListPresentation.lifecycle(for: displayed, registry: state.topicRegistry) == .dormant,
+                   "详情页已显示的进展不能立刻唤醒刚放下的主题")
         files = MatterMemoryEngine().files(in: state)
         try expect(state.matterCorrections.isEmpty, "先放一放不应伪造已完成更正")
         try expect(!LocalBriefing.resume(in: state, matters: files).contains { $0.kind == .openMatter }, "搁置后的主题不应继续出现在今天接着干")

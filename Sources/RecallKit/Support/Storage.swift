@@ -1394,16 +1394,20 @@ public actor FileMemoryStore {
 
     /// 手动调整主题生命周期（例如「先放一放」设为 `.dormant`，「恢复跟进」设为 `.active` 或 `nil`）。
     /// 不伪造完成记录、不改动原始截图与文本。
-    public func setTopicLifecycle(id: String, fallbackTitle: String? = nil, lifecycle: Topic.Lifecycle?) throws {
+    @discardableResult
+    public func setTopicLifecycle(id: String, fallbackTitle: String? = nil, lifecycle: Topic.Lifecycle?,
+                                  observedEventDate: Date? = nil) throws -> Bool {
         let before = state
         guard var target = ensureRegisteredTopic(id: id, fallbackTitle: fallbackTitle) else {
             state = before
-            return
+            return false
         }
         var registry = state.topicRegistry
         if lifecycle == .dormant {
-            let latestKnown = MatterMemoryEngine().files(in: state)
-                .first { registry.canonicalID($0.id) == registry.canonicalID(id) }?.latest.date
+            // A displayed topic already has a projection. Use the event the user saw
+            // as the automatic reopen boundary, even if the archive projection differs.
+            let latestKnown = observedEventDate ?? MatterMemoryEngine().files(in: state)
+                .first { registry.resolvedTopic(for: $0)?.id == target.id }?.latest.date
             if let latestKnown, (target.lastEventAt ?? .distantPast) < latestKnown {
                 target.lastEventAt = latestKnown
             } else if target.lastEventAt == nil {
@@ -1426,6 +1430,7 @@ public actor FileMemoryStore {
             }
         }
         do { try persistReviewState() } catch { state = before; throw error }
+        return true
     }
 
     /// 新建项目（只是分组容器，没有自己的事件）。
