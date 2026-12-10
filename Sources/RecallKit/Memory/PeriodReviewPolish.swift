@@ -120,7 +120,7 @@ extension PeriodReviewFromDaily {
         2. 归并同项目琐碎微决定：同一 project 下的零散小确认或子项可并入对应项目主线条目，减少平铺碎片；但严禁合并不同 project（如不同产品/仓库），也严禁把无关的外部阅读资料（isSourceOnly=true）与本人行动硬拼。
         3. 零丢失约束：输入的每个 index（0 到 \(draft.items.count - 1)）必须至少出现在某条输出项的 sourceIndices 中，不能静默丢弃任何条目。
         4. 去审计免责腔：删除“现有记录未提供…因此只能确认…不能据此认定…”等机械判词，直接简短陈述已确认事实与具体未完成边界；notes 严禁使用“我将…”等计划句式。
-        5. \(personalBalanceHint) overview 不超过 160 字；每条标题 3–70 字，detail 12–\(detailLimit) 字，section 只能是 progress/open/plans/notes。
+        5. \(personalBalanceHint) overview 写成 1–2 句自然连贯的整周概括（不超过 160 字，不要以“本期重点：”开头或用分号机械罗列标题）；每条标题 3–70 字，detail 12–\(detailLimit) 字，section 只能是 progress/open/plans/notes。
         输出格式：{"overview":"连贯概括","items":[{"section":"progress","title":"简洁标题","detail":"精炼正文","sourceIndices":[0,3]}]}
         """
         let text: String
@@ -187,7 +187,7 @@ extension PeriodReviewFromDaily {
                 }
             }
             guard !combinedEvidence.isEmpty,
-                  Self.mixedProjectNames(for: combinedEvidence.map(\.id), prepared: prepared).count <= 1 else {
+                  Self.strictMixedProjectNames(for: combinedEvidence.map(\.id), prepared: prepared).count <= 1 else {
                 return draft
             }
             mergedItems.append(Draft.Item(section: item.section, title: item.title, detail: item.detail, evidence: combinedEvidence))

@@ -413,7 +413,7 @@ public struct PeriodReviewFromDaily: Sendable {
         所有模板都禁止在标题和正文里使用“相关记录：、来源记录提到：、记录谈及、已有记录、已有资料性结论、另有状态记录”等机械套话，也禁止反复在段尾附加“现有记录未提供…因此只能确认…不能据此认定…”或“现有材料只有…尚无…记录”等审计免责判词；直接简洁陈述已确认结果和具体限制（如“尚未合并生产”“缺配速与距离记录”“待实机验收”）。行文涉及当前用户自身时统一使用第一人称“我”（或自然省略主语），不要自称“本人”“用户”或“用户本人”；plans 标题直接写具体行动（不必每条机械以“我将”开头），notes 与非本人资料严禁使用“我将…”等计划句式。notes 保持简洁（工作/项目模板 detail 12–60 字，其他模板 12–80 字）；overview 只概括主线成果、问题和已明确的安排，不罗列 notes。引用选能标识结论的短片段，保留全部被合并的 id，不为缩短输出漏掉覆盖。
         section 只能是 progress（成果与进展）、open（未解决问题）、plans（已明确的后续，必须是本人仍未完成的安排）、notes（值得保留的记录）。
         status 为 completed 或 cancelled 的输入不得放入 plans，kind 带“非本人”或为 reference 的输入也不得放入 plans；已完成的事写进 progress，资料与他人的安排写进 notes。
-        标题为独立完整短句（3–70字）；detail 12–\(detailLimit) 字，补充变化、结果或限制，不重复标题。overview 不超过160字。最多 \(itemLimit) 项；优先归并重复进展，不为了凑少数几项漏掉独立事项。
+        标题为独立完整短句（3–70字）；detail 严格控制在 12–\(detailLimit) 字以内（合并多日进展时注意精炼，切勿超过 \(detailLimit) 字上限），补充变化、结果或限制，不重复标题。overview 不超过160字。最多 \(itemLimit) 项；优先归并重复进展，不为了凑少数几项漏掉独立事项。
         每项给出 evidence：id 必须是输入条目 id；优先给 quoteRef 选择该条目的来源位置：title（标题）、detail（完整说明）、q1/q2/…（quotes 数组第1/2/…条）。选择真正支持结论的字段，不抄写或改写原文，由本地从所选位置还原引用。也兼容 quote，但它必须是该条目 title、detail 或 quotes 中逐字连续的片段（4–180字），不能拼接不同片段或删除否定与限定条件。合并多天或子主题时引用所有被合并的条目，不限制为六条来源。不要输出 Markdown、引用数字、置信度或算法术语。
         \(topic == nil ? "每个输入 id 恰好返回一条 coverage：used（已在某条成文的 evidence 中引用）、outOfScope（不属于当前模板），或 ephemeral（仅限单日出现的无效操作碎片：例如缺少输入或原图导致无法执行的请求、对象与原因均不明的瞬时报错或安全弹窗拦截、无结论且无后续的随手配置碎屑）。不得以 background、低频、重复或篇幅不足丢弃事项；重复内容必须合并成文并保留各 id 引用。ephemeral 严禁用于任何跨多日主题、已完成或受阻事项、明确承诺、有实质交付或学习产出的内容，也严禁用于家庭/健康/运动等生活事件；使用 ephemeral 时必须给出具体 reason 和支持判断的 quoteRef（或4–180字逐字 quote）。每条 coverage 都给出根据实际内容判断的 category=work/personal/learning/unclassified，不受输入历史标签约束。outOfScope 仅用于经内容核对确属模板之外的条目，须给出具体 reason 和支持分类的 quoteRef（或4–180字逐字 quote）；工作/项目模板纳入 work，学习模板纳入 learning；我的一周涵盖所有类别，不得使用 outOfScope。" : "")
         用户已生效的纠错要求：\(PrivacyEngine().redact(feedback))
@@ -425,8 +425,12 @@ public struct PeriodReviewFromDaily: Sendable {
     func validate(_ draft: Draft, prepared: Prepared, itemLimit: Int, detailLimit: Int, template: ReviewTemplate?, complete: Bool,
                   checkCoverage: Bool = true) throws -> Draft {
         var result = draft
+        result.overview = DirectDailyReviewEngine.fittedOverview(
+            DailySummaryContentFormatter.cleanDisplayText(draft.overview),
+            final: true
+        )
         var demotedOwnershipItems: [Draft.Item] = []
-        guard draft.overview.count <= 160, draft.items.count <= itemLimit else { throw ModelReviewError.validation(.structure) }
+        guard result.overview.count <= 160, draft.items.count <= itemLimit else { throw ModelReviewError.validation(.structure) }
         let allowed = Set((template?.sections ?? ReviewSection.allCases).map(\.rawValue))
         let rowByID = Dictionary(prepared.rows.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         for i in result.items.indices {
@@ -447,8 +451,10 @@ public struct PeriodReviewFromDaily: Sendable {
             }
             guard !kept.isEmpty else { throw ModelReviewError.validation(.evidence) }
             item.evidence = complete ? kept : Array(kept.prefix(8))
-            // Reject cross-project mashups (e.g., merging Recall and Gmaker into one misleading title).
-            if Self.mixedProjectNames(for: item.evidence.map(\.id), prepared: prepared).count > 1 {
+            // Reject cross-project mashups only for explicitly registered TopicRegistry projects.
+            // Weak inferred prefixes (like repo shorthands or model tiers) are for clustering only,
+            // never hard rejections that could fail valid merges (e.g., Gmaker + gf/Lite).
+            if Self.strictMixedProjectNames(for: item.evidence.map(\.id), prepared: prepared).count > 1 {
                 throw ModelReviewError.validation(.narrative)
             }
             var demotedToNotes = false
@@ -800,15 +806,54 @@ public struct PeriodReviewFromDaily: Sendable {
         return token
     }
 
-    static func mixedProjectNames(for rowIDs: [String], prepared: Prepared) -> [String] {
+    /// Hard cross-project conflict check: only explicitly registered `TopicRegistry` projects (`reg:`).
+    static func strictMixedProjectNames(for rowIDs: [String], prepared: Prepared) -> [String] {
         var keys = Set<String>()
         var names: [String] = []
         for id in rowIDs {
-            if let projectKey = prepared.projectKeys[id], keys.insert(projectKey).inserted {
+            if let projectKey = prepared.projectKeys[id], projectKey.hasPrefix("reg:"), keys.insert(projectKey).inserted {
                 names.append(prepared.projectNames[projectKey] ?? projectKey)
             }
         }
         return names
+    }
+
+    /// Pinpoint the exact narrative validation reason so repair calls can fix length/title/project issues in one shot.
+    static func narrativeFailureReason(
+        for item: Draft.Item,
+        candidateRowIDs: [String],
+        detailLimit: Int,
+        allowed: Set<String>,
+        prepared: Prepared
+    ) -> String? {
+        let title = DailySummaryContentFormatter.cleanDisplayText(item.title).trimmingCharacters(in: .whitespacesAndNewlines)
+        let detail = DailySummaryContentFormatter.cleanDisplayText(item.detail).trimmingCharacters(in: .whitespacesAndNewlines)
+        if !allowed.contains(item.section) {
+            return "section “\(item.section)” 不在允许栏目中，请改为 \(allowed.sorted().joined(separator: "/")) 之一。"
+        }
+        if title.count > 70 {
+            return "标题共 \(title.count) 字，超过 70 字上限，请精简为 3–70 字的完整短句。"
+        }
+        if !ReviewDigest.meaningfulTitle(title) {
+            return "标题不合规（须为 3–70 字独立短句，不含换行、链接、代码后缀或省略号），请重写标题。"
+        }
+        if detail.count > detailLimit {
+            return "正文共 \(detail.count) 字，超过 \(detailLimit) 字上限，请精简到 \(detailLimit) 字以内并保留核心结论与限制。"
+        }
+        if detail.count < 12 {
+            return "正文仅 \(detail.count) 字，少于 12 字下限，请补充具体变化、结果或限制。"
+        }
+        if !ReviewDigest.readable(detail) {
+            return "正文包含不可读标记或以省略号结尾，请改写为完整自然句。"
+        }
+        if title == detail {
+            return "正文不能与标题完全重复，请用正文补充变化、结果或限制。"
+        }
+        let mixedProjects = strictMixedProjectNames(for: candidateRowIDs, prepared: prepared)
+        if mixedProjects.count > 1 {
+            return "该条跨不同项目混写（\(mixedProjects.joined(separator: "、"))），请按各自项目拆分成独立条目。"
+        }
+        return nil
     }
 
     /// Strict anti-laziness gate for `ephemeral` receipts: only single-day, non-completed, non-blocked,
@@ -950,6 +995,8 @@ public struct PeriodReviewFromDaily: Sendable {
             let rowIDs = Set(item.evidence.map(\.id))
             if !rowIDs.isEmpty,
                let superset = progressRowIDSets.first(where: { rowIDs.isSubset(of: $0.rowIDs) }) {
+                let combinedIDs = updated.items[superset.index].evidence.map(\.id) + item.evidence.map(\.id)
+                guard Self.strictMixedProjectNames(for: combinedIDs, prepared: prepared).count <= 1 else { continue }
                 var existingPairs = Set(updated.items[superset.index].evidence.map { $0.id + "\u{1}" + $0.quote })
                 for proof in item.evidence where existingPairs.insert(proof.id + "\u{1}" + proof.quote).inserted {
                     updated.items[superset.index].evidence.append(proof)
@@ -965,6 +1012,8 @@ public struct PeriodReviewFromDaily: Sendable {
             guard matches.count == keys.count,
                   matches.allSatisfy({ planMaxDay <= $0.latestDay }),
                   let targetIndex = matches.max(by: { $0.latestDay < $1.latestDay })?.index else { continue }
+            let combinedIDs = updated.items[targetIndex].evidence.map(\.id) + item.evidence.map(\.id)
+            guard Self.strictMixedProjectNames(for: combinedIDs, prepared: prepared).count <= 1 else { continue }
             var existingPairs = Set(updated.items[targetIndex].evidence.map { $0.id + "\u{1}" + $0.quote })
             for proof in item.evidence where existingPairs.insert(proof.id + "\u{1}" + proof.quote).inserted {
                 updated.items[targetIndex].evidence.append(proof)

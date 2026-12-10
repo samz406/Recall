@@ -100,9 +100,15 @@ extension PeriodReviewFromDaily {
     /// model repair. Partial content is never published and local code never invents a narrative.
     func assessEvidence(_ original: Draft, prepared: Prepared, itemLimit: Int, detailLimit: Int,
                         template: ReviewTemplate?, complete: Bool) throws -> EvidenceAssessment {
-        guard original.overview.count <= 160, original.items.count <= itemLimit else { throw ModelReviewError.validation(.structure) }
+        var cleaned = original
+        cleaned.overview = DirectDailyReviewEngine.fittedOverview(
+            DailySummaryContentFormatter.cleanDisplayText(original.overview),
+            final: true
+        )
+        guard cleaned.overview.count <= 160, original.items.count <= itemLimit else { throw ModelReviewError.validation(.structure) }
+        let allowed = Set((template?.sections ?? ReviewSection.allCases).map(\.rawValue))
         let rows = Dictionary(uniqueKeysWithValues: prepared.rows.map { ($0.id, $0) })
-        var cleaned = original, invalid: Set<String> = [], kept: [Draft.Item] = [], rejected = 0
+        var invalid: Set<String> = [], kept: [Draft.Item] = [], rejected = 0
         var demotedOwnershipItems: [Draft.Item] = []
         var firstIssue: ModelValidationIssue?, rejections: [Rejection] = []
         for item in original.items {
@@ -129,9 +135,8 @@ extension PeriodReviewFromDaily {
                         for row in prepared.rows where PeriodReviewEvidence.quote(proof.quote, reference: nil, row: row) != nil { candidates.insert(row.id) }
                     }
                 }
-                let mixedProjects = Self.mixedProjectNames(for: candidates.sorted(), prepared: prepared)
-                let customReason: String? = mixedProjects.count > 1
-                    ? "该条跨不同项目混写（\(mixedProjects.joined(separator: "、"))），请按各自项目拆分成独立条目。"
+                let customReason: String? = issue == .narrative
+                    ? Self.narrativeFailureReason(for: item, candidateRowIDs: candidates.sorted(), detailLimit: detailLimit, allowed: allowed, prepared: prepared)
                     : nil
                 // An unscoped or empty citation requires rechecking all input rows in bounded batches.
                 invalid.formUnion(candidates.isEmpty ? Set(rows.keys) : candidates)

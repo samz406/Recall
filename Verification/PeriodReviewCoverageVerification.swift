@@ -871,6 +871,10 @@ enum PeriodReviewCoverageVerification {
             contentHash: "slack-1", ocrText: "同事说已提交 e6c200c 并推送 origin/main", textOrigin: .screenOCR)
         try expect(DirectDailyReviewEngine.isLocalWorkspaceExecutionReceipt(source: devCap, text: devCap.ocrText),
             "本机终端中的明确 commit/push 执行回执未被识别为工作区回执")
+        try expect(DirectDailyReviewEngine.isLocalWorkspaceExecutionReceipt(source: devCap, text: "五类认知演化档案新增13份Markdown并提交私有仓库main"),
+            "提交私有仓库main 与新增多份 Markdown 未被识别为工作区回执")
+        try expect(DirectDailyReviewEngine.isLocalWorkspaceExecutionReceipt(source: devCap, text: "主题筛选与下沉机制修改11个文件并补充回归验证"),
+            "明确修改文件数的本地代码改动未被识别为工作区回执")
         try expect(!DirectDailyReviewEngine.isLocalWorkspaceExecutionReceipt(source: devProposalCap, text: devProposalCap.ocrText),
             "仅含设计建议且尚无实现的内容被误识别为执行回执")
         try expect(!DirectDailyReviewEngine.isLocalWorkspaceExecutionReceipt(source: slackCap, text: slackCap.ocrText),
@@ -910,7 +914,7 @@ enum PeriodReviewCoverageVerification {
         optState.dailySummaries = [os1, os2]
 
         actor OptProbe: LLMResponding {
-            enum Mode { case polishMerge, polishBadDropFallback, inferredCrossProject }
+            enum Mode { case polishMerge, polishBadDropFallback, inferredSubmoduleMergeAndOverlongRepair }
             let mode: Mode
             var requests: [LLMRequest] = []
             init(_ mode: Mode) { self.mode = mode }
@@ -942,30 +946,31 @@ enum PeriodReviewCoverageVerification {
                 func idOf(_ s: String) -> String? {
                     rows.first { ($0["title"] as? String)?.contains(s) == true || ($0["detail"] as? String)?.contains(s) == true }?["id"] as? String
                 }
-                if mode == .inferredCrossProject {
+                if mode == .inferredSubmoduleMergeAndOverlongRepair {
                     if requests.count == 1 {
                         let o1id = idOf("侧栏改造")!, o2id = idOf("打包")!, k1id = idOf("索引重构")!, k2id = idOf("检索缓存")!
+                        // 1) Merging rows with different weak inferred prefixes (e.g. Gmaker + gf/Lite) must NOT false-fail!
+                        // 2) An overlong detail (> 180 chars) must receive exact length diagnostics in repair!
+                        let overlong = String(repeating: "检索缓存优化完成合并并验证通过，", count: 14) // 224 chars > 180
                         let out: [String: Any] = [
-                            "overview": "本周推进两个项目。",
+                            "overview": "本周推进项目交付与缓存优化。",
                             "items": [
-                                ["section": "progress", "title": "OmegaApp 侧栏与 DeltaKit 索引完成", "detail": "合并 OmegaApp 侧栏提交与 DeltaKit 索引测试通过。", "evidence": [["id": o1id, "quoteRef": "detail"], ["id": k1id, "quoteRef": "detail"]]],
+                                ["section": "progress", "title": "OmegaApp 侧栏改造与关联子模块联动提交", "detail": "OmegaApp 侧栏改造提交 e6c200c 并推送 origin/main，同步完成关联索引测试。", "evidence": [["id": o1id, "quoteRef": "detail"], ["id": k1id, "quoteRef": "detail"]]],
                                 ["section": "progress", "title": "OmegaApp 打包脚本待实机验收", "detail": "OmegaApp 打包脚本仍待补充实机验收。", "evidence": [["id": o2id, "quoteRef": "detail"]]],
-                                ["section": "progress", "title": "DeltaKit 检索缓存优化完成", "detail": "DeltaKit 检索缓存优化完成合并。", "evidence": [["id": k2id, "quoteRef": "detail"]]]
+                                ["section": "progress", "title": "DeltaKit 检索缓存优化完成", "detail": overlong, "evidence": [["id": k2id, "quoteRef": "detail"]]]
                             ],
                             "coverage": rows.map { ["id": $0["id"]!, "disposition": "used", "category": "work"] }
                         ]
                         return LLMAnswer(content: String(decoding: try JSONSerialization.data(withJSONObject: out), as: UTF8.self), citedCaptureIDs: [])
                     } else {
-                        let o1id = idOf("侧栏改造")!, k1id = idOf("索引重构")!
+                        let k2id = idOf("检索缓存")!
                         let out: [String: Any] = [
                             "overview": "",
                             "items": [
-                                ["section": "progress", "title": "OmegaApp 侧栏改造完成提交", "detail": "OmegaApp 侧栏改造提交 e6c200c 并推送 origin/main。", "evidence": [["id": o1id, "quoteRef": "detail"]]],
-                                ["section": "progress", "title": "DeltaKit 索引重构测试通过", "detail": "DeltaKit 索引重构测试通过，准备后续合并。", "evidence": [["id": k1id, "quoteRef": "detail"]]]
+                                ["section": "progress", "title": "DeltaKit 检索缓存优化完成", "detail": "DeltaKit 检索缓存优化完成合并并验证通过。", "evidence": [["id": k2id, "quoteRef": "detail"]]]
                             ],
                             "coverage": [
-                                ["id": o1id, "disposition": "used", "category": "work"],
-                                ["id": k1id, "disposition": "used", "category": "work"]
+                                ["id": k2id, "disposition": "used", "category": "work"]
                             ]
                         ]
                         return LLMAnswer(content: String(decoding: try JSONSerialization.data(withJSONObject: out), as: UTF8.self), citedCaptureIDs: [])
@@ -986,12 +991,13 @@ enum PeriodReviewCoverageVerification {
             }
         }
 
-        // E1: Inferred cross-project mashup rejected even with empty TopicRegistry, and Cursor receipt `o1` rescued as user-owned `progress` (not `reference`)!
-        let inferredProbe = OptProbe(.inferredCrossProject)
+        // E1: Weak inferred prefixes never false-fail valid submodule merges, Cursor receipt `o1` is rescued as user-owned `progress`,
+        //     and overlong `detail` gets exact char-count diagnostics in repair and recovers in 1 call!
+        let inferredProbe = OptProbe(.inferredSubmoduleMergeAndOverlongRepair)
         let inferredRes = try await engine.generate(in: optState, period: period, template: personalTemplate, responder: inferredProbe)
         let inferredLogs = await inferredProbe.log()
-        try expect(inferredLogs.count == 2 && inferredLogs[1].question.contains("OmegaApp") && inferredLogs[1].question.contains("DeltaKit"),
-            "未手动建项目时，弱项目前缀未能拦截跨项目硬拼")
+        try expect(inferredLogs.count == 2 && inferredLogs[1].question.contains("超过 180 字上限"),
+            "超长 detail 未向补齐请求给出精确字数超限提示，或弱前缀误伤了合法合并")
         let rescuedOmega = inferredRes.draft.items.first { $0.title.contains("侧栏改造") }
         try expect(rescuedOmega?.section == "progress" && rescuedOmega?.ownedByUser == true && rescuedOmega?.kind != "reference",
             "历史每日回顾中的 Cursor 提交回执未被救回为本人进展")

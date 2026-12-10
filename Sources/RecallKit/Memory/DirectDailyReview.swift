@@ -900,7 +900,7 @@ public struct DirectDailyReviewEngine: Sendable {
     }
 
     private static let workspaceCommitRegex = try! NSRegularExpression(
-        pattern: #"(?i)(?:(?:commit|提交)\s*[0-9a-f]{7,40}|推送\s*(?:origin/)?main|origin/main|合入\s*main|pr\s*#\d+[^\n]{0,12}(?:合并|合入)|git\s+push)"#
+        pattern: #"(?i)(?:(?:commit|提交)\s*[0-9a-f]{7,40}|(?:提交|推送)(?:到|至)?[^\n，。；]{0,14}(?:origin/)?main|origin/main|合入\s*main|pr\s*#\d+[^\n]{0,12}(?:合并|合入)|git\s+push|修改\s*\d+\s*个文件|新增\s*\d+\s*份\s*markdown)"#
     )
 
     /// Distinguishes concrete executed local workspace outcomes (commits, builds, tests, deploys)
@@ -928,7 +928,8 @@ public struct DirectDailyReviewEngine: Sendable {
             "build complete", "recallverifier", "集成检查通过", "集成校验通过",
             "单测通过", "测试通过", "质量校验脚本通过", "健康检查通过",
             "退出码为0", "退出码为 0", "完成滚动部署", "完成无停机滚动部署",
-            "推送到新建github仓库", "推送到github", "插件接入并完成", "完成合并并上线"
+            "推送到新建github仓库", "推送到github", "提交私有仓库", "推送私有仓库",
+            "批量翻译代码验证通过", "批量转换", "插件接入并完成", "插件接入并提供", "完成合并并上线"
         ]
         return executionMarkers.contains(where: { lower.contains($0) })
     }

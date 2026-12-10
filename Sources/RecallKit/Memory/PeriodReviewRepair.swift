@@ -158,7 +158,7 @@ extension PeriodReviewFromDaily {
                     resolved.append(.init(id: id, quote: quote))
                 }
                 let combinedIDs = merged.items[attachment.targetIndex].evidence.map(\.id) + resolved.map(\.id)
-                if validAll && Self.mixedProjectNames(for: combinedIDs, prepared: prepared).count <= 1 {
+                if validAll && Self.strictMixedProjectNames(for: combinedIDs, prepared: prepared).count <= 1 {
                     validAttachments.append((attachment.targetIndex, resolved))
                     attachedIDs.formUnion(resolved.map(\.id))
                 } else {
@@ -265,7 +265,13 @@ extension PeriodReviewFromDaily {
             if counts.contains("work") { return "work" }
             return "unclassified"
         }
-        func rankScore(_ item: Draft.Item) -> (daySpan: Int, statusRank: Int, sourceCount: Int) {
+        func rankScore(_ item: Draft.Item) -> (sectionRank: Int, daySpan: Int, statusRank: Int, sourceCount: Int) {
+            let sectionRank: Int = switch item.section {
+            case "progress": 3
+            case "plans": 2
+            case "open": 1
+            default: 0
+            }
             var days = Set<Date>()
             var bestStatus = 0
             for proof in item.evidence {
@@ -279,12 +285,13 @@ extension PeriodReviewFromDaily {
                 }
                 if rank > bestStatus { bestStatus = rank }
             }
-            return (days.count, bestStatus, item.evidence.count)
+            return (sectionRank, days.count, bestStatus, item.evidence.count)
         }
         let primaryItems = draft.items.filter { $0.section != "notes" && !isSourceOnly($0) }
         let base = primaryItems.isEmpty ? draft.items : primaryItems
         let ranked = base.enumerated().sorted { lhs, rhs in
             let l = rankScore(lhs.element), r = rankScore(rhs.element)
+            if l.sectionRank != r.sectionRank { return l.sectionRank > r.sectionRank }
             if l.daySpan != r.daySpan { return l.daySpan > r.daySpan }
             if l.statusRank != r.statusRank { return l.statusRank > r.statusRank }
             if l.sourceCount != r.sourceCount { return l.sourceCount > r.sourceCount }
@@ -325,7 +332,9 @@ extension PeriodReviewFromDaily {
         }
 
         var headlines: [String] = []
+        let maxHeadlines = template?.kind == .personal ? 4 : 5
         for item in ordered {
+            if headlines.count >= maxHeadlines { break }
             let sourceOnly = isSourceOnly(item)
             let title = sourceOnly ? item.title + RecallLocalization.both("（资料）", " (source)") : item.title
             if (headlines + [title]).joined(separator: "；").count > 140 {
