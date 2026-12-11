@@ -1197,11 +1197,19 @@ public actor FileMemoryStore {
         do { try persist() } catch { state = before; throw error }
     }
 
-    public func saveTopicGroup(_ group: MemoryTopicGroup) throws {
+    @discardableResult
+    public func saveTopicGroup(_ group: MemoryTopicGroup) throws -> (file: MatterFile, state: RecallState, backupPending: Bool) {
         let trimmedTitle = group.title.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard group.memberIDs.count >= 2, !trimmedTitle.isEmpty else { throw WeeklyReviewError.changedSources }
-        let currentFiles = MatterMemoryEngine().files(in: state)
-        guard Set(group.memberIDs).isSubset(of: Set(currentFiles.map(\.id))) else { throw WeeklyReviewError.changedSources }
+        let selectedIDs = Set(group.memberIDs)
+        guard selectedIDs.count >= 2, selectedIDs.count == group.memberIDs.count, !trimmedTitle.isEmpty,
+              !state.topicGroups.contains(where: { !selectedIDs.isDisjoint(with: $0.memberIDs) }) else {
+            throw WeeklyReviewError.changedSources
+        }
+        let baseFiles = MemoryKnowledgeEngine().files(in: state) ?? MatterMemoryEngine().sourceFiles(in: state)
+        let selectedFiles = MemoryTopicGroup.applying(state.topicGroups, to: baseFiles).filter { selectedIDs.contains($0.id) }
+        guard selectedIDs.isSubset(of: Set(selectedFiles.map(\.id))) else {
+            throw WeeklyReviewError.changedSources
+        }
 
         // Allow merging an already-merged `group:` topic with additional topics by flattening its underlying members.
         let supersededGroups = state.topicGroups.filter { group.memberIDs.contains($0.id) }
@@ -1223,20 +1231,23 @@ public actor FileMemoryStore {
 
         // Preserve work/personal privacy isolation (personal records must never leak into work reports),
         // while allowing work + learning topics (which models frequently alternate on technical work) to merge.
-        let selectedFiles = currentFiles.filter { group.memberIDs.contains($0.id) }
         let index = ReviewCategoryIndex(state: state)
-        let categories = Set(selectedFiles.map { index.category(for: $0) }.filter { $0 != .unclassified })
+        let categories = Set(selectedFiles.map { index.category(for: state.applyingTopicCompletion(to: $0)) })
         guard !(categories.contains(.personal) && categories.contains(.work)) else { throw WeeklyReviewError.noWorkScope }
-
-        let before = state
         var resolvedGroup = group
         resolvedGroup.title = trimmedTitle
+        // The visible selection may include an existing group ID rather than its flattened members.
+        guard let mergedFile = MemoryTopicGroup.applying([resolvedGroup], to: selectedFiles).first else {
+            throw WeeklyReviewError.changedSources
+        }
+
+        let before = state
         resolvedGroup.memberIDs = uniqueMembers
-        resolvedGroup.sourceIDs = Array(Set(selectedFiles.flatMap(\.evidenceIDs))).sorted { $0.uuidString < $1.uuidString }
+        resolvedGroup.sourceIDs = mergedFile.evidenceIDs
 
         // Resolve real title keys (never raw UUID strings!) so future daily reviews map old names to the merged topic.
-        let baseFiles = MemoryKnowledgeEngine().files(in: state) ?? MatterMemoryEngine().sourceFiles(in: state)
-        let memberFiles = baseFiles.filter { uniqueMembers.contains($0.id) }
+        let memberIDs = Set(uniqueMembers)
+        let memberFiles = baseFiles.filter { memberIDs.contains($0.id) }
         let primaryFile = memberFiles.max {
             $0.evidenceIDs.count == $1.evidenceIDs.count ? $0.id > $1.id : $0.evidenceIDs.count < $1.evidenceIDs.count
         }
@@ -1306,6 +1317,7 @@ public actor FileMemoryStore {
         state.topicGroups = remainingGroups + [resolvedGroup]
         invalidateGroupedReports(Set(uniqueMembers + Array(supersededIDs) + [resolvedGroup.id]))
         do { try persist() } catch { state = before; throw error }
+        return (state.applyingTopicCompletion(to: mergedFile), state, backupPending)
     }
     /// 写入主题别名（旧键 → 规范键）。合并主题时自动调用，也用于迁移。
     public func saveTopicAliases(_ aliases: [String: String]) throws {

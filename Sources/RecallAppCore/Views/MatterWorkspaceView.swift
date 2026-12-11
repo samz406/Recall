@@ -67,8 +67,8 @@ struct MatterWorkspaceView: View {
         let resolvedID: String?
         if let selectedTopicID, filtered.contains(where: { $0.id == selectedTopicID }) {
             resolvedID = selectedTopicID
-        } else if let selectedTopicID, model.matterFiles.contains(where: { $0.id == selectedTopicID }) {
-            resolvedID = selectedTopicID
+        } else if let selectedTopicID, let selected = model.matterFileLookupTable()[selectedTopicID] {
+            resolvedID = selected.id
         } else {
             resolvedID = filtered.first?.id ?? split.active.first?.id ?? allItems.first?.id
         }
@@ -1165,6 +1165,7 @@ private struct TopicDetailContentView: View {
     @State private var hoveredTimelineID: UUID?
     @State private var dismissedMergeSuggestionIDs: Set<String> = []
     @State private var isMergingSuggestion = false
+    @State private var failedMergeSuggestionID: String?
     @State private var isShelving = false
     @State private var shelvingFailed = false
 
@@ -1209,6 +1210,11 @@ private struct TopicDetailContentView: View {
                             state: model.state
                         ), !dismissedMergeSuggestionIDs.contains(mergeSuggestion.id) {
                             similarTopicMergeBanner(file: file, suggestion: mergeSuggestion)
+                            if failedMergeSuggestionID == mergeSuggestion.id {
+                                Text(t("未能合并主题，请重试。", "Could not merge these topics. Try again."))
+                                    .font(RecallTypography.annotation)
+                                    .foregroundStyle(RecallPalette.warning)
+                            }
                         }
 
                         topicSummaryCard(
@@ -1649,15 +1655,21 @@ private struct TopicDetailContentView: View {
                 .lineLimit(2)
             Spacer(minLength: 8)
             Button(isMergingSuggestion ? t("合并中…", "Merging…") : t("合并", "Merge")) {
+                guard !isMergingSuggestion, !model.isMergingTopics else { return }
                 isMergingSuggestion = true
+                failedMergeSuggestionID = nil
                 Task { @MainActor in
-                    _ = await model.mergeTopics(title: file.title, members: [file.id, suggestion.partner.id])
+                    if await model.mergeTopics(title: file.title, members: [file.id, suggestion.partner.id]) {
+                        dismissedMergeSuggestionIDs.insert(suggestion.id)
+                    } else {
+                        failedMergeSuggestionID = suggestion.id
+                    }
                     isMergingSuggestion = false
                 }
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
-            .disabled(isMergingSuggestion)
+            .disabled(isMergingSuggestion || model.isMergingTopics)
 
             Button(t("忽略", "Dismiss")) {
                 dismissedMergeSuggestionIDs.insert(suggestion.id)
@@ -1665,6 +1677,7 @@ private struct TopicDetailContentView: View {
             .buttonStyle(.plain)
             .font(RecallTypography.annotation)
             .foregroundStyle(RecallPalette.secondary)
+            .disabled(isMergingSuggestion)
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 9)

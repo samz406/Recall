@@ -93,9 +93,17 @@ enum ProductExperienceVerification {
         let original = await store.snapshot()
         let files = MatterMemoryEngine().files(in: original)
         let group = MemoryTopicGroup(title: "Atlas 接口交付", memberIDs: files.map(\.id))
-        try await store.saveTopicGroup(group)
+        let saved = try await store.saveTopicGroup(group)
         let merged = await store.snapshot()
         try expect(MatterMemoryEngine().files(in: merged).count == 1 && merged.captures.map(\.ocrText) == original.captures.map(\.ocrText), "持久化合并改写原文")
+        try expect(saved.file.id == group.id && Set(saved.file.evidenceIDs) == [a.id, b.id]
+                   && saved.state.topicGroups == merged.topicGroups, "保存成功应立即返回已提交的合并内容")
+        do {
+            try await store.saveTopicGroup(MemoryTopicGroup(title: group.title, memberIDs: files.map(\.id)))
+            throw Failure(errorDescription: "旧入口重复合并已被归组的成员")
+        } catch WeeklyReviewError.changedSources { }
+        let afterDuplicate = await store.snapshot()
+        try expect(afterDuplicate.topicGroups == merged.topicGroups, "重复合并失败后原合并应该保持不变")
         let cache = MemoryWorkspaceCache(), first = try await cache.prepare(in: original), second = try await cache.prepare(in: merged)
         try expect(first.revision != second.revision && second.matters.count == 1, "合并没有失效工作区缓存")
         let lookup = MemoryRetrievalEngine().plan(question: "Atlas 接口交付的进展是什么", state: merged, fallback: [])

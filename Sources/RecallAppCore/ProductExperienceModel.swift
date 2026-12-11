@@ -299,10 +299,23 @@ package extension RecallAppModel {
         }
     }
     func mergeTopics(title: String, members: Set<String>) async -> Bool {
-        guard members.count >= 2, members.isSubset(of: Set(matterFiles.map(\.id))) else { return false }
+        guard !isMergingTopics, members.count >= 2, members.isSubset(of: Set(matterFiles.map(\.id))) else { return false }
+        isMergingTopics = true
+        defer { isMergingTopics = false }
         let group = MemoryTopicGroup(title: title, memberIDs: Array(members))
-        do { try await store.saveTopicGroup(group); await refresh(); return true }
-        catch { recordError(error, source: "Memory", message: "合并主题失败"); return false }
+        do {
+            let saved = try await store.saveTopicGroup(group)
+            state = saved.state
+            applyTopicMergeInPlace(saved.file, replacing: members)
+            archiveBackupPending = saved.backupPending
+            scheduleIdleRecoveryMirrorRefresh()
+            noticeMessage = RecallLocalization.both("已合并为「\(saved.file.title)」。", "Merged into “\(saved.file.title)”.")
+            rebuildMatterFiles()
+            return true
+        } catch {
+            recordError(error, source: "Memory", message: "合并主题失败")
+            return false
+        }
     }
     func undoTopicMerge(_ id: String) {
         Task {

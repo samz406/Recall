@@ -208,6 +208,12 @@ public enum TopicListPresentation {
         in files: [MatterFile],
         state: RecallState
     ) -> TopicMergeSuggestion? {
+        let memberIDs = Set(state.topicGroups.flatMap(\.memberIDs))
+        let groupIDs = Set(state.topicGroups.map(\.id))
+        func isAvailable(_ id: String) -> Bool {
+            !memberIDs.contains(id) && (!id.hasPrefix("group:") || groupIDs.contains(id))
+        }
+        guard isAvailable(file.id) else { return nil }
         let sourceKey = DailyKnowledgeEngine.topicKey(file.title)
         let sourceTerms = MatterMemoryEngine.subjectTerms(file.title)
         guard !sourceKey.isEmpty, sourceTerms.count >= 2 || sourceKey.count >= 4 else { return nil }
@@ -216,7 +222,7 @@ public enum TopicListPresentation {
         let sourceCategory = categoryIndex.category(for: file)
 
         var best: (partner: MatterFile, score: Double, shared: [String])?
-        for candidate in files where candidate.id != file.id {
+        for candidate in files where candidate.id != file.id && isAvailable(candidate.id) {
             let candidateCategory = categoryIndex.category(for: candidate)
             if (sourceCategory == .personal && candidateCategory == .work)
                 || (sourceCategory == .work && candidateCategory == .personal) {

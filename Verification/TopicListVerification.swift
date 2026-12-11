@@ -322,5 +322,18 @@ enum TopicListVerification {
         try expect(suggestion?.partner.id == "topic:sim-b", "高相似标题应触发本地合并建议")
         let noPrefixMerge = TopicListPresentation.suggestedMergePartner(for: prefixOnly, in: [prefixOnly, prefixOther], state: emptyState)
         try expect(noPrefixMerge == nil, "仅共享项目前缀的不同模块主题不应误推为重复合并")
+
+        let group = MemoryTopicGroup(title: simA.title, memberIDs: [simA.id, simB.id])
+        let combined = MemoryTopicGroup.applying([group], to: [simA, simB])[0]
+        var mergedState = emptyState
+        mergedState.topicGroups = [group]
+        let staleFiles = [simA, simB, combined]
+        try expect(TopicListPresentation.suggestedMergePartner(for: simA, in: staleFiles, state: mergedState) == nil,
+                   "保存后即使旧列表还没刷新，被合并的主题也不能再次发起建议")
+        try expect(TopicListPresentation.suggestedMergePartner(for: combined, in: staleFiles, state: mergedState) == nil,
+                   "合并后的主题不能再建议合并自己的旧成员")
+        let third = makeFile("topic:sim-c", title: "半马比赛配速记录", daysAgo: 1, status: .progressed, headline: "记录配速", detail: "半马比赛配速记录")
+        try expect(TopicListPresentation.suggestedMergePartner(for: combined, in: staleFiles + [third], state: mergedState)?.partner.id == third.id,
+                   "已合并主题应仍能和未合并的独立主题追加合并")
     }
 }

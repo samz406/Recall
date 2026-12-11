@@ -412,23 +412,22 @@ extension RecallAppModel {
     }
 
     func resolveTopicFileID(topicID: UUID?, topicName: String?) -> String? {
+        let lookup = matterFileLookupTable()
         if let topicID {
             let directID = "topic:" + topicID.uuidString
-            if matterFiles.contains(where: { $0.id == directID }) { return directID }
+            if let file = lookup[directID] { return file.id }
         }
         if let topicName {
             let trimmed = topicName.trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmed.isEmpty {
                 if let registered = state.topicRegistry.topic(forName: trimmed) {
                     let regID = "topic:" + registered.id.uuidString
-                    if matterFiles.contains(where: { $0.id == regID }) { return regID }
+                    if let file = lookup[regID] { return file.id }
                 }
                 let canonical = "topic:" + DailyKnowledgeEngine.canonicalKey(trimmed, aliases: state.topicAliases)
-                if matterFiles.contains(where: { $0.id == canonical }) { return canonical }
+                if let file = lookup[canonical] { return file.id }
                 let targetKey = DailyKnowledgeEngine.topicKey(trimmed)
-                if let match = matterFiles.first(where: { DailyKnowledgeEngine.topicKey($0.title) == targetKey }) {
-                    return match.id
-                }
+                return lookup["title:" + targetKey]?.id
             }
         }
         return nil

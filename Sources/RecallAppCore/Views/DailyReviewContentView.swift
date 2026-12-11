@@ -516,7 +516,7 @@ struct TopicMergeSheet: View {
                 Button(RecallLocalization.text("合并主题")) {
                     saving = true
                     Task { if await model.mergeTopics(title: title, members: selected) { dismiss() } else { error = "未能合并：工作与个人生活主题不能混并，或列表已更新。"; }; saving = false }
-                }.buttonStyle(.borderedProminent).disabled(saving || selected.count < 2 || title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }.buttonStyle(.borderedProminent).disabled(saving || model.isMergingTopics || selected.count < 2 || title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
         }.padding(24).frame(width: 640, height: 560).interactiveDismissDisabled(saving)
         .onAppear {

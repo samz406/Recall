@@ -97,7 +97,8 @@ package final class RecallAppModel: ObservableObject {
             globalSearch.update(state, matters: matterFiles)
             todayInputsRevision &+= 1
             cachedCapturesByID = nil
-            if oldValue.topicReviews != state.topicReviews || oldValue.topicRegistry != state.topicRegistry {
+            if oldValue.topicReviews != state.topicReviews || oldValue.topicRegistry != state.topicRegistry
+                || oldValue.topicGroups != state.topicGroups {
                 mattersRevision &+= 1
                 cachedTopicCardSummaries.removeAll()
                 cachedTopicReviewsByID = nil
@@ -205,6 +206,7 @@ package final class RecallAppModel: ObservableObject {
     @Published package private(set) var isBuildingMatters = false
     @Published private(set) var matterBuildMessage: String?
     @Published package var completingMatterIDs: Set<String> = []
+    @Published var isMergingTopics = false
     @Published package private(set) var dismissingExperienceIDs: Set<String> = []
     private var matterBuildTask: Task<Void, Never>?
 
@@ -939,8 +941,24 @@ package final class RecallAppModel: ObservableObject {
             let titleKey = "title:" + DailyKnowledgeEngine.topicKey(file.title)
             table[titleKey] = table[titleKey] ?? file
         }
+        for group in state.topicGroups {
+            guard let file = table[group.id] else { continue }
+            for id in group.memberIDs {
+                table[id] = file
+                table[state.canonicalTopicID(id)] = file
+            }
+        }
         cachedMatterLookup = table
         return table
+    }
+
+    func applyTopicMergeInPlace(_ merged: MatterFile, replacing members: Set<String>) {
+        matterFiles = (matterFiles.filter { !members.contains($0.id) } + [merged]).sorted {
+            $0.latest.date == $1.latest.date ? $0.id < $1.id : $0.latest.date > $1.latest.date
+        }
+        if let opened = topicToOpen, members.contains(state.canonicalTopicID(opened)) || members.contains(opened) {
+            topicToOpen = merged.id
+        }
     }
 
     package var experienceHint: ExperienceHint? {
