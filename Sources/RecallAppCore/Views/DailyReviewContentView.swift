@@ -1,11 +1,17 @@
 import SwiftUI
 import RecallKit
 
+struct DailyEvidenceTopic {
+    let name: String
+    let detail: String
+}
+
 private struct DailyEvidenceInspection: Identifiable {
     let id = UUID()
     let title: String
     let quotes: [String]
     let sourceIDs: [UUID]
+    var topic: DailyEvidenceTopic? = nil
 }
 
 /// The report is read and corrected as one document. Rows only expose real actions.
@@ -104,10 +110,20 @@ struct DailyReviewContentView: View {
             }
         }
         .sheet(item: $inspectingEvidence) { target in
+            let sourceIDs = Set(target.sourceIDs)
+            let excludedApps = model.state.privacy.excludedBundleIdentifiers
+            let excludedIDs = Set(model.state.matterCorrections
+                .filter { $0.kind == .notMine || $0.kind == .inaccurate }
+                .flatMap(\.evidenceIDs))
+            let captures = model.state.captures.filter {
+                sourceIDs.contains($0.id) && !excludedIDs.contains($0.id)
+                    && !excludedApps.contains($0.sourceBundleIdentifier ?? "")
+            }
             DailyEvidenceSheet(
                 title: target.title,
-                quotes: target.quotes,
-                captures: model.state.captures.filter { target.sourceIDs.contains($0.id) }
+                quotes: captures.count == sourceIDs.count ? target.quotes : [],
+                captures: captures,
+                topic: target.topic
             ) { capture in
                 inspectingEvidence = nil
                 DispatchQueue.main.async { model.sourceToOpen = capture }
@@ -176,18 +192,13 @@ struct DailyReviewContentView: View {
             }
             HStack(spacing: 12) {
                 if let topicName, !topicName.isEmpty {
-                    if let topicFileID {
-                        Button {
-                            model.destination = .topic(topicFileID)
-                        } label: {
-                            Label(topicName, systemImage: "folder")
-                                .foregroundStyle(RecallPalette.secondary)
-                        }
-                        .buttonStyle(.plain)
-                        .help(RecallLocalization.both("打开所属主题详情", "Open topic details"))
-                    } else {
-                        Label(topicName, systemImage: "folder")
-                            .foregroundStyle(RecallPalette.secondary)
+                    topicButton(topicName, fileID: topicFileID) {
+                        DailyEvidenceInspection(
+                            title: item.title,
+                            quotes: item.knowledge?.quotes ?? [],
+                            sourceIDs: item.evidenceIDs,
+                            topic: DailyEvidenceTopic(name: topicName, detail: item.detail)
+                        )
                     }
                 }
                 if liveSourceCount > 0 {
@@ -237,8 +248,10 @@ struct DailyReviewContentView: View {
         }
     }
     private func ledgerRow(_ entry: DailyMatterLedgerEntry, highlighted: AttributedString?) -> some View {
-        let liveIDs = entry.evidenceIDs.filter { id in model.state.captures.contains(where: { $0.id == id }) }
-        let topicFileID = model.resolveTopicFileID(topicID: nil, topicName: entry.topic)
+        let liveIDs = model.dailyReviewsListSnapshot().liveCaptureIDs
+        let liveSourceCount = Set(entry.evidenceIDs).intersection(liveIDs).count
+        let topic = entry.topic?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let topicFileID = model.resolveTopicFileID(topicID: nil, topicName: topic)
         return VStack(alignment: .leading, spacing: 6) {
             HStack(alignment: .firstTextBaseline, spacing: 10) {
                 itemTitle(entry.title)
@@ -254,24 +267,25 @@ struct DailyReviewContentView: View {
                     .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
             }
             HStack(spacing: 12) {
-                if let topic = entry.topic, !topic.isEmpty {
-                    if let topicFileID {
-                        Button { model.destination = .topic(topicFileID) } label: {
-                            Label(topic, systemImage: "folder").foregroundStyle(RecallPalette.secondary)
-                        }.buttonStyle(.plain)
-                    } else {
-                        Label(topic, systemImage: "folder").foregroundStyle(RecallPalette.secondary)
+                if let topic, !topic.isEmpty {
+                    topicButton(topic, fileID: topicFileID) {
+                        DailyEvidenceInspection(
+                            title: entry.title,
+                            quotes: entry.quotes.map(\.text),
+                            sourceIDs: entry.evidenceIDs,
+                            topic: DailyEvidenceTopic(name: topic, detail: entry.detail)
+                        )
                     }
                 }
-                if !liveIDs.isEmpty {
+                if liveSourceCount > 0 {
                     Button {
                         inspectingEvidence = DailyEvidenceInspection(
                             title: entry.title,
                             quotes: entry.quotes.map(\.text),
-                            sourceIDs: liveIDs
+                            sourceIDs: entry.evidenceIDs
                         )
                     } label: {
-                        Text(RecallLocalization.both("\(liveIDs.count) 条来源", "\(liveIDs.count) source\(liveIDs.count == 1 ? "" : "s")"))
+                        Text(RecallLocalization.both("\(liveSourceCount) 条来源", "\(liveSourceCount) source\(liveSourceCount == 1 ? "" : "s")"))
                             .foregroundStyle(RecallPalette.accent)
                     }
                     .buttonStyle(.plain)
@@ -283,6 +297,22 @@ struct DailyReviewContentView: View {
         }
         .padding(.vertical, 2)
     }
+    private func topicButton(_ name: String, fileID: String?, fallback: @escaping () -> DailyEvidenceInspection) -> some View {
+        Button {
+            if let fileID {
+                model.destination = .topic(fileID)
+            } else {
+                inspectingEvidence = fallback()
+            }
+        } label: {
+            Label(name, systemImage: "folder").foregroundStyle(RecallPalette.accent)
+        }
+        .buttonStyle(.plain)
+        .help(fileID == nil
+              ? RecallLocalization.both("查看当天条目与来源", "View this day's entry and sources")
+              : RecallLocalization.both("打开所属主题详情", "Open topic details"))
+    }
+
     private func correctionMenu(_ item: DailySummaryItem, liveSourceCount: Int) -> some View {
         Menu {
             Button(RecallLocalization.both("纠偏这条内容…", "Feedback on this item…")) {
@@ -325,6 +355,7 @@ struct DailyEvidenceSheet: View {
     let title: String
     let quotes: [String]
     let captures: [CaptureRecord]
+    var topic: DailyEvidenceTopic? = nil
     let openCapture: (CaptureRecord) -> Void
 
     private var uniqueQuotes: [String] {
@@ -337,7 +368,8 @@ struct DailyEvidenceSheet: View {
         VStack(spacing: 0) {
             HStack(alignment: .top, spacing: 12) {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(RecallLocalization.both("来源与核对依据", "Sources and quotes")).font(.title2.weight(.semibold))
+                    Text(topic?.name ?? RecallLocalization.both("来源与核对依据", "Sources and quotes"))
+                        .font(.title2.weight(.semibold))
                     Text(title).foregroundStyle(RecallPalette.secondary).lineLimit(2)
                 }
                 Spacer()
@@ -347,6 +379,14 @@ struct DailyEvidenceSheet: View {
             Divider()
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
+                    if let topic, !topic.detail.isEmpty {
+                        Text(ReviewTextHighlight.attributed(topic.detail))
+                            .font(RecallTypography.body)
+                            .lineSpacing(5)
+                            .foregroundStyle(RecallPalette.text)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .textSelection(.enabled)
+                    }
                     if !uniqueQuotes.isEmpty {
                         VStack(alignment: .leading, spacing: 8) {
                             Text(RecallLocalization.both("逐字依据", "Verbatim quotes"))

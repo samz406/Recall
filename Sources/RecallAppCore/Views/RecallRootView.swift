@@ -3401,7 +3401,7 @@ extension RecallRootView {
         case "period", "period-stale", "period-updating", "period-stale-updating", "period-work", "period-work-empty":
             AnyView(ReviewWorkspaceView(initialPeriod: true))
         case "period-work-sources": AnyView(PeriodReviewMaterialsPreview())
-        case "topic-detail": AnyView(TopicDetailView(topicID: "topic:atlas发布流程优化", continueChat: { _ in }))
+        case "topic-detail": AnyView(TopicDetailView(topicID: "topic:atlas发布流程优化", onDismiss: {}))
         case "topics", "knowledge", "knowledge-empty", "knowledge-many", "knowledge-persona", "knowledge-persona-kept", "knowledge-persona-paused", "knowledge-persona-failed": AnyView(MatterWorkspaceView(continueChat: { _ in }))
         case "persona-evidence": AnyView(PersonaEvidenceSheet())
         case "rules": AnyView(EventRulesView())

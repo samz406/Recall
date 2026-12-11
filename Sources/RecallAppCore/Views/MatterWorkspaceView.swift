@@ -1055,13 +1055,12 @@ private struct TopicListRowView: View {
     }
 }
 
-// MARK: - Modal Sheet Entry Point (from Today / Global Search / Narrow Mode)
+// MARK: - Floating Topic Detail (from Today / Global Search / Narrow Mode)
 
 struct TopicDetailView: View {
     @EnvironmentObject private var model: RecallAppModel
-    @Environment(\.dismiss) private var dismiss
     let topicID: String
-    let continueChat: (String) -> Void
+    let onDismiss: () -> Void
     @State private var pendingProjectFor: MatterFile?
     @State private var newProjectName = ""
     @State private var pendingDelete: MatterFile?
@@ -1076,10 +1075,7 @@ struct TopicDetailView: View {
         TopicDetailContentView(
             topicID: topicID,
             embedded: false,
-            onDismiss: {
-                model.topicToOpen = nil
-                dismiss()
-            },
+            onDismiss: onDismiss,
             requestNewProject: { file in
                 newProjectName = ""
                 pendingProjectFor = file
@@ -1091,8 +1087,7 @@ struct TopicDetailView: View {
                 pendingDelete = file
             },
             onAsk: { id, question in
-                model.topicToOpen = nil
-                dismiss()
+                onDismiss()
                 if let question {
                     model.openTopicConversation(id, question: question)
                 } else {
@@ -1123,8 +1118,7 @@ struct TopicDetailView: View {
                 pendingDelete = nil
                 Task {
                     await model.deleteTopic(file)
-                    model.topicToOpen = nil
-                    dismiss()
+                    onDismiss()
                 }
             }
         } message: { _ in
@@ -2587,6 +2581,11 @@ struct TopicDetailOverlay: View {
         return min(680, max(480, 400 + CGFloat(min(count, 4)) * 64))
     }
 
+    private func close() {
+        guard model.topicToOpen == topicID else { return }
+        model.topicToOpen = nil
+    }
+
     var body: some View {
         ZStack {
             ZStack {
@@ -2595,9 +2594,9 @@ struct TopicDetailOverlay: View {
             }
             .ignoresSafeArea()
             .contentShape(Rectangle())
-            .onTapGesture { model.topicToOpen = nil }
+            .onTapGesture(perform: close)
 
-            TopicDetailView(topicID: topicID, continueChat: { _ in })
+            TopicDetailView(topicID: topicID, onDismiss: close)
                 .frame(width: 760, height: panelHeight)
                 .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
                 .overlay(
