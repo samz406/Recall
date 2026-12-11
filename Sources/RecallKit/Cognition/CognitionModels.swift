@@ -536,8 +536,11 @@ public struct CognitiveSignal: Identifiable, Codable, Hashable, Sendable {
     }
 }
 
-/// 月度认知快照：只存记录分布与认知变化计数，用于「关于我」展示本月与上月差异。
+/// 关注重心滚动快照（近 30 天 vs 前 30 天）：只存记录分布与认知变化计数，用于「思考」页展示近期重心变化。
 public struct CognitiveSnapshot: Identifiable, Codable, Hashable, Sendable {
+    public static let rollingCurrentKey = "rolling:30d:current"
+    public static let rollingPreviousKey = "rolling:30d:previous"
+
     public struct DistributionEntry: Codable, Hashable, Sendable {
         public var key: String
         public var title: String
@@ -545,20 +548,69 @@ public struct CognitiveSnapshot: Identifiable, Codable, Hashable, Sendable {
         public var entryCount: Int
         public var activeDays: Int
         public var share: Double
+        public var lastActiveDay: Date?
+        public var subtopics: [String]
+        public var targetTopicID: String?
+        public var isProjectGroup: Bool
+        public var isCompleted: Bool
 
-        public init(key: String, title: String, category: String? = nil, entryCount: Int, activeDays: Int, share: Double) {
+        public init(
+            key: String,
+            title: String,
+            category: String? = nil,
+            entryCount: Int,
+            activeDays: Int,
+            share: Double,
+            lastActiveDay: Date? = nil,
+            subtopics: [String] = [],
+            targetTopicID: String? = nil,
+            isProjectGroup: Bool = false,
+            isCompleted: Bool = false
+        ) {
             self.key = key
             self.title = title
             self.category = category
             self.entryCount = entryCount
             self.activeDays = activeDays
             self.share = share
+            self.lastActiveDay = lastActiveDay
+            self.subtopics = subtopics
+            self.targetTopicID = targetTopicID
+            self.isProjectGroup = isProjectGroup
+            self.isCompleted = isCompleted
+        }
+
+        private enum CodingKeys: String, CodingKey {
+            case key, title, category, entryCount, activeDays, share
+            case lastActiveDay, subtopics, targetTopicID, isProjectGroup, isCompleted
+        }
+
+        public init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            key = try c.decode(String.self, forKey: .key)
+            title = try c.decode(String.self, forKey: .title)
+            category = try c.decodeIfPresent(String.self, forKey: .category)
+            entryCount = try c.decode(Int.self, forKey: .entryCount)
+            activeDays = try c.decode(Int.self, forKey: .activeDays)
+            share = try c.decode(Double.self, forKey: .share)
+            lastActiveDay = try c.decodeIfPresent(Date.self, forKey: .lastActiveDay)
+            subtopics = try c.decodeIfPresent([String].self, forKey: .subtopics) ?? []
+            targetTopicID = try c.decodeIfPresent(String.self, forKey: .targetTopicID)
+            isProjectGroup = try c.decodeIfPresent(Bool.self, forKey: .isProjectGroup) ?? false
+            isCompleted = try c.decodeIfPresent(Bool.self, forKey: .isCompleted) ?? false
         }
     }
 
     public var id: String { monthKey }
     public var monthKey: String
     public var topDistributions: [DistributionEntry]
+    public var allShares: [String: Double]
+    public var allEntryCounts: [String: Int]
+    public var recordedDays: Int
+    public var totalEntryCount: Int
+    public var windowStart: Date?
+    public var windowEnd: Date?
+    public var windowDays: Int
     public var addedFocuses: [String]
     public var droppedFocuses: [String]
     public var newThreadCount: Int
@@ -567,9 +619,20 @@ public struct CognitiveSnapshot: Identifiable, Codable, Hashable, Sendable {
     public var sourceIDs: [UUID]
     public var createdAt: Date
 
+    public var isRollingWindow: Bool {
+        monthKey == Self.rollingCurrentKey || monthKey == Self.rollingPreviousKey
+    }
+
     public init(
         monthKey: String,
         topDistributions: [DistributionEntry],
+        allShares: [String: Double] = [:],
+        allEntryCounts: [String: Int] = [:],
+        recordedDays: Int = 0,
+        totalEntryCount: Int = 0,
+        windowStart: Date? = nil,
+        windowEnd: Date? = nil,
+        windowDays: Int = 30,
         addedFocuses: [String] = [],
         droppedFocuses: [String] = [],
         newThreadCount: Int = 0,
@@ -580,6 +643,13 @@ public struct CognitiveSnapshot: Identifiable, Codable, Hashable, Sendable {
     ) {
         self.monthKey = monthKey
         self.topDistributions = Array(topDistributions.prefix(5))
+        self.allShares = allShares
+        self.allEntryCounts = allEntryCounts
+        self.recordedDays = recordedDays
+        self.totalEntryCount = totalEntryCount
+        self.windowStart = windowStart
+        self.windowEnd = windowEnd
+        self.windowDays = windowDays
         self.addedFocuses = addedFocuses
         self.droppedFocuses = droppedFocuses
         self.newThreadCount = newThreadCount
@@ -587,6 +657,33 @@ public struct CognitiveSnapshot: Identifiable, Codable, Hashable, Sendable {
         self.stanceShiftCount = stanceShiftCount
         self.sourceIDs = Array(Set(sourceIDs)).sorted { $0.uuidString < $1.uuidString }
         self.createdAt = createdAt
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case monthKey, topDistributions, allShares, allEntryCounts
+        case recordedDays, totalEntryCount, windowStart, windowEnd, windowDays
+        case addedFocuses, droppedFocuses, newThreadCount, resolvedThreadCount, stanceShiftCount
+        case sourceIDs, createdAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        monthKey = try c.decode(String.self, forKey: .monthKey)
+        topDistributions = try c.decodeIfPresent([DistributionEntry].self, forKey: .topDistributions) ?? []
+        allShares = try c.decodeIfPresent([String: Double].self, forKey: .allShares) ?? [:]
+        allEntryCounts = try c.decodeIfPresent([String: Int].self, forKey: .allEntryCounts) ?? [:]
+        recordedDays = try c.decodeIfPresent(Int.self, forKey: .recordedDays) ?? 0
+        totalEntryCount = try c.decodeIfPresent(Int.self, forKey: .totalEntryCount) ?? 0
+        windowStart = try c.decodeIfPresent(Date.self, forKey: .windowStart)
+        windowEnd = try c.decodeIfPresent(Date.self, forKey: .windowEnd)
+        windowDays = try c.decodeIfPresent(Int.self, forKey: .windowDays) ?? 30
+        addedFocuses = try c.decodeIfPresent([String].self, forKey: .addedFocuses) ?? []
+        droppedFocuses = try c.decodeIfPresent([String].self, forKey: .droppedFocuses) ?? []
+        newThreadCount = try c.decodeIfPresent(Int.self, forKey: .newThreadCount) ?? 0
+        resolvedThreadCount = try c.decodeIfPresent(Int.self, forKey: .resolvedThreadCount) ?? 0
+        stanceShiftCount = try c.decodeIfPresent(Int.self, forKey: .stanceShiftCount) ?? 0
+        sourceIDs = try c.decodeIfPresent([UUID].self, forKey: .sourceIDs) ?? []
+        createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt) ?? .now
     }
 }
 
@@ -598,13 +695,40 @@ public struct CognitiveSnapshotDiff: Equatable, Sendable {
         public var currentShare: Double
         public var previousShare: Double
         public var delta: Double
+        public var entryCount: Int
+        public var activeDays: Int
+        public var previousEntryCount: Int
+        public var isNew: Bool
+        public var subtopics: [String]
+        public var targetTopicID: String?
+        public var isProjectGroup: Bool
 
-        public init(key: String, title: String, currentShare: Double, previousShare: Double, delta: Double) {
+        public init(
+            key: String,
+            title: String,
+            currentShare: Double,
+            previousShare: Double,
+            delta: Double,
+            entryCount: Int = 0,
+            activeDays: Int = 0,
+            previousEntryCount: Int = 0,
+            isNew: Bool = false,
+            subtopics: [String] = [],
+            targetTopicID: String? = nil,
+            isProjectGroup: Bool = false
+        ) {
             self.key = key
             self.title = title
             self.currentShare = currentShare
             self.previousShare = previousShare
             self.delta = delta
+            self.entryCount = entryCount
+            self.activeDays = activeDays
+            self.previousEntryCount = previousEntryCount
+            self.isNew = isNew
+            self.subtopics = subtopics
+            self.targetTopicID = targetTopicID
+            self.isProjectGroup = isProjectGroup
         }
     }
 
@@ -617,8 +741,22 @@ public struct CognitiveSnapshotDiff: Equatable, Sendable {
         self.previous = previous
         let prevByKey = Dictionary(uniqueKeysWithValues: (previous?.topDistributions ?? []).map { ($0.key, $0) })
         self.shareDeltas = current.topDistributions.map { item in
-            let prev = prevByKey[item.key]?.share ?? 0
-            return ShareDelta(key: item.key, title: item.title, currentShare: item.share, previousShare: prev, delta: item.share - prev)
+            let prevShare = previous?.allShares[item.key] ?? prevByKey[item.key]?.share ?? 0
+            let prevCount = previous?.allEntryCounts[item.key] ?? prevByKey[item.key]?.entryCount ?? 0
+            return ShareDelta(
+                key: item.key,
+                title: item.title,
+                currentShare: item.share,
+                previousShare: prevShare,
+                delta: item.share - prevShare,
+                entryCount: item.entryCount,
+                activeDays: item.activeDays,
+                previousEntryCount: prevCount,
+                isNew: previous != nil && prevCount == 0,
+                subtopics: item.subtopics,
+                targetTopicID: item.targetTopicID,
+                isProjectGroup: item.isProjectGroup
+            )
         }
     }
 }

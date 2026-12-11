@@ -836,48 +836,32 @@ public enum CognitionDetectors {
     }
 
     static func updateMonthlySnapshots(in state: inout RecallState, context: DetectorContext, now: Date = .now, calendar: Calendar = .current) {
-        let allEntries = context.userEntries
-        guard !allEntries.isEmpty else { return }
-
-        guard let currentMonthInterval = calendar.dateInterval(of: .month, for: now) else { return }
-        let prevMonthAnchor = calendar.date(byAdding: .day, value: -1, to: currentMonthInterval.start) ?? currentMonthInterval.start
-        let prevMonthInterval = calendar.dateInterval(of: .month, for: prevMonthAnchor)
-
-        var prevSnapshot: CognitiveSnapshot?
-        if let prevInterval = prevMonthInterval {
-            prevSnapshot = buildMonthSnapshot(
-                interval: prevInterval,
-                previous: nil,
-                entries: allEntries,
-                cognition: state.cognition,
-                now: now,
-                calendar: calendar
-            )
-        }
-        let currentSnapshot = buildMonthSnapshot(
-            interval: currentMonthInterval,
-            previous: prevSnapshot,
-            entries: allEntries,
-            cognition: state.cognition,
-            now: now,
-            calendar: calendar
-        )
-
-        var merged = state.cognition.snapshots.filter {
-            $0.monthKey != currentSnapshot?.monthKey && $0.monthKey != prevSnapshot?.monthKey
-        }
-        if let prevSnapshot { merged.append(prevSnapshot) }
-        if let currentSnapshot { merged.append(currentSnapshot) }
-        merged.sort { $0.monthKey > $1.monthKey }
-        state.cognition.snapshots = Array(merged.prefix(12))
+        let pair = computeRollingSnapshots(in: state, context: context, now: now, calendar: calendar)
+        var next: [CognitiveSnapshot] = []
+        if let current = pair.current { next.append(current) }
+        if let previous = pair.previous { next.append(previous) }
+        state.cognition.snapshots = next
     }
 
     public static func snapshotDiff(in state: RecallState, now: Date = .now, calendar: Calendar = .current) -> CognitiveSnapshotDiff? {
         guard state.cognition.settings.enabled else { return nil }
-        let sorted = state.cognition.snapshots.sorted { $0.monthKey > $1.monthKey }
-        guard let latest = sorted.first else { return nil }
-        let previous = sorted.dropFirst().first
-        return CognitiveSnapshotDiff(current: latest, previous: previous)
+        let (currentInterval, _) = rollingWindowIntervals(now: now, calendar: calendar)
+        if let persistedCurrent = state.cognition.snapshots.first(where: { $0.monthKey == CognitiveSnapshot.rollingCurrentKey }),
+           let persistedEnd = persistedCurrent.windowEnd,
+           calendar.isDate(persistedEnd, inSameDayAs: currentInterval.end) {
+            let persistedPrevious = state.cognition.snapshots.first(where: { $0.monthKey == CognitiveSnapshot.rollingPreviousKey })
+            return CognitiveSnapshotDiff(current: persistedCurrent, previous: persistedPrevious)
+        }
+        let context = makeContext(in: state, includeUserEntries: true)
+        let pair = computeRollingSnapshots(in: state, context: context, now: now, calendar: calendar)
+        if let current = pair.current {
+            return CognitiveSnapshotDiff(current: current, previous: pair.previous)
+        }
+        if let fallbackCurrent = state.cognition.snapshots.first(where: { $0.monthKey == CognitiveSnapshot.rollingCurrentKey }) {
+            let fallbackPrevious = state.cognition.snapshots.first(where: { $0.monthKey == CognitiveSnapshot.rollingPreviousKey })
+            return CognitiveSnapshotDiff(current: fallbackCurrent, previous: fallbackPrevious)
+        }
+        return nil
     }
 
     // MARK: - C. 观念变化 (stanceShift)
@@ -1885,63 +1869,419 @@ public enum CognitionDetectors {
         return rows.sorted { $0.day < $1.day }
     }
 
-    private static func buildMonthSnapshot(
+    private static func rollingWindowIntervals(
+        now: Date,
+        calendar: Calendar
+    ) -> (current: DateInterval, previous: DateInterval) {
+        let todayStart = calendar.startOfDay(for: now)
+        let currentEnd = calendar.date(byAdding: .day, value: 1, to: todayStart) ?? now
+        let currentStart = calendar.date(byAdding: .day, value: -29, to: todayStart) ?? todayStart
+        let previousStart = calendar.date(byAdding: .day, value: -30, to: currentStart) ?? currentStart
+        return (
+            DateInterval(start: currentStart, end: currentEnd),
+            DateInterval(start: previousStart, end: currentStart)
+        )
+    }
+
+    private struct ResolvedFocusBucket {
+        var key: String
+        var title: String
+        var isProjectGroup: Bool
+        var leafTopicID: String?
+        var leafTitle: String
+        var isLeafClosed: Bool
+    }
+
+    private struct FocusGroupResolver {
+        let state: RecallState
+        let registeredProjects: [Topic]
+        let inferredProjectPrefixes: Set<String>
+        let prefixDisplayName: [String: String]
+
+        init(state: RecallState, entriesIn60Days: [UserEntryRow]) {
+            self.state = state
+            self.registeredProjects = state.topicRegistry.topics.filter(\.isProject)
+
+            var topicsByPrefix: [String: Set<String>] = [:]
+            var displayNames: [String: String] = [:]
+            for row in entriesIn60Days {
+                let resolved = Self.resolveTopic(for: row, in: state)
+                let leafTitle = (resolved?.title ?? row.topicTitle ?? row.title).trimmingCharacters(in: .whitespacesAndNewlines)
+                guard let prefix = PeriodReviewFromDaily.leadingProjectPrefix(in: leafTitle) else { continue }
+                let lower = prefix.lowercased()
+                let signature: String
+                if let resolved {
+                    signature = "id:" + resolved.id.uuidString
+                } else {
+                    let canon = DailyKnowledgeEngine.canonicalKey(leafTitle, aliases: state.topicAliases)
+                    signature = canon.isEmpty ? DailyKnowledgeEngine.topicKey(row.title) : "key:" + canon
+                }
+                guard !signature.isEmpty else { continue }
+                topicsByPrefix[lower, default: []].insert(signature)
+                if displayNames[lower] == nil {
+                    displayNames[lower] = prefix
+                }
+            }
+            self.inferredProjectPrefixes = Set(topicsByPrefix.compactMap { $0.value.count >= 2 ? $0.key : nil })
+            self.prefixDisplayName = displayNames
+        }
+
+        private static func resolveTopic(for row: UserEntryRow, in state: RecallState) -> Topic? {
+            if let tid = row.topicID, let found = state.topicRegistry.topic(id: tid) {
+                return found
+            }
+            if let title = row.topicTitle, let found = state.topicRegistry.topic(forName: title) {
+                return found
+            }
+            return nil
+        }
+
+        func resolve(_ row: UserEntryRow) -> ResolvedFocusBucket {
+            let resolvedTopic = Self.resolveTopic(for: row, in: state)
+            let rawLeafTitle = (resolvedTopic?.title ?? row.topicTitle ?? row.title).trimmingCharacters(in: .whitespacesAndNewlines)
+            let leafTitle = rawLeafTitle.isEmpty ? row.title : rawLeafTitle
+            let rawLeafTopicID: String? = {
+                if let resolvedTopic, !resolvedTopic.isProject {
+                    return "topic:\(resolvedTopic.id.uuidString)"
+                }
+                if let tid = row.topicID {
+                    return "topic:\(tid.uuidString)"
+                }
+                let canon = DailyKnowledgeEngine.canonicalKey(leafTitle, aliases: state.topicAliases)
+                guard !canon.isEmpty else { return nil }
+                return "topic:\(canon)"
+            }()
+            let leafTopicID = rawLeafTopicID.map { state.canonicalTopicID($0) }
+            let leafClosed = CognitionDetectors.isTopicClosed(resolvedTopic)
+                || CognitionExtractor.isCompletedStatus(row.status)
+
+            if let parentID = resolvedTopic?.parentID,
+               let parent = state.topicRegistry.topic(id: parentID) {
+                return ResolvedFocusBucket(
+                    key: "project:\(parent.id.uuidString)",
+                    title: parent.title,
+                    isProjectGroup: true,
+                    leafTopicID: leafTopicID,
+                    leafTitle: leafTitle,
+                    isLeafClosed: leafClosed || CognitionDetectors.isTopicClosed(parent)
+                )
+            }
+            if let resolvedTopic, resolvedTopic.isProject {
+                return ResolvedFocusBucket(
+                    key: "project:\(resolvedTopic.id.uuidString)",
+                    title: resolvedTopic.title,
+                    isProjectGroup: true,
+                    leafTopicID: leafTopicID,
+                    leafTitle: leafTitle,
+                    isLeafClosed: CognitionDetectors.isTopicClosed(resolvedTopic)
+                )
+            }
+
+            let folded = leafTitle.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
+            let matchedProjects = registeredProjects.filter { project in
+                let name = project.title.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard name.count >= 2 else { return false }
+                let foldedName = name.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
+                return folded.hasPrefix(foldedName)
+            }
+            if matchedProjects.count == 1, let project = matchedProjects.first {
+                return ResolvedFocusBucket(
+                    key: "project:\(project.id.uuidString)",
+                    title: project.title,
+                    isProjectGroup: true,
+                    leafTopicID: leafTopicID,
+                    leafTitle: leafTitle,
+                    isLeafClosed: leafClosed || CognitionDetectors.isTopicClosed(project)
+                )
+            }
+
+            if let prefix = PeriodReviewFromDaily.leadingProjectPrefix(in: leafTitle)?.lowercased(),
+               inferredProjectPrefixes.contains(prefix) {
+                return ResolvedFocusBucket(
+                    key: "project-prefix:\(prefix)",
+                    title: prefixDisplayName[prefix] ?? prefix,
+                    isProjectGroup: true,
+                    leafTopicID: leafTopicID,
+                    leafTitle: leafTitle,
+                    isLeafClosed: leafClosed
+                )
+            }
+
+            if let resolvedTopic {
+                return ResolvedFocusBucket(
+                    key: "topic:\(resolvedTopic.id.uuidString)",
+                    title: resolvedTopic.title,
+                    isProjectGroup: false,
+                    leafTopicID: leafTopicID,
+                    leafTitle: leafTitle,
+                    isLeafClosed: leafClosed
+                )
+            }
+            if let tid = row.topicID {
+                return ResolvedFocusBucket(
+                    key: "topic:\(tid.uuidString)",
+                    title: leafTitle,
+                    isProjectGroup: false,
+                    leafTopicID: leafTopicID,
+                    leafTitle: leafTitle,
+                    isLeafClosed: leafClosed
+                )
+            }
+            let canon = DailyKnowledgeEngine.canonicalKey(leafTitle, aliases: state.topicAliases)
+            let fallbackKey = canon.isEmpty ? DailyKnowledgeEngine.topicKey(row.title) : canon
+            return ResolvedFocusBucket(
+                key: "topic:\(fallbackKey)",
+                title: leafTitle,
+                isProjectGroup: false,
+                leafTopicID: leafTopicID,
+                leafTitle: leafTitle,
+                isLeafClosed: leafClosed
+            )
+        }
+    }
+
+    private static func stripRedundantProjectPrefix(_ leafTitle: String, projectTitle: String) -> String {
+        let trimmed = leafTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        let prefix = projectTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !prefix.isEmpty,
+              trimmed.count > prefix.count,
+              trimmed.lowercased().hasPrefix(prefix.lowercased()) else {
+            return trimmed
+        }
+        let remainder = String(trimmed.dropFirst(prefix.count))
+            .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "·-_/:：")))
+        return remainder.count >= 2 ? remainder : trimmed
+    }
+
+    private static func computeRollingSnapshots(
+        in state: RecallState,
+        context: DetectorContext,
+        now: Date,
+        calendar: Calendar
+    ) -> (current: CognitiveSnapshot?, previous: CognitiveSnapshot?) {
+        let allEntries = context.userEntries
+        guard !allEntries.isEmpty else { return (nil, nil) }
+
+        let (currentInterval, previousInterval) = rollingWindowIntervals(now: now, calendar: calendar)
+        let entriesIn60Days = allEntries.filter { $0.day >= previousInterval.start && $0.day < currentInterval.end }
+        guard !entriesIn60Days.isEmpty else { return (nil, nil) }
+
+        let resolver = FocusGroupResolver(state: state, entriesIn60Days: entriesIn60Days)
+
+        // Track groups whose latest status across the full 60-day span is completed/closed so finished tasks
+        // are not mislabeled as "cooled down" focuses.
+        var latestRowByGroup: [String: (row: UserEntryRow, resolved: ResolvedFocusBucket)] = [:]
+        for row in entriesIn60Days {
+            let resolved = resolver.resolve(row)
+            if let existing = latestRowByGroup[resolved.key] {
+                if row.day >= existing.row.day {
+                    latestRowByGroup[resolved.key] = (row, resolved)
+                }
+            } else {
+                latestRowByGroup[resolved.key] = (row, resolved)
+            }
+        }
+        let completedGroupKeys = Set(latestRowByGroup.compactMap { key, pair -> String? in
+            if !pair.resolved.isProjectGroup && pair.resolved.isLeafClosed {
+                return key
+            }
+            return nil
+        })
+
+        let previousSnapshot = buildRollingWindowSnapshot(
+            key: CognitiveSnapshot.rollingPreviousKey,
+            interval: previousInterval,
+            previous: nil,
+            entries: entriesIn60Days,
+            resolver: resolver,
+            completedGroupKeys: completedGroupKeys,
+            state: state,
+            now: now,
+            calendar: calendar
+        )
+        let currentSnapshot = buildRollingWindowSnapshot(
+            key: CognitiveSnapshot.rollingCurrentKey,
+            interval: currentInterval,
+            previous: previousSnapshot,
+            entries: entriesIn60Days,
+            resolver: resolver,
+            completedGroupKeys: completedGroupKeys,
+            state: state,
+            now: now,
+            calendar: calendar
+        )
+        return (currentSnapshot, previousSnapshot)
+    }
+
+    private static func buildRollingWindowSnapshot(
+        key windowKey: String,
         interval: DateInterval,
         previous: CognitiveSnapshot?,
         entries: [UserEntryRow],
-        cognition: CognitionState,
+        resolver: FocusGroupResolver,
+        completedGroupKeys: Set<String>,
+        state: RecallState,
         now: Date,
         calendar: Calendar
     ) -> CognitiveSnapshot? {
-        let monthEntries = entries.filter { $0.day >= interval.start && $0.day < interval.end }
-        guard !monthEntries.isEmpty else { return nil }
-        let comps = calendar.dateComponents([.year, .month], from: interval.start)
-        let monthKey = String(format: "%04d-%02d", comps.year ?? 2026, comps.month ?? 1)
+        let windowEntries = entries.filter { $0.day >= interval.start && $0.day < interval.end }
+        guard !windowEntries.isEmpty else { return nil }
 
-        let grouped = Dictionary(grouping: monthEntries) { row -> String in
-            if let tid = row.topicID { return "topic:\(tid.uuidString)" }
-            return "topic:\(DailyKnowledgeEngine.topicKey(row.topicTitle ?? row.title))"
-        }
-        let total = max(1, monthEntries.count)
-        let distributions: [CognitiveSnapshot.DistributionEntry] = grouped.map { key, list in
-            let title = list.last?.topicTitle ?? list.last?.title ?? key
-            let activeDays = Set(list.map { calendar.startOfDay(for: $0.day) }).count
-            let category = list.compactMap(\.category).first
+        let cognition = state.cognition
+        let total = max(1, windowEntries.count)
+        let recordedDays = Set(windowEntries.map { calendar.startOfDay(for: $0.day) }).count
+
+        let resolvedPairs: [(row: UserEntryRow, bucket: ResolvedFocusBucket)] = windowEntries.map { ($0, resolver.resolve($0)) }
+        let grouped = Dictionary(grouping: resolvedPairs, by: { $0.bucket.key })
+
+        let allDistributions: [CognitiveSnapshot.DistributionEntry] = grouped.map { key, list in
+            let title = list.last?.bucket.title ?? key
+            let isProjectGroup = list.contains { $0.bucket.isProjectGroup }
+            let activeDays = Set(list.map { calendar.startOfDay(for: $0.row.day) }).count
+            let lastActiveDay = list.map(\.row.day).max()
+            let category = list.compactMap(\.row.category).first
+
+            // Rank leaf topics inside the group for representative subtopic labels & click-through navigation.
+            struct LeafStats {
+                var title: String
+                var topicID: String?
+                var count: Int = 0
+                var latestDay: Date = .distantPast
+                var allClosed: Bool = true
+            }
+            var leafStatsByKey: [String: LeafStats] = [:]
+            for pair in list {
+                let leafKey = pair.bucket.leafTopicID ?? pair.bucket.leafTitle.lowercased()
+                var stat = leafStatsByKey[leafKey] ?? LeafStats(title: pair.bucket.leafTitle, topicID: pair.bucket.leafTopicID)
+                stat.count += 1
+                if pair.row.day >= stat.latestDay {
+                    stat.latestDay = pair.row.day
+                    stat.title = pair.bucket.leafTitle
+                    if pair.bucket.leafTopicID != nil { stat.topicID = pair.bucket.leafTopicID }
+                }
+                if !pair.bucket.isLeafClosed {
+                    stat.allClosed = false
+                }
+                leafStatsByKey[leafKey] = stat
+            }
+            let rankedLeaves = leafStatsByKey.values.sorted { lhs, rhs in
+                if lhs.count != rhs.count { return lhs.count > rhs.count }
+                if lhs.latestDay != rhs.latestDay { return lhs.latestDay > rhs.latestDay }
+                return lhs.title.localizedStandardCompare(rhs.title) == .orderedAscending
+            }
+
+            let targetTopicID = rankedLeaves.first?.topicID
+            let subtopics: [String] = {
+                guard isProjectGroup else { return [] }
+                var seen = Set<String>()
+                var labels: [String] = []
+                for leaf in rankedLeaves {
+                    let cleaned = stripRedundantProjectPrefix(leaf.title, projectTitle: title)
+                    guard !cleaned.isEmpty,
+                          cleaned.lowercased() != title.lowercased(),
+                          seen.insert(cleaned.lowercased()).inserted else { continue }
+                    labels.append(cleaned)
+                    if labels.count >= 3 { break }
+                }
+                return labels
+            }()
+            let isCompleted = completedGroupKeys.contains(key)
+                || (!rankedLeaves.isEmpty && rankedLeaves.allSatisfy(\.allClosed))
+
             return CognitiveSnapshot.DistributionEntry(
                 key: key,
                 title: title,
                 category: category,
                 entryCount: list.count,
                 activeDays: activeDays,
-                share: Double(list.count) / Double(total)
+                share: Double(list.count) / Double(total),
+                lastActiveDay: lastActiveDay,
+                subtopics: subtopics,
+                targetTopicID: targetTopicID,
+                isProjectGroup: isProjectGroup,
+                isCompleted: isCompleted
             )
-        }.sorted {
-            $0.entryCount == $1.entryCount ? $0.title < $1.title : $0.entryCount > $1.entryCount
+        }.sorted { lhs, rhs in
+            if lhs.entryCount != rhs.entryCount { return lhs.entryCount > rhs.entryCount }
+            if lhs.activeDays != rhs.activeDays { return lhs.activeDays > rhs.activeDays }
+            let lDay = lhs.lastActiveDay ?? .distantPast
+            let rDay = rhs.lastActiveDay ?? .distantPast
+            if lDay != rDay { return lDay > rDay }
+            return lhs.title.localizedStandardCompare(rhs.title) == .orderedAscending
         }
 
-        let top5 = Array(distributions.prefix(5))
-        let currentKeys = Set(top5.map(\.key))
-        let prevKeys = Set((previous?.topDistributions ?? []).map(\.key))
-        let added = previous == nil ? [] : top5.filter { !prevKeys.contains($0.key) }.map(\.title)
-        let dropped = (previous?.topDistributions ?? []).filter { !currentKeys.contains($0.key) }.map(\.title)
+        let allShares = Dictionary(uniqueKeysWithValues: allDistributions.map { ($0.key, $0.share) })
+        let allEntryCounts = Dictionary(uniqueKeysWithValues: allDistributions.map { ($0.key, $0.entryCount) })
+
+        // Filter out single-entry one-off noise (require >= 2 entries or >= 2 active days).
+        let qualified = allDistributions.filter { $0.entryCount >= 2 || $0.activeDays >= 2 }
+        let top5 = Array(qualified.prefix(5))
+        let currentTopKeys = Set(top5.map(\.key))
+
+        let added: [String] = previous.map { prev in
+            top5.filter { (prev.allEntryCounts[$0.key] ?? 0) == 0 }.map(\.title)
+        } ?? []
+
+        let dropped: [String] = {
+            guard let previous else { return [] }
+            return previous.topDistributions.filter { prevItem in
+                guard !prevItem.isCompleted,
+                      !completedGroupKeys.contains(prevItem.key),
+                      !currentTopKeys.contains(prevItem.key) else {
+                    return false
+                }
+                let currCount = allEntryCounts[prevItem.key] ?? 0
+                let currShare = allShares[prevItem.key] ?? 0
+                if currCount == 0 { return true }
+                return (prevItem.share - currShare) >= 0.08 && currShare <= prevItem.share * 0.5
+            }
+            .prefix(4)
+            .map(\.title)
+        }()
 
         let newThreads = cognition.threads.filter {
-            guard let first = $0.mentionDays.first?.date else { return false }
-            return first >= interval.start && first < interval.end
+            $0.origin != .recurringBlocker
+                && $0.state != .dismissed
+                && ($0.mentionDays.first?.date).map { $0 >= interval.start && $0 < interval.end } == true
         }.count
         let resolvedThreads = cognition.threads.filter {
-            $0.state == .answered && $0.updatedAt >= interval.start && $0.updatedAt < interval.end
-        }.count
-        let stanceShifts = cognition.signals.filter {
-            $0.kind == .stanceShift && $0.createdAt >= interval.start && $0.createdAt < interval.end
-        }.count + cognition.stances.filter {
-            $0.supersededBy != nil && $0.day.date >= interval.start && $0.day.date < interval.end
+            $0.origin != .recurringBlocker
+                && $0.state == .answered
+                && $0.updatedAt >= interval.start
+                && $0.updatedAt < interval.end
         }.count
 
-        let sourceIDs = monthEntries.map { $0.evidence.captureID }
+        // Deduplicate stance shifts so a confirmed stanceShift signal isn't double-counted alongside its superseded stance.
+        let shiftSignals = cognition.signals.filter {
+            $0.kind == .stanceShift
+                && $0.state != .dismissed
+                && $0.state != .inaccurate
+                && $0.createdAt >= interval.start
+                && $0.createdAt < interval.end
+        }
+        let countedOldStanceIDs = Set(shiftSignals.compactMap { $0.stanceIDs.first })
+        let stanceByID = Dictionary(uniqueKeysWithValues: cognition.stances.map { ($0.id, $0) })
+        let captureDateByID = Dictionary(uniqueKeysWithValues: state.captures.map { ($0.id, $0.createdAt) })
+        let extraSupersededCount = cognition.stances.filter { stance in
+            guard let supID = stance.supersededBy, !countedOldStanceIDs.contains(stance.id) else { return false }
+            let eventDate = stanceByID[supID]?.day.date
+                ?? stance.changeReasonSourceID.flatMap { captureDateByID[$0] }
+                ?? stance.day.date
+            return eventDate >= interval.start && eventDate < interval.end
+        }.count
+        let stanceShifts = shiftSignals.count + extraSupersededCount
+
+        let sourceIDs = windowEntries.map { $0.evidence.captureID }
         return CognitiveSnapshot(
-            monthKey: monthKey,
+            monthKey: windowKey,
             topDistributions: top5,
+            allShares: allShares,
+            allEntryCounts: allEntryCounts,
+            recordedDays: recordedDays,
+            totalEntryCount: windowEntries.count,
+            windowStart: interval.start,
+            windowEnd: interval.end,
+            windowDays: 30,
             addedFocuses: added,
             droppedFocuses: dropped,
             newThreadCount: newThreads,

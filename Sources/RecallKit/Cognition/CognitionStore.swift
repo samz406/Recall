@@ -240,9 +240,11 @@ extension FileMemoryStore {
             }
         }
 
-        // 3. 检测器（新账本入库、主题合并刷新、强制触发、或距上次检测已满 7 天时运行）
+        // 3. 检测器（新账本入库、主题合并刷新、快照版本升级、强制触发、或距上次检测已满 7 天时运行）
+        let needsRollingSnapshotUpgrade = !state.dailySummaries.isEmpty
+            && !state.cognition.snapshots.contains(where: { $0.monthKey == CognitiveSnapshot.rollingCurrentKey })
         let shouldRunDetectors: Bool = {
-            if forceDetectors || didExtractAny || !verifiedRelations.isEmpty || state.cognition.needsStanceShiftRefresh { return true }
+            if forceDetectors || didExtractAny || !verifiedRelations.isEmpty || state.cognition.needsStanceShiftRefresh || needsRollingSnapshotUpgrade { return true }
             guard let lastRun = state.cognition.lastDetectorRunAt else { return true }
             return now.timeIntervalSince(lastRun) >= 7 * 86_400
         }()

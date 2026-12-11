@@ -189,6 +189,10 @@ struct ThinkingView: View {
             }
         }
 
+        RollingFocusShiftCard(onOpenThreads: {
+            showsThreadLedger = true
+        })
+
         threadsLedgerSection
     }
 
@@ -1382,72 +1386,226 @@ struct TopicStanceTimelineCard: View {
     }
 }
 
-// MARK: - About Me: Monthly Cognitive Snapshot Diff Card
+// MARK: - Thinking: Rolling 30-Day Focus & Thinking Shift Card
 
-struct MonthlyCognitionDiffCard: View {
+struct RollingFocusShiftCard: View {
     @EnvironmentObject private var model: RecallAppModel
+    var onOpenThreads: (() -> Void)? = nil
+
+    private func hasVisibleContent(_ diff: CognitiveSnapshotDiff) -> Bool {
+        !diff.shareDeltas.isEmpty
+            || !diff.current.droppedFocuses.isEmpty
+            || diff.current.newThreadCount > 0
+            || diff.current.resolvedThreadCount > 0
+            || diff.current.stanceShiftCount > 0
+    }
 
     var body: some View {
-        if let diff = CognitionDetectors.snapshotDiff(in: model.state) {
-            VStack(alignment: .leading, spacing: 12) {
-                HStack {
-                    Label(t("本月与上月的认知变化（\(diff.current.monthKey)）", "Monthly Focus & Thinking Shift (\(diff.current.monthKey))"), systemImage: "chart.bar.xaxis")
-                        .font(.system(size: 15, weight: .semibold))
-                        .foregroundStyle(RecallPalette.text)
+        if let diff = CognitionDetectors.snapshotDiff(in: model.state), hasVisibleContent(diff) {
+            let maxShare = max(diff.shareDeltas.map(\.currentShare).max() ?? 0.01, 0.01)
+            VStack(alignment: .leading, spacing: 14) {
+                HStack(alignment: .firstTextBaseline, spacing: 10) {
+                    Label(
+                        t("近 30 天关注重心与思考进展", "30-Day Focus & Thinking Shift"),
+                        systemImage: "chart.bar.xaxis"
+                    )
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(RecallPalette.text)
+
                     Spacer()
-                    Text(t("仅基于本人记录分布统计", "Based on personal record distribution"))
-                        .font(.caption2)
+
+                    Text(sampleSummary(for: diff))
+                        .font(.caption2.monospacedDigit())
                         .foregroundStyle(RecallPalette.secondary)
                 }
 
                 if !diff.shareDeltas.isEmpty {
-                    VStack(alignment: .leading, spacing: 6) {
+                    VStack(alignment: .leading, spacing: 10) {
                         ForEach(diff.shareDeltas) { item in
-                            HStack(spacing: 10) {
-                                Text(item.title)
-                                    .font(.subheadline)
-                                    .foregroundStyle(RecallPalette.text)
-                                    .lineLimit(1)
-                                Spacer()
-                                Text("\(Int((item.currentShare * 100).rounded()))%")
-                                    .font(.caption.monospacedDigit().weight(.medium))
-                                    .foregroundStyle(RecallPalette.text)
-                                if diff.previous != nil {
-                                    let deltaPct = Int((item.delta * 100).rounded())
-                                    Text(deltaPct > 0 ? "+\(deltaPct)%" : "\(deltaPct)%")
-                                        .font(.caption2.monospacedDigit())
-                                        .foregroundStyle(deltaPct > 0 ? RecallPalette.accent : (deltaPct < 0 ? RecallPalette.warning : RecallPalette.secondary))
-                                        .frame(width: 44, alignment: .trailing)
-                                }
-                            }
+                            focusRow(item, hasPrevious: diff.previous != nil, maxShare: maxShare)
                         }
                     }
                 }
 
-                HStack(spacing: 16) {
-                    Text(t("新增未决问题 \(diff.current.newThreadCount) 条", "\(diff.current.newThreadCount) new questions"))
-                    Text(t("已记下结论 \(diff.current.resolvedThreadCount) 条", "\(diff.current.resolvedThreadCount) resolved"))
-                    Text(t("观点更新 \(diff.current.stanceShiftCount) 次", "\(diff.current.stanceShiftCount) stance shifts"))
+                if !diff.current.droppedFocuses.isEmpty {
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        Text(t("较前 30 天明显降温：", "Cooled down vs. prior 30d: "))
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(RecallPalette.secondary)
+                        Text(diff.current.droppedFocuses.joined(separator: "、"))
+                            .font(.caption)
+                            .foregroundStyle(RecallPalette.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
-                .font(.caption)
-                .foregroundStyle(RecallPalette.secondary)
 
-                if !diff.current.addedFocuses.isEmpty || !diff.current.droppedFocuses.isEmpty {
-                    HStack(spacing: 12) {
-                        if !diff.current.addedFocuses.isEmpty {
-                            Text(t("较上月新进入前五：", "Newly in top 5: ") + diff.current.addedFocuses.joined(separator: "、"))
-                                .font(.caption)
-                                .foregroundStyle(RecallPalette.accent)
+                if diff.current.newThreadCount > 0 || diff.current.resolvedThreadCount > 0 || diff.current.stanceShiftCount > 0 {
+                    HStack(spacing: 8) {
+                        if diff.current.newThreadCount > 0 {
+                            progressPill(
+                                title: t("新增未决问题 \(diff.current.newThreadCount) 条", "\(diff.current.newThreadCount) new questions"),
+                                icon: "questionmark.bubble",
+                                accent: true,
+                                action: onOpenThreads
+                            )
                         }
-                        if !diff.current.droppedFocuses.isEmpty {
-                            Text(t("较上月退出前五：", "Dropped from top 5: ") + diff.current.droppedFocuses.joined(separator: "、"))
-                                .font(.caption)
-                                .foregroundStyle(RecallPalette.secondary)
+                        if diff.current.resolvedThreadCount > 0 {
+                            progressPill(
+                                title: t("已记下结论 \(diff.current.resolvedThreadCount) 条", "\(diff.current.resolvedThreadCount) resolved"),
+                                icon: "checkmark.bubble",
+                                accent: false,
+                                action: onOpenThreads
+                            )
+                        }
+                        if diff.current.stanceShiftCount > 0 {
+                            progressPill(
+                                title: t("观点更新 \(diff.current.stanceShiftCount) 次", "\(diff.current.stanceShiftCount) stance shifts"),
+                                icon: "arrow.triangle.2.circlepath",
+                                accent: false,
+                                action: nil
+                            )
                         }
                     }
                 }
             }
             .recallSurface(padding: 16)
+        }
+    }
+
+    private func sampleSummary(for diff: CognitiveSnapshotDiff) -> String {
+        let days = diff.current.recordedDays
+        let entries = diff.current.totalEntryCount
+        if diff.previous != nil {
+            if days > 0 && entries > 0 {
+                return t("对比前 30 天 · 已记录 \(days) 天 / \(entries) 条", "vs. prior 30d · \(days)d / \(entries) records")
+            }
+            return t("对比前 30 天 · 仅基于本人记录分布", "vs. prior 30d · personal records only")
+        }
+        if days > 0 && entries > 0 {
+            return t("已记录 \(days) 天 / \(entries) 条 · 仅基于本人记录分布", "\(days)d / \(entries) records · personal records only")
+        }
+        return t("仅基于本人记录分布统计", "Based on personal record distribution")
+    }
+
+    @ViewBuilder
+    private func focusRow(_ item: CognitiveSnapshotDiff.ShareDelta, hasPrevious: Bool, maxShare: Double) -> some View {
+        let content = VStack(alignment: .leading, spacing: 5) {
+            HStack(alignment: .firstTextBaseline, spacing: 10) {
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Text(item.title)
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(RecallPalette.text)
+                            .lineLimit(1)
+                        if item.targetTopicID != nil {
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 9, weight: .semibold))
+                                .foregroundStyle(RecallPalette.secondary.opacity(0.6))
+                        }
+                    }
+                    if !item.subtopics.isEmpty {
+                        Text(t("含 ", "Includes ") + item.subtopics.joined(separator: "、"))
+                            .font(.caption2)
+                            .foregroundStyle(RecallPalette.secondary)
+                            .lineLimit(1)
+                    }
+                }
+                Spacer(minLength: 8)
+                HStack(spacing: 8) {
+                    Text(metricsLabel(for: item))
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(RecallPalette.secondary)
+                    if hasPrevious {
+                        deltaBadge(for: item)
+                    }
+                }
+            }
+
+            GeometryReader { geo in
+                let ratio = min(1, max(0.04, item.currentShare / maxShare))
+                ZStack(alignment: .leading) {
+                    Capsule()
+                        .fill(RecallPalette.border.opacity(0.4))
+                    Capsule()
+                        .fill(RecallPalette.accent.opacity(item.isNew ? 0.82 : 0.62))
+                        .frame(width: geo.size.width * ratio)
+                }
+            }
+            .frame(height: 4)
+        }
+        .contentShape(Rectangle())
+
+        if let topicID = item.targetTopicID {
+            Button {
+                model.openTopicInWorkspace(topicID)
+            } label: {
+                content
+            }
+            .buttonStyle(.plain)
+            .help(t("点击跳转到「主题」查看相关记录", "Open in Topics to inspect source records"))
+        } else {
+            content
+        }
+    }
+
+    private func metricsLabel(for item: CognitiveSnapshotDiff.ShareDelta) -> String {
+        let pct = Int((item.currentShare * 100).rounded())
+        if item.activeDays > 0 && item.entryCount > 0 {
+            return t("活跃 \(item.activeDays) 天 · \(item.entryCount) 条（\(pct)%）", "\(item.activeDays)d · \(item.entryCount) (\(pct)%)")
+        }
+        return "\(pct)%"
+    }
+
+    @ViewBuilder
+    private func deltaBadge(for item: CognitiveSnapshotDiff.ShareDelta) -> some View {
+        if item.isNew {
+            Text(t("新增", "New"))
+                .font(.caption2.weight(.medium))
+                .foregroundStyle(RecallPalette.accent)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 1.5)
+                .background(RecallPalette.selected, in: Capsule())
+        } else {
+            let deltaPP = Int((item.delta * 100).rounded())
+            if deltaPP > 0 {
+                Text(t("↑ \(deltaPP) 百分点", "+\(deltaPP)pp"))
+                    .font(.caption2.monospacedDigit().weight(.medium))
+                    .foregroundStyle(RecallPalette.accent)
+                    .frame(minWidth: 56, alignment: .trailing)
+            } else if deltaPP < 0 {
+                Text(t("↓ \(abs(deltaPP)) 百分点", "-\(abs(deltaPP))pp"))
+                    .font(.caption2.monospacedDigit().weight(.medium))
+                    .foregroundStyle(RecallPalette.warning)
+                    .frame(minWidth: 56, alignment: .trailing)
+            } else {
+                Text(t("持平", "Flat"))
+                    .font(.caption2)
+                    .foregroundStyle(RecallPalette.secondary)
+                    .frame(minWidth: 56, alignment: .trailing)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func progressPill(title: String, icon: String, accent: Bool, action: (() -> Void)?) -> some View {
+        let label = HStack(spacing: 4) {
+            Image(systemName: icon)
+                .font(.caption2)
+            Text(title)
+                .font(.caption.monospacedDigit())
+        }
+        .foregroundStyle(accent ? RecallPalette.accent : RecallPalette.secondary)
+        .padding(.horizontal, 9)
+        .padding(.vertical, 4)
+        .background(accent ? RecallPalette.selected : RecallPalette.background, in: Capsule())
+
+        if let action {
+            Button(action: action) {
+                label
+            }
+            .buttonStyle(.plain)
+        } else {
+            label
         }
     }
 }

@@ -138,8 +138,6 @@ struct MemoryKnowledgeView: View {
                 discoveryInbox(pendingCandidates)
             }
 
-            MonthlyCognitionDiffCard()
-
             personalBackgroundCard
         }
         .frame(maxWidth: 960)

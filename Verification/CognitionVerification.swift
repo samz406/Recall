@@ -19,7 +19,8 @@ enum CognitionVerification {
         try await ledgerRetractionIncrementalVectorsAndTopicMerge()
         try await cognitionHintDirectAskRouteDraftReminderAndInstantEcho()
         try await noiseFilteringChurnPrinciplesOrganicShiftAndReflectionBench()
-        print("PASS: Continuous Cognitive Service (P0-P3 + Optimizations 1-8 + Thinking V2: noise/fragment/half-life filtering, architectural churn, principle distillation -> About Me promotion, goal-free organic focus shift, and local/verified thinking mirror)")
+        try await rollingFocusShiftRollupNoiseAndDeltaAccuracy()
+        print("PASS: Continuous Cognitive Service (P0-P3 + Optimizations 1-8 + Thinking V2 + Rolling 30d Focus Shift)")
     }
 
     // MARK: - Helpers
@@ -1239,6 +1240,221 @@ enum CognitionVerification {
         try expect(modelCritique.usedModel, "显式触发且有模型时应标记 usedModel == true")
         try expect(modelCritique.citedQuotes.contains("排查状态栏置灰逻辑依然报错"), "逐字核验应保留真实历史引用")
         try expect(!modelCritique.citedQuotes.contains("这是一条模型编造的虚假引用"), "逐字核验必须剔除模型编造引用")
+    }
+
+    // MARK: - 11. Rolling 30-Day Focus Shift (Project Rollup, Noise Filtering, Full-Baseline Delta & Dedup)
+
+    private static func rollingFocusShiftRollupNoiseAndDeltaAccuracy() async throws {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(identifier: "Asia/Shanghai")!
+        let now = cal.date(from: DateComponents(year: 2026, month: 12, day: 11, hour: 15))!
+
+        var state = RecallState()
+        state.cognition.settings.enabled = true
+
+        // 1. Registered project with 2 child topics
+        let projAlpha = Topic(title: "AlphaHub", isProject: true, createdAt: makeDay(55, from: now, calendar: cal))
+        let topicAlphaSync = Topic(title: "AlphaHub 同步引擎", parentID: projAlpha.id, createdAt: makeDay(50, from: now, calendar: cal))
+        let topicAlphaCache = Topic(title: "AlphaHub 离线缓存", parentID: projAlpha.id, createdAt: makeDay(20, from: now, calendar: cal))
+
+        // 2. Unregistered multi-topic prefix across 60 days (BetaOps)
+        let topicBetaPrev = Topic(title: "BetaOps 交付走查", createdAt: makeDay(45, from: now, calendar: cal))
+        let topicBetaCurr = Topic(title: "BetaOps 后台运营", createdAt: makeDay(8, from: now, calendar: cal))
+
+        // 3. Prior focus outside prior Top 5 (1 entry in prior 30d, grows to 3 entries in current 30d)
+        let topicSixthPrior = Topic(title: "检索排序调优", createdAt: makeDay(42, from: now, calendar: cal))
+        // 4. Truly new focus in current 30d (2 entries on 2 days vs tie with 2 entries on 1 day)
+        let topicTwoDays = Topic(title: "中文长线调研", createdAt: makeDay(12, from: now, calendar: cal))
+        let topicOneDayAscii = Topic(title: "AA 集中排查", createdAt: makeDay(5, from: now, calendar: cal))
+        // 5. Single-entry ASCII noise (must be filtered out of topDistributions)
+        let topicAsciiNoise = Topic(title: "A0 单次脚本测试", createdAt: makeDay(3, from: now, calendar: cal))
+
+        // 6. Prior focuses: one completed one-off (should NOT appear in droppedFocuses), one unfinished (SHOULD appear)
+        let topicDoneTask = Topic(title: "一次性旧任务", lifecycle: .done, manualLifecycle: .done, createdAt: makeDay(46, from: now, calendar: cal))
+        let topicCooledResearch = Topic(title: "持续研究方向", createdAt: makeDay(48, from: now, calendar: cal))
+
+        // Fill 3 extra prior focuses so topicSixthPrior (1 entry) is genuinely outside prior Top 5
+        let topicPriorFiller1 = Topic(title: "旧主线甲", createdAt: makeDay(52, from: now, calendar: cal))
+        let topicPriorFiller2 = Topic(title: "旧主线乙", createdAt: makeDay(52, from: now, calendar: cal))
+        let topicPriorFiller3 = Topic(title: "旧主线丙", createdAt: makeDay(52, from: now, calendar: cal))
+
+        state.topicRegistry = TopicRegistry(topics: [
+            projAlpha, topicAlphaSync, topicAlphaCache,
+            topicBetaPrev, topicBetaCurr,
+            topicSixthPrior, topicTwoDays, topicOneDayAscii, topicAsciiNoise,
+            topicDoneTask, topicCooledResearch,
+            topicPriorFiller1, topicPriorFiller2, topicPriorFiller3
+        ])
+
+        var entriesByDay: [Date: [(DailyMatterLedgerEntry, CaptureRecord)]] = [:]
+        func addEntry(daysAgo: Int, topic: Topic, status: String = "progressed", text: String) {
+            let day = makeDay(daysAgo, from: now, calendar: cal)
+            let cap = makeCapture(createdAt: day, text: text)
+            state.captures.append(cap)
+            let entry = DailyMatterLedgerEntry(
+                topic: topic.title,
+                topicID: topic.id,
+                kind: .matter,
+                status: status,
+                section: "progress",
+                title: text,
+                detail: text,
+                ownedByUser: true,
+                quotes: [DailyLedgerQuote(text: text, sourceIDs: [cap.id], speaker: "user")],
+                evidenceIDs: [cap.id],
+                occurredAt: day,
+                category: "work"
+            )
+            entriesByDay[day, default: []].append((entry, cap))
+        }
+
+        // Prior 30 days (30..59 days ago):
+        // AlphaHub: 3 entries, BetaOps: 2 entries, 持续研究方向: 3 entries, 一次性旧任务: 3 entries (completed),
+        // 旧主线甲/乙/丙: 2 entries each -> 7 focuses with >=2 entries, so 检索排序调优 (1 entry) is well outside prior Top 5!
+        for d in [50, 44, 38] { addEntry(daysAgo: d, topic: topicAlphaSync, text: "推进 AlphaHub 同步协议 \(d)") }
+        for d in [45, 36] { addEntry(daysAgo: d, topic: topicBetaPrev, text: "开展 BetaOps 交付体验走查 \(d)") }
+        for d in [48, 41, 34] { addEntry(daysAgo: d, topic: topicCooledResearch, text: "整理持续研究方向资料 \(d)") }
+        for d in [46, 40, 33] { addEntry(daysAgo: d, topic: topicDoneTask, status: "completed", text: "收尾一次性旧任务 \(d)") }
+        for d in [52, 39] { addEntry(daysAgo: d, topic: topicPriorFiller1, text: "推进旧主线甲 \(d)") }
+        for d in [51, 37] { addEntry(daysAgo: d, topic: topicPriorFiller2, text: "推进旧主线乙 \(d)") }
+        for d in [49, 35] { addEntry(daysAgo: d, topic: topicPriorFiller3, text: "推进旧主线丙 \(d)") }
+        addEntry(daysAgo: 42, topic: topicSixthPrior, text: "初步分析检索排序权重")
+
+        // Current 30 days (0..29 days ago):
+        // AlphaHub: 4 entries (2 sync + 2 cache)
+        addEntry(daysAgo: 20, topic: topicAlphaSync, text: "优化 AlphaHub 同步增量索引")
+        addEntry(daysAgo: 14, topic: topicAlphaSync, text: "修复 AlphaHub 同步冲突")
+        addEntry(daysAgo: 10, topic: topicAlphaCache, text: "设计 AlphaHub 离线缓存分片")
+        addEntry(daysAgo: 4, topic: topicAlphaCache, text: "验证 AlphaHub 离线缓存命中率")
+        // BetaOps: 2 entries (rolls up with prior BetaOps 交付走查!)
+        addEntry(daysAgo: 8, topic: topicBetaCurr, text: "巡检 BetaOps 后台运营指标")
+        addEntry(daysAgo: 2, topic: topicBetaCurr, text: "优化 BetaOps 后台运营看板")
+        // 检索排序调优: 3 entries (was #8 in prior 30d with 1 entry -> NOT new!)
+        for d in [15, 9, 1] { addEntry(daysAgo: d, topic: topicSixthPrior, text: "迭代检索排序调优实验 \(d)") }
+        // Tie test: 2 entries on 2 days (中文长线调研) vs 2 entries on 1 day (AA 集中排查)
+        addEntry(daysAgo: 12, topic: topicTwoDays, text: "推进中文长线调研第一阶段")
+        addEntry(daysAgo: 6, topic: topicTwoDays, text: "推进中文长线调研第二阶段")
+        addEntry(daysAgo: 5, topic: topicOneDayAscii, text: "上午集中处理 AA 排查一")
+        addEntry(daysAgo: 5, topic: topicOneDayAscii, text: "下午集中处理 AA 排查二")
+        // Single-entry ASCII noise (1 entry, 1 day) -> must be excluded from topDistributions
+        addEntry(daysAgo: 3, topic: topicAsciiNoise, text: "临时跑一次 A0 单次脚本测试")
+
+        for (day, pairs) in entriesByDay.sorted(by: { $0.key < $1.key }) {
+            state.dailySummaries.append(makeSummary(day: day, entries: pairs.map(\.0), captures: pairs.map(\.1)))
+        }
+
+        // Stance shift deduplication test: 1 confirmed stanceShift signal + its superseded old stance must count as 1, not 2
+        let oldStanceID = UUID()
+        let newStanceID = UUID()
+        let evCap = state.captures.last!
+        let ev = try makeEvidence(capture: evCap, in: state)
+        state.cognition.stances = [
+            StanceSnapshot(
+                id: oldStanceID,
+                subjectKey: "topic:test-stance",
+                subjectLabel: "缓存策略",
+                statement: "先前认为必须全量常驻内存",
+                kind: .judgment,
+                day: LocalDay(makeDay(18, from: now, calendar: cal), timeZone: cal.timeZone),
+                evidence: [ev],
+                supersededBy: newStanceID,
+                createdAt: makeDay(18, from: now, calendar: cal)
+            ),
+            StanceSnapshot(
+                id: newStanceID,
+                subjectKey: "topic:test-stance",
+                subjectLabel: "缓存策略",
+                statement: "现在改为按需分层加载",
+                kind: .judgment,
+                day: LocalDay(makeDay(3, from: now, calendar: cal), timeZone: cal.timeZone),
+                evidence: [ev],
+                createdAt: makeDay(3, from: now, calendar: cal)
+            )
+        ]
+        state.cognition.signals = [
+            CognitiveSignal(
+                kind: .stanceShift,
+                subjectKey: "stance:test-stance",
+                headline: "缓存策略判断变化",
+                body: "从全量常驻改为分层加载",
+                question: "原因是什么？",
+                whyShown: "synthetic",
+                evidence: [ev],
+                stanceIDs: [oldStanceID, newStanceID],
+                score: 1.2,
+                inputStamp: "stamp",
+                createdAt: makeDay(3, from: now, calendar: cal),
+                expiresAt: now.addingTimeInterval(7 * 86_400),
+                state: .answered
+            )
+        ]
+
+        CognitionDetectors.updateMonthlySnapshots(in: &state, now: now, calendar: cal)
+        guard let diff = CognitionDetectors.snapshotDiff(in: state, now: now, calendar: cal) else {
+            throw Failure(errorDescription: "滚动 30 天快照对比不应为 nil")
+        }
+
+        try expect(diff.current.monthKey == CognitiveSnapshot.rollingCurrentKey, "当前快照应为滚动 30 天键")
+        try expect(diff.previous?.monthKey == CognitiveSnapshot.rollingPreviousKey, "对比快照应为前 30 天键")
+        try expect(diff.current.totalEntryCount == 14, "近 30 天总记录数应包含全部条目（含单次项），实际 \(diff.current.totalEntryCount)")
+
+        // 1. Registered project rollup & subtopic stripping
+        guard let alpha = diff.shareDeltas.first(where: { $0.title == "AlphaHub" }) else {
+            throw Failure(errorDescription: "AlphaHub 子主题应聚合到项目行")
+        }
+        try expect(alpha.isProjectGroup && alpha.entryCount == 4 && alpha.activeDays == 4, "AlphaHub 应聚合 4 条 / 4 天")
+        try expect(alpha.subtopics.contains("同步引擎") && alpha.subtopics.contains("离线缓存"), "AlphaHub 子项应剥离冗余项目前缀，实际 \(alpha.subtopics)")
+        try expect(alpha.targetTopicID != nil, "项目聚合行应提供可跳转的子主题 ID")
+        try expect(!alpha.isNew && alpha.previousEntryCount == 3, "AlphaHub 在前 30 天已有 3 条记录，不应标为新增")
+
+        // 2. Cross-window inferred prefix rollup (BetaOps)
+        guard let beta = diff.shareDeltas.first(where: { $0.title == "BetaOps" }) else {
+            throw Failure(errorDescription: "跨窗口同前缀主题 BetaOps 应自动聚合")
+        }
+        try expect(!beta.isNew && beta.previousEntryCount == 2, "BetaOps 在前 30 天已有 2 条，跨窗口归并后不应误判为新增")
+
+        // 3. Full-baseline delta accuracy (item outside prior Top 5 must NOT be treated as 0% / New)
+        guard let sixth = diff.shareDeltas.first(where: { $0.title == "检索排序调优" }) else {
+            throw Failure(errorDescription: "检索排序调优应进入近 30 天主力列表")
+        }
+        try expect(!sixth.isNew && sixth.previousEntryCount == 1 && sixth.previousShare > 0, "前 30 天排第 5 名之外的主题也应精确计算基线占比，而非当作 0% 新增")
+
+        // 4. Noise filtering & activeDays tie-breaking over ASCII alphabetical order
+        try expect(!diff.shareDeltas.contains(where: { $0.title == "A0 单次脚本测试" }), "仅 1 条 1 天的英文开头噪音不应进入主力列表")
+        let idxTwoDays = diff.shareDeltas.firstIndex(where: { $0.title == "中文长线调研" })
+        let idxOneDayAscii = diff.shareDeltas.firstIndex(where: { $0.title == "AA 集中排查" })
+        try expect(idxTwoDays != nil, "2 条 2 天的中文主题应上榜")
+        if let i2 = idxTwoDays, let i1 = idxOneDayAscii {
+            try expect(i2 < i1, "同为 2 条记录时，活跃 2 天的中文主题必须排在活跃 1 天的英文开头主题之前")
+        }
+
+        // 5. Completed one-off tasks must not pollute droppedFocuses
+        try expect(diff.current.droppedFocuses.contains("持续研究方向"), "未完成且前 30 天主力归零的方向应进入降温列表")
+        try expect(!diff.current.droppedFocuses.contains("一次性旧任务"), "已标记完成的旧任务不应误报为降温")
+
+        // 6. Stance shift deduplication
+        try expect(diff.current.stanceShiftCount == 1, "已确认的观点变化信号与 superseded 旧观点不得重复计数，实际 \(diff.current.stanceShiftCount)")
+
+        // 7. Legacy Codable compatibility
+        let legacyJSON = """
+        {
+          "monthKey": "2026-11",
+          "topDistributions": [
+            {"key": "topic:legacy", "title": "旧主题", "entryCount": 3, "activeDays": 2, "share": 0.5}
+          ],
+          "addedFocuses": [],
+          "droppedFocuses": [],
+          "newThreadCount": 1,
+          "resolvedThreadCount": 0,
+          "stanceShiftCount": 0,
+          "sourceIDs": [],
+          "createdAt": "2026-11-30T10:00:00Z"
+        }
+        """
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let decodedLegacy = try decoder.decode(CognitiveSnapshot.self, from: Data(legacyJSON.utf8))
+        try expect(decodedLegacy.monthKey == "2026-11" && decodedLegacy.topDistributions.count == 1, "旧版月度快照 JSON 必须保持向后兼容解码")
     }
 
     private static func makeEvidence(capture: CaptureRecord, in state: RecallState) throws -> MemoryEvidence {

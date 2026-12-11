@@ -593,16 +593,37 @@ public struct MemoryReadTools: Sendable {
 
         if let diff = CognitionDetectors.snapshotDiff(in: state, calendar: calendar) {
             let validSnapSources = diff.current.sourceIDs.filter { allowedIDs.contains($0) }
-            if !validSnapSources.isEmpty {
-                let topText = diff.current.topDistributions.map { "\($0.title) \(Int(($0.share * 100).rounded()))%（\($0.activeDays)天）" }.joined(separator: "、")
-                let addedText = diff.current.addedFocuses.isEmpty ? "" : "；较上月新增关注：" + diff.current.addedFocuses.joined(separator: "、")
-                let droppedText = diff.current.droppedFocuses.isEmpty ? "" : "；较上月减少关注：" + diff.current.droppedFocuses.joined(separator: "、")
+            if !validSnapSources.isEmpty,
+               (!diff.shareDeltas.isEmpty || !diff.current.droppedFocuses.isEmpty || diff.current.newThreadCount > 0 || diff.current.resolvedThreadCount > 0 || diff.current.stanceShiftCount > 0) {
+                let topText = diff.shareDeltas.map { item -> String in
+                    let pct = Int((item.currentShare * 100).rounded())
+                    let sub = item.subtopics.isEmpty ? "" : "（含" + item.subtopics.prefix(2).joined(separator: "、") + "）"
+                    let deltaPart: String = {
+                        guard diff.previous != nil else { return "" }
+                        if item.isNew { return "，新增" }
+                        let deltaPP = Int((item.delta * 100).rounded())
+                        if deltaPP > 0 { return "，↑\(deltaPP)百分点" }
+                        if deltaPP < 0 { return "，↓\(abs(deltaPP))百分点" }
+                        return "，持平"
+                    }()
+                    return "\(item.title)\(sub) \(pct)%（活跃\(item.activeDays)天/\(item.entryCount)条\(deltaPart)）"
+                }.joined(separator: "、")
+                let droppedText = diff.current.droppedFocuses.isEmpty ? "" : "；较前30天明显降温：" + diff.current.droppedFocuses.joined(separator: "、")
+                var progressParts: [String] = []
+                if diff.current.newThreadCount > 0 { progressParts.append("新增未决问题 \(diff.current.newThreadCount) 条") }
+                if diff.current.resolvedThreadCount > 0 { progressParts.append("已记下结论 \(diff.current.resolvedThreadCount) 条") }
+                if diff.current.stanceShiftCount > 0 { progressParts.append("观点更新 \(diff.current.stanceShiftCount) 次") }
+                let progressText = progressParts.isEmpty ? "" : "。" + progressParts.joined(separator: "，")
+                let samplePrefix = diff.current.recordedDays > 0
+                    ? "近30天（已记录\(diff.current.recordedDays)天/\(diff.current.totalEntryCount)条）"
+                    : "近30天"
+                let mainPart = topText.isEmpty ? "" : "主要关注：\(topText)"
                 let snapID = UUID(uuidString: String(CognitionHash.sha256("snap:" + diff.current.monthKey).prefix(8)) + "-0000-4000-8000-000000000001") ?? UUID()
                 entries.append(InterpretedEvidence.Entry(
                     id: snapID,
                     day: calendar.startOfDay(for: diff.current.createdAt),
-                    label: "月度记录分布",
-                    text: "\(diff.current.monthKey) 记录分布前五：\(topText)\(addedText)\(droppedText)。新增问题线 \(diff.current.newThreadCount) 条，已有结论 \(diff.current.resolvedThreadCount) 条。",
+                    label: "近30天记录分布",
+                    text: "\(samplePrefix)\(mainPart)\(droppedText)\(progressText)。",
                     sourceIDs: Array(validSnapSources.prefix(12))
                 ))
             }
