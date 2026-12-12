@@ -20,6 +20,41 @@ private extension View {
     }
 }
 
+private struct WeeklyReviewSkeleton: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    let isActive: Bool
+    private static let widths: [CGFloat] = [1, 0.82, 0.9, 0.55, 0.92, 0.72]
+
+    var body: some View {
+        Group {
+            if isActive && !reduceMotion {
+                TimelineView(.animation(minimumInterval: 1.0 / 20)) { context in
+                    lines(elapsed: context.date.timeIntervalSinceReferenceDate)
+                }
+            } else {
+                lines(elapsed: nil)
+            }
+        }
+        .padding(.vertical, 16)
+        .accessibilityHidden(true)
+    }
+
+    private func lines(elapsed: TimeInterval?) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            ForEach(Self.widths.indices, id: \.self) { index in
+                // Stagger the pulse down the page without moving the text layout.
+                let opacity: Double = elapsed.map { time in
+                    0.7 + 0.3 * cos((time - Double(index) * 0.16) * Double.pi)
+                } ?? 1
+                Capsule().fill(RecallPalette.border)
+                    .scaleEffect(x: Self.widths[index], y: 1, anchor: .leading)
+                    .frame(height: 7)
+                    .opacity(opacity)
+            }
+        }
+    }
+}
+
 struct WeeklyReviewView: View {
     @EnvironmentObject private var model: RecallAppModel
     @State private var template = ReviewTemplate(kind: .personal)
@@ -594,6 +629,14 @@ struct WeeklyReviewView: View {
             case .fillingDays, .queued: true
             }
         }
+
+        var animatesSkeleton: Bool {
+            switch self {
+            case .task(let task): task.isRunning && !task.isCancelling
+            case .fillingDays: true
+            case .queued: false
+            }
+        }
     }
 
     private func activity(for key: String) -> ReviewActivity? {
@@ -694,20 +737,11 @@ struct WeeklyReviewView: View {
                 Text(RecallLocalization.both("这份回顾尚未生成。", "This review has not been generated."))
                     .foregroundStyle(RecallPalette.secondary)
             }
-            if activity?.isPending == true { reviewSkeleton }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-    }
-
-    private var reviewSkeleton: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            ForEach([1.0, 0.82, 0.9, 0.55, 0.92, 0.72], id: \.self) { fraction in
-                Capsule().fill(RecallPalette.border).scaleEffect(x: CGFloat(fraction), y: 1, anchor: .leading)
-                    .frame(height: 7)
+            if let activity, activity.isPending {
+                WeeklyReviewSkeleton(isActive: activity.animatesSkeleton)
             }
         }
-        .padding(.vertical, 16)
-        .accessibilityHidden(true)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private var emptyState: some View {
@@ -732,8 +766,8 @@ struct WeeklyReviewView: View {
                 Label(RecallLocalization.both("来源已变化，旧正文已隐藏。", "Sources changed. The previous text is hidden."),
                       systemImage: "exclamationmark.circle")
                     .font(.callout).foregroundStyle(RecallPalette.warning)
-                if activity?.isPending == true {
-                    reviewSkeleton
+                if let activity, activity.isPending {
+                    WeeklyReviewSkeleton(isActive: activity.animatesSkeleton)
                 } else if !hasRetry {
                     Button(RecallLocalization.both("更新回顾", "Update review")) { regenerate(report) }
                         .buttonStyle(.borderedProminent)
