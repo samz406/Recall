@@ -176,6 +176,8 @@ public struct StanceSnapshot: Identifiable, Codable, Hashable, Sendable {
     public var changeReasonSourceID: UUID?
     public var verifiedAt: Date?
     public var verificationNote: String?
+    /// Only an explicit retrospective links an outcome to a judgment. No copied note text.
+    public var reviewSourceID: UUID? = nil
     public var createdAt: Date
 
     public init(
@@ -223,7 +225,7 @@ public struct StanceSnapshot: Identifiable, Codable, Hashable, Sendable {
         case certainty, hasAlternatives, alternativesVerifiedByModel
         case day, evidence, originSummaryIDs
         case supersededBy, changeReason, changeReasonSourceID
-        case verifiedAt, verificationNote, createdAt
+        case verifiedAt, verificationNote, reviewSourceID, createdAt
     }
 
     public init(from decoder: Decoder) throws {
@@ -244,6 +246,7 @@ public struct StanceSnapshot: Identifiable, Codable, Hashable, Sendable {
         changeReason = try c.decodeIfPresent(String.self, forKey: .changeReason)
         changeReasonSourceID = try c.decodeIfPresent(UUID.self, forKey: .changeReasonSourceID)
         verifiedAt = try c.decodeIfPresent(Date.self, forKey: .verifiedAt)
+        reviewSourceID = try c.decodeIfPresent(UUID.self, forKey: .reviewSourceID)
         verificationNote = try c.decodeIfPresent(String.self, forKey: .verificationNote)
         createdAt = try c.decode(Date.self, forKey: .createdAt)
     }
@@ -428,6 +431,8 @@ public struct CognitiveSignal: Identifiable, Codable, Hashable, Sendable {
     public var expiresAt: Date
     public var state: State
     public var answeredCaptureID: UUID?
+    public var presentedAt: Date? = nil
+    public var deferredUntil: Date? = nil
 
     public init(
         id: UUID = UUID(),
@@ -487,7 +492,7 @@ public struct CognitiveSignal: Identifiable, Codable, Hashable, Sendable {
         case id, kind, subkind, subjectKey, headline, body, question, whyShown
         case evidence, counterEvidence, threadIDs, stanceIDs, conceptIDs, topicIDs, topicLabels
         case targetGoalClaimID, stanceRelation, suggestedPrinciple, suggestedPrincipleKind
-        case score, inputStamp, createdAt, expiresAt, state, answeredCaptureID
+        case score, inputStamp, createdAt, expiresAt, state, answeredCaptureID, presentedAt, deferredUntil
     }
 
     public init(from decoder: Decoder) throws {
@@ -516,6 +521,8 @@ public struct CognitiveSignal: Identifiable, Codable, Hashable, Sendable {
         createdAt = try c.decode(Date.self, forKey: .createdAt)
         expiresAt = try c.decode(Date.self, forKey: .expiresAt)
         state = try c.decode(State.self, forKey: .state)
+        presentedAt = try c.decodeIfPresent(Date.self, forKey: .presentedAt)
+        deferredUntil = try c.decodeIfPresent(Date.self, forKey: .deferredUntil)
         answeredCaptureID = try c.decodeIfPresent(UUID.self, forKey: .answeredCaptureID)
     }
 
@@ -526,7 +533,7 @@ public struct CognitiveSignal: Identifiable, Codable, Hashable, Sendable {
     }
 
     public func isVisible(at now: Date = .now) -> Bool {
-        guard expiresAt > now else { return false }
+        guard expiresAt > now, (deferredUntil ?? .distantPast) <= now else { return false }
         switch state {
         case .new, .seen, .helpful:
             return true
@@ -1100,6 +1107,7 @@ public struct CognitionThoughtInput: Sendable {
         case thoughtOrStance
         case signalAnswer
         case stanceChangeConfirmation
+        case decisionReview
     }
 
     public var mode: Mode
@@ -1150,6 +1158,8 @@ public struct CognitionState: Codable, Sendable {
     public var topicLastOpenedAt: [String: Date] = [:]
     public var lastDetectorRunAt: Date?
     public var lastProactiveNoticeWeekKey: String?
+    /// Keep the daily cap when a displayed card is withdrawn or the user rebuilds.
+    var presentationDates: [Date] = []
     public var needsStanceShiftRefresh = false
     public var revision = UUID()
     public var settings = CognitionSettings()
@@ -1164,7 +1174,7 @@ public struct CognitionState: Codable, Sendable {
         case threads, stances, concepts, signals, snapshots
         case processedLedgerVersions, refinedCandidateHashes, refinedPairHashes, verifiedStanceRelations
         case shownBridgeKeys, suppressedKeys, feedbackStats, actionEvents, jobs
-        case topicLastOpenedAt, lastDetectorRunAt, lastProactiveNoticeWeekKey
+        case topicLastOpenedAt, lastDetectorRunAt, lastProactiveNoticeWeekKey, presentationDates
         case needsStanceShiftRefresh, revision, settings
     }
 
@@ -1186,6 +1196,7 @@ public struct CognitionState: Codable, Sendable {
         jobs = try c.decodeIfPresent([CognitionJob].self, forKey: .jobs) ?? []
         topicLastOpenedAt = try c.decodeIfPresent([String: Date].self, forKey: .topicLastOpenedAt) ?? [:]
         lastDetectorRunAt = try c.decodeIfPresent(Date.self, forKey: .lastDetectorRunAt)
+        presentationDates = try c.decodeIfPresent([Date].self, forKey: .presentationDates) ?? []
         lastProactiveNoticeWeekKey = try c.decodeIfPresent(String.self, forKey: .lastProactiveNoticeWeekKey)
         needsStanceShiftRefresh = try c.decodeIfPresent(Bool.self, forKey: .needsStanceShiftRefresh) ?? false
         revision = try c.decodeIfPresent(UUID.self, forKey: .revision) ?? UUID()
@@ -1239,6 +1250,12 @@ public struct CognitionState: Codable, Sendable {
         let survivingThreadIDs = Set(threads.map(\.id))
 
         // 3. 观点快照：若证据与被删来源重叠则移除（快照 statement 来自该来源原文）
+        for i in stances.indices {
+            if let id = stances[i].reviewSourceID, sourceIDs.contains(id) {
+                stances[i].reviewSourceID = nil
+                changed = true
+            }
+        }
         let removedStanceIDs = Set(stances.filter { !Set($0.sourceIDs).isDisjoint(with: sourceIDs) }.map(\.id))
         if !removedStanceIDs.isEmpty {
             changed = true
@@ -1456,6 +1473,9 @@ public struct CognitionState: Codable, Sendable {
                 if dedupedStances[existingIdx].alternativesVerifiedByModel == nil {
                     dedupedStances[existingIdx].alternativesVerifiedByModel = stance.alternativesVerifiedByModel
                 }
+                if dedupedStances[existingIdx].reviewSourceID == nil {
+                    dedupedStances[existingIdx].reviewSourceID = stance.reviewSourceID
+                }
                 if dedupedStances[existingIdx].verifiedAt == nil {
                     dedupedStances[existingIdx].verifiedAt = stance.verifiedAt
                     dedupedStances[existingIdx].verificationNote = stance.verificationNote
@@ -1513,6 +1533,7 @@ public struct CognitionState: Codable, Sendable {
         shownBridgeKeys = []
         if !keepSuppressedKeys {
             suppressedKeys = []
+            presentationDates = []
             feedbackStats = [:]
             actionEvents = []
         }

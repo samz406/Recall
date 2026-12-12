@@ -20,6 +20,7 @@ enum CognitionVerification {
         try await cognitionHintDirectAskRouteDraftReminderAndInstantEcho()
         try await noiseFilteringChurnPrinciplesOrganicShiftAndReflectionBench()
         try await rollingFocusShiftRollupNoiseAndDeltaAccuracy()
+        try await thinkingDigestAndDecisionReview()
         print("PASS: Continuous Cognitive Service (P0-P3 + Optimizations 1-8 + Thinking V2 + Rolling 30d Focus Shift)")
     }
 
@@ -1455,6 +1456,79 @@ enum CognitionVerification {
         decoder.dateDecodingStrategy = .iso8601
         let decodedLegacy = try decoder.decode(CognitiveSnapshot.self, from: Data(legacyJSON.utf8))
         try expect(decodedLegacy.monthKey == "2026-11" && decodedLegacy.topDistributions.count == 1, "旧版月度快照 JSON 必须保持向后兼容解码")
+    }
+
+    private static func thinkingDigestAndDecisionReview() async throws {
+        let now = Date(timeIntervalSince1970: 1_796_500_000)
+        let topic = Topic(title: "合成检索试验", lifecycle: .dormant, createdAt: makeDay(20, from: now), lastEventAt: makeDay(1, from: now))
+        let records = (1...6).map { day in
+            makeCapture(createdAt: makeDay(day, from: now), text: "第\\(day)组检索对照出现了不同的耗时结果。")
+        }
+        var sample = RecallState(captures: records)
+        sample.cognition.settings.enabled = true
+        sample.topicRegistry = TopicRegistry(topics: [topic])
+        let evidence = try records.map { try makeEvidence(capture: $0, in: sample) }
+        func signal(_ index: Int, _ kind: CognitiveSignal.Kind) -> CognitiveSignal {
+            let pair = [evidence[0], evidence[index]]
+            return CognitiveSignal(kind: kind, subjectKey: "case-\\(index)", headline: "合成检索试验",
+                body: "两次结果不同", question: "哪些条件决定了本次结果能否复现？", whyShown: "两天的对比",
+                evidence: pair, topicIDs: [topic.id], score: Double(index),
+                inputStamp: CognitionDetectors.inputStamp(for: pair.map(\\.captureID), in: sample),
+                createdAt: now, expiresAt: now.addingTimeInterval(10 * 86_400))
+        }
+        let principle = signal(5, .principleCandidate)
+        let eligible = (1...4).map { signal($0, .architecturalChurn) }
+        var duplicate = eligible[3]; duplicate.id = UUID()
+        var weak = eligible[0]; weak.id = UUID(); weak.question = "为何？"
+        weak.evidence[1].quote = weak.evidence[0].quote
+        try expect(ThinkingDigest.quality(weak, now: now) < ThinkingDigest.threshold, "重复引用和泛泛问题不应入选")
+        sample.cognition.signals = eligible + [duplicate, principle, weak]
+        let selected = ThinkingDigest.selection(in: sample, now: now)
+        try expect(selected.count == 3 && Set(selected.map(\\.inputStamp)).count == 3, "精选应按证据去重且最多三条")
+        try expect(!selected.contains(principle) && ThinkingDigest.selection(in: sample, principles: true, now: now) == [principle],
+                   "个人偏好应在关于我单独核对")
+        var changed = sample
+        changed.captures[0].ocrText = "来源已更正"
+        try expect(ThinkingDigest.selection(in: changed, now: now).isEmpty, "已更正的来源仍在参与精选")
+        changed = sample; changed.privacy.excludedBundleIdentifiers = ["com.synthetic.notes"]
+        try expect(ThinkingDigest.selection(in: changed, now: now).isEmpty, "已排除来源仍在参与精选")
+        let stance = StanceSnapshot(subjectKey: "topic:" + topic.id.uuidString, subjectLabel: topic.title, topicID: topic.id,
+            statement: records[5].ocrText, kind: .decision, day: LocalDay(records[5].createdAt), evidence: [evidence[5]])
+        sample.cognition.stances = [stance]
+        let progress = DailyMatterLedgerEntry(topic: topic.title, topicID: topic.id, kind: .matter, status: "progressed",
+            section: "progress", title: topic.title, detail: records[0].ocrText, ownedByUser: true,
+            quotes: [DailyLedgerQuote(text: records[0].ocrText, sourceIDs: [records[0].id], speaker: "user")],
+            evidenceIDs: [records[0].id], occurredAt: records[0].createdAt, category: "work")
+        sample.dailySummaries = [makeSummary(day: records[0].createdAt, entries: [progress], captures: [records[0]])]
+        let history = ThinkingHistory(in: sample, now: now)
+        try expect(history.followUps(for: stance).map(\\.captureID) == [records[0].id] && history.review(for: stance) == nil,
+                   "同主题进展只能作为线索")
+        changed = sample; changed.dailySummaries[0].ledger[0].ownedByUser = false
+        try expect(ThinkingHistory(in: changed, now: now).followUps(for: stance).isEmpty, "他人材料不应作为本人进展")
+
+        let storage = try RecallStorage(rootURL: FileManager.default.temporaryDirectory.appendingPathComponent("thinking-" + UUID().uuidString))
+        defer { try? FileManager.default.removeItem(at: storage.rootURL) }
+        let encoder = JSONEncoder(); encoder.dateEncodingStrategy = .iso8601
+        try encoder.encode(sample).write(to: storage.stateURL)
+        let store = try verificationStore(storage: storage, deferMaintenance: true)
+        for pick in selected { try await store.markSignalSeen(signalID: pick.id, now: now) }
+        try await store.deferThinkingSignal(selected[0].id, now: now)
+        let paused = await store.snapshot()
+        try expect(ThinkingDigest.selection(in: paused, now: now).count == 2, "放下后不应立即补上第四条")
+        let deferred = paused.cognition.signals.first { $0.id == selected[0].id }
+        try expect(deferred?.isVisible(at: now.addingTimeInterval(86_400)) == false &&
+                   deferred?.isVisible(at: now.addingTimeInterval(3 * 86_400)) == true, "暂缓应在三天后结束")
+        let note = try await store.submitCognitionThought(.init(mode: .decisionReview, text: "实测后发现数据量影响更大，下次固定样本。", topicID: topic.id, oldStanceID: stance.id), now: now)
+        let reopened = try verificationStore(storage: storage, deferMaintenance: true)
+        let saved = ThinkingHistory(in: await reopened.snapshot(), now: now)
+        guard let reviewed = saved.judgments.first(where: { $0.id == stance.id }) else { throw Failure(errorDescription: "复盘后丢失原判断") }
+        try expect(saved.review(for: reviewed)?.id == note.id, "重新打开后复盘记录丢失")
+        _ = try await reopened.rebuildCognition(now: now)
+        let rebuilt = await reopened.snapshot()
+        try expect(rebuilt.cognition.stances.contains { $0.id == stance.id && $0.reviewSourceID == note.id }, "重新分析丢失了判断和复盘的关联")
+        _ = try await reopened.deleteCapture(id: note.id)
+        let deleted = await reopened.snapshot()
+        try expect(deleted.cognition.stances.contains { $0.id == stance.id && $0.reviewSourceID == nil }, "删除复盘后仍错误关联，或误删了判断")
     }
 
     private static func makeEvidence(capture: CaptureRecord, in state: RecallState) throws -> MemoryEvidence {

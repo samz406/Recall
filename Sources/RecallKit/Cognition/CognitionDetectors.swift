@@ -34,9 +34,13 @@ public enum CognitionDetectors {
     }
 
     static func inputStamp(for sourceIDs: [UUID], using context: DetectorContext) -> String {
+        inputStamp(for: sourceIDs, versions: context.sourceVersions)
+    }
+
+    static func inputStamp(for sourceIDs: [UUID], versions: [UUID: String]) -> String {
         let unique = Array(Set(sourceIDs)).sorted { $0.uuidString < $1.uuidString }
         let parts = unique.compactMap { id -> String? in
-            guard let version = context.sourceVersions[id] else { return nil }
+            guard let version = versions[id] else { return nil }
             return "\(id.uuidString):\(version)"
         }
         guard parts.count == unique.count, !parts.isEmpty else { return "" }
@@ -138,7 +142,10 @@ public enum CognitionDetectors {
         }
 
         // 统一质量准入门槛（§7）：独立 captureID、个人类必须全为 user 发言、未被抑制、未与现有可见信号同主体重复
-        let existingKeys = Set(state.cognition.signals.filter { $0.isVisible(at: now) || $0.state == .answered }.map { "\($0.kind.rawValue)|\($0.subjectKey)" })
+        let existingKeys = Set(state.cognition.signals.filter {
+            $0.isVisible(at: now) || ($0.deferredUntil ?? .distantPast) > now
+                || $0.state == .answered || $0.state == .known || $0.state == .dismissed
+        }.map { "\($0.kind.rawValue)|\($0.subjectKey)" })
         let admitted = candidates.filter { candidate in
             guard passesAdmissionGates(candidate, in: state) else { return false }
             let compositeKey = "\(candidate.kind.rawValue)|\(candidate.subjectKey)"
@@ -156,10 +163,18 @@ public enum CognitionDetectors {
 
         var accepted: [CognitiveSignal] = []
         var perKindAccepted: [CognitiveSignal.Kind: Int] = [:]
-        let sorted = admitted.sorted { $0.score == $1.score ? $0.subjectKey < $1.subjectKey : $0.score > $1.score }
+        let qualityByID = Dictionary(admitted.map { ($0.id, ThinkingDigest.quality($0, now: now)) },
+                                     uniquingKeysWith: { max($0, $1) })
+        let sorted = admitted.sorted {
+            let lhs = qualityByID[$0.id] ?? 0
+            let rhs = qualityByID[$1.id] ?? 0
+            if lhs != rhs { return lhs > rhs }
+            return $0.score == $1.score ? $0.subjectKey < $1.subjectKey : $0.score > $1.score
+        }
 
         for signal in sorted {
             guard accepted.count < remainingWeeklyBudget else { break }
+            if signal.kind != .principleCandidate && (qualityByID[signal.id] ?? 0) < ThinkingDigest.threshold { continue }
             let stats = state.cognition.feedbackStats[signal.kind.rawValue] ?? SignalFeedbackStats()
             if stats.isAutoThrottled {
                 if signal.score < 1.15 || (perKindAccepted[signal.kind] ?? 0) >= 1 { continue }
@@ -503,11 +518,11 @@ public enum CognitionDetectors {
             let topicTitle = latest.topicID.flatMap { state.topicRegistry.topic(id: $0)?.title }
                 ?? latest.topicTitle
                 ?? latest.title
-            let spanDays = max(1, calendar.dateComponents([.day], from: sorted.first!.day, to: latest.day).day ?? 1)
+            let spanDays = 1 + max(0, calendar.dateComponents([.day], from: calendar.startOfDay(for: sorted.first!.day), to: calendar.startOfDay(for: latest.day)).day ?? 0)
             let dateLabels = distinctDays.suffix(3).map { "\($0.month)/\($0.day)" }.joined(separator: "、")
 
             let body = RecallLocalization.both(
-                "记录里「\(String(topicTitle.prefix(20)))」近 \(spanDays) 天里在 \(dateLabels) 连续修改与排障 \(distinctDays.count) 天仍未收敛。",
+                "「\(String(topicTitle.prefix(20)))」在 \(spanDays) 天内有 \(distinctDays.count) 天留下记录，其中 \(reworkDays.count) 天涉及修改或排障。近期记录见 \(dateLabels)。",
                 "In your records, '\(String(topicTitle.prefix(22)))' saw repeated fixes across \(distinctDays.count) days (\(dateLabels)) without converging."
             )
             let question = RecallLocalization.both(
@@ -592,7 +607,7 @@ public enum CognitionDetectors {
             }) {
                 evidences.append(relatedRow.evidence)
             }
-            evidences = deduplicateEvidences(evidences)
+            evidences = Array(deduplicateEvidences(evidences).prefix(3))
             guard !evidences.isEmpty else { continue }
             let stamp = inputStamp(for: evidences.map(\.captureID), using: context)
             guard !stamp.isEmpty else { continue }
@@ -610,8 +625,8 @@ public enum CognitionDetectors {
                 "On \(dayStr) you noted a clear rule: '\(shortStmt)', which isn't saved in About Me yet."
             )
             let question = RecallLocalization.both(
-                "要不要一键收入「关于我」，让后续问答与外部只读协作工具（MCP）自动遵循这条经验？",
-                "Promote this into About Me so future Ask queries and read-only MCP clients follow it automatically?"
+                "这条做法适合长期保留，还是只适用于当时的任务？",
+                "Does this belong in your long-term preferences or just that task?"
             )
             let why = RecallLocalization.both(
                 "从你本人的踩坑结论或纠偏边界中提炼，且尚未收录在「关于我」长期记忆中。",
@@ -624,11 +639,11 @@ public enum CognitionDetectors {
                 kind: .principleCandidate,
                 subkind: isEnvGotcha ? "envGotcha" : "steeringPrinciple",
                 subjectKey: "principle:\(normKey)",
-                headline: "\(badgePrefix)：\(String(topicTitle.prefix(16)))",
+                headline: "\(badgePrefix) · \(String(stance.statement.prefix(28)))",
                 body: body,
                 question: question,
                 whyShown: why,
-                evidence: Array(evidences.prefix(3)),
+                evidence: evidences,
                 stanceIDs: [stance.id],
                 topicIDs: stance.topicID.map { [$0] } ?? [],
                 topicLabels: topicTitle.isEmpty ? [] : [topicTitle],
@@ -733,7 +748,7 @@ public enum CognitionDetectors {
                 body: body,
                 question: question,
                 whyShown: why,
-                evidence: Array(evidences.prefix(4)),
+                evidence: evidences,
                 counterEvidence: Array(counter),
                 topicLabels: labels,
                 targetGoalClaimID: goal.id,
@@ -795,7 +810,7 @@ public enum CognitionDetectors {
                             let basePct = Int((baseShare * 100).rounded())
                             let recentPct = Int((recentShare * 100).rounded())
                             let body = RecallLocalization.both(
-                                "前四周你的记录分布里「\(String(dropTitle.prefix(16)))」占 \(basePct)%，近两周降至 \(recentPct)%；重心已明显转向「\(String(riseTitle.prefix(16)))」。",
+                                "前四周你的记录分布里「\(String(dropTitle.prefix(16)))」占 \(basePct)%，近两周降至 \(recentPct)%。同期「\(String(riseTitle.prefix(16)))」的记录较多。",
                                 "'\(String(dropTitle.prefix(18)))' dropped from \(basePct)% in the prior 4 weeks to \(recentPct)% recently, shifting toward '\(String(riseTitle.prefix(18)))'."
                             )
                             let question = RecallLocalization.both(
@@ -1185,7 +1200,7 @@ public enum CognitionDetectors {
         var results: [CognitiveSignal] = []
 
         // 1. 未检验的假设：超过 14 天，相关主题已有后续进展，但未见证实或证伪记录
-        for stance in state.cognition.stances where stance.kind == .assumption && stance.verifiedAt == nil && stance.supersededBy == nil {
+        for stance in state.cognition.stances where stance.kind == .assumption && stance.reviewSourceID == nil && stance.verifiedAt == nil && stance.supersededBy == nil {
             let ageDays = max(0, calendar.dateComponents([.day], from: stance.day.date, to: now).day ?? 0)
             guard ageDays >= 14,
                   let stanceEv = stance.evidence.first(where: { $0.speaker == "user" && allowedRecords[$0.captureID] != nil }) else {
@@ -1238,7 +1253,7 @@ public enum CognitionDetectors {
 
         // 2. 决策未见备选方案（低频：最多 1 条，要求已开启模型核验或该主题有多日讨论仍无对比词）
         var emittedNoAlt = false
-        for stance in state.cognition.stances where stance.kind == .decision && !stance.hasAlternatives && stance.supersededBy == nil {
+        for stance in state.cognition.stances where stance.kind == .decision && stance.reviewSourceID == nil && !stance.hasAlternatives && stance.supersededBy == nil {
             guard !emittedNoAlt else { break }
             let modelConfirmedNoAlt = (verifiedDecisionAlternatives[stance.id] == false) || (stance.alternativesVerifiedByModel == false)
             guard modelConfirmedNoAlt || state.cognition.settings.modelRefinement == false else { continue }
@@ -1429,7 +1444,8 @@ public enum CognitionDetectors {
             : nil
 
         let matching = state.cognition.signals.filter { signal in
-            guard signal.kind != .reentryBrief,
+            guard signal.kind != .reentryBrief, signal.kind != .principleCandidate,
+                  ThinkingDigest.quality(signal, now: now) >= ThinkingDigest.threshold,
                   Set(signal.sourceIDs).isSubset(of: allowedIDs),
                   signal.isVisible(at: now) || (signal.state == .answered && period.contains(signal.createdAt)) else {
                 return false
@@ -1447,7 +1463,7 @@ public enum CognitionDetectors {
                 kindTitle: sig.kind.title,
                 headline: sig.headline,
                 body: sig.body,
-                question: sig.question,
+                question: sig.reflection.prompt,
                 sourceIDs: sig.sourceIDs
             )
         }

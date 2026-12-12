@@ -329,6 +329,20 @@ public enum CognitionExtractor {
             let resolvedTopic = resolveTopic(topicID: nil, topicName: topicTitle, in: state.topicRegistry)
             let evidence = makeEvidence(record: record, quote: clean, speaker: "user", in: state)
 
+            // Explicit reflections have their own state transitions. A tentative note or a
+            // retrospective must not close an unrelated question through keyword matching.
+            if record.tags.contains("cognition") {
+                if record.tags.contains(CognitionThoughtInput.Mode.decisionReview.rawValue) { continue }
+                if record.tags.contains(CognitionThoughtInput.Mode.thoughtOrStance.rawValue) {
+                    let subject = resolvedTopic.map { "topic:\($0.id.uuidString)" }
+                        ?? "concept:\(DailyKnowledgeEngine.topicKey(topicTitle ?? clean))"
+                    let stance = StanceSnapshot(subjectKey: subject, subjectLabel: topicTitle ?? clean,
+                        topicID: resolvedTopic?.id, statement: String(clean.prefix(220)), kind: .judgment,
+                        day: day, evidence: [evidence], createdAt: record.createdAt)
+                    mergeStance(stance, into: &state.cognition)
+                    continue
+                }
+            }
             let status = record.manualMatter?.status.rawValue ?? "progressed"
             let unit = LedgerUnit(
                 title: topicTitle ?? clean,

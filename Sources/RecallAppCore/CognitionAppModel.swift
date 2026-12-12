@@ -5,15 +5,22 @@ import RecallKit
 extension RecallAppModel {
     func topTodayCognitiveSignal(now: Date = .now) -> CognitiveSignal? {
         guard state.cognition.settings.enabled, !state.cognition.settings.paused else { return nil }
-        let allowedIDs = Set(EvidenceAccess.records(state).map(\.id))
-        return state.cognition.signals
-            .filter { $0.kind != .reentryBrief && $0.isVisible(at: now) && $0.score >= 0.95 && Set($0.sourceIDs).isSubset(of: allowedIDs) }
-            .max { $0.score < $1.score }
+        return ThinkingDigest.selection(in: state, now: now).first
     }
 
     func activeCognitionSignalCount(now: Date = .now) -> Int {
-        guard state.cognition.settings.enabled else { return 0 }
-        return state.cognition.signals.filter { $0.kind != .reentryBrief && $0.isVisible(at: now) && $0.state == .new }.count
+        ThinkingDigest.selection(in: state, now: now).filter { $0.state == .new }.count
+    }
+
+    func deferThinkingSignal(_ signal: CognitiveSignal) {
+        Task {
+            do {
+                try await store.deferThinkingSignal(signal.id)
+                state = await store.snapshot()
+            } catch {
+                recordError(error, source: "Cognition", message: "暂时放下这条思考失败")
+            }
+        }
     }
 
     func runCognitionIfNeeded(forceDetectors: Bool = false) {
@@ -197,7 +204,7 @@ extension RecallAppModel {
                 kind: kind
             )
             await refresh()
-            noticeMessage = RecallLocalization.both("已收入「关于我」，后续问答与协作工具将自动参考。", "Saved to About Me for future Ask queries and tools.")
+            noticeMessage = RecallLocalization.both("已收入「关于我」。", "Saved to About Me.")
             return true
         } catch {
             recordError(error, source: "Cognition", message: error.localizedDescription)
@@ -219,12 +226,14 @@ extension RecallAppModel {
     }
 
     func openAskWithSignalContext(_ signal: CognitiveSignal) {
-        let quotes = signal.evidence.prefix(3).map { "「\($0.quote)」" }.joined(separator: "；")
+        let quotes = signal.evidence.prefix(3).map { "「\($0.quote)」" }.joined(separator: " · ")
+        let counter = signal.counterEvidence.prefix(2).map { "「\($0.quote)」" }.joined(separator: " · ")
+        let context = [signal.headline, signal.body, quotes, counter, signal.reflection.prompt].filter { !$0.isEmpty }.joined(separator: "\n")
         let prompt = RecallLocalization.both(
-            "帮我结合历史记录深入分析这件事：\(signal.headline)。\(signal.body)\(quotes.isEmpty ? "" : " 相关原话：\(quotes)") \(signal.question)",
-            "Analyze this using my past records: \(signal.headline). \(signal.body)\(quotes.isEmpty ? "" : " Quotes: \(quotes)") \(signal.question)"
+            "请结合这些历史记录分析。区分事实与推测，给出能推翻当前解释的反例，再提出一次最小验证。\n\(context)",
+            "Use these records to separate facts from hypotheses, look for counterexamples and suggest a small test.\n\(context)"
         )
-        let topicID = signal.topicIDs.first.map { "topic:\($0.uuidString)" }
+        let topicID = signal.topicIDs.count == 1 ? signal.topicIDs.first.map { "topic:\($0.uuidString)" } : nil
         openAskWithPrompt(prompt, topicID: topicID)
     }
 

@@ -53,6 +53,12 @@ extension FileMemoryStore {
         now: Date = .now,
         calendar: Calendar = .current
     ) async throws -> CognitionRunOutcome {
+        try await refreshCognition(responder: responder, forceDetectors: forceDetectors, now: now,
+                                   calendar: calendar, previousReviews: state.cognition.stances.filter { $0.reviewSourceID != nil })
+    }
+
+    private func refreshCognition(responder: (any LLMResponding)?, forceDetectors: Bool, now: Date,
+                                  calendar: Calendar, previousReviews: [StanceSnapshot]) async throws -> CognitionRunOutcome {
         guard !cognitionRefreshInFlight, state.cognition.settings.isRunningAllowed else {
             return CognitionRunOutcome()
         }
@@ -113,6 +119,20 @@ extension FileMemoryStore {
             totalExtracted += (state.cognition.threads.count - beforeThreads) + (state.cognition.stances.count - beforeStances)
         }
 
+        if !previousReviews.isEmpty {
+            // Ledger refreshes can replace snapshot UUIDs. Match only the original statement
+            // and its live sources, never a similar title or a topic alone.
+            let live = Set(EvidenceAccess.records(state).map(\.id))
+            for old in previousReviews {
+                guard let note = old.reviewSourceID, live.contains(note),
+                      let i = state.cognition.stances.firstIndex(where: {
+                          $0.reviewSourceID == nil && $0.day == old.day && $0.statement == old.statement
+                              && $0.subjectKey == old.subjectKey && Set($0.evidence) == Set(old.evidence)
+                      }) else { continue }
+                state.cognition.stances[i].reviewSourceID = note
+                didExtractAny = true
+            }
+        }
         if didExtractAny {
             try persistReviewState(indexChanged: true, invalidateAnalysis: false)
         }
@@ -348,11 +368,19 @@ extension FileMemoryStore {
         calendar: Calendar = .current
     ) async throws -> CognitionRunOutcome {
         let before = state
+        guard state.cognition.settings.isRunningAllowed, !cognitionRefreshInFlight else { return CognitionRunOutcome() }
         state.cognition.clearDerivedData(keepSuppressedKeys: true)
-        if state.cognition.settings.isRunningAllowed {
-            for summary in state.dailySummaries {
-                state.enqueueCognitionIfAllowed(for: summary, now: now)
-            }
+        // Preserve direct user notes, including their explicit decisions, during a rebuild.
+        // Clearing cognitive data still uses clearDerivedData without this restoration.
+        let live = Set(EvidenceAccess.records(before).map(\.id))
+        state.cognition.stances = before.cognition.stances.filter {
+            $0.originSummaryIDs.isEmpty && Set($0.sourceIDs).isSubset(of: live)
+        }
+        state.cognition.threads = before.cognition.threads.filter {
+            $0.origin == .userAdded && $0.originSummaryIDs.isEmpty && Set($0.sourceIDs).isSubset(of: live)
+        }
+        for summary in state.dailySummaries {
+            state.enqueueCognitionIfAllowed(for: summary, now: now)
         }
         do {
             try? intelligenceIndex?.clearConceptVectors()
@@ -361,7 +389,8 @@ extension FileMemoryStore {
             state = before
             throw error
         }
-        return try await processCognition(responder: responder, forceDetectors: true, now: now, calendar: calendar)
+        return try await refreshCognition(responder: responder, forceDetectors: true, now: now, calendar: calendar,
+                                          previousReviews: before.cognition.stances.filter { $0.reviewSourceID != nil })
     }
 
     // MARK: - Feedback & Thread Lifecycle
@@ -414,11 +443,31 @@ extension FileMemoryStore {
         do { try persistReviewState(invalidateAnalysis: false) } catch { state = before; throw error }
     }
 
-    public func markSignalSeen(signalID: UUID) throws {
+    public func markSignalSeen(signalID: UUID, now: Date = .now) throws {
         guard let idx = state.cognition.signals.firstIndex(where: { $0.id == signalID }),
-              state.cognition.signals[idx].state == .new else { return }
+              state.cognition.signals[idx].isVisible(at: now) else { return }
+        let signal = state.cognition.signals[idx]
+        guard signal.presentedAt == nil || signal.deferredUntil != nil else { return }
         let before = state
-        state.cognition.signals[idx].state = .seen
+        if signal.kind != .principleCandidate {
+            let dates = state.cognition.presentationDates.filter { Calendar.current.isDate($0, inSameDayAs: now) }
+            guard dates.count < ThinkingDigest.dailyLimit else { return }
+            state.cognition.presentationDates = dates + [now]
+        }
+        if signal.state == .new { state.cognition.signals[idx].state = .seen }
+        state.cognition.signals[idx].presentedAt = now
+        state.cognition.signals[idx].deferredUntil = nil
+        state.cognition.revision = UUID()
+        do { try persistReviewState(invalidateAnalysis: false) } catch { state = before; throw error }
+    }
+
+    public func deferThinkingSignal(_ id: UUID, now: Date = .now) throws {
+        guard let i = state.cognition.signals.firstIndex(where: { $0.id == id && $0.isVisible(at: now) }) else { return }
+        let before = state
+        state.cognition.signals[i].presentedAt = now
+        state.cognition.signals[i].deferredUntil = now.addingTimeInterval(3 * 86_400)
+        state.attentionInbox.removeAll { $0.kind == .cognition && $0.signalID == id }
+        state.cognition.revision = UUID()
         do { try persistReviewState(invalidateAnalysis: false) } catch { state = before; throw error }
     }
 
@@ -466,6 +515,14 @@ extension FileMemoryStore {
         }
 
         let before = state
+        if input.mode == .decisionReview {
+            guard state.cognition.settings.enabled, let id = input.oldStanceID,
+                  let stance = state.cognition.stances.first(where: { $0.id == id }),
+                  stance.reviewSourceID == nil, stance.kind != .principle,
+                  ThinkingHistory.permits(stance, in: state) else {
+                throw LLMError.serviceError(RecallLocalization.both("原判断已变化，请重新打开复盘。", "This judgment changed. Reopen the review."))
+            }
+        }
         let resolvedTopic: Topic? = {
             if let tid = input.topicID, let found = state.topicRegistry.topic(id: tid) { return found }
             if let title = input.topicTitle, !title.isEmpty, let found = state.topicRegistry.topic(forName: title) { return found }
@@ -487,6 +544,7 @@ extension FileMemoryStore {
             case .openQuestion: return RecallLocalization.both("思考问题记录", "Recorded Question")
             case .thoughtOrStance: return RecallLocalization.both("个人判断与想法", "Personal Thought")
             case .signalAnswer: return RecallLocalization.both("思考问题回答", "Signal Reflection")
+            case .decisionReview: return RecallLocalization.both("判断复盘", "Decision review")
             case .stanceChangeConfirmation: return RecallLocalization.both("观念变化原因", "Decision Log Note")
             }
         }()
@@ -546,6 +604,25 @@ extension FileMemoryStore {
                     createdAt: now
                 )
                 CognitionExtractor.mergeStance(stance, into: &state.cognition)
+                if let id = input.threadID, let index = state.cognition.threads.firstIndex(where: { $0.id == id }) {
+                    state.cognition.threads[index].evidence.append(evidence)
+                    if !state.cognition.threads[index].mentionDays.contains(day) {
+                        state.cognition.threads[index].mentionDays.append(day)
+                    }
+                    state.cognition.threads[index].updatedAt = now
+                }
+
+            case .decisionReview:
+                if let id = input.oldStanceID, let index = state.cognition.stances.firstIndex(where: { $0.id == id }) {
+                    state.cognition.stances[index].reviewSourceID = record.id
+                    for i in state.cognition.signals.indices where state.cognition.signals[i].kind == .untestedAssumption
+                        && state.cognition.signals[i].stanceIDs.contains(id) {
+                        let signalID = state.cognition.signals[i].id
+                        state.cognition.signals[i].state = .answered
+                        state.cognition.signals[i].answeredCaptureID = record.id
+                        state.attentionInbox.removeAll { $0.signalID == signalID && $0.kind == .cognition }
+                    }
+                }
 
             case .signalAnswer:
                 var targetThreadIDs = Set<UUID>()
@@ -579,6 +656,13 @@ extension FileMemoryStore {
                         state.cognition.threads[tIdx].evidence.append(evidence)
                         state.cognition.threads[tIdx].updatedAt = now
                     }
+                }
+                for index in state.cognition.signals.indices where state.cognition.signals[index].kind == .openLoop
+                    && !targetThreadIDs.isDisjoint(with: state.cognition.signals[index].threadIDs) {
+                    let signalID = state.cognition.signals[index].id
+                    state.cognition.signals[index].state = .answered
+                    state.cognition.signals[index].answeredCaptureID = record.id
+                    state.attentionInbox.removeAll { $0.signalID == signalID && $0.kind == .cognition }
                 }
                 // 同时将回答中的新判断沉淀为观点快照
                 if let topic = resolvedTopic {
@@ -688,6 +772,10 @@ extension FileMemoryStore {
         now: Date = .now
     ) throws -> CaptureRecord {
         let signal = state.cognition.signals.first(where: { $0.id == signalID })
+        guard let candidate = signal, candidate.isVisible(at: now),
+              ThinkingDigest.selection(in: state, principles: true, now: now).contains(where: { $0.id == signalID }) else {
+            throw LLMError.serviceError(RecallLocalization.both("建议的来源已变化，请重新核对。", "The sources changed. Review the suggestion again."))
+        }
         let rawText = (statement ?? signal?.suggestedPrinciple ?? signal?.evidence.first?.quote ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let cleaned = AboutMeStatementNormalizer.cleanUserStatement(rawText)
@@ -925,7 +1013,8 @@ extension FileMemoryStore {
         calendar: Calendar
     ) -> AttentionNotice? {
         guard state.cognition.settings.proactiveNotifications,
-              let top = generated.sorted(by: { $0.score > $1.score }).first else {
+              let top = ThinkingDigest.selection(in: state, now: now, calendar: calendar)
+                .first(where: { candidate in generated.contains { $0.id == candidate.id } }) else {
             return nil
         }
         var iso = Calendar(identifier: .iso8601)
@@ -938,7 +1027,7 @@ extension FileMemoryStore {
         let notice = AttentionNotice(
             kind: .cognition,
             title: top.headline,
-            body: top.question,
+            body: top.reflection.prompt,
             createdAt: now,
             signalID: top.id
         )

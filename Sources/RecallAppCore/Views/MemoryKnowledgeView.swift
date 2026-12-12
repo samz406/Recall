@@ -133,6 +133,7 @@ struct MemoryKnowledgeView: View {
             }
 
             responsePreferencesCard
+            PrincipleSuggestions()
 
             if !pendingCandidates.isEmpty {
                 discoveryInbox(pendingCandidates)
