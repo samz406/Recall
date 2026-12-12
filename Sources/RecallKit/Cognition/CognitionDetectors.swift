@@ -65,8 +65,10 @@ public enum CognitionDetectors {
         let blockerFreshCutoff = now.addingTimeInterval(-21 * 86_400)
         state.cognition.signals.removeAll { signal in
             if signal.expiresAt <= now { return true }
+            if signal.kind != .reentryBrief && !ThinkingEvidence.isCurrent(signal, in: snapshot, records: context.allowedRecords, now: now, calendar: .current) { return true }
             if disabled.contains(signal.kind) { return true }
             if snapshot.cognition.isSuppressed(subjectKey: signal.subjectKey) { return true }
+            if signal.insight == nil && !signal.localSupport { return true }
             if signal.kind == .recurringBlocker {
                 if signal.subjectKey == legacyGenericBlockerKey || signal.headline.hasPrefix("多处受阻于") {
                     return true
@@ -134,7 +136,7 @@ public enum CognitionDetectors {
             let bridges = await detectBridges(
                 in: state,
                 context: context,
-                responder: CognitionRefiner.canUseModel(in: state) ? responder : nil,
+                responder: nil, // One shared semantic check after quota and evidence checks.
                 now: now,
                 calendar: calendar
             )
@@ -142,12 +144,29 @@ public enum CognitionDetectors {
         }
 
         // 统一质量准入门槛（§7）：独立 captureID、个人类必须全为 user 发言、未被抑制、未与现有可见信号同主体重复
+        // Replace work cards only when their supporting records actually changed.
+        let fresh = candidates.filter { candidate in
+            candidate.kind == .architecturalChurn && candidate.localSupport
+                && passesAdmissionGates(candidate, in: state)
+                && ThinkingEvidence.isCurrent(candidate, in: state, records: context.allowedRecords, now: now, calendar: calendar)
+        }
+        state.cognition.signals.removeAll { old in
+            old.kind == .architecturalChurn && old.isVisible(at: now) && fresh.contains {
+                $0.subjectKey == old.subjectKey && $0.inputStamp != old.inputStamp
+            }
+        }
         let existingKeys = Set(state.cognition.signals.filter {
             $0.isVisible(at: now) || ($0.deferredUntil ?? .distantPast) > now
                 || $0.state == .answered || $0.state == .known || $0.state == .dismissed
         }.map { "\($0.kind.rawValue)|\($0.subjectKey)" })
         let admitted = candidates.filter { candidate in
-            guard passesAdmissionGates(candidate, in: state) else { return false }
+            guard !state.cognition.refinedCandidateHashes.contains(candidate.rejectionHash),
+                  (candidate.evidence + candidate.counterEvidence).allSatisfy({ ev in
+                      guard let record = context.allowedRecords[ev.captureID] else { return false }
+                      return ev.sourceVersion == context.sourceVersions[record.id]
+                  }),
+                  passesAdmissionGates(candidate, in: state),
+                  ThinkingEvidence.isCurrent(candidate, in: state, records: context.allowedRecords, now: now, calendar: calendar) else { return false }
             let compositeKey = "\(candidate.kind.rawValue)|\(candidate.subjectKey)"
             return !existingKeys.contains(compositeKey)
         }
@@ -163,7 +182,7 @@ public enum CognitionDetectors {
 
         var accepted: [CognitiveSignal] = []
         var perKindAccepted: [CognitiveSignal.Kind: Int] = [:]
-        let qualityByID = Dictionary(admitted.map { ($0.id, ThinkingDigest.quality($0, now: now)) },
+        let qualityByID = Dictionary(admitted.map { ($0.id, ThinkingDigest.rankedQuality($0, in: state, now: now)) },
                                      uniquingKeysWith: { max($0, $1) })
         let sorted = admitted.sorted {
             let lhs = qualityByID[$0.id] ?? 0
@@ -172,10 +191,13 @@ public enum CognitionDetectors {
             return $0.score == $1.score ? $0.subjectKey < $1.subjectKey : $0.score > $1.score
         }
 
-        for signal in sorted {
+        var modelBudget = ThinkingDigest.dailyLimit
+        for var signal in sorted {
             guard accepted.count < remainingWeeklyBudget else { break }
             if signal.kind != .principleCandidate && (qualityByID[signal.id] ?? 0) < ThinkingDigest.threshold { continue }
             let stats = state.cognition.feedbackStats[signal.kind.rawValue] ?? SignalFeedbackStats()
+            if stats.reducedFrequency == true && (perKindAccepted[signal.kind] != nil ||
+                state.cognition.signals.contains(where: { $0.kind == signal.kind && $0.createdAt >= sevenDaysAgo })) { continue }
             if stats.isAutoThrottled {
                 if signal.score < 1.15 || (perKindAccepted[signal.kind] ?? 0) >= 1 { continue }
             }
@@ -188,6 +210,23 @@ public enum CognitionDetectors {
                 let recentPrinciples = state.cognition.signals.filter { $0.kind == .principleCandidate && $0.createdAt >= sevenDaysAgo }.count
                 if recentPrinciples + (perKindAccepted[.principleCandidate] ?? 0) >= 2 { continue }
             }
+            if Task.isCancelled { return [] }
+            if signal.kind != .principleCandidate, let responder, modelBudget > 0,
+               CognitionRefiner.canUseModel(in: state) {
+                modelBudget -= 1
+                do {
+                    guard let verified = try await CognitionRefiner.insight(for: signal, responder: responder) else {
+                        state.cognition.refinedCandidateHashes.append(signal.rejectionHash)
+                        state.cognition.refinedCandidateHashes = Array(state.cognition.refinedCandidateHashes.suffix(1200))
+                        continue
+                    }
+                    signal.insight = verified
+                } catch {
+                    if Task.isCancelled || ModelCallCancellation.isCancellation(error) { return [] }
+                    modelBudget = 0
+                }
+            }
+            guard signal.insight != nil || signal.localSupport else { continue }
             accepted.append(signal)
             perKindAccepted[signal.kind, default: 0] += 1
         }
@@ -475,13 +514,13 @@ public enum CognitionDetectors {
         let windowStart = calendar.date(byAdding: .day, value: -21, to: calendar.startOfDay(for: now)) ?? now.addingTimeInterval(-21 * 86_400)
         let recentEntries = context.userEntries.filter {
             $0.day >= windowStart
-                && $0.day <= now.addingTimeInterval(86_400)
+                && $0.day <= now && ($0.evidence.eventAt ?? $0.day) <= now
                 && !CognitionExtractor.isNoiseOrFragmentQuote($0.evidence.quote)
         }
         guard recentEntries.count >= 3 else { return [] }
 
         let reworkMarkers = [
-            "修复", "重构", "返工", "还是", "依然", "置灰", "异常", "报错", "回退", "改回",
+            "修复", "重构", "返工", "置灰", "异常", "报错", "回退", "改回",
             "重试", "调整", "冲突", "未解决", "卡住", "排查", "补丁", "兜底", "又出现", "还没收",
             "fix", "bug", "rework", "retry", "revert", "broken", "still failing"
         ]
@@ -494,19 +533,20 @@ public enum CognitionDetectors {
 
         var results: [CognitiveSignal] = []
         for (groupKey, rows) in grouped where !groupKey.isEmpty {
-            let sorted = rows.sorted { $0.day < $1.day }
+            let sorted = rows.sorted { ($0.evidence.eventAt ?? $0.day) < ($1.evidence.eventAt ?? $1.day) }
             guard let latest = sorted.last else { continue }
-            if CognitionExtractor.isCompletedStatus(latest.status) { continue }
             if let tid = latest.topicID, isTopicClosed(state.topicRegistry.topic(id: tid)) { continue }
 
             let distinctDays = Array(Set(sorted.map { LocalDay($0.day, timeZone: calendar.timeZone) })).sorted { $0.sortKey < $1.sortKey }
             guard distinctDays.count >= 3 else { continue }
 
             let reworkRows = sorted.filter { row in
-                let text = (row.title + " " + row.detail + " " + row.evidence.quote).lowercased()
-                return reworkMarkers.contains(where: text.contains) || ["blocked", "inprogress"].contains(row.status.lowercased())
+                let text = row.evidence.quote.lowercased()
+                return reworkMarkers.contains(where: text.contains)
             }
-            let reworkDays = Set(reworkRows.map { LocalDay($0.day, timeZone: calendar.timeZone) })
+            guard let lastFix = reworkRows.last, !CognitionExtractor.isCompletedStatus(lastFix.status),
+                  !CognitionExtractor.isResolutionStatement(lastFix.evidence.quote) else { continue }
+            let reworkDays = Set(reworkRows.map { LocalDay($0.evidence.eventAt ?? $0.day, timeZone: calendar.timeZone) })
             guard reworkDays.count >= 2 else { continue }
 
             let selectedEvidences = selectDistinctDayEvidences(reworkRows.map(\.evidence), limit: 4)
@@ -518,27 +558,23 @@ public enum CognitionDetectors {
             let topicTitle = latest.topicID.flatMap { state.topicRegistry.topic(id: $0)?.title }
                 ?? latest.topicTitle
                 ?? latest.title
-            let spanDays = 1 + max(0, calendar.dateComponents([.day], from: calendar.startOfDay(for: sorted.first!.day), to: calendar.startOfDay(for: latest.day)).day ?? 0)
-            let dateLabels = distinctDays.suffix(3).map { "\($0.month)/\($0.day)" }.joined(separator: "、")
-
+            let dates = reworkDays.sorted { $0.sortKey < $1.sortKey }
+            guard let first = dates.first, let last = dates.last,
+                  let cutoff = calendar.date(byAdding: .day, value: -7, to: calendar.startOfDay(for: now)),
+                  last.date >= cutoff else { continue }
+            let range = "\(first.year)/\(first.month)/\(first.day) – \(last.year)/\(last.month)/\(last.day)"
             let body = RecallLocalization.both(
-                "「\(String(topicTitle.prefix(20)))」在 \(spanDays) 天内有 \(distinctDays.count) 天留下记录，其中 \(reworkDays.count) 天涉及修改或排障。近期记录见 \(dateLabels)。",
-                "In your records, '\(String(topicTitle.prefix(22)))' saw repeated fixes across \(distinctDays.count) days (\(dateLabels)) without converging."
-            )
+                "\(range) 期间，有 \(dates.count) 天记录了修改或排障。", "\(dates.count) days with fixes or troubleshooting during \(range).")
             let question = RecallLocalization.both(
-                "这几次反复修补都在动同一块逻辑，是该停下来收拢一下底层边界，还是先定一个“做到这里就算收尾”的标准？",
-                "These repeated patches keep touching the same area — worth simplifying the boundary, or setting a clear done line?"
-            )
+                "这些修改里，哪两次是在处理同一种故障？", "Which two changes addressed the same failure?")
             let why = RecallLocalization.both(
-                "同一未完成主题在近 21 天跨 \(distinctDays.count) 天反复修改/排障（其中 \(reworkDays.count) 天含修复或返工线索）。",
-                "Same open topic had rework/fix records across \(distinctDays.count) distinct days in the last 21 days."
-            )
+                "只统计有排障线索的日期。同一主题也可能包含不同需求。", "Only days with troubleshooting evidence count. One topic can cover distinct requests.")
             let score = 1.32 + min(0.28, Double(distinctDays.count - 3) * 0.1) + stats.scoreBoost - stats.noveltyThresholdDelta
 
             results.append(CognitiveSignal(
                 kind: .architecturalChurn,
                 subjectKey: "churn:\(groupKey)",
-                headline: RecallLocalization.both("高频返工：\(String(topicTitle.prefix(18)))", "Recurring rework: \(String(topicTitle.prefix(20)))"),
+                headline: RecallLocalization.both("多次修改 · \(String(topicTitle.prefix(18)))", "Recurring rework: \(String(topicTitle.prefix(20)))"),
                 body: body,
                 question: question,
                 whyShown: why,
@@ -1018,7 +1054,8 @@ public enum CognitionDetectors {
         calendar: Calendar
     ) async -> [CognitiveSignal] {
         let context = makeContext(in: state, vectors: vectors, includeUserEntries: false)
-        return await detectBridges(in: state, context: context, responder: responder, now: now, calendar: calendar)
+        let allowed = CognitionRefiner.canUseModel(in: state)
+        return await detectBridges(in: state, context: context, responder: allowed ? responder : nil, now: now, calendar: calendar)
     }
 
     static func detectBridges(
@@ -1033,11 +1070,16 @@ public enum CognitionDetectors {
         let centeredVectors = context.centeredVectors
         let shownPairs = Set(state.cognition.shownBridgeKeys)
 
-        let cutoffDate = now.addingTimeInterval(-60 * 86_400)
-        let activeConcepts = state.cognition.concepts.filter { concept in
+        let cutoffDate = now.addingTimeInterval(-180 * 86_400)
+        let pool = state.cognition.concepts.filter { concept in
             concept.lastSeen.date >= cutoffDate
                 && concept.evidence.contains(where: { allowedIDs.contains($0.captureID) })
         }
+        let newest = pool.sorted { $0.lastSeen.sortKey > $1.lastSeen.sortKey }
+        let recent = now.addingTimeInterval(-14 * 86_400)
+        let archive = newest.filter { $0.lastSeen.date < recent }
+        guard newest.contains(where: { $0.lastSeen.date >= recent }) else { return [] }
+        let activeConcepts = Array(newest.filter { $0.lastSeen.date >= recent }.prefix(60)) + Array(archive.prefix(120))
         guard activeConcepts.count >= 2 else { return [] }
 
         // 建立同日同账本共现集合，排除已经共同出现过的概念对
@@ -1068,6 +1110,11 @@ public enum CognitionDetectors {
             var rankScore: Double
             var pairKey: String
         }
+        func newestEvidence(_ concept: ConceptNode) -> MemoryEvidence? {
+            concept.evidence.filter { allowedIDs.contains($0.captureID) }.max {
+                ($0.eventAt ?? $0.recordedAt) < ($1.eventAt ?? $1.recordedAt)
+            }
+        }
         var bestPair: CandidatePair?
 
         for i in 0..<(activeConcepts.count - 1) {
@@ -1080,7 +1127,9 @@ public enum CognitionDetectors {
 
                 let crossProject = !a.projectIDs.isEmpty && !b.projectIDs.isEmpty && Set(a.projectIDs).isDisjoint(with: Set(b.projectIDs))
                 let crossCategory = !a.categories.isEmpty && !b.categories.isEmpty && Set(a.categories).isDisjoint(with: Set(b.categories))
-                guard crossProject || crossCategory else { continue }
+                let separated = abs(a.lastSeen.date.timeIntervalSince(b.lastSeen.date)) >= 30 * 86_400
+                guard max(a.lastSeen.date, b.lastSeen.date) >= recent,
+                      crossProject || crossCategory || (separated && !a.topicIDs.isEmpty && !b.topicIDs.isEmpty) else { continue }
 
                 let pairKey = [a.id, b.id].sorted().joined(separator: "|")
                 guard !cooccurredConceptPairs.contains(pairKey) else { continue }
@@ -1093,16 +1142,19 @@ public enum CognitionDetectors {
                 let daysA = max(0, now.timeIntervalSince(a.lastSeen.date) / 86_400)
                 let daysB = max(0, now.timeIntervalSince(b.lastSeen.date) / 86_400)
                 let recency = max(0.5, 1.0 - (daysA + daysB) / 120.0)
-                let rank = sim * recency + stats.scoreBoost
+                let rank = sim * recency + stats.scoreBoost + (separated ? 0.2 : 0)
                 if bestPair == nil || rank > bestPair!.rankScore {
+                    guard let first = newestEvidence(a), let second = newestEvidence(b) else { continue }
+                    let combination = [first, second].map { ThinkingEvidence.key($0) }.sorted().joined(separator: "|")
+                    guard !state.cognition.isSuppressed(subjectKey: "unrelated|" + combination) else { continue }
                     bestPair = CandidatePair(left: a, right: b, similarity: sim, rankScore: rank, pairKey: "bridge:" + pairKey)
                 }
             }
         }
 
         guard let winner = bestPair,
-              let leftEv = winner.left.evidence.first(where: { allowedIDs.contains($0.captureID) }),
-              let rightEv = winner.right.evidence.first(where: { allowedIDs.contains($0.captureID) }) else {
+              let leftEv = newestEvidence(winner.left),
+              let rightEv = newestEvidence(winner.right) else {
             return []
         }
 
@@ -1122,11 +1174,13 @@ public enum CognitionDetectors {
             "「\(String(winner.left.label.prefix(12)))」与「\(String(winner.right.label.prefix(12)))」",
             "'\(String(winner.left.label.prefix(14)))' & '\(String(winner.right.label.prefix(14)))'"
         )
-        let leftDay = "\(winner.left.lastSeen.month)/\(winner.left.lastSeen.day)"
-        let rightDay = "\(winner.right.lastSeen.month)/\(winner.right.lastSeen.day)"
+        let leftDate = LocalDay(leftEv.eventAt ?? leftEv.recordedAt, timeZone: calendar.timeZone)
+        let rightDate = LocalDay(evidences[1].eventAt ?? evidences[1].recordedAt, timeZone: calendar.timeZone)
+        let leftDay = "\(leftDate.year)/\(leftDate.month)/\(leftDate.day)"
+        let rightDay = "\(rightDate.year)/\(rightDate.month)/\(rightDate.day)"
         var body = RecallLocalization.both(
-            "记录里 \(leftDay) 的「\(winner.left.label)」与 \(rightDay) 的「\(winner.right.label)」分属不同领域，但涉及相近的思路（相似度 \(Int((winner.similarity * 100).rounded()))%）。",
-            "Records on \(leftDay) ('\(winner.left.label)') and \(rightDay) ('\(winner.right.label)') span different areas with \(Int((winner.similarity * 100).rounded()))% concept similarity."
+            "记录里 \(leftDay) 的「\(winner.left.label)」与 \(rightDay) 的「\(winner.right.label)」来自不同主题，可能存在联系（相似度 \(Int((winner.similarity * 100).rounded()))%）。",
+            "Records on \(leftDay) ('\(winner.left.label)') and \(rightDay) ('\(winner.right.label)') span distinct topics with \(Int((winner.similarity * 100).rounded()))% concept similarity."
         )
         var question = RecallLocalization.both(
             "其中一边的做法或经验，能不能迁移到另一边当前遇到的问题上？",
@@ -1148,8 +1202,8 @@ public enum CognitionDetectors {
         }
 
         let why = RecallLocalization.both(
-            "两个概念分属不同项目或类别，从未在同一天或同一主题共现，语义相似度达 \(Int((winner.similarity * 100).rounded()))%。",
-            "Concepts from separate projects/categories that never co-occurred reached \(Int((winner.similarity * 100).rounded()))% similarity."
+            "两个概念跨项目、类别或时间出现，未在同一份回顾中共现，语义相似度达 \(Int((winner.similarity * 100).rounded()))%。",
+            "Concepts from distinct contexts reached \(Int((winner.similarity * 100).rounded()))% similarity."
         )
 
         return [CognitiveSignal(
@@ -1821,10 +1875,13 @@ public enum CognitionDetectors {
                 for entry in summary.ledger where entry.ownedByUser && [.matter, .preference, .agreement].contains(entry.kind) {
                     guard let quote = entry.quotes.first(where: {
                         $0.speaker == "user"
-                            && $0.sourceIDs.contains(where: { allowedRecords[$0] != nil })
-                            && !CognitionExtractor.isNoiseOrFragmentQuote($0.text)
+                            && !$0.sourceIDs.isEmpty && $0.sourceIDs.allSatisfy { allowedRecords[$0] != nil }
+                            && ThinkingEvidence.acceptable($0.text)
                     }),
-                          let cid = quote.sourceIDs.first(where: { allowedRecords[$0] != nil }),
+                          let cid = quote.sourceIDs.first(where: { id in
+                              guard let source = allowedRecords[id], entry.evidenceIDs.contains(id) else { return false }
+                              return ThinkingEvidence.owns(quote.text, record: source)
+                          }),
                           let record = allowedRecords[cid] else { continue }
                     let resolvedTopic = entry.topicID.flatMap { state.topicRegistry.topic(id: $0) }
                         ?? entry.topic.flatMap { state.topicRegistry.topic(forName: $0) }
@@ -1854,8 +1911,9 @@ public enum CognitionDetectors {
                 for item in summary.items {
                     guard let k = item.knowledge, k.ownedByUser, [.matter, .preference, .agreement].contains(k.kind),
                           let cid = item.evidenceIDs.first(where: { allowedRecords[$0] != nil }),
-                          let record = allowedRecords[cid] else { continue }
+                          let record = allowedRecords[cid], record.textOrigin == .userInput else { continue }
                     let qText = k.quotes.first ?? item.title
+                    guard ThinkingEvidence.owns(qText, record: record) else { continue }
                     let resolvedTopic = k.topicID.flatMap { state.topicRegistry.topic(id: $0) }
                         ?? k.topic.flatMap { state.topicRegistry.topic(forName: $0) }
                     let ev = MemoryEvidence(
@@ -1882,7 +1940,7 @@ public enum CognitionDetectors {
                 }
             }
         }
-        return rows.sorted { $0.day < $1.day }
+        return rows.filter { !state.cognition.isSuppressed(subjectKey: ThinkingEvidence.key($0.evidence)) }.sorted { $0.day < $1.day }
     }
 
     private static func rollingWindowIntervals(
@@ -2361,7 +2419,7 @@ public enum CognitionDetectors {
         return best.map { ($0.title, $0.recentCount, $0.evidences) }
     }
 
-    private static func hasSubsequentCompletion(for thread: CognitiveThread, in state: RecallState, calendar: Calendar) -> Bool {
+    static func hasSubsequentCompletion(for thread: CognitiveThread, in state: RecallState, calendar: Calendar) -> Bool {
         guard let lastDate = thread.lastMentionDate else { return false }
         let lastDay = calendar.startOfDay(for: lastDate)
         let threadTerms = Set(QuestionTerms.topicTerms(thread.question))
@@ -2418,7 +2476,13 @@ public enum CognitionDetectors {
         var chosen: [MemoryEvidence] = []
         var seenDays = Set<LocalDay>()
         var seenCaptures = Set<UUID>()
-        let sorted = evidences.sorted { ($0.eventAt ?? $0.recordedAt) < ($1.eventAt ?? $1.recordedAt) }
+        let chronological = evidences.sorted { ($0.eventAt ?? $0.recordedAt) < ($1.eventAt ?? $1.recordedAt) }
+        var sorted = chronological
+        if chronological.count > limit && limit >= 2 {
+            sorted = Array(chronological.prefix(1))
+            sorted.append(contentsOf: chronological.suffix(limit - 1))
+            sorted.append(contentsOf: chronological.dropFirst().dropLast(limit - 1))
+        }
         for ev in sorted {
             let day = LocalDay(ev.eventAt ?? ev.recordedAt)
             if seenDays.insert(day).inserted && seenCaptures.insert(ev.captureID).inserted {

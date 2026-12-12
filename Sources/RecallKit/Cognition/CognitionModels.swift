@@ -342,7 +342,7 @@ public struct CognitiveSignal: Identifiable, Codable, Hashable, Sendable {
             switch self {
             case .openLoop: RecallLocalization.both("长期未决的问题", "Long-open question")
             case .recurringBlocker: RecallLocalization.both("反复出现的受阻", "Recurring blocker")
-            case .architecturalChurn: RecallLocalization.both("高频返工未收敛", "Recurring rework")
+            case .architecturalChurn: RecallLocalization.both("多次修改", "Recurring rework")
             case .principleCandidate: RecallLocalization.both("可沉淀的原则与经验", "Principle / lesson to keep")
             case .attentionDrift: RecallLocalization.both("重心与记录分布变化", "Focus & record shift")
             case .stanceShift: RecallLocalization.both("观点或判断变化", "Stance shift")
@@ -433,6 +433,7 @@ public struct CognitiveSignal: Identifiable, Codable, Hashable, Sendable {
     public var answeredCaptureID: UUID?
     public var presentedAt: Date? = nil
     public var deferredUntil: Date? = nil
+    public var insight: ThinkingInsight? = nil
 
     public init(
         id: UUID = UUID(),
@@ -492,7 +493,7 @@ public struct CognitiveSignal: Identifiable, Codable, Hashable, Sendable {
         case id, kind, subkind, subjectKey, headline, body, question, whyShown
         case evidence, counterEvidence, threadIDs, stanceIDs, conceptIDs, topicIDs, topicLabels
         case targetGoalClaimID, stanceRelation, suggestedPrinciple, suggestedPrincipleKind
-        case score, inputStamp, createdAt, expiresAt, state, answeredCaptureID, presentedAt, deferredUntil
+        case score, inputStamp, createdAt, expiresAt, state, answeredCaptureID, presentedAt, deferredUntil, insight
     }
 
     public init(from decoder: Decoder) throws {
@@ -521,6 +522,7 @@ public struct CognitiveSignal: Identifiable, Codable, Hashable, Sendable {
         createdAt = try c.decode(Date.self, forKey: .createdAt)
         expiresAt = try c.decode(Date.self, forKey: .expiresAt)
         state = try c.decode(State.self, forKey: .state)
+        insight = try c.decodeIfPresent(ThinkingInsight.self, forKey: .insight)
         presentedAt = try c.decodeIfPresent(Date.self, forKey: .presentedAt)
         deferredUntil = try c.decodeIfPresent(Date.self, forKey: .deferredUntil)
         answeredCaptureID = try c.decodeIfPresent(UUID.self, forKey: .answeredCaptureID)
@@ -845,6 +847,7 @@ public enum SignalFeedbackChoice: String, Codable, CaseIterable, Sendable {
     case helpful
     case known
     case inaccurate
+    case unrelated, lessOften
     case disableKind
     case dismiss
 
@@ -853,6 +856,8 @@ public enum SignalFeedbackChoice: String, Codable, CaseIterable, Sendable {
         case .helpful: RecallLocalization.both("有启发", "Helpful")
         case .known: RecallLocalization.both("已经知道", "Already knew")
         case .inaccurate: RecallLocalization.both("不准确", "Inaccurate")
+        case .unrelated: RecallLocalization.both("这些记录没有关联", "Unrelated records")
+        case .lessOften: RecallLocalization.both("少推荐这类", "Show fewer like this")
         case .disableKind: RecallLocalization.both("不想看这类", "Hide this kind")
         case .dismiss: RecallLocalization.both("忽略", "Dismiss")
         }
@@ -861,6 +866,7 @@ public enum SignalFeedbackChoice: String, Codable, CaseIterable, Sendable {
 
 public struct SignalFeedbackStats: Codable, Hashable, Sendable {
     public var shownCount = 0
+    public var reducedFrequency: Bool? = nil
     public var helpfulCount = 0
     public var knownCount = 0
     public var inaccurateCount = 0

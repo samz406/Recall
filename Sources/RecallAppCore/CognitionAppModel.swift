@@ -56,7 +56,7 @@ extension RecallAppModel {
     }
 
     func updateCognitionSettings(_ settings: CognitionSettings, clearWhenDisabled: Bool = false) {
-        if !settings.isRunningAllowed {
+        if !settings.isRunningAllowed || (state.cognition.settings.modelRefinement && !settings.modelRefinement) {
             cognitionTask?.cancel()
             cognitionTask = nil
             isRunningCognition = false
@@ -123,6 +123,18 @@ extension RecallAppModel {
                 noticeMessage = RecallLocalization.both("已清除全部认知派生数据，原始记录与回顾不受影响。", "Cleared all cognitive derived data.")
             } catch {
                 recordError(error, source: "Cognition", message: "清除认知数据失败")
+            }
+        }
+    }
+
+    func rejectThinkingAttribution(_ evidence: MemoryEvidence) {
+        Task {
+            do {
+                try await store.rejectThinkingAttribution(evidence)
+                state = await store.snapshot()
+                noticeMessage = RecallLocalization.both("已排除这段引文，原始记录保留。", "Excluded this quote. Original record preserved.")
+            } catch {
+                recordError(error, source: "Cognition", message: "保存归属反馈失败")
             }
         }
     }
@@ -226,9 +238,12 @@ extension RecallAppModel {
     }
 
     func openAskWithSignalContext(_ signal: CognitiveSignal) {
-        let quotes = signal.evidence.prefix(3).map { "「\($0.quote)」" }.joined(separator: " · ")
+        let quotes = signal.evidence.prefix(4).map { evidence in
+            let role = evidence.speaker == "user" ? RecallLocalization.both("本人", "You") : RecallLocalization.both("资料", "Reference")
+            return role + "「\(evidence.quote)」"
+        }.joined(separator: " · ")
         let counter = signal.counterEvidence.prefix(2).map { "「\($0.quote)」" }.joined(separator: " · ")
-        let context = [signal.headline, signal.body, quotes, counter, signal.reflection.prompt].filter { !$0.isEmpty }.joined(separator: "\n")
+        let context = [signal.displayTitle, signal.body, quotes, counter, signal.insight?.interpretation ?? "", signal.reflection.prompt].filter { !$0.isEmpty }.joined(separator: "\n")
         let prompt = RecallLocalization.both(
             "请结合这些历史记录分析。区分事实与推测，给出能推翻当前解释的反例，再提出一次最小验证。\n\(context)",
             "Use these records to separate facts from hypotheses, look for counterexamples and suggest a small test.\n\(context)"

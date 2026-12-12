@@ -15,6 +15,7 @@ struct ThinkingSheetContext: Identifiable, Equatable {
         case updateGoal(CognitiveSignal)
         case promotePrinciple(CognitiveSignal)
         case answerThread(CognitiveThread)
+        case threadNote(CognitiveThread)
     }
 
     let id = UUID()
@@ -46,7 +47,7 @@ struct ThinkingView: View {
                 }
             }
             .padding(24)
-            .frame(maxWidth: 1180, alignment: .leading)
+            .frame(maxWidth: 940, alignment: .leading)
             .frame(maxWidth: .infinity)
         }
         .sheet(item: $sheetContext) { ctx in
@@ -476,7 +477,7 @@ struct CognitiveSignalCard: View {
                 Image(systemName: signal.kind.symbol)
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(RecallPalette.accent)
-                Text(compact ? t("今天值得想一下 · ", "Worth thinking about · ") + signal.kind.title : signal.kind.title)
+                Text(signal.insight == nil ? t("记录中的线索", "From your records") : t("模型分析 · 已核对引文", "Model analysis · quotes checked"))
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(RecallPalette.accent)
                 Spacer()
@@ -488,43 +489,26 @@ struct CognitiveSignalCard: View {
                 }
             }
 
-            Text(signal.headline)
-                .font(.system(size: 15, weight: .semibold))
+            Text(signal.displayTitle)
+                .font(.system(size: 17, weight: .semibold))
                 .foregroundStyle(RecallPalette.text)
+                .fixedSize(horizontal: false, vertical: true)
 
-            // 完整主题标签（不再只列前两个让数字与内容对不上）
-            let resolvedTopicNames: [String] = {
-                if !signal.topicLabels.isEmpty { return signal.topicLabels }
-                return signal.topicIDs.compactMap { model.state.topicRegistry.topic(id: $0)?.title }
-            }()
-            if !resolvedTopicNames.isEmpty {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 6) {
-                        ForEach(resolvedTopicNames, id: \.self) { label in
-                            Text(label)
-                                .font(.caption2.weight(.medium))
-                                .foregroundStyle(RecallPalette.secondary)
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 2)
-                                .background(RecallPalette.background, in: Capsule())
-                        }
-                    }
-                }
-            }
-
-            Text(signal.body)
+            Text(ThinkingEvidence.display(signal.body))
                 .font(.callout)
                 .foregroundStyle(RecallPalette.secondary)
                 .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: 700, alignment: .leading)
 
             let reflection = signal.reflection
-            if !compact {
+            if !compact && !reflection.interpretation.isEmpty {
                 VStack(alignment: .leading, spacing: 4) {
                     Text(t("一种可能的解释", "A possible interpretation"))
                         .font(.caption.weight(.semibold)).foregroundStyle(RecallPalette.accent)
                     Text(reflection.interpretation)
                         .font(.callout).fixedSize(horizontal: false, vertical: true)
                 }
+                .frame(maxWidth: 700, alignment: .leading)
                 .padding(.leading, 10)
                 .overlay(alignment: .leading) { Rectangle().fill(RecallPalette.accent.opacity(0.45)).frame(width: 2) }
             }
@@ -539,7 +523,7 @@ struct CognitiveSignalCard: View {
                 isExpanded: $showsDetails,
                 content: {
                     VStack(alignment: .leading, spacing: 8) {
-                        Text(t("为什么给我看这个：", "Why this was shown: ") + signal.whyShown)
+                        Text(signal.kind.title + " · " + signal.whyShown)
                             .font(.caption)
                             .foregroundStyle(RecallPalette.secondary)
 
@@ -576,32 +560,7 @@ struct CognitiveSignalCard: View {
                     .buttonStyle(.borderless)
                     .help(t("三天内不再展示，原来的到期时间不变", "Hide for three days without extending expiry"))
                 Spacer()
-                Menu {
-                    Button(t("记下结论", "Record conclusion")) { beginInlineReply(.answerSignal(signal)) }
-                    if signal.kind == .stanceShift {
-                        Button(t("确认变化并记下原因", "Confirm change")) { beginInlineReply(.confirmStanceShift(signal)) }
-                    }
-                    if signal.kind == .attentionDrift, signal.targetGoalClaimID != nil {
-                        Button(t("更新目标", "Update goal")) { beginInlineReply(.updateGoal(signal)) }
-                    }
-                    if signal.kind == .openLoop, let tid = signal.threadIDs.first {
-                        Button(t("一个月后再看", "Park for 30 days")) { model.parkCognitiveThread(tid, days: 30) }
-                    }
-                    Button(t("转成提醒", "Create reminder")) { model.convertSignalToReminder(signal) }
-                    Button(t("不再提示这件事", "Stop showing this")) { model.markCognitiveSignalMovedOn(signal) }
-                    Divider()
-                    Button(SignalFeedbackChoice.helpful.title) { model.submitSignalFeedback(signal, choice: .helpful) }
-                    Button(SignalFeedbackChoice.known.title) { model.submitSignalFeedback(signal, choice: .known) }
-                    Button(SignalFeedbackChoice.inaccurate.title) { model.submitSignalFeedback(signal, choice: .inaccurate) }
-                    Divider()
-                    Button(SignalFeedbackChoice.disableKind.title, role: .destructive) { model.submitSignalFeedback(signal, choice: .disableKind) }
-                } label: {
-                    Image(systemName: "ellipsis.circle")
-                        .foregroundStyle(RecallPalette.secondary)
-                }
-                .menuStyle(.borderlessButton)
-                .fixedSize()
-                .help(t("更多操作与评价", "More actions & rating"))
+                cardMenu
             }
             .controlSize(.small)
             .padding(.top, 2)
@@ -618,6 +577,44 @@ struct CognitiveSignalCard: View {
                 model.markCognitiveSignalSeen(signal.id)
             }
         }
+    }
+
+    private var cardMenu: some View {
+        Menu {
+            Button(t("记下结论", "Record conclusion")) { beginInlineReply(.answerSignal(signal)) }
+            if signal.kind == .stanceShift {
+                Button(t("确认变化并记下原因", "Confirm change")) { beginInlineReply(.confirmStanceShift(signal)) }
+            }
+            if signal.kind == .attentionDrift, signal.targetGoalClaimID != nil {
+                Button(t("更新目标", "Update goal")) { beginInlineReply(.updateGoal(signal)) }
+            }
+            if signal.kind == .openLoop, let tid = signal.threadIDs.first {
+                Button(t("一个月后再看", "Park for 30 days")) { model.parkCognitiveThread(tid, days: 30) }
+            }
+            Button(t("转成提醒", "Create reminder")) { model.convertSignalToReminder(signal) }
+            Button(t("这个问题已解决", "Resolved")) { model.markCognitiveSignalMovedOn(signal) }
+            Divider()
+            Button(SignalFeedbackChoice.helpful.title) { model.submitSignalFeedback(signal, choice: .helpful) }
+            Button(SignalFeedbackChoice.known.title) { model.submitSignalFeedback(signal, choice: .known) }
+            Button(SignalFeedbackChoice.unrelated.title) { model.submitSignalFeedback(signal, choice: .unrelated) }
+            Button(SignalFeedbackChoice.lessOften.title) { model.submitSignalFeedback(signal, choice: .lessOften) }
+            Menu(t("这不是我的观点", "Not my words")) {
+                ForEach(Array(signal.evidence.enumerated()), id: \.offset) { _, ev in
+                    if ev.speaker == "user" {
+                        Button(String(ThinkingEvidence.display(ev.quote).prefix(40))) { model.rejectThinkingAttribution(ev) }
+                    }
+                }
+            }
+            Button(SignalFeedbackChoice.inaccurate.title) { model.submitSignalFeedback(signal, choice: .inaccurate) }
+            Divider()
+            Button(SignalFeedbackChoice.disableKind.title, role: .destructive) { model.submitSignalFeedback(signal, choice: .disableKind) }
+        } label: {
+            Image(systemName: "ellipsis.circle")
+                .foregroundStyle(RecallPalette.secondary)
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+        .help(t("更多操作与评价", "More actions & rating"))
     }
 
     private func beginInlineReply(_ action: ThinkingSheetContext.ActionType) {
@@ -771,7 +768,8 @@ struct CognitiveSignalCard: View {
     }
 
     private func evidenceRow(_ ev: MemoryEvidence, isCounter: Bool) -> some View {
-        Button {
+        let excerpt = signal.insight?.citations.first(where: { ev.quote.contains($0) })
+        return Button {
             model.openEvidenceRecord(id: ev.captureID)
         } label: {
             HStack(alignment: .top, spacing: 6) {
@@ -780,12 +778,13 @@ struct CognitiveSignalCard: View {
                     .foregroundStyle(isCounter ? RecallPalette.warning : RecallPalette.accent)
                     .padding(.top, 2)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(ev.quote)
+                    Text(ThinkingEvidence.display(excerpt ?? ev.quote))
                         .font(.caption)
                         .foregroundStyle(RecallPalette.text)
                         .lineLimit(4)
                         .multilineTextAlignment(.leading)
-                    Text((ev.eventAt ?? ev.recordedAt).formatted(date: .abbreviated, time: .omitted) + (ev.sourceApp.map { " · \($0)" } ?? ""))
+                    let role = ev.speaker == "user" ? t("本人", "You") : t("引用资料", "Reference")
+                    Text(role + " · " + (ev.eventAt ?? ev.recordedAt).formatted(date: .abbreviated, time: .omitted) + (ev.sourceApp.map { " · \($0)" } ?? ""))
                         .font(.caption2)
                         .foregroundStyle(RecallPalette.secondary)
                 }
@@ -885,6 +884,7 @@ struct ThoughtComposerSheet: View {
         case .confirmStanceShift: return t("记下改变判断的原因", "Record Why Your View Changed")
         case .updateGoal: return t("更新当前主线目标", "Update Primary Goal")
         case .promotePrinciple: return t("收入「关于我」原则与经验", "Save to About Me")
+        case .threadNote: return t("补充当前看法", "Add my current view")
         case .answerThread: return t("记下问题结论", "Record Conclusion")
         }
     }
@@ -896,14 +896,14 @@ struct ThoughtComposerSheet: View {
         case .review(let stance):
             return stance.statement + "\n\n" + t("后来发生了什么？哪些预期得到支持，哪些需要修正？下次会怎么选？", "What happened? Which expectations held up, and what would you do next time?")
         case .note(let sig), .answerSignal(let sig):
-            return sig.headline + " — " + sig.reflection.prompt
+            return sig.displayTitle + " — " + sig.reflection.prompt
         case .confirmStanceShift(let sig):
             return sig.body + " " + t("写下原因后会进入该主题的「观点演进」决策日志。", "Saved into the topic's Decision Log.")
         case .updateGoal(let sig):
             return sig.body + " " + t("新目标会替代旧目标，并保留历史版本。", "Supersedes the previous goal while preserving history.")
         case .promotePrinciple:
             return t("只有适用于以后任务的做法才需要保存。可以先补充适用范围，再确认收入「关于我」。", "Save only if this applies to future tasks. Add any limits before confirming.")
-        case .answerThread(let thread):
+        case .threadNote(let thread), .answerThread(let thread):
             return thread.question
         }
     }
@@ -997,6 +997,9 @@ struct ThoughtComposerSheet: View {
                 ok = await model.updateGoalFromDriftSignal(sig, newGoalText: text)
             case .promotePrinciple(let sig):
                 ok = await model.promotePrincipleFromSignal(sig, statement: text)
+            case .threadNote(let thread):
+                ok = await model.submitCognitionThought(CognitionThoughtInput(
+                    mode: .thoughtOrStance, text: text, topicID: thread.topicIDs.first, threadID: thread.id))
             case .answerThread(let thread):
                 ok = await model.submitCognitionThought(CognitionThoughtInput(
                     mode: .signalAnswer,
@@ -1163,6 +1166,7 @@ struct TopicStanceTimelineCard: View {
 struct RollingFocusShiftCard: View {
     @EnvironmentObject private var model: RecallAppModel
     let history: ThinkingHistory
+    @State private var showDistribution = false
 
     var body: some View {
         let comparison = history.latestChange
@@ -1189,7 +1193,7 @@ struct RollingFocusShiftCard: View {
                 if let comparison {
                     change(before: comparison.before, after: comparison.after)
                 }
-                DisclosureGroup(t("查看近 30 天记录分布", "Explore the last 30 days")) {
+                DisclosureGroup(t("查看近 30 天记录分布", "Explore the last 30 days"), isExpanded: $showDistribution) {
                     VStack(alignment: .leading, spacing: 10) {
                         ForEach(diff.shareDeltas) { item in
                             focusRow(item, hasPrevious: diff.previous != nil, maxShare: maxShare)
@@ -1335,7 +1339,7 @@ struct RollingFocusShiftCard: View {
                 .padding(.vertical, 1.5)
                 .background(RecallPalette.selected, in: Capsule())
         } else {
-            let deltaPP = Int((item.delta * 100).rounded())
+            let deltaPP = Int((item.currentShare * 100).rounded()) - Int((item.previousShare * 100).rounded())
             if deltaPP > 0 {
                 Text(t("↑ \(deltaPP) 百分点", "+\(deltaPP)pp"))
                     .font(.caption2.monospacedDigit().weight(.medium))
@@ -1452,8 +1456,8 @@ struct CognitionSettingsCard: View {
                 SettingsDivider()
 
                 SettingsRow(
-                    title: t("允许模型辅助精炼观点与跨领域联系", "Optional model refinement"),
-                    detail: t("默认关闭。开启后单批最多发送 40 条、每条不超过 200 字的已脱敏引用（支持本机 Ollama/LM Studio，或遵循云端隐私开关）；失败时自动回退到本地规则。", "Off by default. Sends at most 40 redacted quotes (<=200 chars each) to loopback or authorized cloud model; falls back locally on failure.")
+                    title: t("允许模型分析证据、生成洞察与跨领域联系", "Optional model refinement"),
+                    detail: t("默认关闭。精炼每批最多 40 条，洞察每轮最多 3 组、每组最多 6 条脱敏引文，每条最多 200 字。仅使用本机或已授权的云端模型。失败时使用本地线索。", "Off by default. Up to 40 excerpts per refinement batch and 3 groups of 6 for insights. Redacted, up to 200 characters each, local or authorized cloud only. Local fallback.")
                 ) {
                     Toggle("", isOn: Binding(
                         get: { settings.modelRefinement },

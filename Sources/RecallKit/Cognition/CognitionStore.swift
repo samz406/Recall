@@ -119,6 +119,15 @@ extension FileMemoryStore {
             totalExtracted += (state.cognition.threads.count - beforeThreads) + (state.cognition.stances.count - beforeStances)
         }
 
+        let beforeAudit = state.cognition.signals.count
+        if ThinkingEvidence.audit(&state) { didExtractAny = true }
+        if !state.cognition.signals.isEmpty {
+            CognitionDetectors.pruneStaleSignals(in: &state, now: now)
+        }
+        if state.cognition.signals.count != beforeAudit {
+            ThinkingEvidence.cleanNotices(&state)
+            didExtractAny = true
+        }
         if !previousReviews.isEmpty {
             // Ledger refreshes can replace snapshot UUIDs. Match only the original statement
             // and its live sources, never a similar title or a topic alone.
@@ -260,13 +269,13 @@ extension FileMemoryStore {
             }
         }
 
-        // 3. 检测器（新账本入库、主题合并刷新、快照版本升级、强制触发、或距上次检测已满 7 天时运行）
+        // 3. 检测器（新账本入库、主题合并刷新、快照版本升级、强制触发、或本地日期变化时运行）
         let needsRollingSnapshotUpgrade = !state.dailySummaries.isEmpty
             && !state.cognition.snapshots.contains(where: { $0.monthKey == CognitiveSnapshot.rollingCurrentKey })
         let shouldRunDetectors: Bool = {
             if forceDetectors || didExtractAny || !verifiedRelations.isEmpty || state.cognition.needsStanceShiftRefresh || needsRollingSnapshotUpgrade { return true }
             guard let lastRun = state.cognition.lastDetectorRunAt else { return true }
-            return now.timeIntervalSince(lastRun) >= 7 * 86_400
+            return !calendar.isDate(lastRun, inSameDayAs: now)
         }()
 
         var generated: [CognitiveSignal] = []
@@ -285,11 +294,14 @@ extension FileMemoryStore {
                 now: now,
                 calendar: calendar
             )
+            try Task.checkCancellation()
             workingState.cognition.needsStanceShiftRefresh = false
             if state.cognition.settings.isRunningAllowed,
                state.cognition.revision == detectorBaselineRevision,
                currentSourceVersionSnapshot() == detectorBaselineSources {
-                state = workingState
+                state.cognition = workingState.cognition
+                ThinkingEvidence.cleanNotices(&state)
+                modelUsed = modelUsed || candidateGenerated.contains { $0.insight != nil }
                 generated = candidateGenerated
                 noticeToDeliver = admitProactiveCognitionNoticeIfDue(from: generated, now: now, calendar: calendar)
                 try persistReviewState(indexChanged: didExtractAny, invalidateAnalysis: false)
@@ -316,6 +328,11 @@ extension FileMemoryStore {
     ) throws {
         let before = state
         let wasEnabled = state.cognition.settings.enabled
+        if newSettings.modelRefinement && !state.cognition.settings.modelRefinement {
+            // Let pending local cards pass through the newly enabled semantic check once.
+            state.cognition.signals.removeAll { $0.state == .new && $0.presentedAt == nil && $0.insight == nil && $0.kind != .principleCandidate }
+            state.cognition.lastDetectorRunAt = nil
+        }
         state.cognition.settings = newSettings
         if newSettings.enabled {
             state.cognition.settings.onboardingAcknowledged = true
@@ -339,6 +356,7 @@ extension FileMemoryStore {
             }
         }
         CognitionDetectors.pruneStaleSignals(in: &state, now: now)
+        ThinkingEvidence.cleanNotices(&state)
         state.cognition.revision = UUID()
         do {
             try persistReviewState(indexChanged: !newSettings.enabled, invalidateAnalysis: false)
@@ -395,6 +413,22 @@ extension FileMemoryStore {
 
     // MARK: - Feedback & Thread Lifecycle
 
+    public func rejectThinkingAttribution(_ evidence: MemoryEvidence) throws {
+        guard state.cognition.settings.enabled, evidence.speaker == "user" else { return }
+        let before = state
+        let key = ThinkingEvidence.key(evidence)
+        state.cognition.suppress(subjectKey: key)
+        state.cognition.signals.removeAll {
+            ($0.evidence + $0.counterEvidence).contains { ThinkingEvidence.key($0) == key }
+        }
+        _ = ThinkingEvidence.audit(&state)
+        ThinkingEvidence.cleanNotices(&state)
+        state.cognition.revision = UUID()
+        state.cognition.lastDetectorRunAt = nil
+        do { try persistReviewState(indexChanged: true, invalidateAnalysis: false) }
+        catch { state = before; throw error }
+    }
+
     public func recordSignalFeedback(
         signalID: UUID,
         choice: SignalFeedbackChoice,
@@ -410,11 +444,13 @@ extension FileMemoryStore {
         case .helpful:
             state.cognition.signals[idx].state = .helpful
             stats.helpfulCount += 1
+            stats.reducedFrequency = false
             stats.consecutiveInaccurateBySubjectHash[subjectHash] = 0
             appendActionEvent(.helpful, kind: signal.kind, now: now)
         case .known:
             state.cognition.signals[idx].state = .known
             stats.knownCount += 1
+            state.cognition.suppress(subjectKey: signal.analysisKey)
             stats.consecutiveInaccurateBySubjectHash[subjectHash] = 0
         case .inaccurate:
             state.cognition.signals[idx].state = .inaccurate
@@ -425,6 +461,14 @@ extension FileMemoryStore {
                 state.cognition.suppress(subjectKey: signal.subjectKey)
                 state.cognition.signals.removeAll { $0.subjectKey == signal.subjectKey && $0.id != signalID }
             }
+        case .unrelated:
+            state.cognition.signals[idx].state = .inaccurate
+            state.cognition.suppress(subjectKey: signal.connectionKey)
+            stats.inaccurateCount += 1
+        case .lessOften:
+            state.cognition.signals[idx].state = .dismissed
+            stats.reducedFrequency = true
+            stats.dismissedCount += 1
         case .disableKind:
             state.cognition.signals[idx].state = .dismissed
             stats.dismissedCount += 1
@@ -1026,7 +1070,7 @@ extension FileMemoryStore {
         state.cognition.lastProactiveNoticeWeekKey = weekKey
         let notice = AttentionNotice(
             kind: .cognition,
-            title: top.headline,
+            title: top.displayTitle,
             body: top.reflection.prompt,
             createdAt: now,
             signalID: top.id

@@ -5,15 +5,20 @@ public struct ThinkingHistory {
     public let questions: [CognitiveThread]
     public let judgments: [StanceSnapshot]
     private let records: [UUID: CaptureRecord]
-    private let snapshot: RecallState
+    private let allViews: [StanceSnapshot]
+    private let progress: [UUID: [MemoryEvidence]]
+    public let ready: [StanceSnapshot]
     public let latestChange: (before: StanceSnapshot, after: StanceSnapshot)?
 
     public init(in state: RecallState, now: Date = .now, calendar: Calendar = .current) {
         let live = Dictionary(uniqueKeysWithValues: EvidenceAccess.records(state).map { ($0.id, $0) })
         records = live
-        snapshot = state
+
         guard state.cognition.settings.enabled else {
             questions = []
+            allViews = []
+            ready = []
+            progress = [:]
             judgments = []
             latestChange = nil
             return
@@ -21,7 +26,7 @@ public struct ThinkingHistory {
         var versions: [UUID: String] = [:]
         func current(_ evidence: [MemoryEvidence]) -> Bool {
             !evidence.isEmpty && evidence.allSatisfy { ev in
-                guard ev.speaker == "user", let record = live[ev.captureID] else { return false }
+                guard ThinkingEvidence.personal(ev, records: live, cognition: state.cognition), let record = live[ev.captureID] else { return false }
                 if versions[record.id] == nil {
                     versions[record.id] = CaptureUnderstandingEngine.sourceVersion(record, in: state)
                 }
@@ -30,6 +35,7 @@ public struct ThinkingHistory {
         }
         questions = state.cognition.threads.filter {
             $0.origin != .recurringBlocker && $0.state != .dismissed
+                && ($0.origin == .userAdded || ($0.mentionDays.count >= 2 && ThinkingEvidence.acceptable($0.question)))
                 && $0.sourceIDs.allSatisfy { live[$0] != nil } && current($0.evidence)
         }.sorted {
             if $0.isActiveOpen(at: now) != $1.isActiveOpen(at: now) { return $0.isActiveOpen(at: now) }
@@ -39,8 +45,11 @@ public struct ThinkingHistory {
         let today = calendar.startOfDay(for: now)
         let views = state.cognition.stances.filter {
             $0.kind != .principle && $0.day.date <= today
+                && ($0.originSummaryIDs.isEmpty || ThinkingEvidence.acceptable($0.statement))
+                && ($0.kind != .decision || ThinkingEvidence.validDecision($0.statement))
                 && $0.sourceIDs.allSatisfy { live[$0] != nil } && current($0.evidence)
         }
+        allViews = views
         let byID = Dictionary(views.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         let cutoff = calendar.date(byAdding: .day, value: -29, to: today) ?? today
         latestChange = views.compactMap { old -> (before: StanceSnapshot, after: StanceSnapshot)? in
@@ -48,18 +57,27 @@ public struct ThinkingHistory {
                   new.day.sortKey > old.day.sortKey, new.statement != old.statement else { return nil }
             return (old, new)
         }.max { $0.after.day.sortKey < $1.after.day.sortKey }
-        judgments = views.filter { $0.day.date < today }.sorted {
+        let past = views.filter { $0.day.date < today }.sorted {
             if ($0.reviewSourceID == nil) != ($1.reviewSourceID == nil) { return $0.reviewSourceID == nil }
             if $0.day.sortKey != $1.day.sortKey { return $0.day.sortKey > $1.day.sortKey }
             return $0.id.uuidString < $1.id.uuidString
         }
+        judgments = past
+        let evidence = Self.indexProgress(past: past, views: views, state: state, records: live, now: now)
+        progress = evidence
+        func latestProgress(_ stance: StanceSnapshot) -> Date {
+            guard let ev = evidence[stance.id]?.last else { return .distantPast }
+            return ev.eventAt ?? ev.recordedAt
+        }
+        ready = past.filter { $0.reviewSourceID == nil && evidence[$0.id]?.isEmpty == false }
+            .sorted { latestProgress($0) > latestProgress($1) }
     }
 
     static func permits(_ stance: StanceSnapshot, in state: RecallState) -> Bool {
         let live = Dictionary(uniqueKeysWithValues: EvidenceAccess.records(state).map { ($0.id, $0) })
         return !stance.evidence.isEmpty && stance.sourceIDs.allSatisfy { live[$0] != nil }
             && stance.evidence.allSatisfy { ev in
-                guard ev.speaker == "user", let record = live[ev.captureID] else { return false }
+                guard ThinkingEvidence.personal(ev, records: live, cognition: state.cognition), let record = live[ev.captureID] else { return false }
                 return ev.sourceVersion == CaptureUnderstandingEngine.sourceVersion(record, in: state)
             }
     }
@@ -72,42 +90,104 @@ public struct ThinkingHistory {
 
     public func related(to thread: CognitiveThread) -> [StanceSnapshot] {
         let topics = Set(thread.topicIDs)
-        guard !topics.isEmpty, let start = thread.mentionDays.first else { return [] }
-        return judgments.filter {
+        guard !topics.isEmpty, let start = thread.mentionDays.min(by: { $0.sortKey < $1.sortKey }) else { return [] }
+        return allViews.filter {
             $0.day.sortKey >= start.sortKey && $0.topicID.map(topics.contains) == true
                 && Set($0.sourceIDs).isDisjoint(with: thread.sourceIDs)
+                && ThinkingEvidence.related(thread.question, $0.statement)
         }.sorted { $0.day.sortKey < $1.day.sortKey }
     }
 
+    public struct Step: Identifiable {
+        public let evidence: MemoryEvidence
+        public let label: String
+        public let text: String
+        public var id: String { evidence.captureID.uuidString + "|" + text }
+        var date: Date { evidence.eventAt ?? evidence.recordedAt }
+    }
+
+    public func timeline(_ thread: CognitiveThread) -> [Step] {
+        var steps: [Step] = []
+        let ordered = thread.evidence.sorted { ($0.eventAt ?? $0.recordedAt) < ($1.eventAt ?? $1.recordedAt) }
+        for (index, item) in ordered.enumerated() {
+            let note = records[item.captureID]?.tags.contains(CognitionThoughtInput.Mode.thoughtOrStance.rawValue) == true
+            let label = index == 0 ? RecallLocalization.both("最初的问题", "Initial question")
+                : (note ? RecallLocalization.both("我的想法", "My thought") : RecallLocalization.both("再次提及", "Revisited"))
+            steps.append(Step(evidence: item, label: label, text: ThinkingEvidence.display(item.quote)))
+        }
+        let linked = related(to: thread)
+        let changed = Set(linked.compactMap(\.supersededBy))
+        for stance in linked {
+            guard let ev = stance.evidence.first else { continue }
+            let label = changed.contains(stance.id) ? RecallLocalization.both("观点变化", "Changed view") : stance.kind.title
+            steps.append(Step(evidence: ev, label: label, text: ThinkingEvidence.display(stance.statement)))
+        }
+        var seen = Set<String>()
+        return steps.sorted { $0.date < $1.date }.filter { seen.insert($0.id).inserted }
+    }
+
     public func followUps(for stance: StanceSnapshot) -> [MemoryEvidence] {
-        guard snapshot.cognition.settings.enabled else { return [] }
-        var found: [MemoryEvidence] = []
-        var seen = Set(stance.sourceIDs)
-        if let id = stance.reviewSourceID { seen.insert(id) }
-        if let topic = stance.topicID {
-            for summary in snapshot.dailySummaries where LocalDay(summary.day).sortKey > stance.day.sortKey {
-                for entry in summary.ledger where entry.topicID == topic && entry.ownedByUser && entry.kind == .matter {
-                    let date = entry.occurredAt ?? summary.day
-                    guard LocalDay(date).sortKey > stance.day.sortKey else { continue }
-                    for quote in entry.quotes where quote.speaker == "user" {
-                        guard !quote.sourceIDs.isEmpty, quote.sourceIDs.allSatisfy({ records[$0] != nil }),
-                              let id = quote.sourceIDs.first, let source = records[id],
-                              !CognitionExtractor.isNoiseOrFragmentQuote(quote.text),
-                              CognitionRefiner.matchesVerbatim(quote: quote.text, in: source.searchableText),
-                              seen.insert(id).inserted else { continue }
-                        found.append(MemoryEvidence(captureID: id, fragment: 0,
-                            quote: PrivacyEngine().redact(String(quote.text.prefix(180))), speaker: "user",
-                            sourceVersion: CaptureUnderstandingEngine.sourceVersion(source, in: snapshot),
-                            recordedAt: source.createdAt, eventAt: date,
-                            sourceApp: source.sourceAppName, sourceBundle: source.sourceBundleIdentifier))
+        progress[stance.id] ?? []
+    }
+
+    private static func indexProgress(past: [StanceSnapshot], views: [StanceSnapshot], state: RecallState,
+                                      records: [UUID: CaptureRecord], now: Date) -> [UUID: [MemoryEvidence]] {
+        guard !past.isEmpty else { return [:] }
+        let topics = Set(past.compactMap(\.topicID))
+        var byTopic: [UUID: [MemoryEvidence]] = [:]
+        let privacy = PrivacyEngine()
+        for summary in state.dailySummaries where summary.day <= now {
+            for entry in summary.ledger where entry.ownedByUser && entry.kind == .matter {
+                guard let topic = entry.topicID, topics.contains(topic) else { continue }
+                let date = entry.occurredAt ?? summary.day
+                guard date <= now else { continue }
+                for quote in entry.quotes where quote.speaker == "user" {
+                    guard quote.sourceIDs.allSatisfy({ records[$0] != nil }),
+                          let id = quote.sourceIDs.first(where: { id in
+                              guard let source = records[id], entry.evidenceIDs.contains(id),
+                                    !source.tags.contains(CognitionThoughtInput.Mode.decisionReview.rawValue) else { return false }
+                              return ThinkingEvidence.owns(quote.text, record: source)
+                          }), let source = records[id] else { continue }
+                    let ev = MemoryEvidence(captureID: id, fragment: 0,
+                        quote: privacy.redact(String(quote.text.prefix(200))), speaker: "user",
+                        sourceVersion: CaptureUnderstandingEngine.sourceVersion(source, in: state),
+                        recordedAt: source.createdAt, eventAt: date,
+                        sourceApp: source.sourceAppName, sourceBundle: source.sourceBundleIdentifier)
+                    if !state.cognition.isSuppressed(subjectKey: ThinkingEvidence.key(ev)) {
+                        byTopic[topic, default: []].append(ev)
                     }
                 }
             }
         }
-        for other in judgments where other.day.sortKey > stance.day.sortKey
-            && (other.id == stance.supersededBy || (stance.topicID != nil && other.topicID == stance.topicID)) {
-            for ev in other.evidence where seen.insert(ev.captureID).inserted { found.append(ev) }
+        for view in views {
+            if let id = view.topicID { byTopic[id, default: []].append(contentsOf: view.evidence) }
         }
-        return found.sorted { ($0.eventAt ?? $0.recordedAt) < ($1.eventAt ?? $1.recordedAt) }
+        var termsByQuote: [String: Set<String>] = [:]
+        func terms(_ quote: String) -> Set<String> {
+            if let existing = termsByQuote[quote] { return existing }
+            let extracted = ThinkingEvidence.terms(quote)
+            termsByQuote[quote] = extracted
+            return extracted
+        }
+        var result: [UUID: [MemoryEvidence]] = [:]
+        let byID = Dictionary(views.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        for stance in past {
+            var seen = Set(stance.sourceIDs)
+            var candidates = stance.topicID.flatMap { byTopic[$0] } ?? []
+            let confirmed = stance.supersededBy.flatMap { byID[$0] }?.evidence ?? []
+            candidates.append(contentsOf: confirmed)
+            let original = DailyKnowledgeEngine.topicKey(stance.statement)
+            let originalTerms = terms(stance.statement)
+            let later = candidates.filter { ev in
+                guard LocalDay(ev.eventAt ?? ev.recordedAt).sortKey > stance.day.sortKey,
+                      !seen.contains(ev.captureID), ev.captureID != stance.reviewSourceID,
+                      DailyKnowledgeEngine.topicKey(ev.quote) != original else { return false }
+                let shared = originalTerms.intersection(terms(ev.quote))
+                guard confirmed.contains(ev) || shared.count >= 2 || shared.contains(where: { $0.count >= 4 }) else { return false }
+                return seen.insert(ev.captureID).inserted
+            }
+            result[stance.id] = later.sorted { ($0.eventAt ?? $0.recordedAt) < ($1.eventAt ?? $1.recordedAt) }
+        }
+        return result
     }
 }

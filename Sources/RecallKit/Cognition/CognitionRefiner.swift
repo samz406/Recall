@@ -576,7 +576,7 @@ public enum CognitionRefiner {
         return normQuote.count >= 4 && normSource.contains(normQuote)
     }
 
-    private static func parseJSONObject(_ raw: String) -> [String: Any]? {
+    static func parseJSONObject(_ raw: String) -> [String: Any]? {
         var cleaned = AnswerGrounding.stripThinking(raw).trimmingCharacters(in: .whitespacesAndNewlines)
         if cleaned.hasPrefix("```") {
             cleaned = cleaned.replacingOccurrences(of: "```json", with: "")

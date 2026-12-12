@@ -27,6 +27,13 @@ public enum ThinkingDigest {
         return novelty + relevance + evidence + insight + timing + action
     }
 
+    static func rankedQuality(_ signal: CognitiveSignal, in state: RecallState, now: Date) -> Int {
+        let base = quality(signal, now: now)
+        guard base >= threshold, let stats = state.cognition.feedbackStats[signal.kind.rawValue] else { return base }
+        let adjustment = max(-8, min(5, stats.helpfulCount * 2 - stats.knownCount - stats.inaccurateCount * 2))
+        return base + adjustment - (stats.reducedFrequency == true ? 8 : 0)
+    }
+
     public static func selection(in state: RecallState, principles: Bool = false,
                                  now: Date = .now, calendar: Calendar = .current) -> [CognitiveSignal] {
         let cognition = state.cognition
@@ -43,8 +50,10 @@ public enum ThinkingDigest {
         for signal in cognition.signals {
             guard signal.isVisible(at: now), (signal.kind == .principleCandidate) == principles,
                   signal.kind != .reentryBrief, CognitionDetectors.passesAdmissionGates(signal, in: state),
-                  signal.sourceIDs.allSatisfy({ records[$0] != nil }) else { continue }
-            let points = quality(signal, now: now)
+                  signal.sourceIDs.allSatisfy({ records[$0] != nil }),
+                  ThinkingEvidence.isCurrent(signal, in: state, records: records, now: now, calendar: calendar) else { continue }
+            guard signal.insight != nil || signal.localSupport else { continue }
+            let points = rankedQuality(signal, in: state, now: now)
             if !principles {
                 guard points >= threshold, signal.presentedAt == nil || signal.deferredUntil != nil || pinned.contains(signal.id) else { continue }
             }
@@ -98,39 +107,21 @@ public enum ThinkingDigest {
 public extension CognitiveSignal {
     /// Distinguish recorded facts from a possible explanation and a question that tests it.
     var reflection: (interpretation: String, prompt: String) {
+        if let insight { return (insight.interpretation, insight.question) }
         let ordered = evidence.sorted { ($0.eventAt ?? $0.recordedAt) < ($1.eventAt ?? $1.recordedAt) }
-        let first = String((ordered.first?.quote ?? "").prefix(36))
-        let last = String((ordered.last?.quote ?? "").prefix(36))
-        let subject = topicLabels.first ?? headline
+        let last = ThinkingEvidence.display(ordered.last?.quote ?? "")
         let idea: String
         var prompt = question
         switch kind {
         case .architecturalChurn:
-            let counts = ordered.reduce(into: [String: Set<UUID>]()) { counts, item in
-                for term in QuestionTerms.topicTerms(item.quote) where (3...18).contains(term.count)
-                    && !CognitionExtractor.isGenericProcessConcept(term) && term.contains(where: { $0.isLetter }) {
-                    counts[term, default: []].insert(item.captureID)
-                }
-            }
-            let shared = counts.filter { $0.value.count >= 2 }.sorted {
-                if $0.value.count != $1.value.count { return $0.value.count > $1.value.count }
-                if $0.key.count != $1.key.count { return $0.key.count > $1.key.count }
-                return $0.key < $1.key
-            }.first
-            if let shared {
-                idea = RecallLocalization.both("有 \(shared.value.count) 条记录都提到「\(shared.key)」。先对照每次修改前后的预期结果。若同一条件反复失效，可以把它写成回归用例。",
-                                              "“\(shared.key)” appears in \(shared.value.count) records. Compare the intended outcomes and turn a recurring failure into a regression test.")
-            } else {
-                idea = RecallLocalization.both("把「\(first)」和「\(last)」放在一起看。若两次修改都影响同一条验收条件，先把它写成回归用例，能帮你区分旧问题复发和新需求。",
-                                          "Compare “\(first)” with “\(last)”. If both touch the same acceptance criterion, a regression test could separate recurring defects from new requirements.")
-            }
-            prompt = RecallLocalization.both("如果只能为「\(subject)」保留一条长期有效的验收标准，你会选哪条？", "Which single acceptance criterion should outlast the next change to “\(subject)”?")
+            idea = ""
+            prompt = question
         case .recurringBlocker:
             idea = RecallLocalization.both("几件事卡在相似的环节，可能缺少同一个前置条件。先找一次顺利通过的记录，看当时提前准备了什么。", "These cases may share a prerequisite. Compare them with one that went smoothly and check what was ready earlier.")
         case .openLoop:
             idea = counterEvidence.isEmpty
                 ? RecallLocalization.both("最近一次你写到「\(last)」。如果再花一周收集资料仍不会改变选择，下一步或许可以先做一次小试验。", "Your latest note was “\(last)”. If another week of reading would not change the choice, a small test may help.")
-                : RecallLocalization.both("另有一条进展「\(String(counterEvidence[0].quote.prefix(42)))」。它可能已经回答了问题的一部分。", "A later note, “\(String(counterEvidence[0].quote.prefix(42)))”, may already answer part of this.")
+                : RecallLocalization.both("另有一条进展「\(ThinkingEvidence.display(counterEvidence[0].quote))」。它可能已经回答了问题的一部分。", "A later note, “\(ThinkingEvidence.display(counterEvidence[0].quote))”, may already answer part of this.")
             prompt = RecallLocalization.both("今天再看，哪一条新证据会让你改变选择？", "What new evidence would change your choice today?")
         case .attentionDrift:
             idea = RecallLocalization.both("阶段收尾和记录习惯变化都可能造成这种差异。先核对最近一次实际交付，记录占比只能反映你记下了什么。", "A milestone or a change in note-taking may explain this. Check the latest outcome before inferring effort from record share.")
@@ -141,8 +132,8 @@ public extension CognitiveSignal {
                 : RecallLocalization.both("后一次表述可能补充了早先判断的适用条件。可以把两个情境分开，看看各自适合哪种选择。", "The later view may clarify where the earlier one applies. Compare the conditions for each choice.")
             prompt = RecallLocalization.both("回到第一次做决定的情境，你还会采用现在的做法吗？", "Would you make today's choice under the original conditions?")
         case .bridge:
-            idea = RecallLocalization.both("「\(first)」和「\(last)」可以互相参照。先找出两边共同的限制，再试着把一边的做法移到另一边。", "Compare “\(first)” and “\(last)”. Identify a shared constraint before transferring a solution.")
-            prompt = RecallLocalization.both("两边最关键的差异是什么？它会让这个类比失效吗？", "Which difference could break this analogy?")
+            idea = ""
+            prompt = question
         case .untestedAssumption:
             if subkind == "noAlternatives" {
                 idea = RecallLocalization.both("可以先定一个切换条件。这样即使已经投入了时间，也能判断什么时候值得换方案。", "Define a switch point now so past effort does not decide whether you change course.")
@@ -154,6 +145,6 @@ public extension CognitiveSignal {
         case .principleCandidate, .reentryBrief:
             idea = ""
         }
-        return (idea, prompt)
+        return (ThinkingEvidence.display(idea), ThinkingEvidence.display(prompt))
     }
 }

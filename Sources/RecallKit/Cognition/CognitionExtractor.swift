@@ -136,7 +136,9 @@ public enum CognitionExtractor {
 
             // 2. 严格个人归属门禁：reference 或非本人条目绝不进入问题线、受阻或观点快照
             guard unit.isPersonalUserOwned else { continue }
-            let userEvidences = unit.userEvidences.filter { !Self.isNoiseOrFragmentQuote($0.quote) }
+            let userEvidences = unit.userEvidences.filter {
+                ThinkingEvidence.personal($0, records: allowedRecords, cognition: state.cognition)
+            }
             guard !userEvidences.isEmpty else { continue }
 
             // 2a. 检查是否回答/解决了已有的未决问题，或验证了此前的假设
@@ -153,9 +155,11 @@ public enum CognitionExtractor {
                 if let hint = unit.cognitionHint {
                     if let rawQ = hint.openQuestion,
                        let cleanQ = sanitizedText(rawQ, maxLength: 60, minLength: 5),
-                       !Self.isNoiseOrFragmentQuote(cleanQ),
+                       ThinkingEvidence.acceptable(cleanQ),
                        !Self.isResolutionStatement(cleanQ),
-                       let primaryEv = userEvidences.first {
+                       let primaryEv = userEvidences.first(where: {
+                           ThinkingEvidence.related(cleanQ, $0.quote) || CognitionRefiner.matchesVerbatim(quote: cleanQ, in: $0.quote)
+                       }) {
                         var formatted = cleanQ
                         if !formatted.hasSuffix("？") && !formatted.hasSuffix("?") {
                             formatted += "？"
@@ -226,7 +230,9 @@ public enum CognitionExtractor {
                 if let stanceKind = hint.stanceKind,
                    let rawStmt = hint.stanceStatement,
                    let cleanStmt = sanitizedText(rawStmt, maxLength: 220, minLength: 6),
-                   let primaryEv = userEvidences.first {
+                   let primaryEv = userEvidences.first(where: {
+                       CognitionRefiner.matchesVerbatim(quote: cleanStmt, in: $0.quote) || ThinkingEvidence.related(cleanStmt, $0.quote)
+                   }) {
                     let stance = buildStanceSnapshot(
                         statement: cleanStmt,
                         kind: stanceKind,
@@ -328,6 +334,7 @@ public enum CognitionExtractor {
             let topicTitle = record.manualMatter?.title ?? record.windowTitle
             let resolvedTopic = resolveTopic(topicID: nil, topicName: topicTitle, in: state.topicRegistry)
             let evidence = makeEvidence(record: record, quote: clean, speaker: "user", in: state)
+            guard !state.cognition.isSuppressed(subjectKey: ThinkingEvidence.key(evidence)) else { continue }
 
             // Explicit reflections have their own state transitions. A tentative note or a
             // retrospective must not close an unrelated question through keyword matching.
@@ -414,8 +421,13 @@ public enum CognitionExtractor {
                 for (idx, quote) in entry.quotes.enumerated() {
                     guard let cleanQuote = sanitizedText(quote.text, maxLength: 240, minLength: 3) else { continue }
                     let validQuoteIDs = quote.sourceIDs.filter { validEntryIDs.contains($0) }
-                    guard let primaryID = validQuoteIDs.first, let record = allowedRecords[primaryID] else { continue }
-                    let ev = makeEvidence(record: record, fragment: idx, quote: cleanQuote, speaker: quote.speaker, eventAt: entry.occurredAt, in: state)
+                    guard !quote.sourceIDs.isEmpty, validQuoteIDs.count == quote.sourceIDs.count,
+                          let primaryID = validQuoteIDs.first(where: { id in
+                              guard let source = allowedRecords[id] else { return false }
+                              return CognitionRefiner.matchesVerbatim(quote: cleanQuote, in: source.searchableText)
+                          }), let record = allowedRecords[primaryID] else { continue }
+                    let role = entry.ownedByUser && entry.kind != .reference ? quote.speaker : "reference"
+                    let ev = makeEvidence(record: record, fragment: idx, quote: cleanQuote, speaker: role, eventAt: entry.occurredAt, in: state)
                     allEvidences.append(ev)
                     if quote.speaker == "user" {
                         userEvidences.append(ev)
@@ -424,7 +436,7 @@ public enum CognitionExtractor {
                 if allEvidences.isEmpty, let firstID = entry.evidenceIDs.first(where: { allowedRecords[$0] != nil }),
                    let record = allowedRecords[firstID],
                    let fallbackQuote = sanitizedText(entry.title, maxLength: 120, minLength: 3) {
-                    let ev = makeEvidence(record: record, fragment: 0, quote: fallbackQuote, speaker: entry.ownedByUser ? "user" : "reference", eventAt: entry.occurredAt, in: state)
+                    let ev = makeEvidence(record: record, fragment: 0, quote: fallbackQuote, speaker: "reference", eventAt: entry.occurredAt, in: state)
                     allEvidences.append(ev)
                 }
                 let isPersonal = entry.ownedByUser && [.matter, .preference, .agreement].contains(entry.kind)
@@ -447,7 +459,9 @@ public enum CognitionExtractor {
                 guard let knowledge = item.knowledge else { continue }
                 let validIDs = item.evidenceIDs.filter { allowedRecords[$0] != nil }
                 guard let firstID = validIDs.first, let record = allowedRecords[firstID] else { continue }
-                let isPersonal = knowledge.ownedByUser && [.matter, .preference, .agreement].contains(knowledge.kind)
+                // Legacy summaries have no speaker annotations. Only trust an explicit note.
+                let isPersonal = record.textOrigin == .userInput && knowledge.ownedByUser
+                    && [.matter, .preference, .agreement].contains(knowledge.kind)
                 var evidences: [MemoryEvidence] = []
                 for (idx, q) in knowledge.quotes.enumerated() {
                     guard let clean = sanitizedText(q, maxLength: 240, minLength: 3) else { continue }
@@ -522,7 +536,9 @@ public enum CognitionExtractor {
     }
 
     static func isResolutionStatement(_ text: String) -> Bool {
-        resolutionMarkers.contains { text.localizedCaseInsensitiveContains($0) }
+        let negative = ["未解决", "没解决", "没有解决", "没想清楚", "未完成", "未验证通过", "尚未", "是否已", "还没", "仍未"]
+        guard !negative.contains(where: text.contains), !text.hasSuffix("？"), !text.hasSuffix("?") else { return false }
+        return resolutionMarkers.contains { text.localizedCaseInsensitiveContains($0) }
     }
 
     private static func isBlockedStatus(_ status: String) -> Bool {
@@ -547,7 +563,7 @@ public enum CognitionExtractor {
 
     static func extractQuestion(from quote: String, topicTitle: String?) -> String? {
         guard let clean = sanitizedText(quote, maxLength: 160, minLength: 5),
-              !isNoiseOrFragmentQuote(clean) else { return nil }
+              ThinkingEvidence.acceptable(clean) else { return nil }
         guard questionMarkers.contains(where: { clean.localizedCaseInsensitiveContains($0) }) else { return nil }
         // 取包含疑问线索的子句，避免逗号前的进展或假设流水账稀释问题主干
         let subclauses = clean.components(separatedBy: CharacterSet(charactersIn: "。；;，,\n"))
@@ -621,7 +637,7 @@ public enum CognitionExtractor {
         guard let clean = sanitizedText(evidence.quote, maxLength: 220, minLength: 6) else { return nil }
 
         let assumptionMarkers = ["假设", "前提是", "应该会", "大概会", "估计会", "肯定能", "大概率", "预计会", "assuming", "i assume"]
-        let decisionMarkers = ["决定", "放弃", "改为", "改用", "不再", "选定", "定为", "拍板", "转向", "decided to", "switched to"]
+        let decisionMarkers = ["决定", "放弃", "改为", "改用", "我不再", "以后不再", "选定", "定为", "拍板", "转向", "decided to", "switched to"]
         let judgmentMarkers = ["我认为", "我觉得", "我判断", "应该", "不应该", "必须", "不能", "其实", "原来", "本质上", "关键在于", "足够", "不够用"]
         let planMarkers = ["我打算", "准备先", "计划先", "接下来先"]
 
@@ -667,6 +683,8 @@ public enum CognitionExtractor {
         day: LocalDay,
         summaryID: UUID?
     ) -> StanceSnapshot? {
+        guard ThinkingEvidence.acceptable(clean),
+              kind != .decision || ThinkingEvidence.validDecision(clean) else { return nil }
         let certainty: String?
         if ["肯定", "必须", "一定", "绝不", "绝对"].contains(where: clean.contains) {
             certainty = RecallLocalization.both("肯定", "Certain")
@@ -701,7 +719,7 @@ public enum CognitionExtractor {
             subjectKey: subjectKey,
             subjectLabel: subjectLabel,
             topicID: topicUUID,
-            statement: clean,
+            statement: ThinkingEvidence.display(clean),
             kind: kind,
             certainty: certainty,
             hasAlternatives: hasAlternatives,
@@ -809,6 +827,7 @@ public enum CognitionExtractor {
 
         let evKey = CognitionState.evidenceSummaryKey(evidence)
         if let idx = matchIndex {
+            let previousLastDay = cognition.threads[idx].mentionDays.map(\.sortKey).max()
             if let topicUUID, !cognition.threads[idx].topicIDs.contains(topicUUID) {
                 cognition.threads[idx].topicIDs.append(topicUUID)
             }
@@ -826,9 +845,11 @@ public enum CognitionExtractor {
                 cognition.threads[idx].evidenceSummaryMap[evKey] = summaryID
             }
             if cognition.threads[idx].state == .answered,
-               let lastSort = cognition.threads[idx].mentionDays.map(\.sortKey).max(),
-               day.sortKey > lastSort {
+               let lastSort = previousLastDay, day.sortKey > lastSort,
+               day.sortKey > LocalDay(cognition.threads[idx].updatedAt).sortKey {
                 cognition.threads[idx].state = .open
+                cognition.threads[idx].resolution = nil
+                cognition.threads[idx].resolutionSourceID = nil
             }
             cognition.threads[idx].updatedAt = max(cognition.threads[idx].updatedAt, now)
         } else {

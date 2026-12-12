@@ -29,7 +29,7 @@ struct ThinkingJournal: View {
                 Text(t("记下一件还没想明白的事。以后再提到它时，可以接着上次的思路往下想。", "Save an open question and pick it up as new evidence appears."))
                     .font(.callout).foregroundStyle(RecallPalette.secondary)
             }
-            ForEach(history.questions.prefix(showAllQuestions ? history.questions.count : 4)) { thread in
+            ForEach(history.questions.prefix(showAllQuestions ? history.questions.count : 3)) { thread in
                 Divider()
                 DisclosureGroup(isExpanded: expansion(thread.id, in: $expandedQuestions)) {
                     if expandedQuestions.contains(thread.id) {
@@ -37,16 +37,19 @@ struct ThinkingJournal: View {
                     }
                 } label: {
                     VStack(alignment: .leading, spacing: 4) {
-                        Text(thread.question).font(.body.weight(.medium))
+                        Text(ThinkingEvidence.display(thread.question)).font(.body.weight(.medium))
+                        if thread.resolution == nil, let last = history.timeline(thread).last, last.text != thread.question {
+                            Text(last.label + " · " + last.text).font(.callout).lineLimit(1).foregroundStyle(RecallPalette.secondary)
+                        }
                         let count = thread.mentionDays.count
                         let date = (thread.lastMentionDate ?? thread.updatedAt).formatted(date: .abbreviated, time: .omitted)
-                        Text(thread.resolution ?? t("最近提及 \(date) · 共 \(count) 天 · \(thread.state.title)",
+                        Text(thread.resolution.map(ThinkingEvidence.display) ?? t("最近提及 \(date) · 共 \(count) 天 · \(thread.state.title)",
                                                    "Last mentioned \(date) · \(count) days · \(thread.state.title)"))
                             .lineLimit(2).font(.caption).foregroundStyle(RecallPalette.secondary)
                     }
                 }
             }
-            if history.questions.count > 4 {
+            if history.questions.count > 3 {
                 Button(showAllQuestions ? t("收起", "Show less") : t("查看全部问题", "All questions")) {
                     showAllQuestions.toggle()
                 }.buttonStyle(.borderless)
@@ -55,31 +58,32 @@ struct ThinkingJournal: View {
     }
 
     private func questionDetail(_ thread: CognitiveThread, history: ThinkingHistory) -> some View {
-        let related = history.related(to: thread)
-        let ordered = thread.evidence.sorted { ($0.eventAt ?? $0.recordedAt) < ($1.eventAt ?? $1.recordedAt) }
+        let steps = history.timeline(thread)
         return VStack(alignment: .leading, spacing: 10) {
-            ForEach(Array(ordered.enumerated()), id: \.offset) { _, evidence in
-                source(evidence)
-            }
-            if !related.isEmpty {
-                Text(t("同一主题下的判断", "Views on the same topic")).font(.caption.weight(.medium))
-                ForEach(related.suffix(4)) { stance in
-                    if let ev = stance.evidence.first { source(ev, text: stance.statement) }
-                }
+            ForEach(steps) { step in
+                Text(step.label).font(.caption.weight(.medium)).foregroundStyle(RecallPalette.accent)
+                source(step.evidence, text: step.text)
             }
             if let conclusion = thread.resolution {
-                Text(conclusion).foregroundStyle(RecallPalette.accent)
+                if let id = thread.resolutionSourceID {
+                    Button(t("结论 · ", "Conclusion · ") + ThinkingEvidence.display(conclusion)) {
+                        model.openEvidenceRecord(id: id)
+                    }.buttonStyle(.plain).foregroundStyle(RecallPalette.accent)
+                } else {
+                    Text(ThinkingEvidence.display(conclusion)).foregroundStyle(RecallPalette.accent)
+                }
             } else {
                 Text(t("还差哪条证据，就可以做决定？", "Which missing piece would make the decision possible?"))
                     .font(.callout)
             }
             HStack {
                 Button(t("接着聊", "Continue in Ask")) {
-                    let context = (ordered.suffix(3).map(\.quote) + related.suffix(2).map(\.statement)).joined(separator: "\n")
+                    let context = steps.suffix(5).map(\.text).joined(separator: "\n")
                     model.openAskWithPrompt(t("请回顾这个问题的变化，区分已有结论和待验证的猜想，提出下一步。", "Trace this question, separate conclusions from hypotheses and suggest a next step.")
                         + "\n" + thread.question + "\n" + context + "\n" + (thread.resolution ?? ""))
                 }
                 if thread.isActiveOpen() {
+                    Button(t("补充看法", "Add a view")) { compose(.threadNote(thread)) }
                     Button(t("记下结论", "Record conclusion")) { compose(.answerThread(thread)) }
                     Button(t("放一放", "Park")) { model.parkCognitiveThread(thread.id) }
                 } else if thread.state == .parked {
@@ -90,8 +94,15 @@ struct ThinkingJournal: View {
         .frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 8)
     }
 
+    private func reviewItems(_ history: ThinkingHistory) -> [StanceSnapshot] {
+        if reviewedOnly { return history.judgments.filter { history.review(for: $0) != nil } }
+        guard showAllJudgments else { return history.ready }
+        let ids = Set(history.ready.map(\.id))
+        return history.ready + history.judgments.filter { !ids.contains($0.id) }
+    }
+
     private func decisions(_ history: ThinkingHistory) -> some View {
-        let items = history.judgments.filter { !reviewedOnly || history.review(for: $0) != nil }
+        let items = reviewItems(history)
         return VStack(alignment: .leading, spacing: 12) {
             HStack {
                 Label(t("过去的判断，后来怎么样了", "How past judgments turned out"), systemImage: "clock.arrow.circlepath")
@@ -101,7 +112,7 @@ struct ThinkingJournal: View {
             }
             if items.isEmpty {
                 Text(reviewedOnly ? t("还没有记下复盘。", "No reviews recorded yet.") :
-                    t("从明天起，可以在这里把今天记下的判断和后来的进展放在一起看。", "Revisit today's judgments here from tomorrow and compare them with later records."))
+                    t("还没有可对照的新证据。有相关进展时，过去的判断会出现在这里。", "Past judgments will appear here when relevant evidence arrives."))
                     .font(.callout).foregroundStyle(RecallPalette.secondary)
             }
             ForEach(items.prefix(showAllJudgments ? items.count : 4)) { stance in
@@ -121,11 +132,15 @@ struct ThinkingJournal: View {
                                 Text(t("后来有变化", "Changed later")).foregroundStyle(RecallPalette.accent)
                             }
                         }.font(.caption).foregroundStyle(RecallPalette.secondary)
-                        Text(stance.statement).lineLimit(2).font(.body.weight(.medium))
+                        Text(ThinkingEvidence.display(stance.statement)).lineLimit(2).font(.body.weight(.medium))
+                        if history.review(for: stance) == nil, let last = history.followUps(for: stance).last {
+                            Text(t("新线索 · ", "New evidence · ") + ThinkingEvidence.display(last.quote))
+                                .font(.callout).foregroundStyle(RecallPalette.secondary).lineLimit(1)
+                        }
                     }
                 }
             }
-            if items.count > 4 {
+            if items.count > 4 || (!reviewedOnly && (showAllJudgments || history.judgments.count > items.count)) {
                 Button(showAllJudgments ? t("收起", "Show less") : t("查看全部判断", "All judgments")) {
                     showAllJudgments.toggle()
                 }.buttonStyle(.borderless)
@@ -166,6 +181,9 @@ struct ThinkingJournal: View {
                     Button(t("记下复盘", "Record review")) { compose(.review(stance)) }
                         .buttonStyle(.borderedProminent)
                 }
+                if let original = stance.evidence.first {
+                    Button(t("这不是我的观点", "Not my words")) { model.rejectThinkingAttribution(original) }
+                }
                 Button(t("找找反例", "Look for counterexamples")) {
                     let context = ([stance.statement] + later.suffix(3).map(\.quote)).joined(separator: "\n")
                     model.openAskWithPrompt(t("对照当初判断和后续记录，找出支持证据、反例和缺失信息。证据不足时保留判断。", "Compare the judgment and later notes. Identify support, counterexamples and gaps without assuming a verdict.")
@@ -180,10 +198,13 @@ struct ThinkingJournal: View {
             HStack(alignment: .firstTextBaseline) {
                 Text((evidence.eventAt ?? evidence.recordedAt).formatted(date: .abbreviated, time: .omitted))
                     .font(.caption.monospacedDigit()).foregroundStyle(RecallPalette.secondary)
-                Text(text ?? evidence.quote).font(.callout).multilineTextAlignment(.leading)
+                Text(ThinkingEvidence.display(text ?? evidence.quote)).font(.callout).multilineTextAlignment(.leading)
                 Image(systemName: "arrow.up.right").font(.caption2).foregroundStyle(RecallPalette.accent)
             }
         }.buttonStyle(.plain)
+        .contextMenu {
+            Button(t("这不是我的观点", "Not my words")) { model.rejectThinkingAttribution(evidence) }
+        }
     }
 
     private func expansion(_ id: UUID, in ids: Binding<Set<UUID>>) -> Binding<Bool> {
