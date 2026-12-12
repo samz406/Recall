@@ -471,6 +471,18 @@ extension SummaryAccuracyVerification {
     }
 
     static func selfReferenceNormalizationPreservesThirdPartiesAndQuotes() throws {
+        func display(_ title: String, kind: DailyItemKind? = .matter, detail: String = "") -> String {
+            DailySummaryContentFormatter.dailyDisplayTitle(title, kind: kind, detail: detail)
+        }
+        try expect(display("我明确承诺提交验收报告") == "提交验收报告", "旧回顾没有清理机械前缀")
+        for text in ["我的工作计划", "我们按时发布", "我方负责部署", "我承诺的三件事", "我承诺不外发资料", "我承诺提交", "我将旧域名切换至新域名"] {
+            try expect(display(text) == text, "旧回顾展示误改语义")
+        }
+        let original = "我承诺保留原始凭证"
+        for kind in [DailyItemKind.preference, .person, .agreement] {
+            try expect(display(original, kind: kind) == original, "个人画像的主语被清理")
+        }
+        try expect(display(original, detail: "保留原始凭证") == original, "清理后标题与正文重复")
         // 正向：总结正文里指代当前用户的“本人”转为更亲切的“我”
         try expect(
             DailySummaryContentFormatter.normalizingSelfReference(in: "本人提出定时总结应提炼对个人的一般评价，而非手动输入。")

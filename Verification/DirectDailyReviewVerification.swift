@@ -52,6 +52,25 @@ enum DirectDailyReviewVerification {
                 "detail": action ? "补齐边界用例后提交评审，保留本人明确的未完成承诺。" : "本期分页边界验证已记录，保留原始来源和最终状态。",
                 "owner": action ? "user" : "unknown", "status": action ? "pending" : "completed",
                 "explicitCommitment": action, "condition": NSNull(), "evidence": [["id": id, "quote": quote]]]
+            if mode == "request" || mode == "own-step" {
+                // Deliberately omit the request prefix: local validation needs the source line.
+                let fragment = mode == "request" ? "检查 Atlas 日志" : "结果我来复核"
+                item["section"] = "actions"; item["owner"] = "user"; item["status"] = "pending"
+                item["explicitCommitment"] = true
+                item["title"] = mode == "request" ? "我承诺检查 Atlas 日志" : "我将复核 Atlas 结果"
+                item["detail"] = "我承诺稍后处理 Atlas 这项任务。"
+                item["evidence"] = [["id": id, "quote": fragment]]
+            }
+            if mode == "reading" {
+                item["kind"] = "reference"; item["title"] = "我查阅了 Atlas 运维笔记"
+                item["detail"] = "笔记介绍了日志轮转策略。这些是所读资料的观点，不作为我已掌握或实践的结论。"
+                item["status"] = "pending"; item["explicitCommitment"] = true
+            }
+            if mode == "ack" || mode == "started" {
+                item["owner"] = "user"; item["status"] = "inProgress"; item["title"] = "已请求检查 Atlas 日志"
+                item["detail"] = "针对 Atlas 日志发出了检查请求。"
+                item["evidence"] = [["id": id, "quote": "帮我检查 Atlas 日志"], ["id": id, "quote": quote]]
+            }
             if mode == "repair-proof", ordinal == 1 { item["evidence"] = [["id": id, "quote": "原文不存在的伪造句子"]] }
             let coverage = docs.map { doc in ["id": doc["id"]!, "disposition": (doc["id"] as! String) == id ? "used" : mode == "uncertain" ? "uncertain" : "background"] }
             let value: [String: Any] = ["overview": final ? "本期记录了 Atlas 分页边界验证的进展。" : "", "items": [item], "coverage": coverage]
@@ -63,6 +82,7 @@ enum DirectDailyReviewVerification {
         try await cachedUnderstandingIsOptional()
         try await exactDuplicatesKeepAllSources()
         try await explicitActionAndStableID()
+        try await requestOwnershipAndWording()
         try await othersAndReferencesAreNotMyActions()
         try await knownCompletionCannotBecomeAction()
         try await targetedRepairs()
@@ -134,6 +154,42 @@ enum DirectDailyReviewVerification {
         let first = try await generate(f, model: Model("action")), second = try await generate(f, model: Model("action"))
         try expect(first.summary.todos.count == 1 && first.summary.todos[0].id == second.summary.todos[0].id,
             "明确承诺被关键词拦截，或重复生成丢失行动身份")
+    }
+    static func requestOwnershipAndWording() async throws {
+        let mixed = "[聊天·自己] 你帮我检查 Atlas 日志，结果我来复核。"
+        let cases = [
+            ("request", mixed), ("own-step", mixed),
+            ("ack", "[聊天·自己] 帮我检查 Atlas 日志。\n[聊天·对方] 收到。"),
+            ("started", "[聊天·自己] 帮我检查 Atlas 日志。\n[聊天·对方] 已开始检查日志。"),
+            ("reading", "[内容·资料] Atlas 运维笔记介绍了日志轮转策略。")
+        ]
+        for (mode, text) in cases {
+            let f = try await ModelReviewVerification.fixture(raw: true, text: text)
+            defer { try? FileManager.default.removeItem(at: f.storage.rootURL) }
+            let output = try await generate(f, model: Model(mode))
+            let summary = output.summary
+            guard let item = summary.items.first, let row = summary.ledger.first else {
+                throw ModelReviewVerification.Failure(message: "缺少每日回顾条目或账本")
+            }
+            try expect(output.metrics.modelCalls == 1 && item.title == row.title && item.knowledge?.status == row.status,
+                "表述清理触发了重试，或重点与账本不一致")
+            if mode == "own-step" {
+                try expect(item.section == .actions && summary.todos.map(\.title) == ["复核 Atlas 结果"]
+                    && item.knowledge?.quotes == ["结果我来复核"], "委托句中的本人后续行动丢失或引文被改写")
+                continue
+            }
+            try expect(summary.todos.isEmpty && item.section == .progress && item.knowledge?.explicitCommitment == false
+                && row.status == (mode == "started" ? "inProgress" : "unknown"), "误挂待办或仅凭收到就判定已开始")
+            if mode == "request" {
+                let state = await f.store.snapshot()
+                try expect(item.title == "已请求检查 Atlas 日志" && state.reminders.isEmpty
+                    && item.knowledge?.quotes == ["检查 Atlas 日志"], "截短的委托引文被当成个人任务")
+            }
+            if mode == "reading" {
+                try expect(item.title == "阅读 Atlas 运维笔记" && item.detail == "笔记介绍了日志轮转策略。",
+                    "阅读标题或独立免责套话未清理")
+            }
+        }
     }
     static func othersAndReferencesAreNotMyActions() async throws {
         for text in ["[聊天·对方] Atlas 的边界验证交给我，明早给评审。", "[聊天·自己] [内容·资料] Atlas 的边界验证交给我，明早给评审。"] {
@@ -432,6 +488,7 @@ enum DirectDailyReviewVerification {
         let calls = await responder.log()
         let summaryCalls = calls.filter { $0.question.contains("分组小结（basis=summary）") }
         let progressTopics = Set(outcome.summary.items.filter { $0.section == .progress }.compactMap { $0.knowledge?.topic })
+        try expect(calls.contains { $0.question.contains("未完成环节和我的明确待办") }, "分组仍使用旧待办说明")
         try expect(summaryCalls.count == 1, "分组汇总因引文落在小结文本或归属降级而重复调用模型，或未附带 summary 引用说明")
         try expect(progressTopics == ["Atlas 夜间网关超时事件", "Cedar 本地构建验证", "Nova 模板通知字段裁剪"],
             "分组汇总丢失了前序批次已核实的不同主题进展: \(progressTopics)")

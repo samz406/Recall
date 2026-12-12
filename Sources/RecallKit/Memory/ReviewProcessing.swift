@@ -28,7 +28,7 @@ public enum ModelValidationIssue: String, Codable, Sendable {
         case .evidence: "引用必须逐字出现在给定原文，blockID/factIDs 只能用输入已有 ID；删除无依据的主张，不编造引用。"
         case .attribution: "重新核对角色标记、引用性质、说话人与负责人；未知保留未知，其他人和资料不能成为本人行动。"
         case .time: "保留原文明示的时间、用途和条件；不能确定则 null，不用采集时间补写发生时间或截止时间。"
-        case .actionState: "行动和后续安排仅保留已核对的本人明确承诺且仍未完成、无条件的事项；status 为 completed 或 cancelled、kind 为 reference 或标注“非本人”的输入不得写成行动或后续安排，改写为进展或记录。"
+        case .actionState: "行动和后续安排仅保留有原话证明由我执行、仍未完成且无条件的事项。发给工具或他人的请求归进展，标题直接写事，不复述承诺；status 为 completed 或 cancelled、kind 为 reference 或标注“非本人”的输入不得写成行动或后续安排，改写为进展或记录。"
         case .importantContentMissing: "重新阅读所有主片段与输入事实，补回遗漏的重要结果、变化、限制和阻碍；不靠将其改标 noise/background 消除遗漏。"
         case .unsupportedClaim: "回到原文重写，删除无法支持的主张，保留否定、条件、部分完成和待验证；不升级为确定事实。"
         case .narrative: "用完整短句概括具体事情，正文补充实际变化或限制，不重复标题，不输出泛泛评价和碎片。"

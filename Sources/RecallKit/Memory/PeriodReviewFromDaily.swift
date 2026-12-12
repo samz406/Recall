@@ -411,7 +411,7 @@ public struct PeriodReviewFromDaily: Sendable {
         同一明确项目下的相关子主题可合并表达，但各个实际结果、限制及来源都保留；严禁跨不同项目硬拼（例如把 Recall 与 Gmaker 混写成同一条），也严禁把互不相关的零散事项或外部资料硬拼成“A 与 B 已有记录”，不同主题的零散记录宁可各自独立成简短条目也不要混写。栏目内按重要度排序：跨多日持续推进的核心主线、已完成的关键交付和主要阻碍排在前面，同项目子主题相邻排列，单日零星事项排在后面。kind 带“非本人”或为 reference 的内容须用客观陈述语气，不能写成用户本人做了什么或个人计划；只有这类依据的条目放 notes，不与本人行动合并成成果或安排。
         不要重复每日回顾已有的流水账，要写这段时间的整体进展、变化、仍未解决的事和已明确的后续安排。没有依据的内容不要写，不凑条目，不据缺少记录推断停滞。
         所有模板都禁止在标题和正文里使用“相关记录：、来源记录提到：、记录谈及、已有记录、已有资料性结论、另有状态记录”等机械套话，也禁止反复在段尾附加“现有记录未提供…因此只能确认…不能据此认定…”或“现有材料只有…尚无…记录”等审计免责判词；直接简洁陈述已确认结果和具体限制（如“尚未合并生产”“缺配速与距离记录”“待实机验收”）。行文涉及当前用户自身时统一使用第一人称“我”（或自然省略主语），不要自称“本人”“用户”或“用户本人”；plans 标题直接写具体行动（不必每条机械以“我将”开头），notes 与非本人资料严禁使用“我将…”等计划句式。notes 保持简洁（工作/项目模板 detail 12–60 字，其他模板 12–80 字）；overview 只概括主线成果、问题和已明确的安排，不罗列 notes。引用选能标识结论的短片段，保留全部被合并的 id，不为缩短输出漏掉覆盖。
-        section 只能是 progress（成果与进展）、open（未解决问题）、plans（已明确的后续，必须是本人仍未完成的安排）、notes（值得保留的记录）。
+        section 只能是 progress（成果与进展）、open（未解决问题）、plans（已明确的后续，必须由我自己执行且仍未完成，发给工具或他人的指令、等待对方反馈不算我的计划）、notes（值得保留的记录）。
         status 为 completed 或 cancelled 的输入不得放入 plans，kind 带“非本人”或为 reference 的输入也不得放入 plans；已完成的事写进 progress，资料与他人的安排写进 notes。
         标题为独立完整短句（3–70字）；detail 严格控制在 12–\(detailLimit) 字以内（合并多日进展时注意精炼，切勿超过 \(detailLimit) 字上限），补充变化、结果或限制，不重复标题。overview 不超过160字。最多 \(itemLimit) 项；优先归并重复进展，不为了凑少数几项漏掉独立事项。
         每项给出 evidence：id 必须是输入条目 id；优先给 quoteRef 选择该条目的来源位置：title（标题）、detail（完整说明）、q1/q2/…（quotes 数组第1/2/…条）。选择真正支持结论的字段，不抄写或改写原文，由本地从所选位置还原引用。也兼容 quote，但它必须是该条目 title、detail 或 quotes 中逐字连续的片段（4–180字），不能拼接不同片段或删除否定与限定条件。合并多天或子主题时引用所有被合并的条目，不限制为六条来源。不要输出 Markdown、引用数字、置信度或算法术语。
@@ -477,6 +477,7 @@ public struct PeriodReviewFromDaily: Sendable {
                     guard let entry = prepared.entries[evidence.id] else { return false }
                     return entry.knowledge.ownedByUser && entry.knowledge.kind != .reference
                         && !["completed", "cancelled"].contains(entry.knowledge.status)
+                        && !ReviewRequest.delegated(entry)
                 }
                 if !open {
                     item.section = "notes"
@@ -706,6 +707,7 @@ public struct PeriodReviewFromDaily: Sendable {
                 }
                 if statusRank > bestStatusRank { bestStatusRank = statusRank }
                 let own = entry.knowledge.ownedByUser && entry.knowledge.kind != .reference
+                let isAction = own && entry.item.section.canonical == .actions && !ReviewRequest.delegated(entry)
                 if own {
                     if let topic = entry.knowledge.topicID { ownedTopics.insert(topic) }
                     else { hasUnresolvedOwnedTopic = true }
@@ -713,9 +715,9 @@ public struct PeriodReviewFromDaily: Sendable {
                 let id = CaptureUnderstandingEngine.digest(evidence.id + evidence.quote + entry.sources.map(\.uuidString).sorted().joined())
                 facts[id] = ModelReviewFact(id: id, title: entry.item.title, detail: evidence.quote,
                     attribution: own ? "speaker=user" : "speaker=unknown",
-                    kind: own ? (entry.item.section.canonical == .actions ? "commitment" : "event") : "reference", status: entry.knowledge.status,
+                    kind: own ? (isAction ? "commitment" : "event") : "reference", status: entry.knowledge.status,
                     recordedAt: entry.summary.day, eventTime: nil, condition: nil, deadline: nil,
-                    sourceIDs: entry.sources, quotes: [evidence.quote], isAction: own && entry.item.section.canonical == .actions)
+                    sourceIDs: entry.sources, quotes: [evidence.quote], isAction: isAction)
                 ids.append(id)
             }
             let found = Set(item.evidence.compactMap { categories[$0.id] })

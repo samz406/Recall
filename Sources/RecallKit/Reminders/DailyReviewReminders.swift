@@ -84,7 +84,7 @@ public enum DailyReviewReminderEngine {
 
     /// Every cited quote must still occur in its source. At least one is explicitly
     /// the user's own speech, not reference material, another party or an assistant.
-    private static func evidence(_ item: DailySummaryItem, sources: [UUID: CaptureRecord], state: RecallState, strictOwn: Bool = false) -> [UnderstandingEvidence]? {
+    private static func evidence(_ item: DailySummaryItem, sources: [UUID: CaptureRecord], state: RecallState, strictOwn: Bool = false, checkDelegation: Bool = false) -> [UnderstandingEvidence]? {
         guard let knowledge = item.knowledge, knowledge.ownedByUser, knowledge.kind == .matter,
               knowledge.condition?.isEmpty ?? true, !knowledge.quotes.isEmpty, !item.evidenceIDs.isEmpty,
               item.evidenceIDs.allSatisfy({ sources[$0].map { permitted($0, state: state) } == true }) else { return nil }
@@ -99,7 +99,11 @@ public enum DailyReviewReminderEngine {
             let matches = blocks.filter { $0.text.contains(quote) }
             guard quote.count >= 4, let block = matches.first(where: { !$0.isReference && $0.speaker == .user }) ?? matches.first else { return nil }
             if strictOwn && (block.isReference || block.speaker != .user || (block.confidence ?? 1) < 0.5) { return nil }
-            if !block.isReference && block.speaker == .user && (block.confidence ?? 1) >= 0.5 { own = true }
+            if !block.isReference && block.speaker == .user && (block.confidence ?? 1) >= 0.5 {
+                let request = checkDelegation && ReviewRequest.delegated(quote, source: block.text)
+                if strictOwn && request { return nil }
+                if !checkDelegation || (!request && !ReviewRequest.acknowledgement(quote)) { own = true }
+            }
             result.append(UnderstandingEvidence(blockID: block.id, quote: quote))
         }
         return own ? result : nil
@@ -144,14 +148,14 @@ public enum DailyReviewReminderEngine {
             let version = fingerprint(summary, sources: sources, state: safe)
             guard marks[summary.id.uuidString] != version else { continue }
             for item in summary.items {
-                guard let knowledge = item.knowledge, let proofs = evidence(item, sources: sources, state: safe) else { continue }
+                guard let knowledge = item.knowledge, let proofs = evidence(item, sources: sources, state: safe, checkDelegation: true) else { continue }
                 let versions = Dictionary(item.evidenceIDs.compactMap { id in
                     sources[id].map { (id.uuidString, CaptureUnderstandingEngine.sourceVersion($0, in: safe)) }
                 }, uniquingKeysWith: { first, _ in first })
                 if item.section == .progress, knowledge.status == "completed", let id = knowledge.reminderID,
                    let i = state.reminders.firstIndex(where: { $0.id == id && $0.origin == .discovered && !$0.status.isHistory && $0.recurrence == .none && $0.analysis?.dailyReview != nil }),
                    knowledge.reminderRevision == SummaryFeedbackLearning.hash(state.reminders[i]),
-                   evidence(item, sources: sources, state: safe, strictOwn: true) != nil,
+                   evidence(item, sources: sources, state: safe, strictOwn: true, checkDelegation: true) != nil,
                    state.reminders[i].sourceCaptureIDs.allSatisfy({ sources[$0].map { permitted($0, state: safe) } == true }),
                    state.reminders[i].analysis!.dailyReview!.sourceVersions.allSatisfy({ key, version in
                        UUID(uuidString: key).flatMap { sources[$0] }.map { CaptureUnderstandingEngine.sourceVersion($0, in: safe) == version } == true

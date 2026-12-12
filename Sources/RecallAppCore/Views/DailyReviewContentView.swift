@@ -83,7 +83,7 @@ struct DailyReviewContentView: View {
                         ForEach(completed) { item in
                             VStack(alignment: .leading, spacing: 6) {
                                 HStack(alignment: .firstTextBaseline, spacing: 10) {
-                                    itemTitle(item.title)
+                                    itemTitle(item.title, kind: item.knowledge?.kind, detail: item.detail)
                                     Spacer(minLength: 8)
                                     RecallStatusBadge(title: RecallLocalization.text("已完成"), warning: false).fixedSize()
                                 }
@@ -164,7 +164,7 @@ struct DailyReviewContentView: View {
             // The status chip is pinned to the trailing edge so a long title wraps
             // underneath it instead of pushing it onto its own broken line.
             HStack(alignment: .firstTextBaseline, spacing: 10) {
-                itemTitle(item.title)
+                itemTitle(item.title, kind: item.knowledge?.kind, detail: item.detail)
                 Spacer(minLength: 8)
                 itemStatus(item)
                 correctionMenu(item, liveSourceCount: liveSourceCount)
@@ -254,7 +254,7 @@ struct DailyReviewContentView: View {
         let topicFileID = model.resolveTopicFileID(topicID: nil, topicName: topic)
         return VStack(alignment: .leading, spacing: 6) {
             HStack(alignment: .firstTextBaseline, spacing: 10) {
-                itemTitle(entry.title)
+                itemTitle(entry.title, kind: entry.kind, detail: entry.detail)
                 Spacer(minLength: 8)
                 if let label = statusLabel(entry.status) {
                     RecallStatusBadge(title: RecallLocalization.text(label), warning: entry.status == "blocked").fixedSize()
@@ -339,8 +339,8 @@ struct DailyReviewContentView: View {
             .accessibilityLabel(RecallLocalization.text("纠正内容"))
             .help(RecallLocalization.both("可对该条提交温和纠偏，或将来源记录排除出后续分析。", "Submit targeted feedback on this item, or exclude its source records from future analysis."))
     }
-    private func itemTitle(_ title: String) -> some View {
-        Text(title).font(.system(size: 15, weight: .semibold)).lineSpacing(3)
+    private func itemTitle(_ title: String, kind: DailyItemKind?, detail: String) -> some View {
+        Text(DailySummaryContentFormatter.dailyDisplayTitle(title, kind: kind, detail: detail)).font(.system(size: 15, weight: .semibold)).lineSpacing(3)
             .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
     }
     @ViewBuilder private func itemStatus(_ item: DailySummaryItem) -> some View {

@@ -95,6 +95,12 @@ enum DailyReviewReminderVerification {
         state.dailySummaries[0].todos.append(DailySummaryTodo(id: broken.actionCandidateID!, title: broken.title, detail: broken.detail, priority: .normal))
         _ = DailyReviewReminderEngine.reconcile(&state, now: now)
         try expect(state.reminders.count == 1 && state.reminders[0].title.contains("Atlas"), "错误行使好行丢失，或对方/资料/未知归属变成本人待办")
+        let request = source("[聊天·自己] 请运维提交 Atlas 验收报告。")
+        var delegated = try summary(request)
+        delegated.items[0].knowledge?.quotes = ["提交 Atlas 验收报告"]
+        var requests = RecallState(captures: [request], dailySummaries: [delegated])
+        _ = DailyReviewReminderEngine.reconcile(&requests, now: now)
+        try expect(requests.reminders.isEmpty, "短引文丢掉执行人后错误生成提醒")
         var legacy = try base(); legacy.dailySummaries[0].items[0].knowledge?.explicitCommitment = nil
         _ = DailyReviewReminderEngine.reconcile(&legacy, now: now)
         try expect(legacy.reminders.isEmpty, "旧回顾缺少明确承诺判断，却被批量追认为当前待办")

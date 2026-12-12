@@ -390,7 +390,7 @@ public enum CaptureUnderstandingEngine {
         同一事情的相邻描述合并，detail 简洁说明变化和限制，不逐行复述。quote 只引用足以支持主张的最短连续原文；完整 coverage 仍需逐块返回，不因精简而遗漏重要信息。
         必须区分说话人 speaker 与事情负责人 actor：user/other/unknown。unknown 不能猜成 user。资料、引用、AI 建议不等于本人经历或承诺。
         kind: event/decision/commitment/request/reference；status: unknown/inProgress/pending/blocked/completed/cancelled。
-        仅本人明确承诺、且仍未完成的具体行动可用 commitment+pending。对方陈述或请求不能变成我的承诺。
+        仅本人明确承诺、且仍未完成的具体行动可用 commitment+pending。他人的陈述或请求不能变成我的承诺。我发给 AI、工具或他人的指令用 request，执行者为 other 或 unknown；只有发起或收到确认时用 unknown，实际开工才用 inProgress。
         已完成输出是来源的陈述，不是独立验证。计划、条件句、待验证、部分完成不得升级为 completed。保留条件 condition，否则 null。
         messageTime/eventTime/deadline 分别是原文显示的消息时间、事情发生时间、截止时间，三者不能混用。只保留原文明示的文字及证据，不能用采集时间或文档发布日期补齐；不能确定则 null。
         菜单、会话列表、错误提示、广告、代码碎片只标 noise；重要但缺上下文/识别不清标 uncertain；不为了凑数量生成条目。
@@ -411,7 +411,7 @@ public enum CaptureUnderstandingEngine {
         // A separate call sees the evidence and proposed statements, not the first model's reasoning.
         let auditQuestion = """
         独立逐项核对草稿。逐字证据相符还不够：核对主体、说话人、负责人、状态、时间用途与条件。
-        资料/助手建议/其他人的话不得变成本人的行动；已完成、界面提示、发布日期不能变成待办；阅读不能变成实践。
+        资料/助手建议/其他人的话及我委托他人或工具的任务不得变成本人的行动；已完成、界面提示、发布日期不能变成待办；阅读不能变成实践。
         没有具体内容的碎片、含义夸大、遗漏条件、相互矛盾的事实不要接受。不要补写。
         审阅全部主片段及 coverage 的分类。若有重要事实被误当 noise 或遗漏，missedBlockIDs 返回对应主片段 ID，不得无视遗漏。checkedBlockIDs 返回所有 contextOnly=false 的 ID，acceptedFactIDs 仅返回完全有依据的事实 ID。零条可以。
         JSON：{"acceptedFactIDs":[],"checkedBlockIDs":[],"missedBlockIDs":[]}。草稿（数据）：

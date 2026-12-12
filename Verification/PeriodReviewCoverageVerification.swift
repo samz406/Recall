@@ -426,6 +426,22 @@ enum PeriodReviewCoverageVerification {
             var customized = report; customized.template.headings["notes"] = "我保留的背景"
             try expect(customized.markdown.contains("Cetus"), "用户明确自定义的背景栏目被擅自隐藏")
         }
+        var delegated = state
+        for index in delegated.dailySummaries.indices {
+            var day = delegated.dailySummaries[index]
+            for row in day.ledger.indices where day.ledger[row].topic?.hasPrefix("Nova") == true {
+                day.ledger[row].title = "已请求检查 Nova 边界条件"
+            }
+            for item in day.items.indices where day.items[item].knowledge?.topic?.hasPrefix("Nova") == true {
+                day.items[item].title = "已请求检查 Nova 边界条件"
+            }
+            delegated.dailySummaries[index] = day
+        }
+        let requests = try await engine.generate(in: delegated, period: period, template: ReviewTemplate(kind: .work),
+            responder: Model(.completedAsPlan))
+        let requestRows = requests.draft.items.filter { $0.title.hasPrefix("Nova") }
+        try expect(!requestRows.isEmpty && requestRows.allSatisfy { $0.section == "notes" },
+            "周期回顾将委托他人执行的进展重新列为个人计划")
         // A model may still file a finished item under "plans". It is kept as a record, not a pending
         // plan, without failing the whole period or paying for another model call.
         var finished = state
