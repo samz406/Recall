@@ -399,6 +399,7 @@ public final class SQLiteArchiveStore: @unchecked Sendable {
         var personaProfileVersion: Int
         var rejectedPersonaEvidence: [String]
         var reviewAttemptMetrics: [ReviewAttemptMetric]
+        var todayDecisions: [String: TodayDecision]?
         var attentionInbox: [AttentionNotice]
         var aboutMeCleanResetVersion: Int?
     }
@@ -478,6 +479,7 @@ public final class SQLiteArchiveStore: @unchecked Sendable {
             personaProfileVersion: s.personaProfileVersion,
             rejectedPersonaEvidence: s.rejectedPersonaEvidence,
             reviewAttemptMetrics: s.reviewAttemptMetrics,
+            todayDecisions: s.todayDecisions,
             attentionInbox: s.attentionInbox,
             aboutMeCleanResetVersion: s.aboutMeCleanResetVersion
         )
@@ -672,6 +674,7 @@ public final class SQLiteArchiveStore: @unchecked Sendable {
             state.personaProfileVersion = misc.personaProfileVersion
             state.rejectedPersonaEvidence = misc.rejectedPersonaEvidence
             state.reviewAttemptMetrics = misc.reviewAttemptMetrics
+            state.todayDecisions = misc.todayDecisions ?? [:]
             state.attentionInbox = misc.attentionInbox
             state.aboutMeCleanResetVersion = misc.aboutMeCleanResetVersion
         }

@@ -166,42 +166,25 @@ package extension RecallAppModel {
             completeReminder(reminder)
             return true
         }
-        guard item.kind == .openMatter else { return false }
-        if let file = resolveMatterFile(for: item) {
-            return await completeMatter(file)
-        }
-        let targetID = item.topicID ?? ("topic:" + DailyKnowledgeEngine.topicKey(item.topicTitle ?? item.title))
-        guard !item.evidenceIDs.isEmpty, completingMatterIDs.insert(targetID).inserted else { return false }
-        defer { completingMatterIDs.remove(targetID) }
-        do {
-            let label = item.topicTitle ?? item.title
-            let correction = MatterCorrection(evidenceIDs: item.evidenceIDs, kind: .completed, text: label, topicID: targetID)
-            try await store.saveMatterCorrection(correction)
-            state = await store.snapshot()
-            applyTopicOverlayInPlace()
-            topicActionUndo = TopicActionUndo(
-                label: RecallLocalization.both("已标为做完：\(label)", "Marked done: \(label)"),
-                topicID: targetID,
-                fallbackTitle: label,
-                correctionID: correction.id,
-                previousLifecycle: nil
-            )
-            noticeMessage = RecallLocalization.both("已标为做完，可在“已做完”中查看。", "Marked done. Find it in Done.")
-            return true
-        } catch {
-            recordError(error, source: "Memory", message: "完成今日接续事项失败")
-            noticeMessage = RecallLocalization.both("未能保存完成状态，请重试。", "Unable to save completion. Please retry.")
-            return false
-        }
+        return await changeToday(item, .finished)
     }
 
     @discardableResult
     func shelveResumeItem(_ item: LocalBriefing.ResumeItem) async -> Bool {
-        guard item.kind == .openMatter else { return false }
-        let file = resolveMatterFile(for: item)
-        let targetID = file?.id ?? item.topicID ?? ("topic:" + DailyKnowledgeEngine.topicKey(item.topicTitle ?? item.title))
-        let title = file?.title ?? item.topicTitle ?? item.title
-        return await setTopicLifecycle(id: targetID, fallbackTitle: title, lifecycle: .dormant)
+        await changeToday(item, .tomorrow)
+    }
+
+    @discardableResult
+    func changeToday(_ item: LocalBriefing.ResumeItem, _ choice: TodayChoice) async -> Bool {
+        do {
+            try await store.updateToday(item, choice: choice)
+            state = await store.snapshot()
+            return true
+        } catch {
+            recordError(error, source: "Today", message: "保存概览选择失败")
+            noticeMessage = RecallLocalization.both("未能保存这次选择，请刷新后重试。", "Could not save. Refresh and try again.")
+            return false
+        }
     }
 
     /// 打开围绕指定主题的会话；传入 `question` 时直接发送用户自己的问题，不传则只切入该主题已有会话而不强制自动发话。

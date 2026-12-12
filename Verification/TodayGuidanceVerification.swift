@@ -1,0 +1,146 @@
+import Foundation
+import RecallKit
+
+/// Purely synthetic histories and an isolated archive. No system notifications or real user data.
+enum TodayGuidanceVerification {
+    private struct Failure: LocalizedError { var errorDescription: String? }
+    private static func check(_ condition: Bool, _ why: String) throws {
+        if !condition { throw Failure(errorDescription: why) }
+    }
+
+    static func run() async throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = .current
+        let now = calendar.date(from: DateComponents(year: 2026, month: 12, day: 12, hour: 14))!
+        func day(_ n: Int) -> Date { calendar.date(byAdding: .day, value: n, to: now)! }
+        var state = RecallState()
+        let alpha = Topic(title: "Alpha", isProject: true)
+        let beta = Topic(title: "Beta", isProject: true)
+        let sound = Topic(title: "语音合成质量", parentID: alpha.id)
+        let reader = Topic(title: "阅读器", parentID: beta.id)
+        state.topicRegistry = TopicRegistry(topics: [alpha, beta, sound, reader])
+        @discardableResult
+        func row(_ topic: Topic, _ title: String, _ detail: String, _ status: String, _ date: Date, app: String = "Editor") -> CaptureRecord {
+            let source = CaptureRecord(eventTemplate: .workCheckpoint, createdAt: date, sourceAppName: app,
+                contentHash: UUID().uuidString, ocrText: detail, textOrigin: .userInput)
+            state.captures.append(source)
+            var info = DailyItemKnowledge(topic: topic.title, kind: .matter, status: status, ownedByUser: true, quotes: [detail])
+            info.topicID = topic.id
+            let item = DailySummaryItem(section: .progress, title: title, detail: detail, evidenceIDs: [source.id], knowledge: info)
+            if let i = state.dailySummaries.firstIndex(where: { calendar.isDate($0.day, inSameDayAs: date) }) {
+                state.dailySummaries[i].items.append(item)
+                state.dailySummaries[i].sourceCaptureIDs.append(source.id)
+            } else {
+                state.dailySummaries.append(DailySummary(day: calendar.startOfDay(for: date), content: detail,
+                    sourceCaptureIDs: [source.id], todos: [], generationKind: .cloud, items: [item]))
+            }
+            return source
+        }
+        row(reader, "阅读器查词待开发", "还需实现查词。", "pending", day(-2))
+        row(reader, "阅读器查词已完成", "查词功能已交付。", "completed", day(-1))
+        row(reader, "阅读器缓存待验收", "缓存替换逻辑待验收。", "progressed", day(-1))
+        row(reader, "阅读器录音", "录音功能正在调试。", "progressed", day(-1))
+        row(sound, "语音合成质量待验收", "语音合成质量待验收。", "progressed", day(-1))
+        row(Topic(title: "助手咨询"), "向 Gemini 询问相关事项", "等待 ChatGPT", "waiting", now, app: "ChatGPT")
+        row(Topic(title: "权限"), "申请临时权限", "等待授权", "waiting", now)
+        row(Topic(title: "旧任务"), "登录测试", "远端结果未确认", "pending", day(-1))
+        row(Topic(title: "旧发布"), "校对版本", "此前已有初稿。", "progressed", day(-8))
+        row(Topic(title: "运行"), "流水线", "构建中", "waiting", now)
+        func overview(_ value: RecallState, _ at: Date) -> LocalBriefing.TodayOverviewData {
+            LocalBriefing.todayOverviewData(in: value, matters: [], now: at, calendar: calendar)
+        }
+        let data = overview(state, now)
+        try check(data.brief.actionItems.count == 3 && !data.brief.actionItems.contains { $0.title.contains("查词") }, "同主题跨天状态与独立事项发生混淆")
+        try check(Set(data.brief.waitingItems.map(\.stage)) == [.condition, .running], "错误等待项或遗漏外部任务")
+        try check(data.brief.checks.count == 2 && data.brief.checks.contains { $0.stage == .unconfirmed }, "未确认或长期无更新的记录进入了行动队列")
+        try check(data.hints.contains { $0.id == "shared" && $0.sources.count == 2 }, "跨项目线索没有两份独立依据")
+        try check(data.moment == .working && overview(state, now.addingTimeInterval(-6 * 3600)).moment == .morning &&
+                  overview(state, now.addingTimeInterval(6 * 3600)).moment == .evening, "未按用户时区切换概览")
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let storage = try RecallStorage(rootURL: root)
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        try encoder.encode(state).write(to: storage.stateURL)
+        let store = try FileMemoryStore(storage: storage, deferMaintenance: true, credentials: InMemoryCredentialStore())
+        _ = try await store.remember(MemoryDirective(content: "我的目标是改善语音合成质量", key: "goal:audio", kind: .goal, scope: .global), now: day(-4))
+        let ranked = overview(await store.snapshot(), now)
+        guard let audio = ranked.brief.actionItems.first, let recording = ranked.brief.actionItems.first(where: { $0.title.contains("录音") }) else {
+            throw Failure(errorDescription: "待办缺失")
+        }
+        try check(audio.reason.contains("长期目标") && audio.suggestedAction.contains("验收"), "缺失目标排序、推荐理由或下一步")
+        try await store.updateToday(recording, choice: .prefer, now: now, calendar: calendar)
+        try await store.updateToday(audio, choice: .tomorrow, now: now, calendar: calendar)
+        let reopened = try FileMemoryStore(storage: storage, deferMaintenance: true, credentials: InMemoryCredentialStore())
+        let saved = await reopened.snapshot()
+        try check(overview(saved, now).brief.setAside.first?.id == audio.id && overview(saved, day(1)).brief.actionItems.count == 3, "今天隐藏跨日未恢复")
+        try check(overview(saved, day(1)).brief.actionItems.first?.id == recording.id, "推荐偏好重启丢失")
+        try await reopened.updateToday(recording, choice: .reset, now: now, calendar: calendar)
+        try await reopened.updateToday(recording, choice: .finished, now: now, calendar: calendar)
+        let after = await reopened.snapshot()
+        try check(overview(after, now).brief.actionItems.map(\.title) == ["阅读器缓存待验收"] &&
+                  after.topicRegistry.topic(id: reader.id)?.manualLifecycle == nil, "完成一项误关主题")
+        try await reopened.updateToday(recording, choice: .restore, now: now, calendar: calendar)
+        try check(overview(await reopened.snapshot(), now).brief.actionItems.count == 2, "恢复单项失败")
+        try await reopened.updateToday(recording, choice: .nextWeek, now: now, calendar: calendar)
+        let later = await reopened.snapshot()
+        try check(overview(later, day(1)).brief.setAside.count == 1 &&
+                  overview(later, day(2)).brief.setAside.isEmpty, "下周一恢复时间错误")
+        let quote = "我更看重语音合成质量，应该用耳机对比实际听感。"
+        let source = CaptureRecord(eventTemplate: .manualMoment, createdAt: day(-12), contentHash: UUID().uuidString,
+                                   ocrText: quote, textOrigin: .userInput)
+        var personal = saved
+        personal.captures.append(source)
+        personal.cognition.settings.enabled = true
+        let raw: [String: Any] = ["captureID": source.id.uuidString, "quote": quote, "fragment": 0, "speaker": "user",
+            "recordedAt": source.createdAt.timeIntervalSinceReferenceDate, "sourceVersion": CaptureUnderstandingEngine.sourceVersion(source, in: personal)]
+        let proof = try JSONDecoder().decode(MemoryEvidence.self, from: JSONSerialization.data(withJSONObject: raw))
+        personal.cognition.stances = [.init(subjectKey: "audio", subjectLabel: "语音合成质量", statement: quote,
+            kind: .principle, day: LocalDay(source.createdAt), evidence: [proof])]
+        try await reopened.updateToday(audio, choice: .restore, now: now, calendar: calendar)
+        var active = await reopened.snapshot()
+        active.cognition = personal.cognition
+        active.captures.append(source)
+        try check(overview(active, now).hints.contains { $0.id == "past" && $0.sources == [source.id] }, "历史原则没有关联到当前事项")
+        active.captures.removeAll { $0.id == source.id }
+        try check(!overview(active, now).hints.contains { $0.id == "past" }, "已删除的认知依据仍在概览展示")
+        for i in 1...3 {
+            let note = try ManualMatterNote(title: "阅读器", detail: "上一阶段的工作记录", status: .progressed,
+                                             eventAt: day(-i)).capture(recordedAt: day(-i))
+            try await reopened.addCapture(note)
+            var historical = recording
+            historical.id += "-stage-\(i)"
+            historical.evidenceIDs = [note.id]
+            try await reopened.updateToday(historical, choice: .milestone, now: day(-i), calendar: calendar)
+        }
+        let learned = await reopened.snapshot()
+        try check(overview(learned, now).brief.actionItems.contains { $0.reason.contains("这个时段") }, "未按不同日期学习完成习惯")
+        try check(!overview(learned, now.addingTimeInterval(6 * 3600)).brief.actionItems.contains { $0.reason.contains("这个时段") }, "工作时段习惯误用到晚上")
+        _ = try await reopened.deleteCapture(id: recording.evidenceIDs[0])
+        try check(!overview(await reopened.snapshot(), now).brief.setAside.contains { $0.id == recording.id }, "删除来源后仍有暂放条目")
+        try await commitments(now: now)
+        print("PASS: Today guidance, independent status, evidence, goals, local choices, archive reopen, time windows and commitment attribution")
+    }
+
+    private static func commitments(now: Date) async throws {
+        var state = RecallState()
+        func chat(_ channel: String, _ app: String, kind: String = "commitment", status: String = "pending", seconds: Double) throws {
+            var r = CaptureRecord(eventTemplate: .manualMoment, createdAt: now.addingTimeInterval(seconds), sourceAppName: app,
+                windowTitle: channel, contentHash: UUID().uuidString, ocrText: "我会确认接口定义", textOrigin: .screenOCR)
+            let fact: [String: Any] = ["id": "x", "subject": "确认接口定义", "detail": "我会确认接口定义", "kind": kind,
+                "status": status, "actor": "other", "speaker": "other", "evidence": [["blockID": r.id.uuidString + ":0:0", "quote": "我会确认接口定义"]]]
+            let payload: [String: Any] = ["processorVersion": CaptureUnderstandingEngine.version, "sourceVersions": [r.id.uuidString, CaptureUnderstandingEngine.sourceVersion(r, in: state)],
+                "createdAt": now.timeIntervalSinceReferenceDate, "facts": [fact], "coveredBlockCount": 1, "uncertainBlockCount": 0]
+            r.understanding = try JSONDecoder().decode(CaptureUnderstanding.self, from: JSONSerialization.data(withJSONObject: payload))
+            state.captures.append(r)
+        }
+        try chat("A", "Chat", seconds: -100)
+        try chat("A", "Chat", status: "completed", seconds: -80)
+        try chat("B", "Chat", seconds: -60)
+        try chat("C", "Chat", kind: "request", seconds: -30)
+        try chat("工作", "ChatGPT", seconds: -20)
+        try check(LocalBriefing.commitments(in: state, now: now).map(\.counterpart) == ["B"], "跨会话串项或错误承诺归属")
+        try chat("A", "Chat", seconds: -5)
+        try check(LocalBriefing.commitments(in: state, now: now).map(\.counterpart) == ["A", "B"], "历史结案覆盖新承诺")
+    }
+}

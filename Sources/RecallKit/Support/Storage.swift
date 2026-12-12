@@ -160,6 +160,7 @@ public struct RecallState: Codable, Sendable {
     /// Outcome and duration only, newest last, capped. No review text or error detail.
     public var reviewAttemptMetrics: [ReviewAttemptMetric] = []
     public var attentionSettings = AttentionSettings()
+    var todayDecisions: [String: TodayDecision] = [:]
     /// Proactive notices that went past the daily budget wait here instead of interrupting.
     public var attentionInbox: [AttentionNotice] = []
     public var meetingBriefSettings = MeetingBriefSettings()
@@ -243,7 +244,7 @@ public struct RecallState: Codable, Sendable {
         case pendingPersonaRefresh, personaTraitObservations, personaTraits
         case personaProfileSettings, personaRefreshJobs, personaProfileRevision, personaProfileVersion, rejectedPersonaEvidence
         case dismissedPersonaDimensions
-        case reviewAttemptMetrics, attentionSettings, attentionInbox, meetingBriefSettings, aboutMeCleanResetVersion
+        case todayDecisions, reviewAttemptMetrics, attentionSettings, attentionInbox, meetingBriefSettings, aboutMeCleanResetVersion
         case cognition
     }
 
@@ -308,6 +309,7 @@ public struct RecallState: Codable, Sendable {
         dismissedPersonaDimensions = try container.decodeIfPresent([PersonaDimension].self, forKey: .dismissedPersonaDimensions) ?? []
         reviewAttemptMetrics = try container.decodeIfPresent([ReviewAttemptMetric].self, forKey: .reviewAttemptMetrics) ?? []
         attentionSettings = try container.decodeIfPresent(AttentionSettings.self, forKey: .attentionSettings) ?? AttentionSettings()
+        todayDecisions = try container.decodeIfPresent([String: TodayDecision].self, forKey: .todayDecisions) ?? [:]
         attentionInbox = try container.decodeIfPresent([AttentionNotice].self, forKey: .attentionInbox) ?? []
         meetingBriefSettings = try container.decodeIfPresent(MeetingBriefSettings.self, forKey: .meetingBriefSettings) ?? MeetingBriefSettings()
         aboutMeCleanResetVersion = try container.decodeIfPresent(Int.self, forKey: .aboutMeCleanResetVersion)
@@ -1938,6 +1940,7 @@ public actor FileMemoryStore {
         transaction.topicGroups = state.topicGroups.filter { !Set($0.sourceIDs ?? []).isDisjoint(with: actualIDs) }
         transaction.matterCorrections = state.matterCorrections.filter { !Set($0.evidenceIDs).isDisjoint(with: actualIDs) }
         state.matterCorrections.removeAll { !Set($0.evidenceIDs).isDisjoint(with: actualIDs) }
+        state.todayDecisions = state.todayDecisions.filter { $0.value.sources.isDisjoint(with: actualIDs) }
         state.captures.removeAll { actualIDs.contains($0.id) }
         state.dailySummaries.removeAll { summary in removedSummaries.contains(where: { $0.id == summary.id }) }
         state.messages.removeAll { message in removedMessages.contains(where: { $0.id == message.id }) }
@@ -2170,6 +2173,11 @@ public actor FileMemoryStore {
     }
 
     public func clearPersonalIntelligence() throws {
+        for key in state.todayDecisions.keys {
+            state.todayDecisions[key]?.completionHour = nil
+            state.todayDecisions[key]?.vote = nil
+        }
+        state.todayDecisions = state.todayDecisions.filter { $0.value.disposition != nil }
         state.memoryKnowledge = MemoryKnowledge()
         state.episodes = []
         state.projects = []
@@ -2187,6 +2195,7 @@ public actor FileMemoryStore {
         let deletedPaths = state.recentlyDeletedMemories.flatMap(\.screenshotPaths)
         state.dataGeneration = UUID()
         state.captures = []
+        state.todayDecisions = [:]
         state.messages = []
         state.reminders = []
         state.reminderDiscoveryCheckpoint = ReminderDiscoveryCheckpoint()

@@ -191,82 +191,124 @@ private struct TodayOverview: View {
     let openQuickProgress: (QuickProgressDraft) -> Void
     let switchToRemindersTab: () -> Void
 
+    @State private var finishingTopic: LocalBriefing.ResumeItem?
     @State private var showsAllResume = false
     @State private var showsAllCommitments = false
 
     var body: some View {
-        let snapshot = model.todayOverviewSnapshot()
+        TimelineView(.everyMinute) { context in
+            overview(model.todayOverviewSnapshot(now: context.date))
+        }
+        .alert(t("结束整个主题？", "Finish the entire topic?"), isPresented: Binding(
+            get: { finishingTopic != nil }, set: { if !$0 { finishingTopic = nil } }
+        ), presenting: finishingTopic) { item in
+            Button(t("结束整个主题", "Finish topic"), role: .destructive) {
+                if let file = model.resolveMatterFile(for: item) { Task { await model.completeMatter(file) } }
+            }
+            Button(t("取消", "Cancel"), role: .cancel) {}
+        } message: { item in
+            Text(t("「\(item.topicTitle ?? item.title)」下的其他待续事项也会移出概览。", "This removes all other items under this topic from Today."))
+        }
+    }
+
+    private func overview(_ snapshot: RecallAppModel.TodayOverviewSnapshot) -> some View {
+        let data = snapshot.overviewData
         let fullBrief = snapshot.overviewData.brief
         let visibleActionItems = showsAllResume ? fullBrief.actionItems : snapshot.overviewData.collapsedActionItems
-        let brief = LocalBriefing.TodayBrief(
-            actionItems: visibleActionItems,
-            totalOpenMatterCount: fullBrief.totalOpenMatterCount,
-            waitingItems: fullBrief.waitingItems,
-            missingReview: fullBrief.missingReview
-        )
+        var brief = fullBrief
+        // Secondary reminders have their own list in the context column.
+        brief.actionItems = visibleActionItems.filter { $0.kind != .dueReminder || $0.id == fullBrief.actionItems.first?.id }
         let proposed = snapshot.proposedReminders
         let iOweCommitments = snapshot.overviewData.iOweCommitments
         let latestSummary = snapshot.latestSummary
         let topCognitiveSignal = model.topTodayCognitiveSignal()
         let offlineMode = !model.state.privacy.cloudUseEnabled || !model.state.llmConfiguration.hasCredential
-        let hasRightColumnContent = latestSummary != nil || !iOweCommitments.isEmpty || offlineMode || topCognitiveSignal != nil
+        let due = fullBrief.actionItems.filter { $0.kind == .dueReminder && $0.id != fullBrief.actionItems.first?.id }
+        let hasRightColumnContent = !due.isEmpty || !fullBrief.checks.isEmpty || !data.hints.isEmpty || latestSummary != nil || !iOweCommitments.isEmpty || offlineMode || topCognitiveSignal != nil
 
-        VStack(alignment: .leading, spacing: 18) {
+        let contextColumn = VStack(alignment: .leading, spacing: 16) {
+            if !due.isEmpty {
+                section(t("到期提醒", "Due reminders"), detail: t("按提醒时间排列", "In due time order")) {
+                    ForEach(due.prefix(4)) { item in
+                        Button { openItem(item) } label: {
+                            HStack {
+                                Text(item.title).lineLimit(1)
+                                Spacer()
+                                Text(item.date.formatted(date: .abbreviated, time: .shortened)).font(.caption)
+                            }
+                        }.buttonStyle(.plain)
+                    }
+                    Button(t("查看全部提醒", "All reminders")) { switchToRemindersTab() }.buttonStyle(.plain)
+                }
+            }
+            if data.moment == .evening, let latestSummary { recentReview(latestSummary, changes: data.changes) }
+            if !fullBrief.checks.isEmpty { checkSection(fullBrief.checks) }
+            if !iOweCommitments.isEmpty { commitmentsSection(iOweCommitments) }
+            if data.moment == .morning, let latestSummary { recentReview(latestSummary, changes: data.changes) }
+            ForEach(data.hints) { hint in
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(hint.title).font(.headline)
+                    Text(hint.text).font(.callout).fixedSize(horizontal: false, vertical: true)
+                    Button(t("查看依据", "View evidence")) { model.openSources(hint.sources) }
+                        .buttonStyle(.plain).foregroundStyle(RecallPalette.accent)
+                }.recallSurface()
+            }
+            if let topCognitiveSignal { TodayCognitiveSignalCard(signal: topCognitiveSignal) }
+            if data.moment == .working, let latestSummary { recentReview(latestSummary, changes: data.changes) }
+            if offlineMode { OfflineDayCard() }
+        }
+        let actions = VStack(alignment: .leading, spacing: 16) {
+            resumeSection(brief, moment: data.moment)
+            if !proposed.isEmpty { proposedRemindersCard(proposed) }
+        }
+        return VStack(alignment: .leading, spacing: 18) {
             if model.shouldAskAboutPersona { personaQuestion }
             if !model.state.attentionInbox.isEmpty { inbox }
-
             if wideLayout && hasRightColumnContent {
                 HStack(alignment: .top, spacing: 20) {
-                    VStack(alignment: .leading, spacing: 18) {
-                        resumeSection(brief)
-                        if !proposed.isEmpty {
-                            proposedRemindersCard(proposed)
-                        }
-                    }
-                    .frame(maxWidth: .infinity, alignment: .topLeading)
-
-                    VStack(alignment: .leading, spacing: 18) {
-                        if let topCognitiveSignal {
-                            TodayCognitiveSignalCard(signal: topCognitiveSignal)
-                        }
-                        if let latestSummary {
-                            recentReview(latestSummary)
-                        }
-                        if !iOweCommitments.isEmpty {
-                            commitmentsSection(iOweCommitments)
-                        }
-                        if offlineMode {
-                            OfflineDayCard()
-                        }
-                    }
-                    .frame(width: 356, alignment: .topLeading)
+                    actions.frame(maxWidth: .infinity, alignment: .topLeading)
+                    contextColumn.frame(width: 340, alignment: .topLeading)
                 }
             } else {
-                VStack(alignment: .leading, spacing: 18) {
-                    resumeSection(brief)
-                    if let topCognitiveSignal {
-                        TodayCognitiveSignalCard(signal: topCognitiveSignal)
-                    }
-                    if !proposed.isEmpty {
-                        proposedRemindersCard(proposed)
-                    }
-                    if let latestSummary {
-                        recentReview(latestSummary)
-                    }
-                    if !iOweCommitments.isEmpty {
-                        commitmentsSection(iOweCommitments)
-                    }
-                    if offlineMode {
-                        OfflineDayCard()
-                    }
+                actions
+                contextColumn
+            }
+        }
+    }
+
+    private func checkSection(_ items: [LocalBriefing.ResumeItem]) -> some View {
+        section(t("可能遗漏 · 待核对", "Worth checking"), detail: t("记录较早或结果不明，核对后再决定是否跟进。", "Older or uncertain records. Check before following up.")) {
+            ForEach(items.prefix(3)) { item in checkRow(item) }
+            if items.count > 3 {
+                DisclosureGroup(t("其余 \(items.count - 3) 件", "More (\(items.count - 3))")) {
+                    ForEach(items.dropFirst(3)) { item in checkRow(item) }
                 }
             }
         }
     }
 
-    // MARK: - Resume ("接着干": Top Focus Card + Compact Queue + Waiting + Review Prompt)
+    private func checkRow(_ item: LocalBriefing.ResumeItem) -> some View {
+        HStack {
+            Button { model.openSources(item.evidenceIDs) } label: {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(item.title).font(.callout).lineLimit(2).multilineTextAlignment(.leading)
+                    Text(item.stage.title + " · " + TopicListPresentation.relativeTime(item.date))
+                        .font(.caption).foregroundStyle(RecallPalette.secondary)
+                }
+            }.buttonStyle(.plain)
+            Spacer()
+            Menu(t("核对", "Check")) {
+                Button(t("记下最新进展", "Update")) {
+                    openQuickProgress(QuickProgressDraft(topicTitle: item.topicTitle ?? item.title, lockedTopic: false))
+                }
+                itemChoices(item)
+            }.fixedSize()
+        }
+    }
 
-    private func resumeSection(_ brief: LocalBriefing.TodayBrief) -> some View {
+    // MARK: - Resume    // MARK: - Resume ("接着干": Top Focus Card + Compact Queue + Waiting + Review Prompt)
+
+    private func resumeSection(_ brief: LocalBriefing.TodayBrief, moment: LocalBriefing.Moment) -> some View {
         let blockedCount = brief.actionItems.filter { $0.status == .blocked }.count
         let shownMatterCount = brief.actionItems.filter { $0.kind == .openMatter }.count
         let hiddenOpenCount = max(0, brief.totalOpenMatterCount - shownMatterCount)
@@ -275,7 +317,8 @@ private struct TodayOverview: View {
         return VStack(alignment: .leading, spacing: 16) {
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 8) {
-                    Text(t("接着干", "Pick up where you stopped"))
+                    Text(moment == .morning ? t("今天先做什么", "Start your day") :
+                         moment == .evening ? t("收尾与明天的准备", "Wrap up and plan") : t("接着干", "Resume"))
                         .font(.headline)
                     if blockedCount > 0 {
                         RecallStatusBadge(title: t("\(blockedCount) 项卡住了", "\(blockedCount) blocked"), warning: true)
@@ -316,6 +359,18 @@ private struct TodayOverview: View {
                 waitingSubsection(brief.waitingItems)
             }
 
+            if !brief.setAside.isEmpty {
+                DisclosureGroup(t("已处理与暂放 · \(brief.setAside.count)", "Handled or paused · \(brief.setAside.count)")) {
+                    ForEach(brief.setAside) { item in
+                        HStack {
+                            Text(dispositionLabel(item)).font(.caption).foregroundStyle(RecallPalette.secondary)
+                            Text(item.title).font(.callout).lineLimit(1)
+                            Spacer()
+                            Button(t("恢复", "Restore")) { choose(item, .restore) }
+                        }.padding(.vertical, 3)
+                    }
+                }
+            }
             if let missing = brief.missingReview {
                 missingReviewSubsection(missing)
             }
@@ -327,15 +382,15 @@ private struct TodayOverview: View {
         let totalActions = brief.actionItems.count + hiddenOpenCount
         if totalActions == 0 {
             if !brief.waitingItems.isEmpty {
-                return t("当前没有需要你立刻动手的事项，下方有 \(brief.waitingItems.count) 件正在等结果", "Nothing needs immediate action right now; \(brief.waitingItems.count) waiting on others below")
+                return t("下方有 \(brief.waitingItems.count) 件正在等结果", "Nothing needs immediate action right now; \(brief.waitingItems.count) waiting on others below")
             }
             return t("来自最近回顾和手动记录里尚未闭环的事，有据才列。", "Only evidence-backed unfinished work from recent reviews and notes.")
         }
         if totalActions == 1 {
-            return t("当前就这 1 件事待处理，可以直接接着往下推", "Just this 1 item to pick up right now")
+            return t("当前有 1 件可接续的事", "One item to resume")
         }
         let rest = totalActions - 1
-        return t("先处理最上面这一件，下面还有 \(rest) 件（按轻重排列）", "Start with the top focus item; \(rest) more below ordered by urgency")
+        return t("另有 \(rest) 件可接续", "Start with the top focus item; \(rest) more below ordered by urgency")
     }
 
     private func emptyActionState(hasWaiting: Bool) -> some View {
@@ -345,8 +400,8 @@ private struct TodayOverview: View {
                     .font(.title3)
                     .foregroundStyle(RecallPalette.accent)
                 Text(hasWaiting
-                     ? t("需要你亲自动手的事今天都清完了", "Your own hands-on items are clear for now")
-                     : t("当前没有悬而未决的事项", "Nothing left hanging right now"))
+                     ? t("当前没有明确的下一步", "No confirmed next step")
+                     : t("当前没有明确的下一步", "No confirmed next step"))
                     .font(.subheadline.weight(.semibold))
             }
             if !hasWaiting {
@@ -378,22 +433,8 @@ private struct TodayOverview: View {
 
     private func focusMatterCard(_ item: LocalBriefing.ResumeItem) -> some View {
         let isWarning = item.status == .blocked || (item.kind == .dueReminder && item.date < .now)
-        let primaryHeadline = (item.nextAction?.isEmpty == false) ? item.nextAction! : item.title
-        let contextBody: String = {
-            if item.nextAction?.isEmpty == false {
-                if DailyKnowledgeEngine.topicKey(item.fullDetail) != DailyKnowledgeEngine.topicKey(primaryHeadline) {
-                    return item.fullDetail
-                }
-                if DailyKnowledgeEngine.topicKey(item.title) != DailyKnowledgeEngine.topicKey(primaryHeadline) {
-                    return item.title
-                }
-                return ""
-            }
-            if DailyKnowledgeEngine.topicKey(item.fullDetail) != DailyKnowledgeEngine.topicKey(primaryHeadline) {
-                return item.fullDetail
-            }
-            return ""
-        }()
+        let primaryHeadline = item.kind == .dueReminder ? item.title : item.suggestedAction
+        let contextBody = item.kind == .dueReminder ? item.summaryText : item.compactContext
 
         return VStack(alignment: .leading, spacing: 12) {
             HStack(alignment: .center, spacing: 8) {
@@ -423,17 +464,21 @@ private struct TodayOverview: View {
                 openItem(item)
             } label: {
                 VStack(alignment: .leading, spacing: 6) {
+                    if item.kind == .openMatter && item.nextAction == nil {
+                        Text(t("建议下一步", "Suggested next step")).font(.caption).foregroundStyle(RecallPalette.accent)
+                    }
                     Text(primaryHeadline)
                         .font(.system(size: 16.5, weight: .bold))
                         .foregroundStyle(RecallPalette.text)
                         .fixedSize(horizontal: false, vertical: true)
                         .multilineTextAlignment(.leading)
 
-                    if !contextBody.isEmpty {
+                    if !contextBody.isEmpty && contextBody != primaryHeadline {
                         Text(contextBody)
                             .font(.system(size: 14))
                             .foregroundStyle(RecallPalette.text.opacity(0.84))
-                            .lineSpacing(3.5)
+                            .lineLimit(2)
+                            .lineSpacing(3)
                             .fixedSize(horizontal: false, vertical: true)
                             .multilineTextAlignment(.leading)
                     }
@@ -443,46 +488,17 @@ private struct TodayOverview: View {
             }
             .buttonStyle(.plain)
 
-            HStack(spacing: 8) {
-                focusPrimaryEntryControls(for: item)
-
+            HStack {
+                Text(item.reason).font(.caption).foregroundStyle(RecallPalette.secondary)
+                Spacer()
                 if item.kind == .openMatter {
-                    Button(t("记下进展", "Log progress")) {
-                        openQuickProgress(QuickProgressDraft(topicTitle: item.topicTitle ?? item.title, lockedTopic: true))
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
+                    Menu(t("调整推荐", "Tune ranking")) { feedback(item) }
+                        .controlSize(.small).fixedSize()
                 }
-
-                Button {
-                    Task { await model.completeResumeItem(item) }
-                } label: {
-                    Label(t("做完了", "Mark done"), systemImage: "checkmark")
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-
-                if item.kind == .openMatter {
-                    Button(t("今天先放下", "Pause for today")) {
-                        Task { await model.shelveResumeItem(item) }
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                } else if item.kind == .dueReminder,
-                          let id = item.reminderID,
-                          let reminder = model.state.reminders.first(where: { $0.id == id }) {
-                    Menu(t("今天先放下", "Snooze")) {
-                        ForEach(ReminderSnoozeOption.allCases.filter { $0.isAvailable() }) { option in
-                            Button(option.title(preferredHour: model.state.reminderLearningProfile.preferredHour)) {
-                                model.snoozeReminder(reminder, until: option.date(preferredHour: model.state.reminderLearningProfile.preferredHour))
-                            }
-                        }
-                    }
-                    .controlSize(.small)
-                    .fixedSize()
-                }
-
-                Spacer(minLength: 0)
+            }
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) { focusControls(item) }
+                VStack(alignment: .leading, spacing: 6) { focusControls(item) }
             }
         }
         .padding(16)
@@ -495,6 +511,72 @@ private struct TodayOverview: View {
                 .stroke((isWarning ? RecallPalette.warning : RecallPalette.accent).opacity(0.28), lineWidth: 1)
         )
         .contextMenu { rowContextMenu(item) }
+    }
+
+    @ViewBuilder private func focusControls(_ item: LocalBriefing.ResumeItem) -> some View {
+        focusPrimaryEntryControls(for: item)
+
+        if item.kind == .openMatter {
+            Button(t("记下进展", "Log progress")) {
+                openQuickProgress(QuickProgressDraft(topicTitle: item.topicTitle ?? item.title, lockedTopic: true))
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+        }
+
+        if item.kind == .openMatter {
+            Menu(t("处理此项", "Manage item")) { itemChoices(item) }
+                .controlSize(.small).fixedSize()
+        } else if item.kind == .dueReminder,
+                  let id = item.reminderID,
+                  let reminder = model.state.reminders.first(where: { $0.id == id }) {
+            Button(t("完成提醒", "Done")) { Task { await model.completeResumeItem(item) } }.controlSize(.small)
+            Menu(t("今天先放下", "Snooze")) {
+                ForEach(ReminderSnoozeOption.allCases.filter { $0.isAvailable() }) { option in
+                    Button(option.title(preferredHour: model.state.reminderLearningProfile.preferredHour)) {
+                        model.snoozeReminder(reminder, until: option.date(preferredHour: model.state.reminderLearningProfile.preferredHour))
+                    }
+                }
+            }
+            .controlSize(.small)
+            .fixedSize()
+        }
+    }
+
+    private func choose(_ item: LocalBriefing.ResumeItem, _ choice: TodayChoice) {
+        Task { await model.changeToday(item, choice) }
+    }
+
+    private func dispositionLabel(_ item: LocalBriefing.ResumeItem) -> String {
+        switch item.disposition {
+        case .finished: return t("本项完成", "Done")
+        case .milestone: return t("阶段完成", "Phase done")
+        case .dropped: return t("不再跟进", "Dropped")
+        default: return item.until?.date.formatted(date: .abbreviated, time: .omitted) ?? t("暂时搁置", "Paused")
+        }
+    }
+
+    @ViewBuilder private func feedback(_ item: LocalBriefing.ResumeItem) -> some View {
+        Button(t("优先推荐这类事", "Prefer this topic")) { choose(item, .prefer) }
+        Button(t("降低这类事的优先级", "Lower priority")) { choose(item, .demote) }
+        if item.vote != nil { Button(t("撤销这次反馈", "Reset feedback")) { choose(item, .reset) } }
+    }
+
+    @ViewBuilder private func itemChoices(_ item: LocalBriefing.ResumeItem) -> some View {
+        Button(t("仅完成本项", "Finish this item")) { choose(item, .finished) }
+        Button(t("本阶段完成", "Finish this stage")) { choose(item, .milestone) }
+        Divider()
+        Button(t("今天不再显示", "Hide until tomorrow")) { choose(item, .tomorrow) }
+        Button(t("下周一再看", "Revisit Monday")) { choose(item, .nextWeek) }
+        Button(t("暂时搁置", "Pause")) { choose(item, .parked) }
+        Button(t("不再跟进", "Stop following")) { choose(item, .dropped) }
+        Button(t("设置提醒…", "Set reminder…")) {
+            model.prepareReminder(title: item.title, detail: item.summaryText, sourceIDs: item.evidenceIDs)
+        }
+        if item.kind == .openMatter, model.resolveMatterFile(for: item)?.latest.status.isOpenMatter == true {
+            Divider()
+            Button(t("结束整个主题…", "Finish entire topic…")) { finishingTopic = item }
+        }
     }
 
     @ViewBuilder
@@ -581,12 +663,20 @@ private struct TodayOverview: View {
         VStack(alignment: .leading, spacing: 8) {
             labeledDivider(t("等结果（\(items.count)）", "Waiting on results (\(items.count))"))
 
-            ForEach(items) { item in
+            ForEach(items.prefix(4)) { item in
                 TodayWaitingRow(
                     item: item,
                     openItem: { openItem(item) },
                     openQuickProgress: openQuickProgress
-                )
+                ).contextMenu { itemChoices(item) }
+            }
+            if items.count > 4 {
+                DisclosureGroup(t("其余 \(items.count - 4) 件", "More (\(items.count - 4))")) {
+                    ForEach(items.dropFirst(4)) { item in
+                        TodayWaitingRow(item: item, openItem: { openItem(item) }, openQuickProgress: openQuickProgress)
+                            .contextMenu { itemChoices(item) }
+                    }
+                }
             }
         }
     }
@@ -650,11 +740,7 @@ private struct TodayOverview: View {
         }
         switch item.kind {
         case .openMatter:
-            switch item.status {
-            case .blocked: return t("卡住了", "Blocked")
-            case .pending: return t("还没做", "To do")
-            default: return t("推进中", "In progress")
-            }
+            return item.stage.title
         case .dueReminder:
             return item.date < .now ? t("已到期", "Overdue") : t("今天到期", "Due today")
         case .waitingOnOthers:
@@ -681,12 +767,8 @@ private struct TodayOverview: View {
             Button(t("记下进展", "Log progress")) {
                 openQuickProgress(QuickProgressDraft(topicTitle: item.topicTitle ?? item.title, lockedTopic: true))
             }
-            Button(t("做完了", "Mark done")) {
-                Task { await model.completeResumeItem(item) }
-            }
-            Button(t("今天先放下", "Pause for today")) {
-                Task { await model.shelveResumeItem(item) }
-            }
+            itemChoices(item)
+            Menu(t("调整推荐", "Tune ranking")) { feedback(item) }
             Divider()
             if let topicID = model.resolveMatterFile(for: item)?.id ?? item.topicID {
                 Button(t("继续问", "Continue asking")) {
@@ -697,9 +779,6 @@ private struct TodayOverview: View {
                 }
             }
             if !item.evidenceIDs.isEmpty {
-                Button(t("设为提醒…", "Schedule reminder…")) {
-                    model.prepareReminder(title: item.title, detail: item.summaryText, sourceIDs: item.evidenceIDs)
-                }
                 Button(t("看上次记录", "Last record")) {
                     model.openSources(item.evidenceIDs)
                 }
@@ -786,11 +865,10 @@ private struct TodayOverview: View {
 
     // MARK: - Recent Review & Own Commitments
 
-    private func recentReview(_ summary: DailySummary) -> some View {
-        let itemCount = summary.items.count
+    private func recentReview(_ summary: DailySummary, changes: [String]) -> some View {
         return VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Text(t("最近回顾", "Latest review")).font(.headline)
+                Text(changes.isEmpty ? t("最近回顾", "Last review") : t("关键变化", "Key changes")).font(.headline)
                 Text(summary.day.formatted(.dateTime.month().day().weekday()))
                     .font(.caption)
                     .padding(.horizontal, 7)
@@ -803,42 +881,17 @@ private struct TodayOverview: View {
                     .font(.caption.weight(.medium))
                     .foregroundStyle(RecallPalette.accent)
             }
-            let preview = reviewPreview(summary)
-            if !preview.isEmpty {
-                Text(preview)
-                    .font(.system(size: 14))
-                    .lineSpacing(4)
-                    .foregroundStyle(RecallPalette.text.opacity(0.88))
-                    .lineLimit(5)
-                    .fixedSize(horizontal: false, vertical: true)
+            ForEach(Array(changes.enumerated()), id: \.offset) { _, title in
+                Label(title, systemImage: "smallcircle.filled.circle").font(.callout)
+                    .lineLimit(2).fixedSize(horizontal: false, vertical: true)
             }
-            if itemCount > 0 {
-                HStack(spacing: 8) {
-                    Label(t("\(itemCount) 项重点", "\(itemCount) highlights"), systemImage: "list.bullet.indent")
-                    Text("·")
-                    Text(t("\(summary.sourceCaptureIDs.count) 条来源依据", "\(summary.sourceCaptureIDs.count) sources"))
-                }
-                .font(.caption)
-                .foregroundStyle(RecallPalette.secondary)
-            }
-        }
-        .recallSurface()
-    }
-
-    private func reviewPreview(_ summary: DailySummary) -> String {
-        let raw = summary.modelOverview.flatMap { $0.isEmpty ? nil : $0 } ?? summary.content
-        let cleaned = DailySummaryContentFormatter.cleanDisplayText(raw)
-        return cleaned
-            .components(separatedBy: .newlines)
-            .map { $0.trimmingCharacters(in: .whitespaces) }
-            .filter { !$0.isEmpty && !$0.hasPrefix("#") }
-            .joined(separator: " ")
+        }.recallSurface()
     }
 
     private func commitmentsSection(_ iOwe: [LocalBriefing.Commitment]) -> some View {
         section(
             t("我答应的事", "Promises I made"),
-            detail: t("来自已理解的聊天记录；对方欠你的已归入「接着干 → 等结果」。", "From understood conversations; items owed to you appear under Waiting on results.")
+            detail: t("仅列出有明确承诺的记录，点击查看原对话。", "From understood conversations; items owed to you appear under Waiting on results.")
         ) {
             VStack(alignment: .leading, spacing: 8) {
                 ForEach(iOwe.prefix(showsAllCommitments ? 30 : 5)) { row in
@@ -910,7 +963,7 @@ private struct TodayOverview: View {
         }
     }
 
-        private func section<Content: View>(_ title: String, detail: String, @ViewBuilder content: () -> Content) -> some View {
+    private func section<Content: View>(_ title: String, detail: String, @ViewBuilder content: () -> Content) -> some View {
         VStack(alignment: .leading, spacing: 12) {
             Text(title).font(.headline)
             Text(detail).font(.caption).foregroundStyle(RecallPalette.secondary)
@@ -933,7 +986,7 @@ private struct TodayCompactQueueRow: View {
 
     var body: some View {
         let isWarning = item.status == .blocked || (item.kind == .dueReminder && item.date < .now)
-        let displayTitle = (item.nextAction?.isEmpty == false) ? item.nextAction! : item.title
+        let displayTitle = item.compactTitle
         let topicPrefix: String? = {
             guard let topic = item.topicTitle?.trimmingCharacters(in: .whitespacesAndNewlines),
                   !topic.isEmpty,
@@ -953,29 +1006,18 @@ private struct TodayCompactQueueRow: View {
                             .background((isWarning ? RecallPalette.warning : RecallPalette.accent).opacity(0.12), in: Capsule())
                             .fixedSize()
                     }
-                    if let topicPrefix {
-                        Text(topicPrefix)
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(RecallPalette.text.opacity(0.9))
-                            .lineLimit(1)
-                            .fixedSize(horizontal: true, vertical: false)
-                        Text("·")
-                            .font(.caption)
-                            .foregroundStyle(RecallPalette.secondary)
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack {
+                            Text(topicPrefix ?? displayTitle).font(.system(size: 14, weight: .semibold)).lineLimit(1)
+                            Spacer()
+                            Text(item.kind == .dueReminder ? item.date.formatted(date: .omitted, time: .shortened)
+                                 : TopicListPresentation.relativeTime(item.date)).font(.caption).foregroundStyle(RecallPalette.secondary)
+                        }
+                        if topicPrefix != nil || (!item.compactContext.isEmpty && item.compactContext != displayTitle) {
+                            Text(topicPrefix != nil ? displayTitle : item.compactContext)
+                                .font(.callout).foregroundStyle(RecallPalette.secondary).lineLimit(1)
+                        }
                     }
-                    Text(item.kind == .dueReminder
-                         ? item.date.formatted(date: .omitted, time: .shortened)
-                         : TopicListPresentation.relativeTime(item.date))
-                        .font(.caption)
-                        .foregroundStyle(RecallPalette.secondary)
-                        .fixedSize()
-
-                    Text(displayTitle)
-                        .font(.system(size: 14))
-                        .foregroundStyle(RecallPalette.text)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-
                     Spacer(minLength: 4)
                 }
                 .contentShape(Rectangle())
@@ -1010,7 +1052,7 @@ private struct TodayCompactQueueRow: View {
                 .buttonStyle(.bordered)
                 .controlSize(.mini)
             }
-            Button(t("做完了", "Done")) {
+            Button(t("完成本项", "Done")) {
                 Task { await model.completeResumeItem(item) }
             }
             .buttonStyle(.bordered)
@@ -1052,6 +1094,7 @@ private struct TodayWaitingRow: View {
         HStack(alignment: .center, spacing: 10) {
             Button(action: openItem) {
                 HStack(spacing: 6) {
+                    Text(item.stage.title).font(.caption).foregroundStyle(RecallPalette.secondary)
                     Text(item.title)
                         .font(.system(size: 13.5, weight: .medium))
                         .foregroundStyle(RecallPalette.text)

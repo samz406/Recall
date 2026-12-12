@@ -77,17 +77,12 @@ extension RecallLayoutPreviews {
             evidenceIDs: reopenedTopic.evidenceIDs
         )
         guard await model.shelveResumeItem(resumeItem),
-              model.topicActionUndo?.label.contains("已先放下") == true,
-              TopicListPresentation.lifecycle(for: model.matterFiles[0], registry: model.state.topicRegistry) == .dormant else {
-            throw MemoryExperienceFailure(errorDescription: "从今天先放下未能将主题设为已搁置并生成撤销条")
-        }
-        model.undoTopicAction()
-        for _ in 0..<400 {
-            if TopicListPresentation.lifecycle(for: model.matterFiles[0], registry: model.state.topicRegistry) == .active { break }
-            try await Task.sleep(for: .milliseconds(5))
-        }
-        guard TopicListPresentation.lifecycle(for: model.matterFiles[0], registry: model.state.topicRegistry) == .active else {
-            throw MemoryExperienceFailure(errorDescription: "先放下后一键撤销未恢复推进中状态")
+              TopicListPresentation.lifecycle(for: model.matterFiles[0], registry: model.state.topicRegistry) == .active,
+              await model.changeToday(resumeItem, .restore),
+              await model.completeResumeItem(resumeItem),
+              TopicListPresentation.lifecycle(for: model.matterFiles[0], registry: model.state.topicRegistry) == .active,
+              await model.changeToday(resumeItem, .restore) else {
+            throw MemoryExperienceFailure(errorDescription: "概览的单项暂停或完成不能改变整个主题的生命周期")
         }
 
         // Verify reopenTopic + undo, and opening scoped topic session without auto-sending a robotic question.

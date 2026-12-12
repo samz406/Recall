@@ -889,7 +889,7 @@ package final class RecallAppModel: ObservableObject {
         }
         let overviewData = LocalBriefing.todayOverviewData(in: state, matters: matterFiles, now: now)
         let proposed = ReminderListLocation.proposed(state.reminders)
-        let latestSummary = state.dailySummaries.max(by: { $0.day < $1.day })
+        let latestSummary = state.dailySummaries.first { $0.id == overviewData.reviewID }
         let snapshot = TodayOverviewSnapshot(
             overviewData: overviewData,
             proposedReminders: proposed,
