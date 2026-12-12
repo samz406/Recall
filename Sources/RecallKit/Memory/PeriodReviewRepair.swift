@@ -247,7 +247,7 @@ extension PeriodReviewFromDaily {
         return "\n上次未通过的具体原因（逐条修正，不要重复同样的问题）：\n" + lines.prefix(24).joined(separator: "\n")
     }
 
-    func recordOverview(_ draft: Draft, prepared: Prepared, template: ReviewTemplate? = nil) -> String {
+    func recordOverview(_ draft: Draft, prepared: Prepared, template: ReviewTemplate? = nil, alreadyRanked: Bool = false) -> String {
         func isSourceOnly(_ item: Draft.Item) -> Bool {
             item.evidence.allSatisfy { evidence in
                 guard let entry = prepared.entries[evidence.id] else { return true }
@@ -288,8 +288,8 @@ extension PeriodReviewFromDaily {
             return (sectionRank, days.count, bestStatus, item.evidence.count)
         }
         let primaryItems = draft.items.filter { $0.section != "notes" && !isSourceOnly($0) }
-        let base = primaryItems.isEmpty ? draft.items : primaryItems
-        let ranked = base.enumerated().sorted { lhs, rhs in
+        let base = primaryItems.isEmpty || alreadyRanked ? draft.items : primaryItems
+        let ranked = alreadyRanked ? base : base.enumerated().sorted { lhs, rhs in
             let l = rankScore(lhs.element), r = rankScore(rhs.element)
             if l.sectionRank != r.sectionRank { return l.sectionRank > r.sectionRank }
             if l.daySpan != r.daySpan { return l.daySpan > r.daySpan }
@@ -332,17 +332,26 @@ extension PeriodReviewFromDaily {
         }
 
         var headlines: [String] = []
+        // Use short, complete statements for the local fallback. Never clip a negative
+        // condition, and never give first-person attribution to reference material.
         let maxHeadlines = template?.kind == .personal ? 4 : 5
         for item in ordered {
             if headlines.count >= maxHeadlines { break }
             let sourceOnly = isSourceOnly(item)
-            let title = sourceOnly ? item.title + RecallLocalization.both("（资料）", " (source)") : item.title
+            var title = sourceOnly ? item.title + RecallLocalization.both("（资料）", " (source)") : item.title
+            if alreadyRanked && !sourceOnly {
+                let concise = item.detail.count <= 48 && item.detail.hasSuffix("。")
+                if concise && ThinkingEvidence.related(item.title, item.detail) { title = item.detail }
+                else if item.section == "plans" && !title.hasPrefix("我") {
+                    title = RecallLocalization.both("接下来计划", "Next, I plan to ") + title
+                }
+            }
             if (headlines + [title]).joined(separator: "；").count > 140 {
                 if headlines.isEmpty { headlines.append(String(title.prefix(136))) }
                 continue
             }
             headlines.append(title)
         }
-        return headlines.isEmpty ? "" : RecallLocalization.both("本期重点：", "Period highlights: ") + headlines.joined(separator: "；") + "。"
+        return Self.naturalOverview(headlines)
     }
 }

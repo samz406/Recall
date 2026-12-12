@@ -1414,9 +1414,10 @@ struct PeriodCognitionSectionView: View {
     let report: WeeklyReport
 
     var body: some View {
-        let shouldShow = model.state.cognition.settings.enabled
+        let shouldShow = report.editedMarkdown == nil && model.state.cognition.settings.isRunningAllowed
             && (report.template.includesCognition || model.state.cognition.settings.includeInPeriodReview)
         if shouldShow {
+            if report.template.kind == .personal { PersonalReviewView(report: report) }
             let entries = CognitionDetectors.periodReviewEntries(
                 for: report.period,
                 scope: report.scope,
@@ -1424,7 +1425,7 @@ struct PeriodCognitionSectionView: View {
             )
             if !entries.isEmpty {
                 VStack(alignment: .leading, spacing: 14) {
-                    Label(t("认知变化与下周值得想的事", "Cognitive Shifts & Worth Thinking About"), systemImage: "sparkles")
+                    Label(report.period.cognitionHeading, systemImage: "sparkles")
                         .font(.system(size: 15, weight: .semibold))
                         .foregroundStyle(RecallPalette.accent)
 
@@ -1546,7 +1547,7 @@ struct CognitionSettingsCard: View {
 
                 SettingsRow(
                     title: t("在周期回顾中附上认知变化", "Include in period reviews"),
-                    detail: t("在周/月回顾末尾本地附上最多 3 条本期认知变化与下周值得想的问题，不增加模型调用。", "Appends up to 3 local cognitive signals to period reviews with zero extra model calls.")
+                    detail: t("在周期回顾中附上认知变化。个人回顾还会对照此前记录，展示跨主题联系和实践线索，支持反馈。", "Adds cognitive shifts locally. Personal reviews also compare earlier records and accept feedback on connections and practice.")
                 ) {
                     Toggle("", isOn: Binding(
                         get: { settings.includeInPeriodReview },

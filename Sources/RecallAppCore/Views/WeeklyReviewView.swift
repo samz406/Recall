@@ -1008,7 +1008,8 @@ struct WeeklyReviewView: View {
     private func refreshedPeriod(for report: WeeklyReport, now: Date = .now) -> ReviewPeriod {
         let todayStart = report.period.calendar.startOfDay(for: now)
         guard report.period.end > todayStart, report.period.end < now else { return report.period }
-        let candidate = ReviewPeriod(start: report.period.start, end: now, timeZoneIdentifier: report.period.timeZoneIdentifier)
+        var candidate = report.period
+        candidate.end = now
         return candidate.isValid ? candidate : report.period
     }
     private func regenerate(_ report: WeeklyReport) {
@@ -1024,13 +1025,13 @@ struct WeeklyReviewView: View {
     private func reportSections(_ report: WeeklyReport, detail: ReviewPresentationCache.WeeklyDetailSnapshot) -> some View {
         VStack(alignment: .leading, spacing: 28) {
             ForEach(report.template.sections) { section in
-                if let items = detail.rowsBySection[section], !items.isEmpty {
+                ForEach(report.readingGroups(detail.rowsBySection[section] ?? [], section: section)) { group in
                     VStack(alignment: .leading, spacing: 14) {
-                        Label(report.heading(section), systemImage: section.symbol)
+                        Label(group.title, systemImage: group.symbol)
                             .font(.system(size: 15, weight: .semibold))
                             .foregroundStyle(sectionColor(section))
                         VStack(alignment: .leading, spacing: 0) {
-                            ForEach(Array(items.enumerated()), id: \.element.id) { index, row in
+                            ForEach(Array(group.rows.enumerated()), id: \.element.id) { index, row in
                                 if index > 0 {
                                     Divider().padding(.vertical, 14)
                                 }
@@ -1152,6 +1153,9 @@ struct WeeklyReviewView: View {
                     .font(.system(size: 14.5))
                     .lineSpacing(6)
                     .fixedSize(horizontal: false, vertical: true)
+            }
+            if let reason = row.decisionReason {
+                Text(reason).font(.callout).foregroundStyle(RecallPalette.secondary)
             }
             if let action = row.action {
                 VStack(alignment: .leading, spacing: 6) {
@@ -1491,6 +1495,9 @@ private struct ReviewSourcesSheet: View {
                 LazyVStack(alignment: .leading, spacing: 22) {
                     if !sourceIsCurrent { Text(RecallLocalization.text("来源已删除或更正，请关闭后重新生成。")).foregroundStyle(RecallPalette.secondary) }
                     else {
+                        if let interpretation = item.interpretation, interpretation.movement != .coexists {
+                            Text(interpretation.sourceLabel).font(.callout.weight(.medium))
+                        }
                         if let narrative = item.narrative {
                             Text(narrative.summary).textSelection(.enabled).padding(.bottom, 4)
                         }
@@ -1899,5 +1906,30 @@ private struct ArchivedFragmentsDisclosureView: View {
             RoundedRectangle(cornerRadius: 12)
                 .stroke(RecallPalette.border.opacity(0.6), lineWidth: 1)
         )
+    }
+}
+
+private extension PeriodInterpretation {
+    var sourceLabel: String {
+        let status = switch state {
+        case .unfinished: RecallLocalization.both("未完成", "Unfinished")
+        case .unconfirmed: RecallLocalization.both("结果未确认", "Unconfirmed")
+        case .cancelled: RecallLocalization.both("已取消", "Cancelled")
+        case .deferred: RecallLocalization.both("已搁置", "Deferred")
+        case .closed: RecallLocalization.both("已停止跟进", "Closed")
+        case .completed: RecallLocalization.both("已完成", "Completed")
+        case .advancing: RecallLocalization.both("进行中", "In progress")
+        case .blocked: RecallLocalization.both("受阻", "Blocked")
+        }
+        guard state == .completed || state == .advancing else { return status }
+        let stage = switch proof {
+        case .recorded: ""
+        case .implemented: RecallLocalization.both("已实现", "Implemented")
+        case .tested: RecallLocalization.both("测试通过", "Tested")
+        case .committed: RecallLocalization.both("已提交", "Committed")
+        case .released: RecallLocalization.both("已发布", "Released")
+        case .accepted: RecallLocalization.both("验收通过", "Accepted")
+        }
+        return stage.isEmpty ? status : stage
     }
 }

@@ -108,7 +108,7 @@ public enum ReviewDigest {
             let key = duplicateKey(item)
             guard !seenKeys.contains(key),
                   let built = row(item, length: length), complete || built.characterCount <= remaining else { continue }
-            if !separatesSupplementaryRecords || built.item.section != .notes {
+            if built.item.interpretation?.role != .routine && (!separatesSupplementaryRecords || !built.isSupplement) {
                 return true
             }
             seenIDs.insert(item.id)
@@ -236,10 +236,10 @@ public extension WeeklyReport {
         )
     }
     var readingRows: [ReviewDigestRow] {
-        digestRows.filter { !separatesSupplementaryRecords || $0.item.section != .notes }
+        digestRows.filter { $0.item.interpretation?.role != .routine && (!separatesSupplementaryRecords || !$0.isSupplement) }
     }
     var supplementaryRows: [ReviewDigestRow] {
-        separatesSupplementaryRecords ? digestRows.filter { $0.item.section == .notes } : []
+        digestRows.filter { $0.item.interpretation?.role == .routine || (separatesSupplementaryRecords && $0.isSupplement) }
     }
     /// Empty bodies are presented by the app as an explanation card, never as a pointer sentence.
     /// Preserves the model's coherent overview unless it is absent or leaks a separated supplementary note.
@@ -255,7 +255,7 @@ public extension WeeklyReport {
             return DailySummaryContentFormatter.cleanDisplayText(modelText)
         }
         let titles = readingRows.prefix(3).map(\.title)
-        return titles.isEmpty ? "" : RecallLocalization.both("本期重点：", "Period highlights: ") + titles.joined(separator: "；") + "。"
+        return PeriodReviewFromDaily.naturalOverview(titles)
     }
     var supplementaryMarkdown: String {
         supplementaryRows.map { row in
@@ -266,6 +266,6 @@ public extension WeeklyReport {
     var digestOverview: String {
         let titles = digestRows.prefix(3).map(\.title)
         guard !titles.isEmpty else { return "本期记录暂未形成可靠的小结。可以查看整理依据，或重新生成回顾。" }
-        return "本期重点：" + titles.joined(separator: "；") + "。"
+        return PeriodReviewFromDaily.naturalOverview(titles)
     }
 }

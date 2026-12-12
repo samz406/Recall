@@ -152,6 +152,17 @@ extension RecallAppModel {
         }
     }
 
+    func rateReviewInsight(_ insight: ReviewInsight, vote: ReviewInsightVote?) {
+        Task {
+            do {
+                try await store.rateReviewInsight(insight, vote: vote)
+                state = await store.snapshot()
+            } catch {
+                recordError(error, source: "Cognition", message: "保存观察反馈失败")
+            }
+        }
+    }
+
     func submitSignalFeedback(_ signal: CognitiveSignal, choice: SignalFeedbackChoice) {
         Task {
             do {

@@ -1165,6 +1165,7 @@ public struct CognitionState: Codable, Sendable {
     public var verifiedStanceRelations: [VerifiedStanceRelation] = []
     public var shownBridgeKeys: [String] = []
     public var suppressedKeys: [String] = []
+    var reviewResponses: [String: InsightResponse] = [:]
     public var feedbackStats: [String: SignalFeedbackStats] = [:]
     public var actionEvents: [CognitionActionEvent] = []
     public var jobs: [CognitionJob] = []
@@ -1187,7 +1188,7 @@ public struct CognitionState: Codable, Sendable {
     private enum CodingKeys: String, CodingKey {
         case threads, stances, concepts, signals, snapshots
         case processedLedgerVersions, refinedCandidateHashes, refinedPairHashes, verifiedStanceRelations
-        case shownBridgeKeys, suppressedKeys, feedbackStats, actionEvents, jobs
+        case shownBridgeKeys, suppressedKeys, reviewResponses, feedbackStats, actionEvents, jobs
         case analysis, topicLastOpenedAt, lastDetectorRunAt, lastProactiveNoticeWeekKey, presentationDates
         case needsStanceShiftRefresh, revision, settings
     }
@@ -1205,6 +1206,7 @@ public struct CognitionState: Codable, Sendable {
         verifiedStanceRelations = try c.decodeIfPresent([VerifiedStanceRelation].self, forKey: .verifiedStanceRelations) ?? []
         shownBridgeKeys = try c.decodeIfPresent([String].self, forKey: .shownBridgeKeys) ?? []
         suppressedKeys = try c.decodeIfPresent([String].self, forKey: .suppressedKeys) ?? []
+        reviewResponses = try c.decodeIfPresent([String: InsightResponse].self, forKey: .reviewResponses) ?? [:]
         feedbackStats = try c.decodeIfPresent([String: SignalFeedbackStats].self, forKey: .feedbackStats) ?? [:]
         actionEvents = try c.decodeIfPresent([CognitionActionEvent].self, forKey: .actionEvents) ?? []
         jobs = try c.decodeIfPresent([CognitionJob].self, forKey: .jobs) ?? []
@@ -1234,6 +1236,9 @@ public struct CognitionState: Codable, Sendable {
         guard !sourceIDs.isEmpty else { return }
         var changed = false
 
+        let count = reviewResponses.count
+        reviewResponses = reviewResponses.filter { $0.value.sources.isDisjoint(with: sourceIDs) }
+        if reviewResponses.count != count { changed = true }
         analysis.invalidate(sourceIDs)
         // 1. 信号：只要依赖了被删来源，直接撤回（避免 headline/body 残留已删记录的文字）
         let priorSignalCount = signals.count
@@ -1335,7 +1340,9 @@ public struct CognitionState: Codable, Sendable {
     /// 某日 `DailySummary` 重新生成或被用户纠错修订时，先精准撤回旧版账本曾写入的认知贡献，
     /// 再重新抽取新版账本，保留用户通过直接思考输入创建的快照与已回答信号。
     public mutating func retractLedgerContributions(of summaryID: UUID) {
-        var changed = false
+        let count = reviewResponses.count
+        reviewResponses = reviewResponses.filter { !$0.value.summaries.contains(summaryID) }
+        var changed = count != reviewResponses.count
 
         // 1. 观点快照：仅移除完全由该 summaryID 产出的快照（保留 originSummaryIDs 为空的用户直接输入快照）
         var removedStanceIDs = Set<UUID>()
@@ -1551,6 +1558,7 @@ public struct CognitionState: Codable, Sendable {
         if !keepSuppressedKeys {
             suppressedKeys = []
             presentationDates = []
+            reviewResponses = [:]
             feedbackStats = [:]
             actionEvents = []
         }

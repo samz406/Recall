@@ -63,7 +63,7 @@ public extension ModelReviewResult {
     func weeklyReport(period: ReviewPeriod, template: ReviewTemplate, scope: ReviewScope, in state: RecallState, now: Date = .now) -> WeeklyReport {
         let rows = items.compactMap { item -> ReviewItem? in
             guard let section = ReviewSection(rawValue: item.section) else { return nil }
-            let evidence = facts.filter { item.factIDs.contains($0.id) }
+            let evidence = facts.filter { item.factIDs.contains($0.id) }.sorted { $0.recordedAt < $1.recordedAt }
             let excerpts = evidence.map { fact in
                 ReviewExcerpt(id: MatterEvidence.eventID(source: fact.sourceIDs.first ?? UUID(), topic: fact.id, ordinal: 0),
                     date: fact.recordedAt, text: fact.detail, status: Self.status(fact.status), sourceIDs: fact.sourceIDs,
@@ -75,6 +75,7 @@ public extension ModelReviewResult {
                     ?? (template.kind.requiresWorkScope ? .work : template.kind == .learning ? .learning : .unclassified),
                 section: section, previous: nil, excerpts: excerpts, featuredIDs: excerpts.map(\.id), nextAction: nil, nextActionSourceIDs: [], narrative: ReviewNarrative(title: item.title, summary: item.detail, evidenceIDs: excerpts.map(\.id)))
             row.reviewTopicID = item.topicID
+            row.interpretation = item.interpretation
             return row
         }
         var report = WeeklyReport(createdAt: now, updatedAt: now, period: period, template: template, scope: scope,

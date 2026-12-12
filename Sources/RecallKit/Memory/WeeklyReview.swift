@@ -145,6 +145,8 @@ public struct ReviewPeriod: Codable, Equatable, Sendable {
     /// Half-open boundary: a record at Monday 00:00 belongs only to the next week.
     public var end: Date
     public var timeZoneIdentifier: String
+    /// Month-to-date can be shorter than one week. Nil preserves legacy and custom intervals.
+    public var monthlyIntent: Bool? = nil
     public init(start: Date, end: Date, timeZoneIdentifier: String = TimeZone.current.identifier) {
         self.start = start; self.end = end; self.timeZoneIdentifier = timeZoneIdentifier
     }
@@ -187,6 +189,7 @@ public struct ReviewPeriod: Codable, Equatable, Sendable {
     var versionBucketKey: String {
         let cal = calendar
         let startStamp = Int(start.timeIntervalSince1970)
+        if monthlyIntent == true { return "month:\(startStamp)" }
         if let weekInterval = cal.dateInterval(of: .weekOfYear, for: start),
            weekInterval.start == start,
            let weekEnd = cal.date(byAdding: .day, value: 7, to: start),
@@ -218,7 +221,9 @@ public struct ReviewPeriod: Codable, Equatable, Sendable {
             start = calendar.date(byAdding: .month, value: -1, to: month) ?? month; end = month
         case .currentWeek, .custom: start = week; end = now
         }
-        return ReviewPeriod(start: start, end: end, timeZoneIdentifier: calendar.timeZone.identifier)
+        var period = ReviewPeriod(start: start, end: end, timeZoneIdentifier: calendar.timeZone.identifier)
+        if kind == .currentMonth || kind == .previousMonth { period.monthlyIntent = true }
+        return period
     }
 }
 
@@ -268,6 +273,7 @@ public struct ReviewItem: Codable, Identifiable, Equatable, Sendable {
     public var locallyGrouped: Bool? = nil
     /// Stable local topic supported by the daily evidence. Absent on older or ambiguous items.
     public var reviewTopicID: UUID? = nil
+    public var interpretation: PeriodInterpretation? = nil
     public init(id: String, title: String, category: ReviewCategory, section: ReviewSection, previous: ReviewExcerpt?,
                 excerpts: [ReviewExcerpt], featuredIDs: [UUID], nextAction: String?, nextActionSourceIDs: [UUID],
                 narrative: ReviewNarrative? = nil, memberTopicIDs: [String]? = nil,
@@ -361,7 +367,7 @@ public struct WeeklyReport: Codable, Identifiable, Equatable, Sendable {
     public var displayName: String {
         let long = (period.calendar.dateComponents([.day], from: period.start, to: period.end).day ?? 0) > 7 || period.calendar.dateInterval(of: .month, for: period.start)?.start == period.start
         guard long else { return template.name }
-        if template.name == "我的一周" { return "我的回顾" }
+        if template.name == "我的一周" { return period.monthlyIntent == true ? "我的月度回顾" : "我的回顾" }
         if template.name == "工作周报" { return "工作回顾" }
         return template.name
     }
@@ -386,25 +392,17 @@ public struct WeeklyReport: Codable, Identifiable, Equatable, Sendable {
         var deferredReferenceRows: [ReviewDigestRow] = []
         for section in template.sections {
             let rows = digest.filter { $0.item.section == section }
-            guard !rows.isEmpty else { continue }
-            if section == .notes && splitSourceNotes {
-                let personalNotes = rows.filter { !$0.isSourceOnly }
-                deferredReferenceRows += rows.filter(\.isSourceOnly)
-                guard !personalNotes.isEmpty else { continue }
-                lines += ["## " + heading(section), ""]
-                for row in personalNotes {
-                    lines += ["### " + row.title, ""]
+            let separate = section == .notes && splitSourceNotes
+            if separate { deferredReferenceRows += rows.filter(\.isSourceOnly) }
+            for group in readingGroups(separate ? rows.filter { !$0.isSourceOnly } : rows, section: section) {
+                lines += ["## " + group.title, ""]
+                for row in group.rows {
+                    let suffix = row.isSourceOnly ? RecallLocalization.both("（资料记录）", " (Source record)") : ""
+                    lines += ["### " + row.title + suffix, ""]
                     if !row.summary.isEmpty { lines += [row.summary, ""] }
+                    if let reason = row.decisionReason { lines += [reason, ""] }
                     if let action = row.action { lines += ["已明确的后续安排：" + action, ""] }
                 }
-                continue
-            }
-            lines += ["## " + heading(section), ""]
-            for row in rows {
-                let suffix = row.isSourceOnly ? RecallLocalization.both("（资料记录）", " (Source record)") : ""
-                lines += ["### " + row.title + suffix, ""]
-                if !row.summary.isEmpty { lines += [row.summary, ""] }
-                if let action = row.action { lines += ["已明确的后续安排：" + action, ""] }
             }
         }
         if !deferredReferenceRows.isEmpty {
@@ -426,13 +424,14 @@ public struct WeeklyReport: Codable, Identifiable, Equatable, Sendable {
         let base = markdown
         guard isReadable,
               editedMarkdown == nil,
-              state.cognition.settings.enabled,
+              state.cognition.settings.isRunningAllowed,
               template.includesCognition || state.cognition.settings.includeInPeriodReview else {
             return base
         }
         let entries = CognitionDetectors.periodReviewEntries(for: period, scope: scope, in: state, now: now)
-        guard !entries.isEmpty else { return base }
-        var extra = ["", "## " + RecallLocalization.both("认知变化与下周值得想的事", "Cognitive Shifts & Worth Thinking About"), ""]
+        let insights = template.kind == .personal ? PersonalReviewLens(in: state, report: self, now: now).insights : []
+        guard !entries.isEmpty || !insights.isEmpty else { return base }
+        var extra = entries.isEmpty ? [] : ["", "## " + period.cognitionHeading, ""]
         for entry in entries {
             extra += [
                 "### " + entry.headline + "（" + entry.kindTitle + "）",
@@ -442,6 +441,14 @@ public struct WeeklyReport: Codable, Identifiable, Equatable, Sendable {
                 RecallLocalization.both("思考问题：", "Question: ") + entry.question,
                 ""
             ]
+        }
+        if !insights.isEmpty {
+            extra += ["", "## " + RecallLocalization.both("Recall 的观察 · 待核对", "Recall observations · For review"), ""]
+            for insight in insights {
+                let dates = Set(insight.evidence.map { period.calendar.startOfDay(for: $0.eventAt ?? $0.recordedAt) }).sorted()
+                let labels = ReviewPeriodFormattingCache.shared.shortMonthDayStrings(for: dates, timeZone: period.calendar.timeZone)
+                extra += ["### " + insight.title, "", insight.body, "", RecallLocalization.both("依据日期 · ", "Evidence dates · ") + labels.joined(separator: "、"), ""]
+            }
         }
         return base + "\n" + extra.joined(separator: "\n")
     }

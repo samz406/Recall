@@ -59,6 +59,7 @@ extension PeriodReviewFromDaily {
         _ draft: Draft,
         prepared: Prepared,
         template: ReviewTemplate?,
+        period: ReviewPeriod,
         itemLimit: Int,
         detailLimit: Int,
         checkCoverage: Bool,
@@ -111,16 +112,18 @@ extension PeriodReviewFromDaily {
         }
         let templateName = PrivacyEngine().redact(template?.name ?? "周期回顾")
         let personalBalanceHint = template?.kind == .personal
-            ? "这是个人整周回顾，overview 须自然兼顾工作交付、家庭健康/运动与学习认知等主要维度，不要只罗列单一项目的开发子项。"
+            ? "这是个人周期回顾，overview 须自然兼顾工作交付、家庭健康/运动与学习认知等主要维度，不要只罗列单一项目的开发子项。"
             : "overview 须自然概括本期核心交付、关键阻碍与已明确安排。"
         let prompt = """
         对已核对的“\(templateName)”初稿做编辑级去重合并与润色。输入 JSON 中每条都已经过逐字来源校验，禁止编造新事实、新数字、新完成状态或新承诺。只返回规定 JSON。
+        \(period.editorialInstruction)
+        不合并不同版本的状态，不把主动结项写成技术解决，不改写决策理由。资料不得作为本人行动或判断的依据。
         核心任务：
         1. 合并跨栏目或同栏目重复：同一主题在 progress 与 plans/notes 复述同一件事或同一验收尾巴时，合并为一条写清期末最终状态与剩余边界（仅当确有独立下阶段排期时才保留简洁 plans，绝不重复背景）。
         2. 归并同项目琐碎微决定：同一 project 下的零散小确认或子项可并入对应项目主线条目，减少平铺碎片；但严禁合并不同 project（如不同产品/仓库），也严禁把无关的外部阅读资料（isSourceOnly=true）与本人行动硬拼。
-        3. 零丢失约束：输入的每个 index（0 到 \(draft.items.count - 1)）必须至少出现在某条输出项的 sourceIndices 中，不能静默丢弃任何条目。
+        3. 零丢失约束：输入的每个 index（0 到 \(draft.items.count - 1)）必须恰好出现在某条输出项的 sourceIndices 中，不能静默丢弃任何条目。
         4. 去审计免责腔：删除“现有记录未提供…因此只能确认…不能据此认定…”等机械判词，直接简短陈述已确认事实与具体未完成边界；notes 严禁使用“我将…”等计划句式。
-        5. \(personalBalanceHint) overview 写成 1–2 句自然连贯的整周概括（不超过 160 字，不要以“本期重点：”开头或用分号机械罗列标题）；每条标题 3–70 字，detail 12–\(detailLimit) 字，section 只能是 progress/open/plans/notes。
+        5. \(personalBalanceHint) overview 写成 1–2 句自然连贯的本期概括（不超过 160 字，不要以“本期重点：”开头或用分号机械罗列标题）；每条标题 3–70 字，detail 12–\(detailLimit) 字，section 只能是 progress/open/plans/notes。
         输出格式：{"overview":"连贯概括","items":[{"section":"progress","title":"简洁标题","detail":"精炼正文","sourceIndices":[0,3]}]}
         """
         let text: String
@@ -161,6 +164,7 @@ extension PeriodReviewFromDaily {
                   uniqueIndices.allSatisfy({ draft.items.indices.contains($0) }) else {
                 return draft
             }
+            guard covered.isDisjoint(with: uniqueIndices) else { return draft }
             covered.formUnion(uniqueIndices)
 
             let sources = uniqueIndices.map { draft.items[$0] }
@@ -190,7 +194,8 @@ extension PeriodReviewFromDaily {
                   Self.strictMixedProjectNames(for: combinedEvidence.map(\.id), prepared: prepared).count <= 1 else {
                 return draft
             }
-            mergedItems.append(Draft.Item(section: item.section, title: item.title, detail: item.detail, evidence: combinedEvidence))
+            mergedItems.append(Draft.Item(section: item.section, title: item.title, detail: item.detail, evidence: combinedEvidence,
+                                          feature: sources.count == 1 ? sources.first?.feature : nil))
         }
 
         // Strict lossless contract: every Stage-1 item index must be accounted for.

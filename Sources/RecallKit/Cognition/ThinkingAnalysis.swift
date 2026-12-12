@@ -1,6 +1,6 @@
 import Foundation
 
-public struct ThinkingAnalysis: Codable, Sendable {
+public struct ThinkingAnalysis: Codable, Equatable, Sendable {
     public enum Status: String, Codable, Sendable {
         case local, unavailable, insufficient, failed, analyzed
     }
@@ -41,7 +41,7 @@ public struct ThinkingAnalysis: Codable, Sendable {
     public enum Action: String, Codable, Sendable {
         case visit, shown, discussed, revisited, corrected, helpful, reviewed, revised, viewShown
     }
-    struct Event: Codable, Sendable {
+    struct Event: Codable, Equatable, Sendable {
         let action: Action
         let date: Date
         let id: UUID?

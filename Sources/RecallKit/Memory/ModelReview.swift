@@ -66,6 +66,7 @@ public struct ModelReviewFact: Codable, Hashable, Identifiable, Sendable {
     public var category: String? = nil
 }
 public struct ModelReviewItem: Codable, Hashable, Sendable {
+    var interpretation: PeriodInterpretation? = nil
     public var reminderID: UUID? = nil
     public var section: String
     public var title: String

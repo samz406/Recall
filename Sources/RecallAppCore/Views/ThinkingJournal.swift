@@ -17,6 +17,7 @@ struct ThinkingJournal: View {
 
     var body: some View {
         RollingFocusShiftCard(history: history)
+        PersonalReviewView(review: { compose(.review($0)) })
         questions(history)
         decisions(history)
     }

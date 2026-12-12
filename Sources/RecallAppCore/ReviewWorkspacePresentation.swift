@@ -350,8 +350,8 @@ extension RecallAppModel {
 
         let digest = report.digestRows
         let separatesSupplementary = report.separatesSupplementaryRecords
-        let readingRows = separatesSupplementary ? digest.filter { $0.item.section != .notes } : digest
-        let supplementaryCount = separatesSupplementary ? (digest.count - readingRows.count) : 0
+        let readingRows = digest.filter { $0.item.interpretation?.role != .routine && (!separatesSupplementary || !$0.isSupplement) }
+        let supplementaryCount = digest.count - readingRows.count
         let hasNoBody = report.isReadable && report.editedMarkdown == nil && readingRows.isEmpty
 
         let readingOverview = report.readingOverview
@@ -393,7 +393,8 @@ extension RecallAppModel {
     private static func refreshedPeriod(for report: WeeklyReport, now: Date) -> ReviewPeriod {
         let todayStart = report.period.calendar.startOfDay(for: now)
         guard report.period.end > todayStart, report.period.end < now else { return report.period }
-        let candidate = ReviewPeriod(start: report.period.start, end: now, timeZoneIdentifier: report.period.timeZoneIdentifier)
+        var candidate = report.period
+        candidate.end = now
         return candidate.isValid ? candidate : report.period
     }
 

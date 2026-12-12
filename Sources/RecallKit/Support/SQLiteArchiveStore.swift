@@ -370,6 +370,9 @@ public final class SQLiteArchiveStore: @unchecked Sendable {
         var shownBridgeKeys: [String]
         var suppressedKeys: [String]
         var feedbackStats: [String: SignalFeedbackStats]
+        var reviewResponses: [String: InsightResponse]?
+        var analysis: ThinkingAnalysis?
+        var presentationDates: [Date]?
         var actionEvents: [CognitionActionEvent]
         var jobs: [CognitionJob]
         var topicLastOpenedAt: [String: Date]
@@ -444,6 +447,9 @@ public final class SQLiteArchiveStore: @unchecked Sendable {
             shownBridgeKeys: c.shownBridgeKeys,
             suppressedKeys: c.suppressedKeys,
             feedbackStats: c.feedbackStats,
+            reviewResponses: c.reviewResponses,
+            analysis: c.analysis,
+            presentationDates: c.presentationDates,
             actionEvents: c.actionEvents,
             jobs: c.jobs,
             topicLastOpenedAt: c.topicLastOpenedAt,
@@ -637,6 +643,9 @@ public final class SQLiteArchiveStore: @unchecked Sendable {
             state.cognition.shownBridgeKeys = meta.shownBridgeKeys
             state.cognition.suppressedKeys = meta.suppressedKeys
             state.cognition.feedbackStats = meta.feedbackStats
+            state.cognition.reviewResponses = meta.reviewResponses ?? [:]
+            state.cognition.analysis = meta.analysis ?? ThinkingAnalysis()
+            state.cognition.presentationDates = meta.presentationDates ?? []
             state.cognition.actionEvents = meta.actionEvents
             state.cognition.jobs = meta.jobs
             state.cognition.topicLastOpenedAt = meta.topicLastOpenedAt

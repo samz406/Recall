@@ -29,7 +29,7 @@ public enum ThinkingEvidence {
     }
 
     static func temporary(_ s: String) -> Bool {
-        matches(s, #"(?:^|[：:，,。])\s*(?:(?:麻烦|请|你|再|顺便|帮我|给我|一起|直接|先|能不能|能否)\s*)*(?:看[一下]+|看看|改掉|改下|改一下|提交|合并一下|跑一下|重试|翻译一下|帮我|生成一下|检查下|分析下|总结下|确认下|发给我)|(?:这样|这个方案|这个实现方案|一起改|可以了|改完|做好|完成了)(?:是否)?(?:可行|可以|行|好吗|了|掉)?[吗么呢]?[？?]$|^(?:please|can you|could you)\s+(?:check|review|fix|merge|send|run)\b"#)
+        matches(s, #"(?:^|[：:，,。])\s*(?:(?:麻烦|请|你|再|顺便|帮我|给我|一起|直接|先|能不能|能否)\s*)*(?:看[一下]+|看看|改掉|改下|改一下|提交|合并一下|跑一下|重试(?!后(?:仍|依然|成功|失败|通过|发现))|翻译一下|帮我|生成一下|检查下|分析下|总结下|确认下|发给我)|(?:这样|这个方案|这个实现方案|一起改|可以了|改完|做好|完成了)(?:是否)?(?:可行|可以|行|好吗|了|掉)?[吗么呢]?[？?]$|^(?:please|can you|could you)\s+(?:check|review|fix|merge|send|run)\b"#)
     }
 
     static func acceptable(_ text: String) -> Bool {
@@ -96,6 +96,15 @@ public enum ThinkingEvidence {
     static func localConnection(_ signal: CognitiveSignal) -> Bool {
         let items = signal.evidence
         guard items.count >= 2 else { return false }
+        // QuestionTerms removes query boilerplate such as 状态, which also splits concrete
+        // subjects like 状态栏. Require the same literal subject in every independent record.
+        if signal.kind == .architecturalChurn, signal.topicIDs.count == 1,
+           Set(items.map(\.captureID)).count >= 3, let label = signal.topicLabels.first {
+            let subject = String(label.prefix(3))
+            if subject.count == 3, subject.range(of: #"^\p{Han}{3}$"#, options: .regularExpression) != nil,
+               !CognitionExtractor.isGenericProcessConcept(subject),
+               items.allSatisfy({ $0.quote.contains(subject) }) { return true }
+        }
         let sets = items.map { terms($0.quote) }
         var connected: Set<Int> = [0]
         var pending = [0]
