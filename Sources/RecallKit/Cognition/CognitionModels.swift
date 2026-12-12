@@ -329,6 +329,7 @@ public struct CognitiveSignal: Identifiable, Codable, Hashable, Sendable {
         case openLoop
         case recurringBlocker
         case architecturalChurn
+        case discovery
         case principleCandidate
         case attentionDrift
         case stanceShift
@@ -342,6 +343,7 @@ public struct CognitiveSignal: Identifiable, Codable, Hashable, Sendable {
             switch self {
             case .openLoop: RecallLocalization.both("长期未决的问题", "Long-open question")
             case .recurringBlocker: RecallLocalization.both("反复出现的受阻", "Recurring blocker")
+            case .discovery: RecallLocalization.both("从记录中发现", "From your notes")
             case .architecturalChurn: RecallLocalization.both("多次修改", "Recurring rework")
             case .principleCandidate: RecallLocalization.both("可沉淀的原则与经验", "Principle / lesson to keep")
             case .attentionDrift: RecallLocalization.both("重心与记录分布变化", "Focus & record shift")
@@ -356,6 +358,7 @@ public struct CognitiveSignal: Identifiable, Codable, Hashable, Sendable {
             switch self {
             case .openLoop: "questionmark.bubble"
             case .recurringBlocker: "exclamationmark.arrow.trianglehead.2.clockwise.rotate.90"
+            case .discovery: "lightbulb"
             case .architecturalChurn: "arrow.triangle.2.circlepath.circle"
             case .principleCandidate: "bookmark.circle"
             case .attentionDrift: "safari"
@@ -370,7 +373,7 @@ public struct CognitiveSignal: Identifiable, Codable, Hashable, Sendable {
             switch self {
             case .openLoop, .recurringBlocker, .architecturalChurn, .untestedAssumption: .openQuestions
             case .attentionDrift, .stanceShift: .shifting
-            case .principleCandidate, .bridge, .reentryBrief: .connections
+            case .principleCandidate, .bridge, .discovery, .reentryBrief: .connections
             }
         }
     }
@@ -433,6 +436,7 @@ public struct CognitiveSignal: Identifiable, Codable, Hashable, Sendable {
     public var answeredCaptureID: UUID?
     public var presentedAt: Date? = nil
     public var deferredUntil: Date? = nil
+    public var discoverySummaryIDs: [UUID]? = nil
     public var insight: ThinkingInsight? = nil
 
     public init(
@@ -490,7 +494,7 @@ public struct CognitiveSignal: Identifiable, Codable, Hashable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, kind, subkind, subjectKey, headline, body, question, whyShown
+        case discoverySummaryIDs, id, kind, subkind, subjectKey, headline, body, question, whyShown
         case evidence, counterEvidence, threadIDs, stanceIDs, conceptIDs, topicIDs, topicLabels
         case targetGoalClaimID, stanceRelation, suggestedPrinciple, suggestedPrincipleKind
         case score, inputStamp, createdAt, expiresAt, state, answeredCaptureID, presentedAt, deferredUntil, insight
@@ -522,6 +526,7 @@ public struct CognitiveSignal: Identifiable, Codable, Hashable, Sendable {
         createdAt = try c.decode(Date.self, forKey: .createdAt)
         expiresAt = try c.decode(Date.self, forKey: .expiresAt)
         state = try c.decode(State.self, forKey: .state)
+        discoverySummaryIDs = try c.decodeIfPresent([UUID].self, forKey: .discoverySummaryIDs)
         insight = try c.decodeIfPresent(ThinkingInsight.self, forKey: .insight)
         presentedAt = try c.decodeIfPresent(Date.self, forKey: .presentedAt)
         deferredUntil = try c.decodeIfPresent(Date.self, forKey: .deferredUntil)
@@ -1038,6 +1043,7 @@ public struct CognitionSettings: Codable, Hashable, Sendable {
     public var enabled = false
     public var onboardingAcknowledged = false
     public var paused = false
+    public var activeDiscovery = false
     public var modelRefinement = false
     public var proactiveNotifications = false
     public var includeInPeriodReview = false
@@ -1048,7 +1054,7 @@ public struct CognitionSettings: Codable, Hashable, Sendable {
     public init() {}
 
     private enum CodingKeys: String, CodingKey {
-        case enabled, onboardingAcknowledged, paused, modelRefinement
+        case enabled, onboardingAcknowledged, paused, modelRefinement, activeDiscovery
         case proactiveNotifications, includeInPeriodReview, weeklySignalLimit
         case bridgeSimilarityThreshold, disabledKinds
     }
@@ -1058,6 +1064,7 @@ public struct CognitionSettings: Codable, Hashable, Sendable {
         enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? false
         onboardingAcknowledged = try c.decodeIfPresent(Bool.self, forKey: .onboardingAcknowledged) ?? false
         paused = try c.decodeIfPresent(Bool.self, forKey: .paused) ?? false
+        activeDiscovery = try c.decodeIfPresent(Bool.self, forKey: .activeDiscovery) ?? false
         modelRefinement = try c.decodeIfPresent(Bool.self, forKey: .modelRefinement) ?? false
         proactiveNotifications = try c.decodeIfPresent(Bool.self, forKey: .proactiveNotifications) ?? false
         includeInPeriodReview = try c.decodeIfPresent(Bool.self, forKey: .includeInPeriodReview) ?? false
@@ -1162,6 +1169,7 @@ public struct CognitionState: Codable, Sendable {
     public var actionEvents: [CognitionActionEvent] = []
     public var jobs: [CognitionJob] = []
     public var topicLastOpenedAt: [String: Date] = [:]
+    public var analysis = ThinkingAnalysis()
     public var lastDetectorRunAt: Date?
     public var lastProactiveNoticeWeekKey: String?
     /// Keep the daily cap when a displayed card is withdrawn or the user rebuilds.
@@ -1180,7 +1188,7 @@ public struct CognitionState: Codable, Sendable {
         case threads, stances, concepts, signals, snapshots
         case processedLedgerVersions, refinedCandidateHashes, refinedPairHashes, verifiedStanceRelations
         case shownBridgeKeys, suppressedKeys, feedbackStats, actionEvents, jobs
-        case topicLastOpenedAt, lastDetectorRunAt, lastProactiveNoticeWeekKey, presentationDates
+        case analysis, topicLastOpenedAt, lastDetectorRunAt, lastProactiveNoticeWeekKey, presentationDates
         case needsStanceShiftRefresh, revision, settings
     }
 
@@ -1201,6 +1209,7 @@ public struct CognitionState: Codable, Sendable {
         actionEvents = try c.decodeIfPresent([CognitionActionEvent].self, forKey: .actionEvents) ?? []
         jobs = try c.decodeIfPresent([CognitionJob].self, forKey: .jobs) ?? []
         topicLastOpenedAt = try c.decodeIfPresent([String: Date].self, forKey: .topicLastOpenedAt) ?? [:]
+        analysis = try c.decodeIfPresent(ThinkingAnalysis.self, forKey: .analysis) ?? ThinkingAnalysis()
         lastDetectorRunAt = try c.decodeIfPresent(Date.self, forKey: .lastDetectorRunAt)
         presentationDates = try c.decodeIfPresent([Date].self, forKey: .presentationDates) ?? []
         lastProactiveNoticeWeekKey = try c.decodeIfPresent(String.self, forKey: .lastProactiveNoticeWeekKey)
@@ -1225,6 +1234,7 @@ public struct CognitionState: Codable, Sendable {
         guard !sourceIDs.isEmpty else { return }
         var changed = false
 
+        analysis.invalidate(sourceIDs)
         // 1. 信号：只要依赖了被删来源，直接撤回（避免 headline/body 残留已删记录的文字）
         let priorSignalCount = signals.count
         signals.removeAll { !Set($0.sourceIDs).isDisjoint(with: sourceIDs) }
@@ -1413,6 +1423,7 @@ public struct CognitionState: Codable, Sendable {
         // 4. 移除引用了已失效 threadID / stanceID / conceptID 的未处理信号
         let priorSignals = signals.count
         signals.removeAll { signal in
+            if signal.discoverySummaryIDs?.contains(summaryID) == true { return true }
             guard signal.state != .answered else { return false }
             return (!signal.threadIDs.isEmpty && !Set(signal.threadIDs).isSubset(of: survivingThreadIDs))
                 || (!signal.stanceIDs.isEmpty && !Set(signal.stanceIDs).isSubset(of: survivingStanceIDs))
@@ -1545,6 +1556,7 @@ public struct CognitionState: Codable, Sendable {
         }
         jobs = []
         topicLastOpenedAt = [:]
+        analysis = ThinkingAnalysis()
         lastDetectorRunAt = nil
         lastProactiveNoticeWeekKey = nil
         needsStanceShiftRefresh = false

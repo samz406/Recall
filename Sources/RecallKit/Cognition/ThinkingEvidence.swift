@@ -137,17 +137,27 @@ extension ThinkingEvidence {
               calendar.startOfDay(for: latest) <= calendar.startOfDay(for: now) else { return false }
         let age = calendar.dateComponents([.day], from: calendar.startOfDay(for: latest),
                                           to: calendar.startOfDay(for: now)).day ?? 0
+        if signal.kind == .discovery && age > 14 { return false }
+        if signal.kind != .principleCandidate && !signal.stanceIDs.isEmpty {
+            for view in cognition.stances where signal.stanceIDs.contains(view.id) {
+                if !cognition.analysis.permits(view) { return false }
+            }
+        }
+        for ev in signal.evidence where ev.speaker == "user" {
+            if cognition.analysis.labels[ThinkingAnalysis.key(ev)]?.personal == false { return false }
+        }
         if signal.kind == .bridge { return age <= 14 }
         if signal.kind == .openLoop {
             guard age <= 21, let id = signal.threadIDs.first,
                   let thread = cognition.threads.first(where: { $0.id == id }),
                   thread.isActiveOpen(at: now), acceptable(thread.question),
+                  thread.origin == .userAdded || thread.evidence.allSatisfy(cognition.analysis.permitsQuestion),
                   !CognitionDetectors.hasSubsequentCompletion(for: thread, in: state, calendar: calendar) else { return false }
         }
         if signal.kind == .untestedAssumption {
             if cognition.stances.contains(where: { signal.stanceIDs.contains($0.id) && ($0.reviewSourceID != nil || $0.verifiedAt != nil) }) { return false }
         }
-        guard [.architecturalChurn, .recurringBlocker, .openLoop].contains(signal.kind) else { return true }
+        guard [.architecturalChurn, .recurringBlocker, .openLoop, .discovery].contains(signal.kind) else { return true }
         if signal.kind == .architecturalChurn {
             guard age <= 7, !signal.body.contains("仍未收敛"), !signal.headline.hasPrefix("高频返工"), !signal.body.contains("without converging") else { return false }
         }
@@ -193,7 +203,9 @@ extension ThinkingEvidence {
         var ignored = Set<UUID>()
         var retained: [CognitiveThread] = []
         for var thread in old.threads {
-            let verified = thread.evidence.filter(trusted)
+            let verified = thread.evidence.filter { ev in
+                trusted(ev) && (thread.origin != .statedQuestion || !editorialActivity(ev.quote))
+            }
             let invalidQuestion = thread.origin == .statedQuestion && !acceptable(thread.question)
             if verified.count != thread.evidence.count || invalidQuestion {
                 ignored.insert(thread.id)

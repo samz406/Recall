@@ -55,6 +55,7 @@ struct ThinkingView: View {
                 .environmentObject(model)
         }
         .onAppear {
+            model.trackThinking(.visit)
             model.runCognitionIfNeeded()
         }
     }
@@ -126,6 +127,7 @@ struct ThinkingView: View {
     @ViewBuilder
     private var activeWorkspace: some View {
         let signals = ThinkingDigest.selection(in: model.state)
+        let history = ThinkingHistory(in: model.state)
         HStack {
             Text(t("最近值得你思考的事", "Worth thinking about"))
                 .font(.title3.weight(.semibold))
@@ -138,13 +140,23 @@ struct ThinkingView: View {
             }
             .buttonStyle(.borderless)
         }
+        ThinkingAnalysisPanel()
         if showsBench {
             ActiveThinkingBenchCard { draft in
                 sheetContext = ThinkingSheetContext(action: .newThought, initialText: draft)
             }
         }
         if signals.isEmpty {
-            emptySignalsCard(readiness: CognitionDetectors.sparseDataReadiness(in: model.state))
+            if let old = ThinkingDigest.selection(in: model.state, history: true).first {
+                Text(t("回看之前的发现", "Revisit an earlier finding")).font(.subheadline.weight(.medium))
+                CognitiveSignalCard(signal: old, compact: false, onExpandToSheet: { action, draft in
+                    sheetContext = ThinkingSheetContext(action: action, initialText: draft)
+                })
+            } else if !model.isRunningCognition, let thread = history.questions.first(where: { $0.isActiveOpen() }) {
+                revisit(thread, history: history)
+            } else if !model.isRunningCognition {
+                emptySignalsCard(readiness: CognitionDetectors.sparseDataReadiness(in: model.state))
+            }
         } else {
             ForEach(signals) { signal in
                 CognitiveSignalCard(signal: signal, compact: false, onExpandToSheet: { action, draft in
@@ -152,7 +164,30 @@ struct ThinkingView: View {
                 })
             }
         }
-        ThinkingJournal { action in sheetContext = ThinkingSheetContext(action: action) }
+        ThinkingJournal(history: history) { action in sheetContext = ThinkingSheetContext(action: action) }
+    }
+
+    private func revisit(_ thread: CognitiveThread, history: ThinkingHistory) -> some View {
+        let style = ThinkingQuestionStyle(thread.question)
+        let steps = history.timeline(thread)
+        return VStack(alignment: .leading, spacing: 8) {
+            Label(t("回看旧问题", "Revisit a question"), systemImage: "clock.arrow.circlepath")
+                .font(.caption.weight(.medium)).foregroundStyle(RecallPalette.accent)
+            Text(ThinkingEvidence.display(thread.question)).font(.headline)
+            if let last = steps.last {
+                Button { model.openEvidenceRecord(id: last.evidence.captureID) } label: {
+                    Text(last.label + " · " + last.text).lineLimit(2)
+                }.buttonStyle(.plain).foregroundStyle(RecallPalette.secondary)
+            }
+            Text(style.prompt).font(.callout)
+            HStack {
+                Button(t("接着聊", "Continue in Ask")) {
+                    model.continueThinking(thread, steps: steps)
+                }.buttonStyle(.borderedProminent)
+                Button(style.action) { sheetContext = ThinkingSheetContext(action: .threadNote(thread)) }
+                Button(t("放一放", "Park")) { model.parkCognitiveThread(thread.id) }
+            }.controlSize(.small)
+        }.frame(maxWidth: .infinity, alignment: .leading).recallSurface(padding: 16)
     }
 
     private func emptySignalsCard(readiness: (isReady: Bool, recordedDays: Int, estimatedDaysRemaining: Int)) -> some View {
@@ -1190,6 +1225,17 @@ struct RollingFocusShiftCard: View {
                 }
 
                 Text(summary).font(.callout).fixedSize(horizontal: false, vertical: true)
+                if let practice = history.recentPractice {
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text(t("你又回到了这个问题", "You returned to this question"))
+                            .font(.subheadline.weight(.semibold)).foregroundStyle(RecallPalette.accent)
+                        Text(ThinkingEvidence.display(practice.thread.question)).font(.callout)
+                        Button { model.openEvidenceRecord(id: practice.evidence.captureID) } label: {
+                            Label(ThinkingEvidence.display(practice.evidence.quote), systemImage: "arrow.up.right")
+                                .font(.callout).multilineTextAlignment(.leading)
+                        }.buttonStyle(.plain)
+                    }
+                }
                 if let comparison {
                     change(before: comparison.before, after: comparison.after)
                 }
@@ -1464,12 +1510,21 @@ struct CognitionSettingsCard: View {
                         set: { value in
                             var next = settings
                             next.modelRefinement = value
+                            if !value { next.activeDiscovery = false }
                             model.updateCognitionSettings(next)
                         }
                     ))
                     .labelsHidden()
                 }
 
+                SettingsDivider()
+
+                SettingsRow(
+                    title: t("主动发现与语义分类", "Proactive discovery and classification"),
+                    detail: t("默认关闭。启用模型后，按日、周、月分别选取最多 16、28、40 条本人脱敏引文，每条最多 200 字。包括有原文依据的手记和目标。沿用当前本机或已授权云端模型。", "Off by default. Uses the configured local or authorized cloud model with up to 16, 28 or 40 redacted excerpts daily, weekly or monthly, including sourced notes and goals. Up to 200 characters each.")
+                ) {
+                    ThinkingDiscoveryToggle()
+                }
                 SettingsDivider()
 
                 SettingsRow(
@@ -1526,7 +1581,7 @@ struct CognitionSettingsCard: View {
                     Text(t("信号类别开关", "Signal types"))
                         .font(.system(size: 14, weight: .medium))
                         .foregroundStyle(RecallPalette.text)
-                    ForEach(CognitiveSignal.Kind.allCases.filter { $0 != .reentryBrief }) { kind in
+                    ForEach(CognitiveSignal.Kind.allCases.filter { $0 != .reentryBrief && $0 != .discovery }) { kind in
                         Toggle(kind.title, isOn: Binding(
                             get: { !settings.disabledKinds.contains(kind) },
                             set: { isOn in
@@ -1594,5 +1649,89 @@ struct CognitionSettingsCard: View {
         } message: {
             Text(t("将清空所有问题线、观点快照、概念向量、思考信号与月度对比快照；原始记录、截图与每日回顾不会删除。", "Removes all threads, stance snapshots, concept vectors, and signals. Source records and reviews are untouched."))
         }
+    }
+}
+
+private struct ThinkingDiscoveryToggle: View {
+    @EnvironmentObject private var model: RecallAppModel
+    var body: some View {
+        let settings = model.state.cognition.settings
+        Toggle(t("主动发现", "Proactive discovery"), isOn: Binding(
+            get: { settings.activeDiscovery && !settings.disabledKinds.contains(.discovery) },
+            set: { value in
+                var next = settings
+                next.activeDiscovery = value
+                if value { next.disabledKinds.removeAll { $0 == .discovery } }
+                model.updateCognitionSettings(next)
+            }
+        )).disabled(!settings.modelRefinement || settings.paused)
+    }
+}
+
+private struct ThinkingAnalysisPanel: View {
+    @EnvironmentObject private var model: RecallAppModel
+    @State private var expanded = false
+
+    private func status(_ report: ThinkingAnalysis, _ settings: CognitionSettings) -> String {
+        if settings.paused { return t("分析已暂停", "Analysis paused") }
+        if model.isRunningCognition { return t("正在分析记录…", "Analyzing records…") }
+        if !settings.modelRefinement { return t("本地分析 · 模型已关闭", "Local analysis · model off") }
+        if !settings.activeDiscovery || settings.disabledKinds.contains(.discovery) {
+            return t("主动发现已关闭", "Proactive discovery off")
+        }
+        if !CognitionRefiner.canUseModel(in: model.state) { return t("模型不可用 · 使用本地线索", "Model unavailable · local results") }
+        switch report.status {
+        case .local: return t("等待首次分析", "Awaiting analysis")
+        case .failed: return t("模型分析失败 · 保留本地结果", "Model analysis failed · local results retained")
+        case .unavailable: return t("模型不可用 · 使用本地线索", "Model unavailable · local results")
+        case .insufficient: return t("暂时没有可核实的引文", "No verified excerpts yet")
+        case .analyzed:
+            switch report.depth {
+            case .daily: return t("每日增量分析", "Daily update")
+            case .weekly: return t("每周跨主题分析", "Weekly cross-topic analysis")
+            case .monthly: return t("每月长期回看", "Monthly retrospective")
+            }
+        }
+    }
+
+    var body: some View {
+        let settings = model.state.cognition.settings
+        let report = model.state.cognition.analysis
+        DisclosureGroup(isExpanded: $expanded) {
+            VStack(alignment: .leading, spacing: 8) {
+                if report.lastRun != nil {
+                    Text(t("可用来源 \(report.records) · 主动分析抽样 \(report.sampled) · 候选 \(report.candidates) · 核验未通过 \(report.rejected) · 重复 \(report.duplicates) · 新收录 \(report.selected)",
+                           "Sources \(report.records) · Sampled \(report.sampled) · Candidates \(report.candidates) · Rejected \(report.rejected) · Duplicates \(report.duplicates) · Added \(report.selected)"))
+                    if report.quotaLimited {
+                        Text(t("已达到本周收录上限。重新分析会保留配额和反馈。", "Weekly limit reached. Reanalysis respects limits and feedback."))
+                    }
+                }
+                if settings.modelRefinement {
+                    ThinkingDiscoveryToggle()
+                    Text(t("使用当前本机或已授权云端模型，按日、周、月最多分析 16、28、40 条脱敏引文，含手记和目标，每条最多 200 字。", "The configured local or authorized cloud model receives up to 16, 28 or 40 redacted excerpts daily, weekly or monthly, including notes and goals. Up to 200 characters each."))
+                } else {
+                    Text(t("可在认知设置中启用模型分析和主动发现。", "Enable model analysis and proactive discovery in cognition settings."))
+                }
+                Divider()
+                Text(t("近 30 天 · 仅在本机统计", "Last 30 days · local only")).fontWeight(.medium)
+                Text(t("访问 \(report.count(.visit)) 天 · 标为有用 \(report.count(.helpful)) 条 · 发起讨论 \(report.rate(.discussed, among: .shown)) · 重谈问题 \(report.count(.revisited)) 个",
+                       "Days visited \(report.count(.visit)) · Helpful \(report.count(.helpful)) · Discussion rate \(report.rate(.discussed, among: .shown)) · Questions revisited \(report.count(.revisited))"))
+                Text(t("记下复盘 \(report.count(.reviewed)) 次 · 修正观点 \(report.count(.revised)) 次 · 来源归属纠正率 \(report.rate(.corrected, among: .viewShown))",
+                       "Reviews \(report.count(.reviewed)) · Revisions \(report.count(.revised)) · Attribution correction rate \(report.rate(.corrected, among: .viewShown))"))
+            }.frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 8)
+        } label: {
+            HStack {
+                if model.isRunningCognition { ProgressView().controlSize(.small) }
+                Text(status(report, settings))
+                if let date = report.lastRun {
+                    Text(date.formatted(date: .abbreviated, time: .shortened))
+                }
+                Spacer()
+                Button(t("重新分析", "Analyze again")) {
+                    model.runCognitionIfNeeded(forceDetectors: true, forceDiscovery: true)
+                }.controlSize(.small).disabled(!settings.isRunningAllowed || model.isRunningCognition)
+            }
+        }
+        .font(.caption).foregroundStyle(RecallPalette.secondary)
     }
 }

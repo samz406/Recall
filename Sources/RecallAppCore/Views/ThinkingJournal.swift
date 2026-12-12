@@ -7,6 +7,7 @@ private func t(_ chinese: String, _ english: String) -> String {
 
 struct ThinkingJournal: View {
     @EnvironmentObject private var model: RecallAppModel
+    let history: ThinkingHistory
     let compose: (ThinkingSheetContext.ActionType) -> Void
     @State private var expandedQuestions: Set<UUID> = []
     @State private var expandedJudgments: Set<UUID> = []
@@ -15,7 +16,6 @@ struct ThinkingJournal: View {
     @State private var reviewedOnly = false
 
     var body: some View {
-        let history = ThinkingHistory(in: model.state)
         RollingFocusShiftCard(history: history)
         questions(history)
         decisions(history)
@@ -38,7 +38,8 @@ struct ThinkingJournal: View {
                 } label: {
                     VStack(alignment: .leading, spacing: 4) {
                         Text(ThinkingEvidence.display(thread.question)).font(.body.weight(.medium))
-                        if thread.resolution == nil, let last = history.timeline(thread).last, last.text != thread.question {
+                        if thread.resolution == nil, let last = history.timeline(thread).last, last.text != thread.question,
+                           !expandedQuestions.contains(thread.id) {
                             Text(last.label + " · " + last.text).font(.callout).lineLimit(1).foregroundStyle(RecallPalette.secondary)
                         }
                         let count = thread.mentionDays.count
@@ -59,6 +60,7 @@ struct ThinkingJournal: View {
 
     private func questionDetail(_ thread: CognitiveThread, history: ThinkingHistory) -> some View {
         let steps = history.timeline(thread)
+        let style = ThinkingQuestionStyle(thread.question)
         return VStack(alignment: .leading, spacing: 10) {
             ForEach(steps) { step in
                 Text(step.label).font(.caption.weight(.medium)).foregroundStyle(RecallPalette.accent)
@@ -73,18 +75,22 @@ struct ThinkingJournal: View {
                     Text(ThinkingEvidence.display(conclusion)).foregroundStyle(RecallPalette.accent)
                 }
             } else {
-                Text(t("还差哪条证据，就可以做决定？", "Which missing piece would make the decision possible?"))
+                Text(style.prompt)
                     .font(.callout)
             }
             HStack {
                 Button(t("接着聊", "Continue in Ask")) {
-                    let context = steps.suffix(5).map(\.text).joined(separator: "\n")
-                    model.openAskWithPrompt(t("请回顾这个问题的变化，区分已有结论和待验证的猜想，提出下一步。", "Trace this question, separate conclusions from hypotheses and suggest a next step.")
-                        + "\n" + thread.question + "\n" + context + "\n" + (thread.resolution ?? ""))
+                    model.continueThinking(thread, steps: steps)
                 }
                 if thread.isActiveOpen() {
-                    Button(t("补充看法", "Add a view")) { compose(.threadNote(thread)) }
-                    Button(t("记下结论", "Record conclusion")) { compose(.answerThread(thread)) }
+                    Button(style.action) { compose(.threadNote(thread)) }
+                    if style == .decision {
+                        Button(t("记下决定", "Record a decision")) { compose(.answerThread(thread)) }
+                    } else {
+                        Menu(t("更多", "More")) {
+                            Button(t("记下结论并结束", "Record conclusion and close")) { compose(.answerThread(thread)) }
+                        }.fixedSize()
+                    }
                     Button(t("放一放", "Park")) { model.parkCognitiveThread(thread.id) }
                 } else if thread.state == .parked {
                     Button(t("恢复关注", "Resume")) { model.reopenCognitiveThread(thread.id) }
@@ -120,6 +126,9 @@ struct ThinkingJournal: View {
                 DisclosureGroup(isExpanded: expansion(stance.id, in: $expandedJudgments)) {
                     if expandedJudgments.contains(stance.id) {
                         decisionDetail(stance, history: history)
+                            .onAppear {
+                                if let id = stance.evidence.first?.captureID { model.trackThinking(.viewShown, id: id) }
+                            }
                     }
                 } label: {
                     VStack(alignment: .leading, spacing: 4) {
@@ -163,7 +172,7 @@ struct ThinkingJournal: View {
                 Text(t("还没有找到可以对照的后续记录。", "No later records to compare yet."))
                     .font(.callout).foregroundStyle(RecallPalette.secondary)
             } else {
-                Text(t("同一主题的后续线索 · 结果待你判断", "Later records on this topic · assess the outcome"))
+                Text(t("后续相关线索 · 结果待你判断", "Related later records · assess the outcome"))
                     .font(.caption.weight(.medium))
                 ForEach(later.suffix(4), id: \.captureID) { ev in source(ev) }
             }

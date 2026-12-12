@@ -684,6 +684,7 @@ public enum CognitionExtractor {
         summaryID: UUID?
     ) -> StanceSnapshot? {
         guard ThinkingEvidence.acceptable(clean),
+              kind == .principle || ThinkingEvidence.plausibleView(clean),
               kind != .decision || ThinkingEvidence.validDecision(clean) else { return nil }
         let certainty: String?
         if ["肯定", "必须", "一定", "绝不", "绝对"].contains(where: clean.contains) {
@@ -787,6 +788,7 @@ public enum CognitionExtractor {
         now: Date,
         into cognition: inout CognitionState
     ) {
+        if origin == .statedQuestion && ThinkingEvidence.editorialActivity(evidence.quote) { return }
         let candidateFullTerms = Set(QuestionTerms.topicTerms(question))
         let candidateCoreTerms = Set(QuestionTerms.topicTerms(questionCore(question)))
         var matchIndex: Int?

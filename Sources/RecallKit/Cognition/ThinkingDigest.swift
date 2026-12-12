@@ -20,7 +20,7 @@ public enum ThinkingDigest {
         let novelty = quotes.count == 1 ? 10 : (contrast ? 25 : 20)
         let relevance = signal.targetGoalClaimID != nil || !signal.threadIDs.isEmpty || !signal.stanceIDs.isEmpty ? 20 : 16
         let evidence = min(20, 10 + 2 * min(3, records.count) + 2 * min(2, days.count))
-        let insight = contrast || days.count >= 3 || signal.kind == .untestedAssumption ? 15 : 10
+        let insight = contrast || days.count >= 3 || signal.kind == .untestedAssumption || signal.insight != nil ? 15 : 10
         let age = max(0, now.timeIntervalSince(last)) / 86_400
         let timing = age <= 7 ? 10 : (age <= 30 ? 7 : 2)
         let action = signal.question.count >= 10 && signal.question != signal.headline ? 10 : 5
@@ -34,7 +34,7 @@ public enum ThinkingDigest {
         return base + adjustment - (stats.reducedFrequency == true ? 8 : 0)
     }
 
-    public static func selection(in state: RecallState, principles: Bool = false,
+    public static func selection(in state: RecallState, principles: Bool = false, history: Bool = false,
                                  now: Date = .now, calendar: Calendar = .current) -> [CognitiveSignal] {
         let cognition = state.cognition
         guard cognition.settings.enabled, !cognition.signals.isEmpty else { return [] }
@@ -54,7 +54,10 @@ public enum ThinkingDigest {
                   ThinkingEvidence.isCurrent(signal, in: state, records: records, now: now, calendar: calendar) else { continue }
             guard signal.insight != nil || signal.localSupport else { continue }
             let points = rankedQuality(signal, in: state, now: now)
-            if !principles {
+            if history {
+                guard points >= threshold, signal.insight != nil, let date = signal.presentedAt,
+                      date < calendar.startOfDay(for: now), signal.deferredUntil == nil else { continue }
+            } else if !principles {
                 guard points >= threshold, signal.presentedAt == nil || signal.deferredUntil != nil || pinned.contains(signal.id) else { continue }
             }
             let ids = Set((signal.evidence + signal.counterEvidence).map(\.captureID))
@@ -70,6 +73,7 @@ public enum ThinkingDigest {
             if a.signal.score != b.signal.score { return a.signal.score > b.signal.score }
             return a.signal.id.uuidString < b.signal.id.uuidString
         }
+        if history { return candidates.prefix(1).map { $0.signal } }
         if principles { return candidates.map { $0.signal } }
         var result: [CognitiveSignal] = []
         for (signal, _) in candidates {
@@ -97,10 +101,7 @@ public enum ThinkingDigest {
         let new = Int((change.currentShare * 100).rounded())
         let comparison = RecallLocalization.both("「\(change.title)」的记录占比从 \(old)% 变为 \(new)%。",
                                                 "“\(change.title)” went from \(old)% to \(new)% of records.")
-        let prompt = change.isNew
-            ? RecallLocalization.both("这是一个新方向，还是原来的事情换了名字？", "Is this a new direction or a new name for ongoing work?")
-            : RecallLocalization.both("对照一下这两个月的目标，这个变化符合你的预期吗？", "Does that match the priorities you set for these two months?")
-        return top + " " + comparison + " " + prompt
+        return top + " " + comparison
     }
 }
 
@@ -131,7 +132,7 @@ public extension CognitiveSignal {
                 ? RecallLocalization.both("这两次判断看起来方向相反。先核对当时的目标和约束是否相同，情境不同可能让两种选择都成立。", "These positions look opposed. Different goals or constraints could make both choices reasonable.")
                 : RecallLocalization.both("后一次表述可能补充了早先判断的适用条件。可以把两个情境分开，看看各自适合哪种选择。", "The later view may clarify where the earlier one applies. Compare the conditions for each choice.")
             prompt = RecallLocalization.both("回到第一次做决定的情境，你还会采用现在的做法吗？", "Would you make today's choice under the original conditions?")
-        case .bridge:
+        case .bridge, .discovery:
             idea = ""
             prompt = question
         case .untestedAssumption:

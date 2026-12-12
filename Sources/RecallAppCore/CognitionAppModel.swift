@@ -23,7 +23,19 @@ extension RecallAppModel {
         }
     }
 
-    func runCognitionIfNeeded(forceDetectors: Bool = false) {
+    func trackThinking(_ action: ThinkingAnalysis.Action, id: UUID? = nil) {
+        guard !isPreview, state.cognition.settings.isRunningAllowed else { return }
+        Task {
+            do {
+                try await store.recordThinkingAction(action, id: id)
+                state = await store.snapshot()
+            } catch {
+                recordError(error, source: "Cognition", message: "保存本地思考统计失败")
+            }
+        }
+    }
+
+    func runCognitionIfNeeded(forceDetectors: Bool = false, forceDiscovery: Bool = false) {
         guard !isPreview, state.cognition.settings.isRunningAllowed, cognitionTask == nil else { return }
         isRunningCognition = true
         let config = state.llmConfiguration
@@ -36,7 +48,7 @@ extension RecallAppModel {
             }
             let responder: (any LLMResponding)? = canRefine ? (try? ModelResponderFactory.make(configuration: config)) : nil
             do {
-                let outcome = try await self.store.processCognition(responder: responder, forceDetectors: forceDetectors)
+                let outcome = try await self.store.processCognition(responder: responder, forceDetectors: forceDetectors, forceDiscovery: forceDiscovery)
                 guard !Task.isCancelled else { return }
                 self.state = await self.store.snapshot()
                 if let notice = outcome.proactiveNoticeToDeliver {
@@ -56,7 +68,8 @@ extension RecallAppModel {
     }
 
     func updateCognitionSettings(_ settings: CognitionSettings, clearWhenDisabled: Bool = false) {
-        if !settings.isRunningAllowed || (state.cognition.settings.modelRefinement && !settings.modelRefinement) {
+        if !settings.isRunningAllowed || (state.cognition.settings.modelRefinement && !settings.modelRefinement)
+            || (state.cognition.settings.activeDiscovery && !settings.activeDiscovery) {
             cognitionTask?.cancel()
             cognitionTask = nil
             isRunningCognition = false
@@ -237,7 +250,16 @@ extension RecallAppModel {
         }
     }
 
+    func continueThinking(_ thread: CognitiveThread, steps: [ThinkingHistory.Step]) {
+        trackThinking(.revisited, id: thread.id)
+        let context = steps.suffix(5).map(\.text).joined(separator: "\n")
+        let instruction = RecallLocalization.both("回顾这个问题的变化，区分我的观点和猜想。", "Trace this question, separating views and hypotheses. ")
+        let prompt = [instruction + ThinkingQuestionStyle(thread.question).prompt, thread.question, context, thread.resolution ?? ""]
+        openAskWithPrompt(prompt.filter { !$0.isEmpty }.joined(separator: "\n"))
+    }
+
     func openAskWithSignalContext(_ signal: CognitiveSignal) {
+        trackThinking(.discussed, id: signal.id)
         let quotes = signal.evidence.prefix(4).map { evidence in
             let role = evidence.speaker == "user" ? RecallLocalization.both("本人", "You") : RecallLocalization.both("资料", "Reference")
             return role + "「\(evidence.quote)」"

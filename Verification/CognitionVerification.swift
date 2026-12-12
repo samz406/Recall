@@ -22,6 +22,7 @@ enum CognitionVerification {
         try await rollingFocusShiftRollupNoiseAndDeltaAccuracy()
         try await thinkingDigestAndDecisionReview()
         try await thinkingEvidenceAndInsightQuality()
+        try await independentThinkingDiscovery()
         print("PASS: Continuous Cognitive Service (P0-P3 + Optimizations 1-8 + Thinking V2 + Rolling 30d Focus Shift)")
     }
 
@@ -1628,6 +1629,98 @@ enum CognitionVerification {
                    "多日脉络需要按照原始发生时间排列")
     }
 
+    private static func independentThinkingDiscovery() async throws {
+        let now = Date(timeIntervalSince1970: 1_796_500_000)
+        let topic = Topic(title: "合成演示", lifecycle: .active, createdAt: makeDay(40, from: now))
+        let texts = ["展览开场前用纸卡模拟观众入场，发现排队遗漏。", "排练前用棋子模拟走位，发现两个角色冲突。"]
+        let caps = texts.enumerated().map { makeCapture(createdAt: makeDay(5 - $0.offset * 3, from: now), text: $0.element) }
+        let summaries = caps.map { cap -> DailySummary in
+            let row = DailyMatterLedgerEntry(topic: topic.title, topicID: topic.id, kind: .matter, status: "progressed",
+                section: "progress", title: topic.title, detail: cap.ocrText, ownedByUser: true,
+                quotes: [DailyLedgerQuote(text: cap.ocrText, sourceIDs: [cap.id], speaker: "user")],
+                evidenceIDs: [cap.id], occurredAt: cap.createdAt, category: "work")
+            return makeSummary(day: cap.createdAt, entries: [row], captures: [cap])
+        }
+        var sample = RecallState(captures: caps, dailySummaries: summaries)
+        sample.topicRegistry = TopicRegistry(topics: [topic])
+        sample.cognition.settings.enabled = true
+        sample.cognition.settings.modelRefinement = true
+        sample.cognition.settings.disabledKinds = CognitiveSignal.Kind.allCases.filter { $0 != .discovery }
+        sample.llmConfiguration = LLMConfiguration(provider: .openAICompatible, baseURLString: "http://localhost:11434/v1", model: "fixture")
+        try expect(!sample.cognition.settings.activeDiscovery, "已有模型设置不能默认授权主动抽样")
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("discovery-" + UUID().uuidString)
+        let storage = try RecallStorage(rootURL: root)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try encoder.encode(sample).write(to: storage.stateURL)
+        let store = try verificationStore(storage: storage, deferMaintenance: true)
+        let model = DiscoveryFixture()
+        _ = try await store.processCognition(responder: model, now: now)
+        try expect(await model.count() == 0, "未授权不能发送主动发现请求")
+        var settings = sample.cognition.settings
+        settings.activeDiscovery = true
+        try await store.updateCognitionSettings(settings, now: now)
+        _ = try await store.processCognition(responder: model, forceDiscovery: true, now: now)
+        let analyzed = await store.snapshot()
+        let report = analyzed.cognition.analysis
+        try expect(report.status == .analyzed && report.depth == .monthly && report.sampled == 2,
+                   "首次深度分析须记录实际样本")
+        try expect(report.selected == 1 && report.rejected == 1, "越界编号必须拒绝，有依据的跨场景联系应保留")
+        guard let card = ThinkingDigest.selection(in: analyzed, now: now).first else {
+            throw Failure(errorDescription: "无规则候选时应可从本人原话独立发现联系")
+        }
+        try expect(card.kind == .discovery && card.insight?.citations.count == 2, "发现必须经过独立核验")
+        let count = await model.count()
+        try expect(count == 2, "发现和核验各一次")
+        _ = try await store.processCognition(responder: model, forceDetectors: true, now: now.addingTimeInterval(30))
+        try expect(await model.count() == count, "同一周期相同输入不应重复请求")
+        try await store.markSignalSeen(signalID: card.id, now: now)
+        try await store.recordThinkingAction(.discussed, id: card.id, now: now)
+        try await store.recordThinkingAction(.discussed, id: card.id, now: now)
+        let viewed = await store.snapshot()
+        let tomorrow = now.addingTimeInterval(86400)
+        try expect(ThinkingDigest.selection(in: viewed, now: tomorrow).isEmpty &&
+                   ThinkingDigest.selection(in: viewed, history: true, now: tomorrow).first?.id == card.id,
+                   "历史发现应与新发现分开")
+        try expect(viewed.cognition.analysis.rate(.discussed, among: .shown, now: now) == "100%", "同一发现只计一次")
+        var changed = viewed
+        changed.cognition.retractLedgerContributions(of: summaries[0].id)
+        try expect(changed.cognition.signals.isEmpty, "撤回账本应同步撤回发现")
+        try await store.rejectThinkingAttribution(card.evidence[0])
+        let corrected = await store.snapshot()
+        try expect(ThinkingDigest.selection(in: corrected, history: true, now: tomorrow).isEmpty, "纠正归属后不能继续回看")
+        let broken = InsightFixture(response: "{}")
+        _ = try await store.processCognition(responder: broken, forceDiscovery: true, now: now)
+        let failed = await store.snapshot()
+        try expect(failed.cognition.analysis.status == .failed && failed.cognition.signals.isEmpty, "模型出错不可伪造发现")
+        settings.paused = true
+        try await store.updateCognitionSettings(settings, now: now)
+        _ = try await store.processCognition(responder: model, forceDiscovery: true, now: now)
+        try expect(await model.count() == count, "暂停时不得调用模型")
+        try await store.clearCognitionData()
+        let cleared = await store.snapshot()
+        try expect(cleared.cognition.analysis.lastRun == nil && cleared.cognition.analysis.count(.shown, now: now) == 0,
+                   "清除认知数据应移除分析统计")
+
+        let ordinary = ["今天应该是六点起床的，天还没亮", "通讯稿《为什么需要留白？》在草稿箱编辑",
+                        "render_node_end 不再刷新标题", "我觉得标题是不是可以不改呢", "先排查缺口，再决定是换纸还是",
+                        "之前可以输入编号，改版后不能手工输入了。"]
+        let records = ordinary.map { makeCapture(createdAt: makeDay(3, from: now), text: $0) }
+        var legacy = RecallState(captures: records)
+        legacy.cognition.settings.enabled = true
+        for record in records {
+            let ev = try makeEvidence(capture: record, in: legacy)
+            legacy.cognition.stances.append(StanceSnapshot(subjectKey: "sample", subjectLabel: topic.title,
+                statement: record.ocrText, kind: .judgment, day: LocalDay(record.createdAt),
+                evidence: [ev], originSummaryIDs: [UUID()]))
+        }
+        try expect(ThinkingHistory(in: legacy, now: now).judgments.isEmpty, "历史判断也要剔除流水账、编辑状态、技术片段和疑问句")
+        try expect(ThinkingQuestionStyle("什么是留白？") == .explore && ThinkingQuestionStyle("如何选择方案？") == .decision
+                   && ThinkingQuestionStyle("未来会怎样？") == .prediction && ThinkingQuestionStyle("怎样提高速度？") == .growth
+                   && ThinkingQuestionStyle("为什么会停滞？") == .cognition, "不同问题须有不同的追问方式")
+    }
+
     private static func makeEvidence(capture: CaptureRecord, in state: RecallState) throws -> MemoryEvidence {
         let iso = ISO8601DateFormatter()
         let payload: [String: Any] = [
@@ -1643,6 +1736,17 @@ enum CognitionVerification {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         return try decoder.decode(MemoryEvidence.self, from: data)
+    }
+}
+
+private actor DiscoveryFixture: LLMResponding {
+    private var calls = 0
+    func count() -> Int { calls }
+    func answer(to request: LLMRequest) async throws -> LLMAnswer {
+        calls += 1
+        let groups = #"{"labels":{"1":"fact","2":"fact"},"groups":[{"kind":"connection","ids":[1,2]},{"kind":"pattern","ids":[1,5]}]}"#
+        let insight = #"{"related":true,"headline":"先缩小场景，再寻找冲突","interpretation":"两次低成本模拟都暴露了冲突，实际人流仍可能带来新问题。","question":"下一次演练可以提前模拟哪个瓶颈？","citations":["用纸卡模拟观众入场","用棋子模拟走位"]}"#
+        return LLMAnswer(content: calls == 1 ? groups : insight, citedCaptureIDs: [])
     }
 }
 

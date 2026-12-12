@@ -50,14 +50,15 @@ extension FileMemoryStore {
     public func processCognition(
         responder: (any LLMResponding)? = nil,
         forceDetectors: Bool = false,
+        forceDiscovery: Bool = false,
         now: Date = .now,
         calendar: Calendar = .current
     ) async throws -> CognitionRunOutcome {
-        try await refreshCognition(responder: responder, forceDetectors: forceDetectors, now: now,
+        try await refreshCognition(responder: responder, forceDetectors: forceDetectors, forceDiscovery: forceDiscovery, now: now,
                                    calendar: calendar, previousReviews: state.cognition.stances.filter { $0.reviewSourceID != nil })
     }
 
-    private func refreshCognition(responder: (any LLMResponding)?, forceDetectors: Bool, now: Date,
+    private func refreshCognition(responder: (any LLMResponding)?, forceDetectors: Bool, forceDiscovery: Bool = false, now: Date,
                                   calendar: Calendar, previousReviews: [StanceSnapshot]) async throws -> CognitionRunOutcome {
         guard !cognitionRefreshInFlight, state.cognition.settings.isRunningAllowed else {
             return CognitionRunOutcome()
@@ -273,7 +274,7 @@ extension FileMemoryStore {
         let needsRollingSnapshotUpgrade = !state.dailySummaries.isEmpty
             && !state.cognition.snapshots.contains(where: { $0.monthKey == CognitiveSnapshot.rollingCurrentKey })
         let shouldRunDetectors: Bool = {
-            if forceDetectors || didExtractAny || !verifiedRelations.isEmpty || state.cognition.needsStanceShiftRefresh || needsRollingSnapshotUpgrade { return true }
+            if state.cognition.analysis.lastRun == nil || forceDiscovery || forceDetectors || didExtractAny || !verifiedRelations.isEmpty || state.cognition.needsStanceShiftRefresh || needsRollingSnapshotUpgrade { return true }
             guard let lastRun = state.cognition.lastDetectorRunAt else { return true }
             return !calendar.isDate(lastRun, inSameDayAs: now)
         }()
@@ -285,21 +286,37 @@ extension FileMemoryStore {
             let detectorBaselineRevision = state.cognition.revision
             let detectorBaselineSources = currentSourceVersionSnapshot()
             var workingState = state
+            let discoveries = try await ThinkingDiscovery.run(in: &workingState, responder: responder,
+                                                               force: forceDiscovery, now: now, calendar: calendar)
+            try Task.checkCancellation()
+            guard state.cognition.settings == workingState.cognition.settings,
+                  state.cognition.revision == detectorBaselineRevision,
+                  currentSourceVersionSnapshot() == detectorBaselineSources,
+                  CognitionRefiner.canUseModel(in: state) == CognitionRefiner.canUseModel(in: workingState) else {
+                return CognitionRunOutcome()
+            }
             let candidateGenerated = await CognitionDetectors.run(
                 in: &workingState,
                 vectors: vectors,
+                discoveries: discoveries,
                 verifiedRelations: verifiedRelations,
                 verifiedDecisionAlternatives: verifiedDecisionAlts,
-                responder: (!modelFallbackUsed && CognitionRefiner.canUseModel(in: workingState)) ? responder : nil,
+                responder: ((!modelFallbackUsed || !discoveries.isEmpty) && CognitionRefiner.canUseModel(in: workingState)) ? responder : nil,
                 now: now,
                 calendar: calendar
             )
             try Task.checkCancellation()
             workingState.cognition.needsStanceShiftRefresh = false
-            if state.cognition.settings.isRunningAllowed,
+            if state.cognition.settings.isRunningAllowed, state.cognition.settings == workingState.cognition.settings,
+               CognitionRefiner.canUseModel(in: state) == CognitionRefiner.canUseModel(in: workingState),
                state.cognition.revision == detectorBaselineRevision,
                currentSourceVersionSnapshot() == detectorBaselineSources {
+                workingState.cognition.analysis.events = state.cognition.analysis.events
                 state.cognition = workingState.cognition
+                if state.cognition.analysis.lastRun == now {
+                    modelUsed = modelUsed || state.cognition.analysis.status == .analyzed
+                    modelFallbackUsed = modelFallbackUsed || state.cognition.analysis.status == .failed
+                }
                 ThinkingEvidence.cleanNotices(&state)
                 modelUsed = modelUsed || candidateGenerated.contains { $0.insight != nil }
                 generated = candidateGenerated
@@ -328,6 +345,10 @@ extension FileMemoryStore {
     ) throws {
         let before = state
         let wasEnabled = state.cognition.settings.enabled
+        if newSettings.activeDiscovery != state.cognition.settings.activeDiscovery || newSettings.modelRefinement != state.cognition.settings.modelRefinement {
+            state.cognition.analysis.fingerprint = nil
+            state.cognition.lastDetectorRunAt = nil
+        }
         if newSettings.modelRefinement && !state.cognition.settings.modelRefinement {
             // Let pending local cards pass through the newly enabled semantic check once.
             state.cognition.signals.removeAll { $0.state == .new && $0.presentedAt == nil && $0.insight == nil && $0.kind != .principleCandidate }
@@ -388,6 +409,7 @@ extension FileMemoryStore {
         let before = state
         guard state.cognition.settings.isRunningAllowed, !cognitionRefreshInFlight else { return CognitionRunOutcome() }
         state.cognition.clearDerivedData(keepSuppressedKeys: true)
+        state.cognition.analysis.events = before.cognition.analysis.events
         // Preserve direct user notes, including their explicit decisions, during a rebuild.
         // Clearing cognitive data still uses clearDerivedData without this restoration.
         let live = Set(EvidenceAccess.records(before).map(\.id))
@@ -413,9 +435,19 @@ extension FileMemoryStore {
 
     // MARK: - Feedback & Thread Lifecycle
 
+    public func recordThinkingAction(_ action: ThinkingAnalysis.Action, id: UUID? = nil, now: Date = .now) throws {
+        guard state.cognition.settings.isRunningAllowed else { return }
+        let prior = state.cognition.analysis.events
+        state.cognition.analysis.track(action, id: id, now: now)
+        guard prior.count != state.cognition.analysis.events.count || prior.last?.date != state.cognition.analysis.events.last?.date else { return }
+        do { try persistReviewState(invalidateAnalysis: false) }
+        catch { state.cognition.analysis.events = prior; throw error }
+    }
+
     public func rejectThinkingAttribution(_ evidence: MemoryEvidence) throws {
         guard state.cognition.settings.enabled, evidence.speaker == "user" else { return }
         let before = state
+        state.cognition.analysis.track(.corrected, id: evidence.captureID, now: .now)
         let key = ThinkingEvidence.key(evidence)
         state.cognition.suppress(subjectKey: key)
         state.cognition.signals.removeAll {
@@ -443,6 +475,7 @@ extension FileMemoryStore {
         switch choice {
         case .helpful:
             state.cognition.signals[idx].state = .helpful
+            state.cognition.analysis.track(.helpful, id: signalID, now: now)
             stats.helpfulCount += 1
             stats.reducedFrequency = false
             stats.consecutiveInaccurateBySubjectHash[subjectHash] = 0
@@ -496,6 +529,10 @@ extension FileMemoryStore {
         if signal.kind != .principleCandidate {
             let dates = state.cognition.presentationDates.filter { Calendar.current.isDate($0, inSameDayAs: now) }
             guard dates.count < ThinkingDigest.dailyLimit else { return }
+            state.cognition.analysis.track(.shown, id: signalID, now: now)
+            for ev in signal.evidence where ev.speaker == "user" {
+                state.cognition.analysis.track(.viewShown, id: ev.captureID, now: now)
+            }
             state.cognition.presentationDates = dates + [now]
         }
         if signal.state == .new { state.cognition.signals[idx].state = .seen }
@@ -658,6 +695,7 @@ extension FileMemoryStore {
 
             case .decisionReview:
                 if let id = input.oldStanceID, let index = state.cognition.stances.firstIndex(where: { $0.id == id }) {
+                    state.cognition.analysis.track(.reviewed, id: record.id, now: now)
                     state.cognition.stances[index].reviewSourceID = record.id
                     for i in state.cognition.signals.indices where state.cognition.signals[i].kind == .untestedAssumption
                         && state.cognition.signals[i].stanceIDs.contains(id) {
@@ -733,6 +771,7 @@ extension FileMemoryStore {
                 }
                 if let oldID = resolvedOldID,
                    let oldIdx = state.cognition.stances.firstIndex(where: { $0.id == oldID }) {
+                    state.cognition.analysis.track(.revised, id: oldID, now: now)
                     state.cognition.stances[oldIdx].supersededBy = resolvedNewID ?? UUID()
                     state.cognition.stances[oldIdx].changeReason = String(trimmed.prefix(200))
                     state.cognition.stances[oldIdx].changeReasonSourceID = record.id

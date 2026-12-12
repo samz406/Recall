@@ -90,6 +90,7 @@ public enum CognitionDetectors {
     public static func run(
         in state: inout RecallState,
         vectors: [String: ConceptVectorRecord] = [:],
+        discoveries: [CognitiveSignal] = [],
         verifiedRelations: [VerifiedStanceRelation] = [],
         verifiedDecisionAlternatives: [UUID: Bool] = [:],
         responder: (any LLMResponding)? = nil,
@@ -103,7 +104,7 @@ public enum CognitionDetectors {
         updateMonthlySnapshots(in: &state, context: context, now: now, calendar: calendar)
 
         let disabled = Set(state.cognition.settings.disabledKinds)
-        var candidates: [CognitiveSignal] = []
+        var candidates = discoveries
 
         if !disabled.contains(.openLoop) {
             candidates += detectOpenLoops(in: state, context: context, now: now, calendar: calendar)
@@ -159,6 +160,10 @@ public enum CognitionDetectors {
             $0.isVisible(at: now) || ($0.deferredUntil ?? .distantPast) > now
                 || $0.state == .answered || $0.state == .known || $0.state == .dismissed
         }.map { "\($0.kind.rawValue)|\($0.subjectKey)" })
+        var duplicates = 0
+        var rejected = 0
+        var seen = existingKeys
+        let stored = Set(state.cognition.signals.map(\.inputStamp))
         let admitted = candidates.filter { candidate in
             guard !state.cognition.refinedCandidateHashes.contains(candidate.rejectionHash),
                   (candidate.evidence + candidate.counterEvidence).allSatisfy({ ev in
@@ -168,13 +173,25 @@ public enum CognitionDetectors {
                   passesAdmissionGates(candidate, in: state),
                   ThinkingEvidence.isCurrent(candidate, in: state, records: context.allowedRecords, now: now, calendar: calendar) else { return false }
             let compositeKey = "\(candidate.kind.rawValue)|\(candidate.subjectKey)"
-            return !existingKeys.contains(compositeKey)
+            if !seen.insert(compositeKey).inserted || (candidate.kind == .discovery && stored.contains(candidate.inputStamp)) {
+                duplicates += 1
+                return false
+            }
+            return true
         }
 
+        rejected = candidates.count - admitted.count - duplicates
+        let reporting = state.cognition.analysis.lastRun == now
+        if reporting {
+            state.cognition.analysis.candidates += candidates.count
+            state.cognition.analysis.duplicates = duplicates
+            state.cognition.analysis.rejected += rejected
+        }
         // 按分数排序并执行每周配额、类型多样性上限与自动降频规则
         let sevenDaysAgo = now.addingTimeInterval(-7 * 86_400)
         let recentCount = state.cognition.signals.filter { $0.createdAt >= sevenDaysAgo && $0.kind != .reentryBrief }.count
         let remainingWeeklyBudget = max(0, state.cognition.settings.weeklySignalLimit - recentCount)
+        if reporting { state.cognition.analysis.quotaLimited = remainingWeeklyBudget == 0 && !admitted.isEmpty }
         guard remainingWeeklyBudget > 0, !admitted.isEmpty else {
             state.cognition.lastDetectorRunAt = now
             return []
@@ -182,17 +199,53 @@ public enum CognitionDetectors {
 
         var accepted: [CognitiveSignal] = []
         var perKindAccepted: [CognitiveSignal.Kind: Int] = [:]
-        let qualityByID = Dictionary(admitted.map { ($0.id, ThinkingDigest.rankedQuality($0, in: state, now: now)) },
+        var modelBudget = ThinkingDigest.dailyLimit
+        var verifiedCandidates: [CognitiveSignal] = []
+        for var signal in admitted {
+            guard signal.kind == .discovery else {
+                verifiedCandidates.append(signal)
+                continue
+            }
+            guard modelBudget > 0, let responder, state.cognition.settings.activeDiscovery,
+                  CognitionRefiner.canUseModel(in: state), !Task.isCancelled else { continue }
+            modelBudget -= 1
+            do {
+                guard let verified = try await CognitionRefiner.insight(for: signal, responder: responder) else {
+                    state.cognition.analysis.rejected += 1
+                    state.cognition.refinedCandidateHashes.append(signal.rejectionHash)
+                    state.cognition.refinedCandidateHashes = Array(state.cognition.refinedCandidateHashes.suffix(1200))
+                    continue
+                }
+                signal.insight = verified
+                signal.headline = verified.headline
+                signal.body = verified.citations.map { "「" + ThinkingEvidence.display($0) + "」" }.joined(separator: " → ")
+                signal.question = verified.question
+                guard passesAdmissionGates(signal, in: state) else {
+                    state.cognition.analysis.rejected += 1
+                    continue
+                }
+                verifiedCandidates.append(signal)
+            } catch {
+                if Task.isCancelled || ModelCallCancellation.isCancellation(error) { return [] }
+                state.cognition.analysis.status = .failed
+                state.cognition.analysis.rejected += 1
+                modelBudget = 0
+            }
+        }
+        let qualityByID = Dictionary(verifiedCandidates.map { ($0.id, ThinkingDigest.rankedQuality($0, in: state, now: now)) },
                                      uniquingKeysWith: { max($0, $1) })
-        let sorted = admitted.sorted {
+        let sorted = verifiedCandidates.sorted {
             let lhs = qualityByID[$0.id] ?? 0
             let rhs = qualityByID[$1.id] ?? 0
             if lhs != rhs { return lhs > rhs }
             return $0.score == $1.score ? $0.subjectKey < $1.subjectKey : $0.score > $1.score
         }
 
-        var modelBudget = ThinkingDigest.dailyLimit
         for var signal in sorted {
+            if accepted.contains(where: { ($0.kind == .discovery || signal.kind == .discovery) && $0.inputStamp == signal.inputStamp }) {
+                if reporting { state.cognition.analysis.duplicates += 1 }
+                continue
+            }
             guard accepted.count < remainingWeeklyBudget else { break }
             if signal.kind != .principleCandidate && (qualityByID[signal.id] ?? 0) < ThinkingDigest.threshold { continue }
             let stats = state.cognition.feedbackStats[signal.kind.rawValue] ?? SignalFeedbackStats()
@@ -211,11 +264,12 @@ public enum CognitionDetectors {
                 if recentPrinciples + (perKindAccepted[.principleCandidate] ?? 0) >= 2 { continue }
             }
             if Task.isCancelled { return [] }
-            if signal.kind != .principleCandidate, let responder, modelBudget > 0,
+            if signal.insight == nil, signal.kind != .principleCandidate, let responder, modelBudget > 0,
                CognitionRefiner.canUseModel(in: state) {
                 modelBudget -= 1
                 do {
                     guard let verified = try await CognitionRefiner.insight(for: signal, responder: responder) else {
+                        if reporting { state.cognition.analysis.rejected += 1 }
                         state.cognition.refinedCandidateHashes.append(signal.rejectionHash)
                         state.cognition.refinedCandidateHashes = Array(state.cognition.refinedCandidateHashes.suffix(1200))
                         continue
@@ -231,6 +285,10 @@ public enum CognitionDetectors {
             perKindAccepted[signal.kind, default: 0] += 1
         }
 
+        if reporting {
+            state.cognition.analysis.selected = accepted.count
+            state.cognition.analysis.quotaLimited = accepted.count == remainingWeeklyBudget && sorted.count > accepted.count
+        }
         for signal in accepted {
             state.cognition.signals.insert(signal, at: 0)
             var stats = state.cognition.feedbackStats[signal.kind.rawValue] ?? SignalFeedbackStats()
@@ -1853,6 +1911,7 @@ public enum CognitionDetectors {
     // MARK: - Private Helpers
 
     struct UserEntryRow {
+        var summaryID: UUID
         var day: Date
         var topicID: UUID?
         var topicTitle: String?
@@ -1897,6 +1956,7 @@ public enum CognitionDetectors {
                         sourceBundle: record.sourceBundleIdentifier
                     )
                     rows.append(UserEntryRow(
+                        summaryID: summary.id,
                         day: summary.day,
                         topicID: resolvedTopic?.id ?? entry.topicID,
                         topicTitle: resolvedTopic?.title ?? entry.topic ?? entry.title,
@@ -1928,6 +1988,7 @@ public enum CognitionDetectors {
                         sourceBundle: record.sourceBundleIdentifier
                     )
                     rows.append(UserEntryRow(
+                        summaryID: summary.id,
                         day: summary.day,
                         topicID: resolvedTopic?.id ?? k.topicID,
                         topicTitle: resolvedTopic?.title ?? k.topic ?? item.title,
