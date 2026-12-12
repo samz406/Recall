@@ -5,6 +5,7 @@ enum PeriodReviewDeletionVerification {
     private struct Failure: LocalizedError { let errorDescription: String? }
     private static func expect(_ value: Bool, _ message: String) throws { if !value { throw Failure(errorDescription: message) } }
     static func run() async throws {
+        try await scheduledRecovery()
         let now = Date(timeIntervalSince1970: floor(Date.now.timeIntervalSince1970))
         let source = try ManualMatterNote(title: "Atlas 合成验收归档", detail: "验收归档已完成，保留边界检查结果。", status: .completed,
             eventAt: now.addingTimeInterval(-3600), reviewCategory: .work).capture(recordedAt: now.addingTimeInterval(-3600))
@@ -65,5 +66,69 @@ enum PeriodReviewDeletionVerification {
         try FileManager.default.removeItem(at: lockURL)
         _ = try await store.deleteWeeklyReport(id: sameName.id)
         print("PASS: period-review deletion removes the exact stale/duplicate record, preserves sources, survives maintenance/reopen, supports restore, blocks late saves and rolls back write failures")
+    }
+
+    private static func scheduledRecovery() async throws {
+        var plan = ReviewSchedule(template: ReviewTemplate(kind: .personal))
+        plan.timeZoneIdentifier = "Asia/Shanghai"
+        plan.weekday = 6; plan.hour = 22; plan.minute = 40
+        let trigger = plan.calendar.date(from: DateComponents(year: 2026, month: 12, day: 11, hour: 22, minute: 40))!
+        let now = trigger.addingTimeInterval(14 * 3600)
+        let source = CaptureRecord(eventTemplate: .workCheckpoint, createdAt: trigger.addingTimeInterval(-3600),
+            sourceAppName: "合成记录", sourceBundleIdentifier: "test.week", windowTitle: "合成验收",
+            contentHash: UUID().uuidString, ocrText: "已完成合成验收并归档。", textOrigin: .screenOCR)
+        var day = DailySummary(day: source.createdAt, content: "合成回顾", sourceCaptureIDs: [source.id], todos: [], generationKind: .cloud)
+        day.day = plan.calendar.startOfDay(for: source.createdAt)
+        day.items = [DailySummaryItem(section: .progress, title: "合成验收", detail: source.ocrText, evidenceIDs: [source.id])]
+        var sample = RecallState(captures: [source], dailySummaries: [day], privacy: PrivacySettings(cloudUseEnabled: true))
+        var item = PeriodReviewPresentationVerification.item(.progress, "合成验收")
+        item.excerpts[0].sourceIDs = [source.id]; item.excerpts[0].date = source.createdAt
+        var report = PeriodReviewPresentationVerification.report(plan.template, items: [item], period: plan.period(at: trigger), createdAt: trigger)
+        report.sourceVersions[source.id] = WeeklyReviewEngine.sourceVersion(id: source.id, state: sample)
+        report.scheduleID = plan.id; report.scheduledFor = trigger
+        plan.lastReportID = report.id; plan.nextRunAt = plan.nextTrigger(after: trigger)
+        var stale = report
+        stale.invalidate(at: trigger.addingTimeInterval(180))
+        sample.weeklyReports = [stale]; sample.reviewSchedules = [plan]
+        func work(_ state: RecallState) -> WeeklyReviewWork? {
+            WeeklyReviewWork.next(in: state, at: now, modelAvailable: true)
+        }
+        guard case .recover(let target, _) = work(sample), target.id == stale.id, target.scheduledFor == trigger else {
+            throw Failure(errorDescription: "周五失效的定时回顾在周六未按原截止时间补做")
+        }
+        guard case .generate(_, let next) = WeeklyReviewWork.next(in: sample, at: plan.nextRunAt!, modelAvailable: true),
+              next == plan.nextRunAt else { throw Failure(errorDescription: "补做旧回顾阻塞了下一期") }
+        try expect(WeeklyReviewWork.next(in: sample, at: now, modelAvailable: false) == nil, "无模型仍排队补做")
+        var blocked = sample; blocked.privacy.cloudUseEnabled = false
+        try expect(work(blocked) == nil, "关闭云端后仍补做")
+        blocked = sample; blocked.reviewSchedules[0].isEnabled = false
+        try expect(work(blocked) == nil, "暂停后仍补做")
+        blocked = sample; blocked.dailySummaries = []
+        try expect(work(blocked) == nil, "补做时重建已删除的每日回顾")
+        blocked = sample; blocked.weeklyReports[0].scheduleID = nil
+        try expect(work(blocked) == nil, "自动覆盖了手动回顾")
+        var edited = report; edited.editedMarkdown = "合成编辑"; edited.invalidate(at: now)
+        blocked = sample; blocked.weeklyReports = [edited]
+        try expect(work(blocked) == nil, "自动覆盖了编辑版")
+        var newer = report; newer.id = UUID(); newer.createdAt = now; newer.scheduleID = nil
+        blocked = sample; blocked.weeklyReports.append(newer)
+        try expect(work(blocked) == nil, "已有新版仍补做旧版")
+
+        let storage = try RecallStorage(rootURL: FileManager.default.temporaryDirectory.appendingPathComponent("weekly-recovery-" + UUID().uuidString))
+        defer { try? FileManager.default.removeItem(at: storage.rootURL) }
+        let encoder = JSONEncoder(); encoder.dateEncodingStrategy = .iso8601
+        try encoder.encode(sample).write(to: storage.stateURL)
+        let store = try FileMemoryStore(storage: storage, deferMaintenance: true, credentials: InMemoryCredentialStore())
+        try await store.deferReviewSchedule(plan, noEvidence: false, now: now, recoveringID: stale.id)
+        let delayed = await store.snapshot()
+        let retry = now.addingTimeInterval(120)
+        try expect(delayed.reviewSchedules[0].retryAfter == retry && work(delayed) == nil, "补做失败没有退避")
+        report.id = UUID(); report.updatedAt = retry
+        let saved = try await store.commitWeeklyReport(report, replacing: stale.id, schedule: delayed.reviewSchedules[0], now: retry)
+        var result = await store.snapshot()
+        try expect(saved.id == stale.id && saved.isReadable && result.weeklyReports.count == 1 &&
+            result.reviewSchedules == [plan], "补做新增了版本或改变了正常计划")
+        result.weeklyReports[0].invalidate(at: retry)
+        try expect(WeeklyReviewWork.next(in: result, at: retry, modelAvailable: true) == nil, "同一期陷入反复补做")
     }
 }

@@ -1587,11 +1587,20 @@ public actor FileMemoryStore {
         guard submitted.feedbackRevision == nil || submitted.feedbackRevision == SummaryFeedbackLearning.revision(in: state) else { throw WeeklyReviewError.changedSources }
         guard WeeklyReviewEngine.sourcesUnchanged(submitted, in: state),
               categories == nil || categories == state.reviewCategories else { throw WeeklyReviewError.changedSources }
+        var recovering = false
         if let expected {
-            guard state.reviewSchedules.contains(expected), expected.isDue(at: now),
+            guard state.reviewSchedules.contains(expected),
                   let trigger = submitted.scheduledFor ?? expected.effectiveTrigger(at: now),
                   submitted.period == expected.period(at: trigger),
                   submitted.template == expected.template, submitted.scope == expected.scope else { throw WeeklyReviewError.changedSources }
+            if let id, let target = expected.recoveryTarget(in: state, at: now), target.id == id,
+               target.scheduledFor == trigger, submitted.isReadable, !submitted.hasNoBody {
+                recovering = true
+            } else {
+                guard expected.isDue(at: now), trigger == expected.effectiveTrigger(at: now) else {
+                    throw WeeklyReviewError.changedSources
+                }
+            }
         }
         let sourceCheckMs = Int(Date.now.timeIntervalSince(started) * 1000)
         let before = state
@@ -1603,11 +1612,14 @@ public actor FileMemoryStore {
             report.id = id; report.createdAt = old.createdAt
         }
         if let expected {
-            report.scheduleID = expected.id; report.scheduledFor = submitted.scheduledFor ?? expected.nextRunAt
+            report.scheduleID = expected.id; report.scheduledFor = submitted.scheduledFor ?? expected.effectiveTrigger(at: now)
             guard let i = state.reviewSchedules.firstIndex(where: { $0.id == expected.id }) else { throw WeeklyReviewError.changedSources }
             state.reviewSchedules[i].lastReportID = report.id
-            // A readable local report completes this period even if the optional model failed.
-            state.reviewSchedules[i].nextRunAt = expected.nextTrigger(after: now)
+            if recovering {
+                report.automaticRecoveryClosed = true
+            } else {
+                state.reviewSchedules[i].nextRunAt = expected.nextTrigger(after: now)
+            }
             state.reviewSchedules[i].retryAfter = nil; state.reviewSchedules[i].failureCount = 0
             if report.refinementPending { report.recordRefinementAttempt(at: now) }
         }
@@ -1648,10 +1660,25 @@ public actor FileMemoryStore {
         _ = try commitWeeklyRefinement(deferred, expected: original, schedule: schedule, now: now)
     }
 
-    public func deferReviewSchedule(_ expected: ReviewSchedule, noEvidence: Bool, now: Date = .now) throws {
+    public func deferReviewSchedule(_ expected: ReviewSchedule, noEvidence: Bool, now: Date = .now,
+                                    recoveringID: UUID? = nil) throws {
         guard let i = state.reviewSchedules.firstIndex(where: { $0 == expected }) else { return }
         let before = state
-        if noEvidence {
+        if let recoveringID {
+            guard expected.recoveryTarget(in: state, at: now)?.id == recoveringID,
+                  let index = state.weeklyReports.firstIndex(where: { $0.id == recoveringID }),
+                  let next = expected.nextRunAt else { return }
+            // Cancellation or three failed attempts end recovery for this occurrence only.
+            if noEvidence || expected.failureCount >= 2 {
+                state.weeklyReports[index].automaticRecoveryClosed = true
+                state.reviewSchedules[i].failureCount = 0
+                state.reviewSchedules[i].retryAfter = nil
+            } else {
+                state.reviewSchedules[i].failureCount += 1
+                let delay: TimeInterval = expected.failureCount == 0 ? 120 : 240
+                state.reviewSchedules[i].retryAfter = min(next, now.addingTimeInterval(delay))
+            }
+        } else if noEvidence {
             state.reviewSchedules[i].nextRunAt = expected.nextTrigger(after: now)
             state.reviewSchedules[i].retryAfter = nil; state.reviewSchedules[i].failureCount = 0
         } else {

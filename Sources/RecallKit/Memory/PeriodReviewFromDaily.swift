@@ -553,7 +553,10 @@ public struct PeriodReviewFromDaily: Sendable {
         let start = Date.now
         await onProgress?(ReviewGenerationProgress(.preparing, detail: "正在读取这段时间的每日回顾，直接复用已核对的结论。"))
         let prepared = try prepare(in: state, period: period, topicKeys: topicKeys, includeReferences: topic == nil, template: template, scope: scope)
-        let kind: SummaryFeedbackKind = topic == nil ? .period : .period
+        if topic == nil, !MemoryKnowledgeEngine().dailyReviewSourcesUsable(Set(prepared.sourceVersions.keys), in: state) {
+            throw WeeklyReviewError.changedSources
+        }
+        let kind: SummaryFeedbackKind = .period
         let taskQuestion = (template?.kind == .work || template?.kind == .project ? "工作周报，" : "") + (topic ?? template?.name ?? "周期回顾")
         let contextIDs = Set(state.memoryKnowledge.entities.filter { entity in
             topicKeys?.contains(DailyKnowledgeEngine.topicKey(entity.name)) == true

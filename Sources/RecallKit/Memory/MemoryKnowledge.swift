@@ -265,9 +265,22 @@ public struct MemoryKnowledgeEngine: Sendable {
     /// 6: one activation rule at merge time. Durable wording only shortens the day requirement,
     /// people expire, and days without a structured review stay in the topic list.
     public static let organizationVersion = 8
-    static func withdrawnSourceIDs(from previous: MemoryKnowledge, to current: MemoryKnowledge) -> Set<UUID> {
+    static func withdrawnSourceIDs(from previous: MemoryKnowledge, to current: MemoryKnowledge)
+        -> (all: Set<UUID>, mandatory: Set<UUID>) {
         let states = Dictionary(uniqueKeysWithValues: current.claims.map { ($0.id, $0.state) })
-        return Set(previous.claims.filter { $0.state == .active && !$0.kind.isPersonal && states[$0.id] != .active }.flatMap(\.sourceIDs))
+        let suppressed = Set(current.suppressedKeys)
+        var all = Set<UUID>(), mandatory = Set<UUID>()
+        for claim in previous.claims where claim.state == .active && !claim.kind.isPersonal {
+            let state = states[claim.id]
+            guard state != .active else { continue }
+            all.formUnion(claim.sourceIDs)
+            // Inferred events and references can acquire new IDs when a structured daily review
+            // replaces raw records. Explicit withdrawals must still clear dependent reports.
+            if claim.explicit || suppressed.contains(claim.key) || state == .retracted || state == .expired {
+                mandatory.formUnion(claim.sourceIDs)
+            }
+        }
+        return (all, mandatory)
     }
     private struct SourceSnapshot: Encodable, Equatable {
         var text: String

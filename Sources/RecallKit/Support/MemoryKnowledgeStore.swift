@@ -302,10 +302,12 @@ extension RecallState {
         let withdrawn = MemoryKnowledgeEngine.withdrawnSourceIDs(from: memoryKnowledge, to: knowledge)
         memoryKnowledge = knowledge
         // The ledger is derived from the reviews. A change in the ledger alone doesn't invalidate their sources.
-        invalidateMemoryOutputs(sourceIDs: withdrawn, preservingDailyReviews: true)
+        invalidateMemoryOutputs(sourceIDs: withdrawn.all, preservingDailyReviews: true,
+                                mandatoryWithdrawals: withdrawn.mandatory)
     }
 
-    mutating func invalidateMemoryOutputs(sourceIDs: Set<UUID>, preservingDailyReviews: Bool = false) {
+    mutating func invalidateMemoryOutputs(sourceIDs: Set<UUID>, preservingDailyReviews: Bool = false,
+                                          mandatoryWithdrawals: Set<UUID> = []) {
         guard !sourceIDs.isEmpty else { return }
         if !preservingDailyReviews {
             dailyReviewCheckpoints.removeAll { !Set($0.sourceVersions.keys).isDisjoint(with: sourceIDs) }
@@ -319,6 +321,10 @@ extension RecallState {
         insights.removeAll { !Set($0.evidenceIDs).isDisjoint(with: sourceIDs) }
         learnedRoutines.removeAll { !Set($0.evidenceIDs).isDisjoint(with: sourceIDs) }
         for i in weeklyReports.indices where !weeklyReports[i].sourceIDs.isDisjoint(with: sourceIDs) {
+            let report = weeklyReports[i]
+            if preservingDailyReviews, report.dailySynthesisVersion != nil,
+               report.sourceIDs.isDisjoint(with: mandatoryWithdrawals),
+               WeeklyReviewEngine.sourcesUnchanged(report, in: self) { continue }
             weeklyReports[i].invalidate()
         }
         cognition.invalidateSources(sourceIDs)

@@ -257,6 +257,13 @@ enum MemoryKnowledgeVerification {
             let outcome = try await store.generateDirectDailyReview(day: day, period: period, responder: DirectDailyReviewVerification.Model())
             saved.append(outcome.summary)
         }
+        let dailyState = await store.snapshot()
+        let period = ReviewPeriod(start: calendar.startOfDay(for: first.createdAt), end: today)
+        var item = PeriodReviewPresentationVerification.item(.progress, "合成进展")
+        item.excerpts[0].sourceIDs = [first.id, second.id]
+        var weekly = PeriodReviewPresentationVerification.report(ReviewTemplate(kind: .personal), items: [item], period: period)
+        for id in item.sourceIDs { weekly.sourceVersions[id] = WeeklyReviewEngine.sourceVersion(id: id, state: dailyState) }
+        _ = try await store.commitWeeklyReport(weekly)
         try await store.organizeMemory(force: true)
         _ = try await store.prune()
         let reopened = try verificationStore(storage: storage)
@@ -264,9 +271,11 @@ enum MemoryKnowledgeVerification {
         try expect(claims.allSatisfy { old in !after.memoryKnowledge.claims.contains { $0.id == old.id && $0.state == .active } },
             "测试未触发旧记忆判断撤回")
         try expect(Set(after.dailySummaries.map(\.id)) == Set(saved.map(\.id)), "后台整理或重启移除了两天已保存的回顾")
+        try expect(after.weeklyReports.first { $0.id == weekly.id }?.isReadable == true, "仅替换推断的记忆条目就清空了周报")
 
         try await reopened.updatePrivacy(PrivacySettings(excludedBundleIdentifiers: ["test.memory.second"], cloudUseEnabled: true))
         let excluded = await reopened.snapshot()
+        try expect(excluded.weeklyReports.first { $0.id == weekly.id }?.isReadable == false, "隐私排除后周报仍可读")
         try expect(excluded.dailySummaries.map(\.id) == [saved[0].id], "隐私排除未撤回受影响的回顾，或移除了无关回顾")
         _ = try await reopened.deleteCapture(id: first.id)
         let deleted = await reopened.snapshot()

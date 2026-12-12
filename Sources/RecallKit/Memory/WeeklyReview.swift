@@ -327,6 +327,8 @@ public struct WeeklyReport: Codable, Identifiable, Equatable, Sendable {
     public var refinementPending: Bool = false
     public var scheduleID: UUID?
     public var scheduledFor: Date?
+    /// Never auto-replace an edited draft or repeatedly rebuild the same scheduled occurrence.
+    var automaticRecoveryClosed: Bool? = nil
     public var refinementAttempts: Int? = nil
     public var refinementRetryAfter: Date? = nil
     public var refinementDeadline: Date? = nil
@@ -445,6 +447,7 @@ public struct WeeklyReport: Codable, Identifiable, Equatable, Sendable {
     }
     /// Remove dependent text, including user edits, instead of merely concealing it in the UI.
     public mutating func invalidate(at date: Date = .now) {
+        if editedMarkdown != nil { automaticRecoveryClosed = true }
         items = []; digestTopicIDs = nil; editedMarkdown = nil; modelOverview = nil; modelCoverage = nil; sourceVersions = [:]; invalidatedAt = date; refinementPending = false
     }
 }
@@ -499,6 +502,24 @@ public struct ReviewSchedule: Codable, Identifiable, Equatable, Sendable {
         return selected.start == selected.end && periodKind == .currentWeek
             ? ReviewPeriod.make(.previousWeek, at: trigger, calendar: calendar) : selected
     }
+    /// An invalidated scheduled report can be rebuilt before the next occurrence. Never move
+    /// the schedule backwards, revive deleted reports, or update a superseded version.
+    package func recoveryTarget(in state: RecallState, at now: Date) -> WeeklyReport? {
+        guard isEnabled, useModel, isValid, state.privacy.cloudUseEnabled,
+              let nextRunAt, now < nextRunAt, (retryAfter ?? .distantPast) <= now,
+              let lastReportID, let last = state.weeklyReports.first(where: { $0.id == lastReportID }),
+              !last.isReadable, last.automaticRecoveryClosed != true, last.editedMarkdown == nil,
+              last.dailySynthesisVersion != nil, last.scheduleID == id,
+              last.template == template, last.scope == scope,
+              let trigger = last.scheduledFor, trigger <= now, nextTrigger(after: trigger) == nextRunAt,
+              last.period == period(at: trigger) else { return nil }
+        let key = last.versionKey
+        guard !state.weeklyReports.contains(where: {
+            $0.id != last.id && $0.createdAt >= last.createdAt && $0.versionKey == key
+        }) else { return nil }
+        return last
+    }
+
     public func effectiveTrigger(at now: Date) -> Date? {
         guard let due = nextRunAt, due <= now else { return nil }
         let latest = calendar.nextDate(after: now.addingTimeInterval(0.001),
@@ -511,12 +532,19 @@ public struct ReviewSchedule: Codable, Identifiable, Equatable, Sendable {
 /// New periods always take precedence. Refinement belongs to a saved report, never the schedule cursor.
 public enum WeeklyReviewWork: Sendable {
     case generate(ReviewSchedule, Date)
+    case recover(WeeklyReport, ReviewSchedule)
     case refine(WeeklyReport, ReviewSchedule)
     public static func next(in state: RecallState, at now: Date, modelAvailable: Bool) -> WeeklyReviewWork? {
         if let plan = state.reviewSchedules.filter({ $0.isDue(at: now) })
             .sorted(by: { ($0.nextRunAt ?? .distantFuture) < ($1.nextRunAt ?? .distantFuture) }).first,
            let trigger = plan.effectiveTrigger(at: now) { return .generate(plan, trigger) }
         guard modelAvailable, state.privacy.cloudUseEnabled else { return nil }
+        for plan in state.reviewSchedules {
+            guard let last = plan.recoveryTarget(in: state, at: now) else { continue }
+            // A recovery only consumes saved daily reviews. Do not silently re-create removed days.
+            let gaps = PeriodReviewFromDaily.gaps(in: state, period: last.period, now: now)
+            if gaps.reviewedDayCount > 0 && !gaps.hasActionableGaps { return .recover(last, plan) }
+        }
         for report in state.weeklyReports where report.canRefine(at: now) {
             if let plan = state.reviewSchedules.first(where: {
                 $0.id == report.scheduleID && $0.lastReportID == report.id && $0.isEnabled && $0.useModel

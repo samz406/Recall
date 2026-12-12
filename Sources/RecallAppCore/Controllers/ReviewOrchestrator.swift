@@ -113,6 +113,17 @@ extension RecallAppModel {
     package func generateWeeklyReview(period: ReviewPeriod, template: ReviewTemplate, scope: ReviewScope,
                               replacing: UUID? = nil, schedule: ReviewSchedule? = nil, isRetry: Bool = false,
                               requiredReportID: UUID? = nil) {
+        let now = Date.now
+        let recovery = schedule?.recoveryTarget(in: state, at: now)
+        if let schedule {
+            guard state.reviewSchedules.contains(schedule) else { return }
+            if let recovery {
+                guard recovery.id == replacing, recovery.period == period else { return }
+            } else {
+                guard schedule.isDue(at: now), let trigger = schedule.effectiveTrigger(at: now),
+                      schedule.period(at: trigger) == period else { return }
+            }
+        }
         let versionKey = WeeklyReport.versionKey(period: period, template: template, scope: scope)
         let originalKey = weeklyOriginalVersionKey(requiredReportID)
         if requiredReportID != nil, originalKey == nil { return }
@@ -137,7 +148,7 @@ extension RecallAppModel {
             self?.generateWeeklyReview(period: period, template: template, scope: scope, replacing: replacing,
                 isRetry: true, requiredReportID: requiredReportID)
         })
-        let scheduledTrigger = schedule?.effectiveTrigger(at: .now)
+        let scheduledTrigger = recovery?.scheduledFor ?? schedule?.effectiveTrigger(at: now)
         weeklyReviewStatusID = taskID
         weeklyReviewMetrics = nil
         weeklyReviewTask = Task {
@@ -167,6 +178,14 @@ extension RecallAppModel {
                 updateReviewTask(taskID, progress: ReviewGenerationProgress(.preparing, detail: "正在读取所选日期的已保存回顾。"))
                 let dailyState = try await LocalOperation.run(stage: "读取每日回顾") { await modelStore.snapshot() }
                 guard dailyReviewResponderOverride != nil || dailyState.llmConfiguration == configuration else { throw ModelReviewError.changed }
+                if let schedule {
+                    guard dailyState.reviewSchedules.contains(schedule) else { throw WeeklyReviewError.changedSources }
+                    if let recovery {
+                        let gaps = PeriodReviewFromDaily.gaps(in: dailyState, period: period)
+                        guard schedule.recoveryTarget(in: dailyState, at: .now)?.id == recovery.id,
+                              gaps.reviewedDayCount > 0, !gaps.hasActionableGaps else { throw WeeklyReviewError.changedSources }
+                    }
+                }
                 let preparationWaitMs = Int(Date.now.timeIntervalSince(preparationStarted) * 1000)
                 try Task.checkCancellation()
                 let topicKeys: Set<String>? = scope.useSelectedTopics
@@ -233,7 +252,7 @@ extension RecallAppModel {
                         "共 \(metrics.sourceCount) 天 · \(metrics.documentCount) 项 · 模型请求 \(metrics.modelCalls) 次 · 模型等待 \(max(1, metrics.modelMilliseconds / 1000)) 秒 · 本地读取 \(metrics.readMilliseconds) 毫秒 · 核对 \(metrics.checkMilliseconds) 毫秒 · 本地等待 \(metrics.sourceWaitMilliseconds) 毫秒 · 保存共 \(metrics.saveMilliseconds) 毫秒（排队 \(saveQueueMs) · 来源校验 \(outcome.metrics.sourceCheckMilliseconds) · 编码 \(outcome.metrics.encodeMilliseconds) · 写入 \(outcome.metrics.writeMilliseconds) · 界面刷新 \(publishMs)）",
                         "\(metrics.sourceCount) days · \(metrics.documentCount) items · \(metrics.modelCalls) model requests · Model \(max(1, metrics.modelMilliseconds / 1000))s · Read \(metrics.readMilliseconds)ms · Check \(metrics.checkMilliseconds)ms · Local wait \(metrics.sourceWaitMilliseconds)ms · Save total \(metrics.saveMilliseconds)ms (queue \(saveQueueMs) · sources \(outcome.metrics.sourceCheckMilliseconds) · encode \(outcome.metrics.encodeMilliseconds) · write \(outcome.metrics.writeMilliseconds) · UI \(publishMs))"))
                 weeklyReviewMessage = nil
-                if !Task.isCancelled, let schedule, schedule.notifyWhenReady, !saved.refinementPending, !saved.digestRows.isEmpty {
+                if !Task.isCancelled, recovery == nil, let schedule, schedule.notifyWhenReady, !saved.refinementPending, !saved.digestRows.isEmpty {
                     let notice = AttentionNotice(kind: .periodReview, title: RecallLocalization.both("周期回顾已整理好", "Period review ready"),
                                                  body: saved.period.label, weeklyReportID: saved.id)
                     if await admitAttention(notice) {
@@ -245,7 +264,7 @@ extension RecallAppModel {
                 finishTask(taskID, state: .cancelled, message: "已取消，已有回顾保持不变")
                 weeklyReviewMessage = nil
                 if let schedule {
-                    do { try await store.deferReviewSchedule(schedule, noEvidence: true); state = await store.snapshot() }
+                    do { try await store.deferReviewSchedule(schedule, noEvidence: true, recoveringID: recovery?.id); state = await store.snapshot() }
                     catch { recordError(error, source: "WeeklyReview", message: "记录本期取消状态失败") }
                 }
             } catch {
@@ -275,7 +294,7 @@ extension RecallAppModel {
                     case .noEvidence, .noWorkScope, .invalidPeriod, .noReadableContent: skip = true
                     default: skip = false
                     }
-                    do { try await store.deferReviewSchedule(schedule, noEvidence: skip); state = await store.snapshot() }
+                    do { try await store.deferReviewSchedule(schedule, noEvidence: skip, recoveringID: recovery?.id); state = await store.snapshot() }
                     catch { recordError(error, source: "WeeklyReview", message: "保存回顾重试状态失败") }
                 }
             }
@@ -399,7 +418,8 @@ extension RecallAppModel {
     }
 
     func runDueWeeklySchedule() {
-        guard !isGeneratingWeeklyReview, !isGeneratingDailySummary, pendingPeriodReview == nil,
+        guard !isGeneratingWeeklyReview, !isGeneratingDailySummary, generatingTopicID == nil,
+              pendingPeriodReview == nil, queuedWeeklyReviews.isEmpty,
               let work = WeeklyReviewWork.next(in: state, at: .now, modelAvailable: dailyReviewResponderOverride != nil || dailySummaryResponder() != nil) else { return }
         switch work {
         case .generate(let schedule, let trigger):
@@ -437,6 +457,9 @@ extension RecallAppModel {
             }
             generateWeeklyReview(period: period, template: schedule.template, scope: schedule.scope,
                 replacing: report?.id, schedule: schedule)
+        case .recover(let report, let schedule):
+            generateWeeklyReview(period: report.period, template: report.template, scope: report.scope,
+                replacing: report.id, schedule: schedule, requiredReportID: report.id)
         case .refine(let report, let schedule):
             Task {
                 do { try await store.stopLegacyReviewRefinement(report, schedule: schedule); state = await store.snapshot() }
