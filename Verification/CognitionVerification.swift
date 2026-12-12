@@ -1462,7 +1462,7 @@ enum CognitionVerification {
         let now = Date(timeIntervalSince1970: 1_796_500_000)
         let topic = Topic(title: "合成检索试验", lifecycle: .dormant, createdAt: makeDay(20, from: now), lastEventAt: makeDay(1, from: now))
         let records = (1...6).map { day in
-            makeCapture(createdAt: makeDay(day, from: now), text: "第\\(day)组检索对照出现了不同的耗时结果。")
+            makeCapture(createdAt: makeDay(day, from: now), text: "第\(day)组检索对照出现了不同的耗时结果。")
         }
         var sample = RecallState(captures: records)
         sample.cognition.settings.enabled = true
@@ -1470,10 +1470,10 @@ enum CognitionVerification {
         let evidence = try records.map { try makeEvidence(capture: $0, in: sample) }
         func signal(_ index: Int, _ kind: CognitiveSignal.Kind) -> CognitiveSignal {
             let pair = [evidence[0], evidence[index]]
-            return CognitiveSignal(kind: kind, subjectKey: "case-\\(index)", headline: "合成检索试验",
+            return CognitiveSignal(kind: kind, subjectKey: "case-\(index)", headline: "合成检索试验",
                 body: "两次结果不同", question: "哪些条件决定了本次结果能否复现？", whyShown: "两天的对比",
                 evidence: pair, topicIDs: [topic.id], score: Double(index),
-                inputStamp: CognitionDetectors.inputStamp(for: pair.map(\\.captureID), in: sample),
+                inputStamp: CognitionDetectors.inputStamp(for: pair.map(\.captureID), in: sample),
                 createdAt: now, expiresAt: now.addingTimeInterval(10 * 86_400))
         }
         let principle = signal(5, .principleCandidate)
@@ -1484,7 +1484,7 @@ enum CognitionVerification {
         try expect(ThinkingDigest.quality(weak, now: now) < ThinkingDigest.threshold, "重复引用和泛泛问题不应入选")
         sample.cognition.signals = eligible + [duplicate, principle, weak]
         let selected = ThinkingDigest.selection(in: sample, now: now)
-        try expect(selected.count == 3 && Set(selected.map(\\.inputStamp)).count == 3, "精选应按证据去重且最多三条")
+        try expect(selected.count == 3 && Set(selected.map(\.inputStamp)).count == 3, "精选应按证据去重且最多三条")
         try expect(!selected.contains(principle) && ThinkingDigest.selection(in: sample, principles: true, now: now) == [principle],
                    "个人偏好应在关于我单独核对")
         var changed = sample
@@ -1501,7 +1501,7 @@ enum CognitionVerification {
             evidenceIDs: [records[0].id], occurredAt: records[0].createdAt, category: "work")
         sample.dailySummaries = [makeSummary(day: records[0].createdAt, entries: [progress], captures: [records[0]])]
         let history = ThinkingHistory(in: sample, now: now)
-        try expect(history.followUps(for: stance).map(\\.captureID) == [records[0].id] && history.review(for: stance) == nil,
+        try expect(history.followUps(for: stance).map(\.captureID) == [records[0].id] && history.review(for: stance) == nil,
                    "同主题进展只能作为线索")
         changed = sample; changed.dailySummaries[0].ledger[0].ownedByUser = false
         try expect(ThinkingHistory(in: changed, now: now).followUps(for: stance).isEmpty, "他人材料不应作为本人进展")

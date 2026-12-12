@@ -40,8 +40,8 @@ struct ThinkingJournal: View {
                         Text(thread.question).font(.body.weight(.medium))
                         let count = thread.mentionDays.count
                         let date = (thread.lastMentionDate ?? thread.updatedAt).formatted(date: .abbreviated, time: .omitted)
-                        Text(thread.resolution ?? t("最近提及 \\(date) · 共 \\(count) 天 · \\(thread.state.title)",
-                                                   "Last mentioned \\(date) · \\(count) days · \\(thread.state.title)"))
+                        Text(thread.resolution ?? t("最近提及 \(date) · 共 \(count) 天 · \(thread.state.title)",
+                                                   "Last mentioned \(date) · \(count) days · \(thread.state.title)"))
                             .lineLimit(2).font(.caption).foregroundStyle(RecallPalette.secondary)
                     }
                 }
@@ -75,9 +75,9 @@ struct ThinkingJournal: View {
             }
             HStack {
                 Button(t("接着聊", "Continue in Ask")) {
-                    let context = (ordered.suffix(3).map(\.quote) + related.suffix(2).map(\.statement)).joined(separator: "\\n")
+                    let context = (ordered.suffix(3).map(\.quote) + related.suffix(2).map(\.statement)).joined(separator: "\n")
                     model.openAskWithPrompt(t("请回顾这个问题的变化，区分已有结论和待验证的猜想，提出下一步。", "Trace this question, separate conclusions from hypotheses and suggest a next step.")
-                        + "\\n" + thread.question + "\\n" + context + "\\n" + (thread.resolution ?? ""))
+                        + "\n" + thread.question + "\n" + context + "\n" + (thread.resolution ?? ""))
                 }
                 if thread.isActiveOpen() {
                     Button(t("记下结论", "Record conclusion")) { compose(.answerThread(thread)) }
@@ -167,9 +167,9 @@ struct ThinkingJournal: View {
                         .buttonStyle(.borderedProminent)
                 }
                 Button(t("找找反例", "Look for counterexamples")) {
-                    let context = ([stance.statement] + later.suffix(3).map(\.quote)).joined(separator: "\\n")
+                    let context = ([stance.statement] + later.suffix(3).map(\.quote)).joined(separator: "\n")
                     model.openAskWithPrompt(t("对照当初判断和后续记录，找出支持证据、反例和缺失信息。证据不足时保留判断。", "Compare the judgment and later notes. Identify support, counterexamples and gaps without assuming a verdict.")
-                        + "\\n" + context, topicID: stance.topicID.map { "topic:\\($0.uuidString)" })
+                        + "\n" + context, topicID: stance.topicID.map { "topic:\($0.uuidString)" })
                 }
             }.controlSize(.small)
         }.frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 8)
