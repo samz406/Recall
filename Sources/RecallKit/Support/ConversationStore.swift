@@ -351,27 +351,36 @@ struct ConversationArchive: Codable, Sendable {
 
     mutating func rewriteTopicID(from oldTopicID: String, to newTopicID: String) {
         guard oldTopicID != newTopicID else { return }
-        let oldScope = Self.topicScope(oldTopicID)
-        let newScope = Self.topicScope(newTopicID)
-        var changed = false
-        for index in threads.indices where threads[index].topicID == oldTopicID {
-            threads[index].topicID = newTopicID
-            changed = true
+        _ = rewriteTopicIDs([oldTopicID: newTopicID])
+    }
+
+    /// All replacements map legacy keys to stable IDs, never to another legacy key.
+    mutating func rewriteTopicIDs(_ replacements: [String: String]) -> (changed: Bool, threads: Set<UUID>) {
+        guard !replacements.isEmpty else { return (false, []) }
+        var updated = Set<UUID>()
+        for index in threads.indices {
+            guard let old = threads[index].topicID, let new = replacements[old] else { continue }
+            threads[index].topicID = new
+            updated.insert(threads[index].id)
         }
-        if let activeID = activeThreadByScope.removeValue(forKey: oldScope) {
-            if activeThreadByScope[newScope] == nil {
-                activeThreadByScope[newScope] = activeID
+        var changed = !updated.isEmpty
+        for old in replacements.keys.sorted() {
+            guard let new = replacements[old] else { continue }
+            let oldScope = Self.topicScope(old)
+            let newScope = Self.topicScope(new)
+            if let activeID = activeThreadByScope.removeValue(forKey: oldScope) {
+                if activeThreadByScope[newScope] == nil {
+                    activeThreadByScope[newScope] = activeID
+                }
+                changed = true
             }
-            changed = true
+            if activeScope == oldScope {
+                activeScope = newScope
+                changed = true
+            }
         }
-        if activeScope == oldScope {
-            activeScope = newScope
-            changed = true
-        }
-        if changed {
-            scopes.removeValue(forKey: oldScope)
-            syncLegacyScopes()
-        }
+        if changed { syncLegacyScopes() }
+        return (changed, updated)
     }
 
     func currentCitations() -> [UUID] {

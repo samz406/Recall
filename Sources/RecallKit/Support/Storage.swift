@@ -1454,41 +1454,97 @@ public actor FileMemoryStore {
         return true
     }
 
-    /// 新建项目（只是分组容器，没有自己的事件）。
-    @discardableResult
-    public func createProject(title: String) throws -> Topic? {
-        let name = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !name.isEmpty else { return nil }
-        let before = state
-        var registry = state.topicRegistry
-        if let existing = registry.topics.first(where: { $0.isProject && DailyKnowledgeEngine.topicKey($0.title) == DailyKnowledgeEngine.topicKey(name) }) {
-            return existing
-        }
-        let project = Topic(title: name, isProject: true)
-        registry.upsert(project)
-        state.topicRegistry = registry
-        do { try persistReviewState() } catch { state = before; throw error }
-        return project
+    public enum ProjectDestination: Sendable {
+        case named(String)
+        case existing(String)
+        case ungrouped
     }
 
-    /// 设置主题所属项目；parentID 传 nil 表示移出项目。
-    public func setTopicParent(topicID: String, parentID: String?) throws {
-        let before = state
-        guard let target = ensureRegisteredTopic(id: topicID) else {
-            state = before
-            return
-        }
-        let parentUUID = parentID.flatMap { parent -> UUID? in
-            let value = state.topicRegistry.canonicalID(parent)
-            return UUID(uuidString: value.hasPrefix("topic:") ? String(value.dropFirst("topic:".count)) : value)
-        }
+    /// Stage the entire selection before writing. A stale selection or a failed
+    /// generation check must not create an empty project or move a subset.
+    public func organizeProject(_ destination: ProjectDestination, topicIDs: [String]) throws
+        -> (project: Topic?, state: RecallState) {
+        try Task.checkCancellation()
         var registry = state.topicRegistry
-        guard registry.setParent(parentUUID, of: target.id) else {
-            state = before
-            throw WeeklyReviewError.changedSources
+        let project: Topic?
+        switch destination {
+        case .named(let title):
+            let name = title.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !name.isEmpty else { throw CocoaError(.fileWriteInvalidFileName) }
+            let key = DailyKnowledgeEngine.topicKey(name)
+            if let existing = registry.topics.first(where: { $0.isProject && DailyKnowledgeEngine.topicKey($0.title) == key }) {
+                project = existing
+            } else {
+                let created = Topic(title: name, isProject: true)
+                registry.upsert(created)
+                project = created
+            }
+        case .existing(let id):
+            guard let existing = registry.resolvedTopic(id: id), existing.isProject, existing.parentID == nil else {
+                throw WeeklyReviewError.changedSources
+            }
+            project = existing
+        case .ungrouped:
+            project = nil
+        }
+
+        var seen = Set<String>()
+        var titles: [String: String]?
+        var rewrites: [String: String] = [:]
+        for id in topicIDs where seen.insert(id).inserted {
+            try Task.checkCancellation()
+            let target: Topic
+            if let resolved = registry.resolvedTopic(id: id) {
+                target = resolved
+            } else {
+                // Manual or legacy topics may not have a registry row yet. Build
+                // the live lookup once for the batch and never trust stale titles.
+                if titles == nil {
+                    let files = MatterMemoryEngine().files(in: state)
+                    titles = Dictionary(files.map { ($0.id, $0.title) }, uniquingKeysWith: { first, _ in first })
+                }
+                guard let title = titles?[id], !title.isEmpty else { throw WeeklyReviewError.changedSources }
+                target = registry.resolveOrCreate(name: title)
+            }
+            guard !target.isProject else { throw WeeklyReviewError.changedSources }
+            if id.hasPrefix("topic:"), UUID(uuidString: String(id.dropFirst("topic:".count))) == nil {
+                registry.legacyAliases[id] = target.id
+                rewrites[id] = "topic:" + target.id.uuidString
+            }
+            if target.parentID != project?.id, !registry.setParent(project?.id, of: target.id) {
+                throw WeeklyReviewError.changedSources
+            }
+        }
+        guard registry != state.topicRegistry else { return (project, state) }
+        guard pendingLegacyCredential == nil, let db = archiveStore else { throw CredentialError.unavailable }
+
+        var conversations = conversationArchive
+        let migration = conversations.rewriteTopicIDs(rewrites)
+        let updatedConversations = migration.changed ? conversations : nil
+        try ArchiveReliability.exclusive(storage) {
+            try Task.checkCancellation()
+            lastCommittedWriteGeneration = try db.saveProjectGrouping(
+                registry, conversations: updatedConversations, changedThreads: migration.threads,
+                expectedGeneration: lastCommittedWriteGeneration
+            )
         }
         state.topicRegistry = registry
-        do { try persistReviewState() } catch { state = before; throw error }
+        committedState?.topicRegistry = registry
+        if let updatedConversations { conversationArchive = updatedConversations }
+        chatAnalysis = nil
+        archiveRevision &+= 1
+        backupPending = true
+        return (project, state)
+    }
+
+    @discardableResult
+    public func createProject(title: String) throws -> Topic? {
+        guard !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        return try organizeProject(.named(title), topicIDs: []).project
+    }
+
+    public func setTopicParent(topicID: String, parentID: String?) throws {
+        _ = try organizeProject(parentID.map(ProjectDestination.existing) ?? .ungrouped, topicIDs: [topicID])
     }
 
     /// 删除项目：子主题回到顶层，不删除主题本身。

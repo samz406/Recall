@@ -985,40 +985,33 @@ package final class RecallAppModel: ObservableObject {
     }
 
     func createProject(named name: String, moving file: MatterFile?) async {
-        await createProject(named: name, moving: file.map { [$0] } ?? [])
-    }
-
-    func createProject(named name: String, moving files: [MatterFile]) async {
-        do {
-            guard let project = try await store.createProject(title: name) else { return }
-            let projectID = "topic:" + project.id.uuidString
-            for file in files {
-                try await store.setTopicParent(topicID: file.id, parentID: projectID)
-            }
-            state = await store.snapshot()
-            applyTopicOverlayInPlace()
-            noticeMessage = files.isEmpty
-                ? RecallLocalization.both("已创建项目“\(project.title)”。", "Created project “\(project.title)”.")
-                : RecallLocalization.both("已归入项目“\(project.title)”。", "Moved to project “\(project.title)”.")
-        } catch { recordError(error, source: "Memory", message: "新建项目失败") }
+        _ = await organizeProject(.named(name), files: file.map { [$0] } ?? [])
     }
 
     func assignProject(_ projectID: String?, to file: MatterFile) async {
-        await assignProject(projectID, to: [file])
+        let destination = projectID.map(FileMemoryStore.ProjectDestination.existing) ?? .ungrouped
+        _ = await organizeProject(destination, files: [file])
     }
 
-    func assignProject(_ projectID: String?, to files: [MatterFile]) async {
-        guard !files.isEmpty else { return }
+    func organizeProject(_ destination: FileMemoryStore.ProjectDestination, files: [MatterFile]) async -> Bool {
         do {
-            for file in files {
-                try await store.setTopicParent(topicID: file.id, parentID: projectID)
+            let result = try await store.organizeProject(destination, topicIDs: files.map(\.id))
+            // The list groups by registry. No event, completion or source index changed.
+            state = result.state
+            if let project = result.project {
+                noticeMessage = files.isEmpty
+                    ? RecallLocalization.both("已创建项目“\(project.title)”。", "Created project “\(project.title)”.")
+                    : RecallLocalization.both("已归入项目“\(project.title)”。", "Moved to project “\(project.title)”.")
+            } else {
+                noticeMessage = RecallLocalization.both("已从项目中移出。", "Removed from project.")
             }
-            state = await store.snapshot()
-            applyTopicOverlayInPlace()
-            noticeMessage = projectID == nil
-                ? RecallLocalization.both("已从项目中移出。", "Removed from project.")
-                : RecallLocalization.both("已更新所属项目。", "Updated project.")
-        } catch { recordError(error, source: "Memory", message: "设置所属项目失败") }
+            return true
+        } catch is CancellationError {
+            return false
+        } catch {
+            recordError(error, source: "Memory", message: "项目调整未保存，请重新核对所选主题和目标项目")
+            return false
+        }
     }
 
     @discardableResult

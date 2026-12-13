@@ -6,7 +6,9 @@ struct TopicProjectPreview: View {
     @Environment(\.dismiss) private var dismiss
     let suggestion: TopicListPresentation.ProjectClusterSuggestion
     @State private var selection: Set<String> = []
-    @State private var saving = false
+    @State private var saveTask: Task<Void, Never>?
+    @State private var cancelling = false
+    private var saving: Bool { saveTask != nil }
     @State private var failed = false
 
     var body: some View {
@@ -26,32 +28,46 @@ struct TopicProjectPreview: View {
                         }
                     }
                 }.frame(maxWidth: .infinity, alignment: .leading)
+            }.disabled(saving)
+            if saving {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text(cancelling ? "正在取消…" : "正在归入 \(selection.count) 个主题…").foregroundStyle(.secondary)
+                }
+            } else if failed {
+                Text("本次归入未保存。请核对项目和所选主题后重试。").foregroundStyle(RecallPalette.warning)
             }
-            if failed { Text("部分主题未能归入，请核对项目后重试。").foregroundStyle(RecallPalette.warning) }
             HStack {
-                Button("全选") { selection = Set(suggestion.files.map(\.id)) }
-                Button("清空") { selection.removeAll() }
+                Button("全选") { selection = Set(suggestion.files.map(\.id)) }.disabled(saving)
+                Button("清空") { selection.removeAll() }.disabled(saving)
                 Spacer()
-                Button("取消") { dismiss() }
-                Button("归入 \(selection.count) 个主题") {
-                    let files = suggestion.files.filter { selection.contains($0.id) }
-                    saving = true
-                    Task {
-                        if let id = suggestion.existingProjectID {
-                            await model.assignProject("topic:" + id.uuidString, to: files)
-                        } else {
-                            await model.createProject(named: suggestion.suggestedProjectTitle, moving: files)
-                        }
-                        let registry = model.state.topicRegistry
-                        let project = registry.topics.first { $0.isProject && $0.title == suggestion.suggestedProjectTitle }
-                        saving = false
-                        if let project, files.allSatisfy({ registry.resolvedTopic(for: $0)?.parentID == project.id }) {
-                            dismiss()
-                        } else { failed = true }
+                Button("取消") {
+                    if let saveTask {
+                        cancelling = true
+                        saveTask.cancel()
+                    } else {
+                        dismiss()
                     }
-                }.buttonStyle(.borderedProminent).disabled(selection.isEmpty)
+                }.disabled(cancelling)
+                Button("归入 \(selection.count) 个主题") {
+                    guard !saving else { return }
+                    let files = suggestion.files.filter { selection.contains($0.id) }
+                    let destination: FileMemoryStore.ProjectDestination
+                    if let id = suggestion.existingProjectID {
+                        destination = .existing("topic:" + id.uuidString)
+                    } else {
+                        destination = .named(suggestion.suggestedProjectTitle)
+                    }
+                    failed = false
+                    saveTask = Task {
+                        let saved = await model.organizeProject(destination, files: files)
+                        saveTask = nil
+                        cancelling = false
+                        if saved { dismiss() } else { failed = !Task.isCancelled }
+                    }
+                }.buttonStyle(.borderedProminent).disabled(saving || selection.isEmpty)
             }
-        }.padding(24).frame(width: 500, height: 410).disabled(saving).interactiveDismissDisabled(saving)
+        }.padding(24).frame(width: 500, height: 410).interactiveDismissDisabled(saving)
     }
 }
 

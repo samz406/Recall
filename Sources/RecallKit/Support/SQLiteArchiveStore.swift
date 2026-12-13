@@ -803,6 +803,30 @@ public final class SQLiteArchiveStore: @unchecked Sendable {
         }
     }
 
+    /// Project membership lives in a single KV entry. Legacy topic migrations also
+    /// update the affected thread headers, without rewriting conversation messages.
+    func saveProjectGrouping(
+        _ registry: TopicRegistry,
+        conversations: ConversationArchive?,
+        changedThreads: Set<UUID>,
+        expectedGeneration: Int64
+    ) throws -> Int64 {
+        lock.lock()
+        defer { lock.unlock() }
+        return try performWriteTransactionUnlocked(expectedGeneration: expectedGeneration, bumpCaptureRevision: false, purgeWAL: false) {
+            try Task.checkCancellation()
+            try upsertKVUnlocked("topic_registry", value: registry)
+            if let conversations {
+                try writeConversationMetaUnlocked(conversations)
+                for thread in conversations.threads where changedThreads.contains(thread.id) {
+                    let header = try encodeThreadHeaderUnlocked(thread)
+                    try stepUnlocked("UPDATE conversation_threads SET payload = ? WHERE thread_id = ?;",
+                                     [.blob(header), .text(thread.id.uuidString)])
+                }
+            }
+        }
+    }
+
     public func saveReviewSchedule(
         _ schedule: ReviewSchedule,
         expectedGeneration: Int64
@@ -1589,7 +1613,24 @@ public final class SQLiteArchiveStore: @unchecked Sendable {
         try stepUnlocked("INSERT OR REPLACE INTO \(table)(\(keyCol), payload) VALUES (?, ?);", [.text(key), .blob(blob)])
     }
 
-    private func writeConversationArchiveUnlocked(_ archive: ConversationArchive) throws {
+    private func encodeThreadHeaderUnlocked(_ thread: ConversationArchive.Thread) throws -> Data {
+        let header = ConversationThreadHeader(
+            id: thread.id,
+            title: thread.title,
+            customTitle: thread.customTitle,
+            isPinned: thread.isPinned,
+            topicID: thread.topicID,
+            recentDays: thread.recentDays,
+            lastCitedSourceIDs: thread.lastCitedSourceIDs,
+            conversationSummary: thread.conversationSummary,
+            coveredMessageCount: thread.coveredMessageCount,
+            createdAt: thread.createdAt,
+            updatedAt: thread.updatedAt
+        )
+        return try encoder.encode(header)
+    }
+
+    private func writeConversationMetaUnlocked(_ archive: ConversationArchive) throws {
         let meta = ConversationMeta(
             activeThreadID: archive.activeThreadID,
             activeScope: archive.activeScope,
@@ -1597,24 +1638,15 @@ public final class SQLiteArchiveStore: @unchecked Sendable {
             activeThreadByScope: archive.activeThreadByScope
         )
         try upsertKVUnlocked("conversation_meta", value: meta)
+    }
+
+    private func writeConversationArchiveUnlocked(_ archive: ConversationArchive) throws {
+        try writeConversationMetaUnlocked(archive)
 
         try executeUnlocked("DELETE FROM conversation_messages;")
         try executeUnlocked("DELETE FROM conversation_threads;")
         for (idx, thread) in archive.threads.enumerated() {
-            let header = ConversationThreadHeader(
-                id: thread.id,
-                title: thread.title,
-                customTitle: thread.customTitle,
-                isPinned: thread.isPinned,
-                topicID: thread.topicID,
-                recentDays: thread.recentDays,
-                lastCitedSourceIDs: thread.lastCitedSourceIDs,
-                conversationSummary: thread.conversationSummary,
-                coveredMessageCount: thread.coveredMessageCount,
-                createdAt: thread.createdAt,
-                updatedAt: thread.updatedAt
-            )
-            let headerBlob = try encoder.encode(header)
+            let headerBlob = try encodeThreadHeaderUnlocked(thread)
             try stepUnlocked(
                 "INSERT INTO conversation_threads(thread_id, ordinal, is_active, payload) VALUES (?, ?, ?, ?);",
                 [.text(thread.id.uuidString), .int(Int64(idx)), .int(thread.id == archive.activeThreadID ? 1 : 0), .blob(headerBlob)]

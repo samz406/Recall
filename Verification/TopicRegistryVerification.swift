@@ -17,9 +17,10 @@ enum TopicRegistryVerification {
         try lifecycleFollowsEvidenceAndUserMark()
         try await deletingTopicKeepsRecords()
         try await projectGrouping()
+        try await batchProjectGrouping()
         try await renameShelveAndAutoWake()
         try await promotionGateDemotesEphemeralBrowsingAndAutoPromotes()
-        print("PASS: 10 topic registry scenarios (alias mapping, renamed topic stays one, stable identity, idempotent migration, review sync, lifecycle, deletion keeps records, project grouping, rename/shelve/auto-wake, promotion gate)")
+        print("PASS: 11 topic registry scenarios (alias mapping, renamed topic stays one, stable identity, idempotent migration, review sync, lifecycle, deletion keeps records, project grouping, rename/shelve/auto-wake, promotion gate)")
     }
 
     private static func aliasesMapToCanonicalKey() throws {
@@ -211,6 +212,70 @@ enum TopicRegistryVerification {
         try expect(registry.topic(id: project.id) == nil, "项目应被删除")
         try expect(registry.topic(id: topic.id)?.parentID == nil, "删除项目后子主题应回到顶层")
         try expect(registry.topic(id: topic.id) != nil, "删除项目不应删除主题")
+    }
+
+    private static func batchProjectGrouping() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("recall-group-batch-" + UUID().uuidString)
+        let storage = try RecallStorage(rootURL: root)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try verificationStore(storage: storage, deferMaintenance: true)
+        let titles = ["合成导览", "合成路线", "合成票务", "合成布展", "合成灯光", "合成展品"]
+        let now = Date.now
+        for title in titles {
+            _ = try await store.addManualMatter(ManualMatterNote(title: title, detail: "合成进展 " + title,
+                status: .progressed, eventAt: now), now: now)
+        }
+        let before = await store.snapshot()
+        let files = MatterMemoryEngine().files(in: before)
+        let selected = files.filter { titles.prefix(5).contains($0.title) }
+        guard selected.count == 5, let first = selected.first, let other = files.first(where: { $0.title == titles.last }) else {
+            throw Failure(message: "批量分组夹具缺少主题")
+        }
+        let ids = selected.map(\.id)
+        let session = try await store.startNewConversation(topicID: first.id)
+        func disk() throws -> SQLiteArchiveLoadResult {
+            try SQLiteArchiveStore(databaseURL: storage.primaryDatabaseURL, readOnly: true).loadState()
+        }
+
+        let initial = try disk()
+        let batch = try await store.organizeProject(.named("合成展览"), topicIDs: ids + [first.id])
+        guard let project = batch.project else { throw Failure(message: "缺少批量创建的项目") }
+        let saved = try disk()
+        try expect(saved.writeGeneration == initial.writeGeneration + 1, "建项目并归入五个主题应只提交一次")
+        try expect(saved.captureRevision == initial.captureRevision && saved.state.captures == initial.state.captures,
+                   "归入项目不能重写或更改原始记录")
+        let registry = saved.state.topicRegistry
+        try expect(selected.allSatisfy { registry.resolvedTopic(for: $0)?.parentID == project.id },
+                   "全部勾选主题须在同一事务中归入项目")
+        try expect(registry.resolvedTopic(for: other)?.parentID == nil, "未勾选的主题应原样保留")
+        let oldID = first.id
+        let active = await store.activeConversationState()
+        try expect(active.sessionID == session && active.topicID == registry.canonicalID(oldID), "归入后原会话应指向稳定主题")
+
+        let parent = "topic:" + project.id.uuidString
+        _ = try await store.organizeProject(.existing(parent), topicIDs: ids)
+        let noop = try disk()
+        try expect(noop.writeGeneration == saved.writeGeneration, "重复归入不应产生写入")
+        do {
+            _ = try await store.organizeProject(.named("不得残留"), topicIDs: [first.id, "topic:" + UUID().uuidString])
+            throw Failure(message: "过期选择应整批拒绝")
+        } catch WeeklyReviewError.changedSources {}
+        let failed = try disk()
+        let current = await store.snapshot()
+        try expect(failed.writeGeneration == saved.writeGeneration && current.topicRegistry == batch.state.topicRegistry,
+                   "失败不能留下空项目、部分归入或内存状态变化")
+
+        _ = try await store.organizeProject(.ungrouped, topicIDs: ids)
+        let removed = try disk()
+        try expect(removed.writeGeneration == saved.writeGeneration + 1 && removed.state.topicRegistry.children(of: project.id).isEmpty,
+                   "整批移出应只提交一次")
+        _ = try await store.organizeProject(.existing(parent), topicIDs: ids)
+        let assigned = try disk()
+        try expect(assigned.writeGeneration == removed.writeGeneration + 1 && assigned.state.topicRegistry.children(of: project.id).count == 5,
+                   "归入已有项目应只提交一次")
+        let reopened = try verificationStore(storage: storage, deferMaintenance: true)
+        let restored = await reopened.activeConversationState()
+        try expect(restored.sessionID == session && restored.topicID == registry.canonicalID(oldID), "重启后会话归属须保持一致")
     }
 
     /// 主题重命名、手动搁置（移出今天接着干）与后续新进展自动唤醒，以及手动记录主题直接归入项目。
