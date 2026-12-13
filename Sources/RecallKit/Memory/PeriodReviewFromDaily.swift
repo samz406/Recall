@@ -6,7 +6,7 @@ import Foundation
 /// review apply: every conclusion must cite a daily item and quote text that exists in it.
 public struct PeriodReviewFromDaily: Sendable {
     public init() {}
-    public static let synthesisVersion = 6
+    public static let synthesisVersion = 7
 
     public struct Row: Codable, Sendable {
         var id: String; var date: String; var project: String? = nil; var topic: String?; var category: String?; var kind: String; var status: String
@@ -396,7 +396,7 @@ public struct PeriodReviewFromDaily: Sendable {
         if let template {
             let emphasis: String
             switch template.kind {
-            case .personal: emphasis = "围绕真实的变化和经历，兼顾工作、生活、学习（category 为 work/personal/learning 或空都可写）；不要写人格评价或空泛感悟。"
+            case .personal: emphasis = "围绕真实的变化和经历，兼顾工作、生活、学习（category 为 work/personal/learning 或空都可写）；不要写人格评价或空泛感悟。overview 只讲最有意义的一两个变化，不枚举项目。detail 要能独立阅读，先写具体变化及影响，保留会改变结论的限制。技术回执、测试数量、提交哈希只留在依据，除非本身就是关键结果。相同功能跨日复用同一 feature；不同版本、已上线旧版与待发布新版保留区别。只有本人的原话能证明认知转变。将想法、已实践的行为、开发工具和实际使用工具明确分开。不得在感悟后机械补充缺少行动证据。"
             case .work: emphasis = "适合交给同事阅读的工作周报，写清具体交付、已验证的结果、当前阻碍；不要复述操作流水账。只写工作，生活和学习内容不写；所有输入均须依据 title、detail、quotes 重新判断；历史类别即使非 work，也不能据此漏掉实际工作。"
             case .project: emphasis = "突出项目从什么状态变成什么状态、已交付与尚未完成的部分；不把一次测试通过写成已上线。只写工作项目，生活和学习内容不写；所有输入均依据实际内容重新判断，历史标签不能限制项目进展的范围。"
             case .learning: emphasis = "说明实际读了什么、练习了什么、产出了什么；阅读与验证过的能力要分开，不能把阅读当作掌握。只写学习，工作和生活内容不写；所有输入均依据实际内容重新判断，不沿用可能错误的历史标签。"

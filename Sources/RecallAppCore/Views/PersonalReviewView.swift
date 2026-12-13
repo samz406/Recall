@@ -66,8 +66,21 @@ struct PersonalReviewView: View {
     }
 
     private func archive(_ lens: PersonalReviewLens) -> some View {
-        DisclosureGroup(RecallLocalization.both("认知与价值观档案", "Views and values")) {
-            if lens.profile.isEmpty {
+        DisclosureGroup(RecallLocalization.both("认知、行为与价值观档案", "Views, practice and values")) {
+            if !lens.practices.isEmpty {
+                DisclosureGroup(RecallLocalization.both("长期行为记录", "Practice history")) {
+                    ForEach(lens.practices) { entry in
+                        DisclosureGroup(entry.subject) {
+                            evidence(entry.actions)
+                            if !entry.counterexamples.isEmpty {
+                                Text(RecallLocalization.both("相反线索", "Contrary evidence")).font(.subheadline.bold())
+                                evidence(entry.counterexamples)
+                            }
+                        }.padding(.vertical, 4)
+                    }
+                }
+            }
+            if lens.profile.isEmpty && lens.practices.isEmpty {
                 Text(RecallLocalization.both("有明确的个人判断或原则后，会在这里按主题回看变化和实践。",
                                              "Your own views and principles will appear here with later practice."))
                     .font(.callout).foregroundStyle(RecallPalette.secondary)

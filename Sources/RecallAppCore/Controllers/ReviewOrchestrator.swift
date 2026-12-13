@@ -311,10 +311,25 @@ extension RecallAppModel {
         weeklyReviewMetrics = metrics
     }
 
-    package func weeklyMarkdownForExport(_ id: UUID) async -> String? {
+    func rateWeeklyItem(_ report: WeeklyReport, item: ReviewItem, rating: WeeklyRating?) async {
+        do {
+            try await store.rateWeeklyItem(reportID: report.id, itemID: item.id, rating: rating)
+            state = await store.snapshot()
+        } catch {
+            recordError(error, source: "WeeklyReview", message: "保存周回顾反馈失败")
+            noticeMessage = RecallLocalization.both("反馈未保存，请重试。", "Feedback was not saved. Try again.")
+        }
+    }
+
+    package func weeklyMarkdownForExport(_ id: UUID, full: Bool = false) async -> String? {
         let snapshot = await store.snapshot()
         guard let report = snapshot.weeklyReports.first(where: { $0.id == id && $0.isReadable }),
               WeeklyReviewEngine.sourcesUnchanged(report, in: snapshot) else { return nil }
+        if report.usesWeeklyBrief {
+            return await Task.detached(priority: .userInitiated) {
+                report.readingMarkdown(in: snapshot, full: full)
+            }.value
+        }
         let gaps = PeriodReviewFromDaily.gaps(in: snapshot, period: report.period)
         return gaps.headline + "\n\n" + report.markdown(in: snapshot)
     }

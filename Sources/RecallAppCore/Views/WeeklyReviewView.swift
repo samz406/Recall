@@ -785,6 +785,13 @@ struct WeeklyReviewView: View {
                     MarkdownDocumentView(markdown: edited).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
                         .font(.system(size: 15)).lineSpacing(7)
                     DisclosureGroup(RecallLocalization.text("查看自动整理的小结")) { reportSections(report, detail: detail).padding(.top, 12) }
+                } else if report.usesWeeklyBrief && !detail.hasNoBody {
+                    WeeklyBriefView(report: report) { row in
+                        reviewItem(row, report: report)
+                    }
+                    if let archived = report.modelCoverage?.archivedFragments, !archived.isEmpty {
+                        ArchivedFragmentsDisclosureView(fragments: archived)
+                    }
                 } else if detail.hasNoBody {
                     emptyBodyCard(report, detail: detail)
                 } else {
@@ -792,7 +799,15 @@ struct WeeklyReviewView: View {
                     reportSections(report, detail: detail)
                 }
                 if !detail.hasNoBody {
-                    relatedReviews(detail.relatedReviews)
+                    if report.usesWeeklyBrief {
+                        if !detail.relatedReviews.isEmpty {
+                            DisclosureGroup(RecallLocalization.both("对照以往回顾", "Compare earlier reviews")) {
+                                relatedReviews(detail.relatedReviews)
+                            }
+                        }
+                    } else {
+                        relatedReviews(detail.relatedReviews)
+                    }
                     SummaryFeedbackFooter(reportID: report.id) { .period(report) }
                 }
             }
@@ -1398,6 +1413,10 @@ private struct ReviewEditSheet: View {
 }
 
 private struct ReviewExportSheet: View {
+    @State private var full = false
+    @State private var preview = ""
+    @State private var renderedKey = ""
+    private var previewKey: String { "\(model.todayInputsRevision)|\(model.state.cognition.revision)|\(full)|\(reportID)" }
     @EnvironmentObject private var model: RecallAppModel
     @Environment(\.dismiss) private var dismiss
     let reportID: UUID
@@ -1407,22 +1426,37 @@ private struct ReviewExportSheet: View {
         VStack(alignment: .leading, spacing: 18) {
             HStack { Text(RecallLocalization.text("复制与导出")).font(.title2.bold()); Spacer(); Button(RecallLocalization.text("完成")) { dismiss() } }
             Text(RecallLocalization.text("下方就是将要输出的完整内容，可以先核对再用于工作汇报或分享。")) .foregroundStyle(RecallPalette.secondary)
+            if report?.usesWeeklyBrief == true {
+                Picker(RecallLocalization.both("内容", "Content"), selection: $full) {
+                    Text(RecallLocalization.both("核心摘要", "Highlights")).tag(false)
+                    Text(RecallLocalization.both("完整回顾", "Full review")).tag(true)
+                }.pickerStyle(.segmented).frame(maxWidth: 300)
+            }
             ScrollView {
-                MarkdownDocumentView(markdown: report?.markdown(in: model.state) ?? "来源已变化，请重新生成。").textSelection(.enabled)
-                    .font(.system(size: 16)).lineSpacing(6).frame(maxWidth: .infinity, alignment: .leading).padding(18)
+                if renderedKey == previewKey {
+                    MarkdownDocumentView(markdown: preview).textSelection(.enabled)
+                        .font(.system(size: 16)).lineSpacing(6).frame(maxWidth: .infinity, alignment: .leading).padding(18)
+                } else { ProgressView().controlSize(.small) }
             }.reviewSurface().clipped()
+            .task(id: previewKey) {
+                let token = previewKey
+                let content = await model.weeklyMarkdownForExport(reportID, full: full)
+                guard !Task.isCancelled, token == previewKey else { return }
+                preview = content ?? RecallLocalization.both("来源已变化，请重新生成。", "Sources changed. Regenerate this review.")
+                renderedKey = token
+            }
             if let message { Text(message).font(.callout).foregroundStyle(RecallPalette.secondary) }
             HStack {
                 Spacer()
                 Button(RecallLocalization.text("复制文字")) {
                     Task {
-                        if let content = await model.weeklyMarkdownForExport(reportID) {
+                        if let content = await model.weeklyMarkdownForExport(reportID, full: full), content == preview, renderedKey == previewKey {
                             NSPasteboard.general.clearContents(); NSPasteboard.general.setString(content, forType: .string)
                             message = "已复制。"
                         } else { message = "来源已变化，未能复制。请先重新生成。" }
                     }
-                }.disabled(report == nil)
-                Button(RecallLocalization.text("导出 Markdown")) { export() }.buttonStyle(.borderedProminent).disabled(report == nil)
+                }.disabled(report == nil || renderedKey != previewKey)
+                Button(RecallLocalization.text("导出 Markdown")) { export() }.buttonStyle(.borderedProminent).disabled(report == nil || renderedKey != previewKey)
             }
         }.padding(28).frame(width: 740, height: 620)
     }
@@ -1433,7 +1467,7 @@ private struct ReviewExportSheet: View {
         panel.begin { response in
             guard response == .OK, let url = panel.url else { return }
             Task { @MainActor in
-                guard let content = await model.weeklyMarkdownForExport(reportID) else { message = "来源已变化，请先重新生成。"; return }
+                guard let content = await model.weeklyMarkdownForExport(reportID, full: full), content == preview, renderedKey == previewKey else { message = "来源已变化，请先重新生成。"; return }
                 do { try content.write(to: url, atomically: true, encoding: .utf8); message = "文件已导出。" }
                 catch { model.logWeeklyExportFailure(error); message = "导出失败，请换一个位置重试。" }
             }

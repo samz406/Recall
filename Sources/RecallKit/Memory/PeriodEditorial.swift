@@ -21,6 +21,10 @@ public struct PeriodInterpretation: Codable, Hashable, Sendable {
     public var reason: String?
     public var priority: Int
     public var project: String?
+    /// Only identities corroborated by the daily ledger, never inferred from the generated prose.
+    var topic: String? = nil
+    var featureID: String? = nil
+    var matchedGoal: Bool? = nil
 }
 
 extension ReviewPeriod {
@@ -44,6 +48,7 @@ extension PeriodReviewFromDaily {
 
     struct EditorialGoal {
         let terms: Set<String>
+        let label: String
         let scope: MemoryScope
         let scopeID: String?
 
@@ -61,7 +66,7 @@ extension PeriodReviewFromDaily {
             }.map(\.id))
             return claims.compactMap { claim in
                 guard !claim.sourceIDs.isEmpty, Set(claim.sourceIDs).isSubset(of: live) else { return nil }
-                return Self(terms: ThinkingEvidence.terms(claim.content), scope: claim.scope, scopeID: claim.scopeID)
+                return Self(terms: ThinkingEvidence.terms(claim.content), label: PrivacyEngine().redact(claim.content), scope: claim.scope, scopeID: claim.scopeID)
             }
         }
     }
@@ -77,7 +82,7 @@ extension PeriodReviewFromDaily {
         }
         let stem = title
             .replacingOccurrences(of: #"^(?:我将|计划|实施|完成|推进|修复|决定|已完成)"#, with: "", options: .regularExpression)
-            .replacingOccurrences(of: #"(?:已完成|已解决|已修复|已提交|已发布|已上线|已切换|尚未完成|待实现|待处理|受阻|暂缓|已取消|完成|提交|上线|发布|优化中|进行中)+$"#,
+            .replacingOccurrences(of: #"(?:已完成|已解决|已修复|已提交|已发布生产|已发布|已上线|已切换|尚未完成|待实现|待处理|受阻|暂缓|已取消|完成|提交|上线|发布|优化中|进行中|已通过验收|验收通过|测试通过|已恢复|重新打开|再次受阻|仍受阻|已实现)+$"#,
                                   with: "", options: .regularExpression)
         guard stem.count >= 3, stem != project else { return nil }
         return stem
@@ -90,14 +95,15 @@ extension PeriodReviewFromDaily {
     private static func stateFor(_ row: Row) -> Interpretation.State {
         let text = row.title + " " + row.detail
         if row.status == "cancelled" || contains(text, ["已取消该事项", "决定取消计划", "放弃该方案"]) { return .cancelled }
-        if contains(text, ["暂不继续处理", "不再跟进", "停止跟进", "手动结项", "手动标记完成"]) { return .closed }
+        if contains(text, ["主动结项", "先不再处理", "暂不继续处理", "不再跟进", "停止跟进", "手动结项", "手动标记完成"]) { return .closed }
         if row.status == "deferred" || contains(text, ["暂缓开发", "暂缓处理", "决定暂缓", "决定延期", "已搁置", "暂时搁置"]) { return .deferred }
         if row.status == "blocked" { return .blocked }
         if row.status == "completed" { return .completed }
         if contains(text, ["受阻", "仍阻塞", "阻碍上线", "授权过期", "无法发布", "依赖未解除"]) { return .blocked }
+        if contains(text, ["尚未合并", "尚未推送", "尚未部署", "尚未发布", "仍未完成", "尚未实现", "仍需处理"]) { return .unfinished }
         if ["inProgress", "progressed"].contains(row.status) { return .advancing }
         if contains(text, ["未单独确认", "缺少回执", "缺少提交回执", "尚无回执", "没有后续提交回执", "未见回执", "没有完成证据", "没有后续记录", "暂无记录", "未见结果", "不确定是否", "缺少证据"]) { return .unconfirmed }
-        if row.status == "pending" || contains(text, ["仍未完成", "尚未实现", "仍需处理"]) { return .unfinished }
+        if row.status == "pending" { return .unfinished }
         return .unconfirmed
     }
 
@@ -112,10 +118,10 @@ extension PeriodReviewFromDaily {
         return .recorded
     }
 
-    private static func cleanProse(_ detail: String) -> String {
+    static func cleanProse(_ detail: String) -> String {
         // Remove only an exact editorial tail. Never delete a concrete negative or qualification.
         let shorter = detail.replacingOccurrences(
-            of: #"[，。；](?:完整实现结果未单独确认|没有后续故障闭环|暂不能视为已通过原型验收|没有后续提交回执|也没有后续故障闭环|暂无更多记录)[。]?$"#,
+            of: #"[，。；](?:完整实现结果未单独确认|没有后续故障闭环|暂不能视为已通过原型验收|没有后续提交回执|也没有后续故障闭环|暂无更多记录|尚未记录落实行动|尚未形成专项实践记录|尚未证明已在项目中实践|没有后续实践记录|尚无后续记录|尚未记录具体行动)[。]?$"#,
             with: "。", options: .regularExpression)
         return shorter.count >= 12 && ReviewDigest.readable(shorter) ? shorter : detail
     }
@@ -152,7 +158,9 @@ extension PeriodReviewFromDaily {
                 let entry = prepared.entries[row.id]?.knowledge
                 if let reminder = entry?.reminderID { return "reminder:" + reminder.uuidString }
                 guard let feature = PeriodReviewFromDaily.featureKey(row, hint: item.feature) else { return nil }
-                let anchor = prepared.projectKeys[row.id] ?? entry?.topicID?.uuidString ?? DailyKnowledgeEngine.topicKey(row.topic ?? "")
+                let topic = entry?.topicID?.uuidString ?? DailyKnowledgeEngine.topicKey(row.topic ?? "")
+                let project = prepared.projectKeys[row.id] ?? ""
+                let anchor = [project, topic].filter { !$0.isEmpty }.joined(separator: "|")
                 guard !anchor.isEmpty else { return nil }
                 return anchor + "|" + feature
             }
@@ -266,16 +274,32 @@ extension PeriodReviewFromDaily {
             } else if item.section == "plans" && !hasAction {
                 item.section = "notes"
             }
-            if ordered.count > 1, movement == .reopens || movement == .supersedes || movement == .advances {
-                let before = "此前，" + ordered[0].title + "。"
-                if before.count + item.detail.count <= detailLimit { item.detail = before + item.detail }
+            if ordered.count > 1, movement == .reopens || movement == .supersedes || movement == .advances
+                || (movement == .resolves && history.contains(where: { Self.stateFor($0) == .blocked })) {
+                if let prior = ordered.dropLast().last(where: { (owned($0).last?.date ?? last.date) < last.date }) {
+                    let before = "此前，" + prior.title + "。"
+                    if before.count + item.detail.count <= detailLimit && !item.detail.contains(prior.title) {
+                        item.detail = before + item.detail
+                    }
+                }
             }
             item.detail = Self.cleanProse(item.detail)
             let decision = [.closed, .cancelled, .deferred].contains(state) || (movement == .supersedes && Self.rationale(last.detail) != nil)
                 || Self.contains(text, ["决定采用", "我决定", "决定改用", "最终选择", "决定暂缓", "明确选择", "选定", "决定不再"])
-            let reflection = Self.contains(text, ["我开始意识到", "我重新理解", "我以前认为", "我改变了", "我意识到", "我开始反思", "我原以为", "我更看重"])
+            let attributed = template?.kind == .personal && text.contains("我") && finalRows.contains { row in
+                guard let source = prepared.entries[row.id] else { return false }
+                let ids = Set(source.sources)
+                return source.summary.ledger.contains { entry in
+                    entry.ownedByUser && entry.kind != .reference && entry.quotes.contains {
+                        $0.speaker == "user" && !$0.text.isEmpty && !ids.isDisjoint(with: $0.sourceIDs)
+                            && (row.detail.contains($0.text) || ThinkingEvidence.related($0.text, row.detail))
+                    }
+                }
+            }
+            let reflection = attributed && (Self.contains(text, ["我开始意识到", "我重新理解", "我开始借鉴", "我原来以为", "我过去认为", "我不再认为", "我以前觉得", "我以前认为", "我改变了", "我意识到", "我开始反思", "我原以为", "我更看重"])
+                || text.range(of: #"我(?:把|将).{1,25}重新理解为|我(?:形成了|总结出).{0,15}(?:认识|方法|原则)"#, options: .regularExpression) != nil)
             let routine = own.allSatisfy { row in
-                Self.contains(row.title, ["构建成功", "构建启动", "成功构建", "本地启动", "网络接口状态检查", "检查网络接口", "仓库同步", "拉取最新代码"])
+                Self.contains(row.title, ["构建成功", "构建启动", "成功构建", "本地启动", "网络接口状态检查", "检查网络接口", "仓库同步", "拉取最新代码", "多轮同步与构建", "同步并构建", "构建并启动", "拉取并构建", "本地编译通过", "例行测试通过"])
                     && !Self.contains(row.title + row.detail, ["阻塞", "失败", "已修复", "已推送", "已上线", "发布生产", "决定", "合并请求", "首次通过"])
             }
             var role: Interpretation.Role = .standard
@@ -323,8 +347,12 @@ extension PeriodReviewFromDaily {
                 refresh = true
             }
             let projects = Set(own.compactMap(\.project))
+            let topics = Set(own.compactMap(\.topic))
             annotations.append(.init(state: state, proof: Self.proofFor(last), movement: movement, role: role,
-                                     reason: reason, priority: score, project: projects.count == 1 ? projects.first : nil))
+                                     reason: reason, priority: score, project: projects.count == 1 ? projects.first : nil,
+                                     topic: topics.count == 1 ? topics.first : nil,
+                                     featureID: index.key(item).map { CognitionHash.sha256($0) },
+                                     matchedGoal: goalMatch))
             output.items.append(item)
         }
         if refresh {

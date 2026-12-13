@@ -318,6 +318,8 @@ public struct WeeklyReport: Codable, Identifiable, Equatable, Sendable {
     public var scope: ReviewScope
     public var items: [ReviewItem]
     public var sourceVersions: [UUID: String]
+    /// Local per-item choices travel with the report and disappear when its sources are invalidated.
+    public internal(set) var weeklyRatings: [String: WeeklyRating]? = nil
     public var editedMarkdown: String?
     public var invalidatedAt: Date?
     public var modelAssisted: Bool = false
@@ -455,6 +457,7 @@ public struct WeeklyReport: Codable, Identifiable, Equatable, Sendable {
     /// Remove dependent text, including user edits, instead of merely concealing it in the UI.
     public mutating func invalidate(at date: Date = .now) {
         if editedMarkdown != nil { automaticRecoveryClosed = true }
+        weeklyRatings = nil
         items = []; digestTopicIDs = nil; editedMarkdown = nil; modelOverview = nil; modelCoverage = nil; sourceVersions = [:]; invalidatedAt = date; refinementPending = false
     }
 }

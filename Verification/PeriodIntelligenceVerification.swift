@@ -112,8 +112,83 @@ enum PeriodIntelligenceVerification {
         try check(await probe.instructions.contains("月度或较长回顾"), "月度回顾漏掉跨周比较要求")
         let restored = try JSONDecoder().decode(WeeklyReport.self, from: JSONEncoder().encode(report))
         try check(restored.markdown == report.markdown, "重启后栏目变化")
+        try await verifyBrief(report, in: state)
         try await verifyLens()
         print("PASS: feature evolution, competing statuses, decisions, goal ranking, time horizons, behavioral evidence and reversible feedback")
+    }
+
+    private static func verifyBrief(_ original: WeeklyReport, in snapshot: RecallState) async throws {
+        guard let prototype = original.items.first(where: { $0.title.contains("合成质量") }),
+              let thought = original.items.first(where: { $0.interpretation?.role == .reflection }),
+              let blocked = original.items.first(where: { $0.section == .open }) else {
+            throw Failure(errorDescription: "周回顾夹具没有准备好")
+        }
+        var report = original
+        var rows = [thought, blocked]
+        for index in 0..<50 {
+            var item = prototype
+            item.id = "sample-\(index)"
+            let name = ["Atlas", "River", "Orchid", "North", "Summit"][index % 5]
+            item.interpretation?.project = name
+            item.reviewTopicID = nil
+            item.title = index < 10 ? "\(name) 仓库同步与构建 \(index)" : "\(name) 第 \(index) 组声道输出完成"
+            let body = "第 \(index) 组声道输出已提交，切换声道时保留当前播放位置，保留手动选择和错误恢复入口。已经对短音频、连续播放和中断重连分别进行了检查。尚未发布到生产。"
+            item.narrative = ReviewNarrative(title: item.title, summary: body, evidenceIDs: item.featuredIDs)
+            rows.append(item)
+        }
+        let favoredTopic = UUID()
+        rows[2].reviewTopicID = favoredTopic
+        report.items = rows
+        report.digestTopicIDs = rows.map(\.id)
+        var state = snapshot
+        state.weeklyReports = [report]
+        let brief = WeeklyBrief(report: report, in: state)
+        let included = brief.groups.flatMap(\.rows)
+        try check(included.count == 52 && Set(included.map(\.id)).count == 52 && brief.groups.count <= 7,
+                  "主题聚合丢失详情或把同一产品拆成多组")
+        try check((800...1200).contains(brief.markdown.count) && !brief.markdown.contains("仓库同步")
+                  && brief.markdown.contains("尚未发布到生产") && brief.lines.contains { $0.kind == .thought },
+                  "高密度周报超出预算、操作回执挤掉思考或遗漏关键限制")
+        try check(brief.lines.filter { $0.kind == .question }.count == 1
+                  && brief.lines.filter { $0.kind == .action }.flatMap(\.rows).count == 1,
+                  "追问或行动建议未绑定有效事项")
+        try check(report.readingMarkdown(in: state).contains(brief.markdown)
+                  && report.readingMarkdown(in: state, full: true).contains("仓库同步"), "导出不能切换到完整周报")
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let storage = try RecallStorage(rootURL: root)
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        try encoder.encode(state).write(to: storage.stateURL)
+        let store = try FileMemoryStore(storage: storage, deferMaintenance: true, credentials: InMemoryCredentialStore())
+        try await store.rateWeeklyItem(reportID: report.id, itemID: thought.id, rating: .incorrect)
+        try await store.rateWeeklyItem(reportID: report.id, itemID: blocked.id, rating: .unimportant)
+        try await store.rateWeeklyItem(reportID: report.id, itemID: "sample-0", rating: .important)
+        let reopened = try FileMemoryStore(storage: storage, deferMaintenance: true, credentials: InMemoryCredentialStore())
+        let after = await reopened.snapshot()
+        guard var revised = after.weeklyReports.first else { throw Failure(errorDescription: "未能恢复反馈") }
+        let reranked = WeeklyBrief(report: revised, in: after)
+        let ids = reranked.lines.flatMap(\.rows).map(\.id)
+        try check(!ids.contains(thought.id) && !ids.contains(blocked.id) && ids.first == "sample-0"
+                  && revised.items.count == 52, "重启后排序、判断纠错或原始材料保留失败")
+        var next = report
+        next.id = UUID()
+        next.period = ReviewPeriod(start: day(0), end: day(7))
+        next.items = Array(rows[12...13])
+        next.items[1].reviewTopicID = favoredTopic
+        next.digestTopicIDs = next.items.map(\.id)
+        let beforeVote = WeeklyBrief(report: next, in: state)
+        let afterVote = WeeklyBrief(report: next, in: after)
+        try check(beforeVote.groups.first?.rows.first?.id == "sample-10" &&
+                  afterVote.groups.first?.rows.first?.id == "sample-11", "同一主题的偏好未影响下一周")
+        try await reopened.rateWeeklyItem(reportID: report.id, itemID: thought.id, rating: nil)
+        let restored = await reopened.snapshot()
+        try check(restored.weeklyReports.first?.weeklyRatings?[thought.id] == nil, "未能撤销重要性反馈")
+        revised.editedMarkdown = "保留我的编辑"
+        try check(!revised.usesWeeklyBrief && revised.readingMarkdown(in: after) == "保留我的编辑", "摘要覆盖了人工编辑")
+        revised.invalidate()
+        try check(revised.weeklyRatings == nil && WeeklyBrief(report: revised, in: after).groups.isEmpty,
+                  "失效周报仍显示反馈或原来的依据")
     }
 
     private static func verifyLens() async throws {
@@ -124,6 +199,7 @@ enum PeriodIntelligenceVerification {
         let record = add(-22, "实验方法", "实验方法原则", statement, "completed", to: &state)
         add(-15, "实验方法", "小规模实验", "我完成了缩短反馈延迟的小规模实验，记录了结果。", "completed", to: &state)
         add(-5, "实验方法", "小规模复测", "我又做了缩短反馈延迟的小规模实验，比较了前后差异。", "completed", to: &state)
+        add(-6, "实验方法", "实验工具", "我完成了缩短反馈延迟的小规模实验工具的开发。", "completed", to: &state)
         add(-4, "实验方法", "预期实验", "我打算下次做了小规模实验再测量反馈延迟。", "pending", to: &state)
         add(-3, "实验方法", "未执行实验", "我没有执行缩短反馈延迟的小规模实验，保留了原来的流程。", "progressed", to: &state)
         add(-2, "课程设计", "课程反馈", "我记录了学员作业的反馈延迟，准备调整课程的节奏。", "completed", to: &state)
@@ -137,6 +213,9 @@ enum PeriodIntelligenceVerification {
         let lens = PersonalReviewLens(in: state)
         try check(lens.profile.first?.isValue == true && lens.profile.first?.actions.count == 2
                   && lens.profile.first?.counterexamples.count == 1, "计划、助手回复或反例被误算作行为")
+        try check(lens.practices.contains { $0.actions.count == 2 && $0.counterexamples.count == 1 }
+                  && lens.insights.contains { $0.kind == .recurring && $0.body.contains("12 周") && $0.body.contains("4 周") },
+                  "长期行为记录、反例或四周和十二周对照缺失")
         guard let card = lens.insights.first(where: { $0.kind == .connection }) else { throw Failure(errorDescription: "跨主题共同概念缺失") }
         try check(lens.insights.contains { $0.kind == .recurring } && lens.insights.contains { $0.kind == .practice }, "跨周或实践线索缺失")
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)

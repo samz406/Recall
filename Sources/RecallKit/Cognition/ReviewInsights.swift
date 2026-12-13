@@ -42,6 +42,13 @@ public struct PersonalReviewLens: Sendable {
         public let counterexamples: [MemoryEvidence]
         public let isValue: Bool
     }
+    public struct Practice: Identifiable, Sendable {
+        public let id: String
+        public let subject: String
+        public let actions: [MemoryEvidence]
+        public let counterexamples: [MemoryEvidence]
+    }
+    public var practices: [Practice] = []
     public var profile: [Profile] = []
     public var insights: [ReviewInsight] = []
     public var hidden: [ReviewInsight] = []
@@ -69,13 +76,16 @@ public struct PersonalReviewLens: Sendable {
         let end = min(now, report?.period.inclusiveEnd ?? now)
         var calendar = report?.period.calendar ?? Calendar.current
         calendar.firstWeekday = 2
-        let recent = calendar.date(byAdding: .day, value: -55, to: calendar.startOfDay(for: end)) ?? end
+        let anchor = calendar.startOfDay(for: report?.period.start ?? end)
+        let recent = calendar.date(byAdding: .day, value: -84, to: anchor) ?? anchor
+        let fourWeeks = calendar.date(byAdding: .day, value: -28, to: anchor) ?? anchor
+        let previousFour = calendar.date(byAdding: .day, value: -56, to: anchor) ?? anchor
         let records = Dictionary(uniqueKeysWithValues: EvidenceAccess.records(state).map { ($0.id, $0) })
         let summaryIDs = Set(state.dailySummaries.map(\.id))
         let included = report?.sourceIDs
         func inPeriod(_ ev: MemoryEvidence) -> Bool {
             guard let report else { return (ev.eventAt ?? ev.recordedAt) >= recent }
-            return report.period.contains(ev.eventAt ?? ev.recordedAt) && report.sourceIDs.contains(ev.captureID)
+            return report.period.contains(ev.eventAt ?? ev.recordedAt) && included?.contains(ev.captureID) == true
         }
         func matches(_ id: UUID?) -> Bool {
             guard let report, report.scope.useSelectedTopics else { return true }
@@ -100,14 +110,18 @@ public struct PersonalReviewLens: Sendable {
         var events: [Event] = []
         let privacy = PrivacyEngine()
         var seen = Set<String>()
+        var coveredDays = Set<Date>()
         for summary in state.dailySummaries where summary.day <= end {
             if report != nil && summary.day < recent { continue }
+            if summary.day >= recent && summary.day < anchor && summary.sourceCaptureIDs.contains(where: { records[$0] != nil }) {
+                coveredDays.insert(calendar.startOfDay(for: summary.day))
+            }
             for row in summary.ledger where row.ownedByUser && row.kind == .matter && matches(row.topicID) {
                 guard let label = row.topic, !label.isEmpty, !row.evidenceIDs.isEmpty,
                       row.evidenceIDs.allSatisfy({ records[$0] != nil }) else { continue }
                 let topic = row.topicID?.uuidString ?? DailyKnowledgeEngine.topicKey(label)
                 let date = row.occurredAt ?? summary.day
-                guard date <= end else { continue }
+                guard date <= end, report.map({ date < $0.period.end }) ?? true else { continue }
                 for (index, quote) in row.quotes.enumerated() where quote.speaker == "user" {
                     guard !quote.sourceIDs.isEmpty, quote.sourceIDs.allSatisfy({ records[$0] != nil }),
                           let id = quote.sourceIDs.first(where: { row.evidenceIDs.contains($0) }),
@@ -127,8 +141,10 @@ public struct PersonalReviewLens: Sendable {
                     let future = text.range(of: #"我(?:计划|打算|准备|会|将|希望)|下次|明天|[?？]"#, options: .regularExpression) != nil
                     let contrary = !future && text.range(of: #"没有做到|未能坚持|没能做到|又放弃了|没有执行|并未实践|没坚持|未执行|没有尝试"#, options: .regularExpression) != nil
                     let performed = text.range(of: #"我(?:今天|这次|已经|实际|终于|又|本周|昨天|坚持|主动|先|开始)*.{0,22}(?:做了|试了|用了|执行了|完成了|练习了|验证了|实践了|坚持了|跑了|尝试了|记录了|做完|已完成)"#, options: .regularExpression) != nil
-                    let action = !future && !contrary && performed && ["completed", "progressed", "inProgress"].contains(row.status)
-                        && text.range(of: #"没有|并未|还没|未完成|无法|没做|假如|如果"#, options: .regularExpression) == nil
+                    // A tool release is evidence of development, not of practising the activity it supports.
+                    let toolWork = text.range(of: #"(?:开发|重构|修复|调试|实现|上线|构建|部署|代码提交|功能测试|仓库同步)|(?:功能|插件|客户端|工具|模块)(?:的)?(?:改造|优化|升级|迭代|更新)"#, options: .regularExpression) != nil
+                    let action = !toolWork && !future && !contrary && performed && ["completed", "progressed", "inProgress"].contains(row.status)
+                        && text.range(of: #"没有|并未|还没|未完成|无法|没做|假如|如果|打算|准备|计划|希望|想要|应该|尝试去|预计|将要"#, options: .regularExpression) == nil
                     events.append(Event(topic: topic, label: privacy.redact(label), evidence: ev, summary: summary.id,
                                         concepts: concepts, action: action, contrary: contrary))
                 }
@@ -178,6 +194,31 @@ public struct PersonalReviewLens: Sendable {
             }
         }
         profile.sort { ($0.history.last?.day.date ?? .distantPast) > ($1.history.last?.day.date ?? .distantPast) }
+        if report == nil && !settings.disabledKinds.contains(.discovery) {
+            for (topic, history) in grouped {
+                let actions = history.filter(\.action)
+                let counter = history.filter(\.contrary)
+                guard let last = actions.last, Set((actions + counter).map { calendar.startOfDay(for: $0.date) }).count > 1 else { continue }
+                practices.append(Practice(id: topic, subject: last.label,
+                                          actions: actions.map(\.evidence), counterexamples: counter.map(\.evidence)))
+            }
+            practices.sort { ($0.actions.last?.recordedAt ?? .distantPast) > ($1.actions.last?.recordedAt ?? .distantPast) }
+        }
+
+        // Reuse existing evidence-checked semantic bridges. No new model calls, no unscoped history.
+        if let report, !settings.disabledKinds.contains(.bridge) {
+            for signal in state.cognition.signals where signal.kind == .bridge && signal.isVisible(at: now) {
+                guard signal.createdAt <= now, signal.topicIDs.count >= 2,
+                      signal.topicIDs.allSatisfy({ matches($0) }),
+                      signal.evidence.allSatisfy(valid), signal.evidence.allSatisfy({ ev in
+                          let date = ev.eventAt ?? ev.recordedAt
+                          return date >= recent && (date < report.period.start || inPeriod(ev))
+                      }), ThinkingDigest.quality(signal, now: now) >= ThinkingDigest.threshold,
+                      ThinkingEvidence.localConnection(signal) else { continue }
+                add(.connection, signal.id.uuidString, privacy.redact(signal.headline), privacy.redact(signal.body),
+                    signal.evidence, [])
+            }
+        }
         var concepts: [String: [Event]] = [:]
         for event in events where event.date >= recent {
             for concept in event.concepts { concepts[concept, default: []].append(event) }
@@ -187,12 +228,21 @@ public struct PersonalReviewLens: Sendable {
                 let topics = Set(matches.map(\.topic)).sorted()
                 guard topics.count >= 2, let current = matches.last(where: { inPeriod($0.evidence) }),
                       let other = matches.last(where: { $0.topic != current.topic && $0.evidence.captureID != current.evidence.captureID }) else { continue }
+                guard concept.count >= 4 || ThinkingEvidence.related(current.evidence.quote, other.evidence.quote) else { continue }
                 let pair = [current, other]
+                let prompt: String
+                if current.contrary != other.contrary && (current.action || other.action) {
+                    let example = current.action ? current : other
+                    let counter = current.action ? other : current
+                    prompt = RecallLocalization.both("你在「\(example.label)」记录了实践，在「\(counter.label)」提到没有做到。围绕「\(concept)」，两次的条件有什么不同？",
+                        "You recorded action in “\(example.label)” and a setback in “\(counter.label)”. What conditions differed around “\(concept)”?")
+                } else {
+                    prompt = RecallLocalization.both("「\(current.label)」和「\(other.label)」都提到了「\(concept)」。两处的做法可以互相借鉴吗？",
+                        "“\(current.label)” and “\(other.label)” both mention “\(concept)”. Could an approach transfer?")
+                }
                 add(.connection, pair.map(\.topic).sorted().joined(separator: "|") + "|" + concept,
                     RecallLocalization.both("共同线索 · ", "Shared idea · ") + concept,
-                    RecallLocalization.both("「\(current.label)」和「\(other.label)」都提到了「\(concept)」。两处的做法可以互相借鉴吗？",
-                        "“\(current.label)” and “\(other.label)” both mention “\(concept)”. Could an approach transfer?"),
-                    pair.map(\.evidence), Set(pair.map(\.summary)))
+                    prompt, pair.map(\.evidence), Set(pair.map(\.summary)))
             }
         }
         if !settings.disabledKinds.contains(.discovery) {
@@ -202,10 +252,18 @@ public struct PersonalReviewLens: Sendable {
                 guard weeks.count >= 2, let last = active.last(where: { inPeriod($0.evidence) }) else { continue }
                 let samples = weeks.keys.sorted().compactMap { weeks[$0]?.last }
                 guard Set(samples.map(\.evidence.captureID)).count == weeks.count else { continue }
-                let days = Set(active.map { calendar.startOfDay(for: $0.date) }).count
-                add(.recurring, topic, RecallLocalization.both("跨周实践 · ", "Across weeks · ") + last.label,
-                    RecallLocalization.both("截至本期末的 56 天里，有 \(weeks.count) 个自然周、共 \(days) 天记录了相关行动。哪些条件帮助你再次实践？",
-                        "In the 56 days ending here, related actions were recorded on \(days) days across \(weeks.count) calendar weeks. What helped you return?"),
+                let days = Set(active.map { calendar.startOfDay(for: $0.date) })
+                func count(_ start: Date, _ end: Date) -> String {
+                    let covered = coveredDays.union(days).filter { $0 >= start && $0 < end }
+                    guard !covered.isEmpty else { return RecallLocalization.both("缺少日报", "no daily coverage") }
+                    return "\(days.intersection(covered).count)/\(covered.count)"
+                }
+                let current = Set(active.filter { $0.date >= (report?.period.start ?? anchor) }.map { calendar.startOfDay(for: $0.date) }).count
+                let four = count(fourWeeks, anchor), prior = count(previousFour, fourWeeks), twelve = count(recent, anchor)
+                let label = report == nil ? RecallLocalization.both("今天", "Today") : RecallLocalization.both("本期", "This period")
+                add(.recurring, topic, RecallLocalization.both("行为记录 · ", "Practice · ") + last.label,
+                    RecallLocalization.both("\(label)有 \(current) 天提到实际行动。此前 4 周 \(four)，再往前 4 周 \(prior)，此前 12 周合计 \(twelve)（行动记录天数 / 有日报天数）。",
+                        "\(label): \(current) days with recorded actions. Prior 4 weeks \(four), preceding 4 weeks \(prior), prior 12 weeks \(twelve) (action days / days with daily reviews)."),
                     active.map(\.evidence), Set(active.map(\.summary)))
             }
         }
