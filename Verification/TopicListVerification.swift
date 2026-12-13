@@ -33,16 +33,16 @@ enum TopicListVerification {
             file("topic:b", daysAgo: 2, status: .completed, headline: nil),
             file("topic:c", daysAgo: 30, status: .progressed, headline: nil)
         ], now: now, calendar: calendar)
-        try expect(groups.active.map(\.id) == ["topic:a"], "进行中只含近期仍未完成的事项")
-        try expect(Set(groups.done.map(\.id)) == ["topic:b", "topic:c"], "已完成与超过 14 天没有动静的归入折叠组")
+        try expect(groups.active.map(\.id) == ["topic:a", "topic:c"], "长期未更新仍可跟进")
+        try expect(Set(groups.done.map(\.id)) == ["topic:b"], "仅已完成归入完成组")
 
         let sections = TopicListPresentation.sections([
             file("topic:a", daysAgo: 1, status: .progressed, headline: nil),
             file("topic:b", daysAgo: 2, status: .completed, headline: nil),
             file("topic:c", daysAgo: 30, status: .progressed, headline: nil)
         ], now: now, calendar: calendar)
-        try expect(sections.active.map(\.id) == ["topic:a"], "sections 进行中分组错误")
-        try expect(sections.dormant.map(\.id) == ["topic:c"], "sections 已搁置应区分超 14 天未完事项")
+        try expect(sections.active.map(\.id) == ["topic:a", "topic:c"], "sections 进行中分组错误")
+        try expect(sections.dormant.isEmpty, "不因长期未更新推断搁置")
         try expect(sections.done.map(\.id) == ["topic:b"], "sections 已完成应只含完成事项")
 
         var prefixedEvent = MatterEvent(

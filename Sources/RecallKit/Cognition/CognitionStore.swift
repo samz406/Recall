@@ -1048,23 +1048,23 @@ extension FileMemoryStore {
         guard let topic = state.topicRegistry.resolvedTopic(id: topicID) else { return nil }
         let before = state
         let key = topic.id.uuidString
-        let referenceDate = state.cognition.topicLastOpenedAt[key] ?? topic.lastEventAt
+        let previous = state.cognition.topicLastOpenedAt[key]
+        let referenceDate = previous ?? topic.lastEventAt
         var brief: ReentryBrief?
 
         let idleDays: Int = {
             guard let ref = referenceDate else { return 0 }
             return max(0, calendar.dateComponents([.day], from: calendar.startOfDay(for: ref), to: calendar.startOfDay(for: now)).day ?? 0)
         }()
-        if topic.lifecycle == .dormant || idleDays >= 7 {
-            let vectors = intelligenceIndex?.loadConceptVectors() ?? [:]
+        if topic.manualLifecycle == .dormant || topic.lifecycle == .dormant || idleDays >= 7 {
             brief = CognitionDetectors.buildReentryBrief(
                 for: topic.id,
-                idleDays: max(idleDays, 7),
+                idleDays: idleDays,
                 in: state,
-                vectors: vectors,
                 now: now
             )
         }
+        brief?.previousVisit = previous
         state.cognition.topicLastOpenedAt[key] = now
         do {
             try persistReviewState(invalidateAnalysis: false)

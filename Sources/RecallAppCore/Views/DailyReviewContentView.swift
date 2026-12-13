@@ -489,8 +489,78 @@ struct TopicMergeSheet: View {
     @State private var saving = false
     @State private var error: String?
 
-    init(initialMemberID: String? = nil) {
+    let partnerID: String?
+    @State private var projectFilter: UUID?
+
+    init(initialMemberID: String? = nil, partnerID: String? = nil) {
         self.initialMemberID = initialMemberID
+        self.partnerID = partnerID
+    }
+
+    private var picked: [MatterFile] { model.matterFiles.filter { selected.contains($0.id) } }
+    private var anchor: MatterFile? {
+        model.matterFiles.first { $0.id == initialMemberID } ?? picked.first
+    }
+
+    private var candidates: [(file: MatterFile, reason: String)] {
+        let all: [(file: MatterFile, reason: String)]
+        if let anchor {
+            let links = TopicMatch.links(for: anchor, files: model.matterFiles, state: model.state, includeUnrelated: true)
+            all = [(anchor, "当前主题")] + links.map { ($0.file, $0.reason) }
+        } else { all = model.matterFiles.map { ($0, "") } }
+        return all.filter { item in
+            let topic = model.state.topicRegistry.resolvedTopic(for: item.file)
+            guard projectFilter == nil || projectFilter == topic?.parentID else { return false }
+            return search.isEmpty || item.file.title.localizedCaseInsensitiveContains(search) ||
+                item.file.latest.detail.localizedCaseInsensitiveContains(search)
+        }
+    }
+
+    @ViewBuilder private var preview: some View {
+        if !picked.isEmpty {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack {
+                    ForEach(picked) { file in
+                        Button { selected.remove(file.id) } label: { Label(file.title, systemImage: "xmark.circle") }
+                    }
+                }
+            }.fixedSize(horizontal: false, vertical: true)
+            if let latest = picked.max(by: { $0.latest.date < $1.latest.date }) {
+                let count = Set(picked.flatMap(\.events).map(\.id)).count
+                Text("合并预览 · \(count) 条记录 · \(latest.latest.topicStage) · \(model.topicCardSummary(for: latest).headline)")
+                    .lineLimit(2).foregroundStyle(.secondary)
+                if let suggestion = picked.min(by: { $0.title.count < $1.title.count })?.title, suggestion != title {
+                    Button("采用较短名称「\(suggestion)」") { title = suggestion }.buttonStyle(.link)
+                }
+            }
+        }
+    }
+
+    private var choices: some View {
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 12) {
+                ForEach(candidates, id: \.file.id) { row in
+                    let file = row.file
+                    let parent = model.state.topicRegistry.resolvedTopic(for: file)?.parentID
+                    let project = parent.flatMap { model.state.topicRegistry.topic(id: $0)?.title } ?? "未归入项目"
+                    Toggle(isOn: Binding(get: { selected.contains(file.id) }, set: { value in
+                        if value {
+                            selected.insert(file.id)
+                            if title.isEmpty { title = file.title }
+                        } else { selected.remove(file.id) }
+                    })) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            HStack {
+                                Text(file.title).font(.headline)
+                                Text(row.reason).foregroundStyle(RecallPalette.accent)
+                            }
+                            Text("\(project) · \(TopicListPresentation.relativeTime(file.latest.date)) · \(file.events.count) 条 · \(model.topicCardSummary(for: file).headline)")
+                                .lineLimit(1).font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            }
+        }.clipped()
     }
 
     var body: some View {
@@ -499,16 +569,17 @@ struct TopicMergeSheet: View {
             Text(RecallLocalization.text("只合并浏览方式，原始记录、时间和状态都会保留。可以在主题中撤销合并，相关旧回顾需重新生成。"))
                 .foregroundStyle(RecallPalette.secondary)
             TextField(RecallLocalization.text("合并后的主题名称"), text: $title).textFieldStyle(.roundedBorder)
-            TextField(RecallLocalization.text("筛选主题"), text: $search).textFieldStyle(.roundedBorder)
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 14) {
-                    ForEach(model.matterFiles.filter { search.isEmpty || $0.title.localizedCaseInsensitiveContains(search) }) { file in
-                        Toggle(file.title, isOn: Binding(get: { selected.contains(file.id) }, set: { value in
-                            if value { selected.insert(file.id); if title.isEmpty { title = file.title } } else { selected.remove(file.id) }
-                        }))
+            preview
+            HStack {
+                TextField("筛选主题或最近进展", text: $search).textFieldStyle(.roundedBorder)
+                Picker("项目", selection: $projectFilter) {
+                    Text("所有项目").tag(nil as UUID?)
+                    ForEach(model.state.topicRegistry.topics.filter(\.isProject)) { project in
+                        Text(project.title).tag(Optional(project.id))
                     }
-                }
-            }.clipped()
+                }.fixedSize()
+            }
+            choices
             if let error { Text(error).foregroundStyle(RecallPalette.warning) }
             HStack {
                 Text("已选 \(selected.count) 个主题").font(.caption)
@@ -518,11 +589,12 @@ struct TopicMergeSheet: View {
                     Task { if await model.mergeTopics(title: title, members: selected) { dismiss() } else { error = "未能合并：工作与个人生活主题不能混并，或列表已更新。"; }; saving = false }
                 }.buttonStyle(.borderedProminent).disabled(saving || model.isMergingTopics || selected.count < 2 || title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
-        }.padding(24).frame(width: 640, height: 560).interactiveDismissDisabled(saving)
+        }.padding(24).frame(width: 660, height: 600).interactiveDismissDisabled(saving)
         .onAppear {
             if let initialMemberID, selected.isEmpty,
                let file = model.matterFiles.first(where: { $0.id == initialMemberID }) {
                 selected.insert(file.id)
+                if let partnerID { selected.insert(partnerID) }
                 if title.isEmpty { title = file.title }
             }
         }

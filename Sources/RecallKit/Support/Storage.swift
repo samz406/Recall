@@ -958,6 +958,9 @@ public actor FileMemoryStore {
             .map { calendar.startOfDay(for: $0.day) })
         state.pendingRecoveryCleanup = true
         state.matterCorrections.append(correction)
+        if correction.kind == .notMine || correction.kind == .inaccurate {
+            state.topicRegistry.organization?.purge(Set(correction.evidenceIDs))
+        }
         invalidateMemoryOutputs(sourceIDs: Set(correction.evidenceIDs))
         if !affectedDays.isEmpty {
             state.dailyReviewAttemptedDays.removeAll { affectedDays.contains(calendar.startOfDay(for: $0)) }
@@ -1333,9 +1336,13 @@ public actor FileMemoryStore {
     /// 删除主题：登记表条目、别名、主题小结、完成标记、合并组成员一并清除；
     /// 原始记录与截图不删除，仍可在时间线回看。
     public func deleteTopic(id: String) throws {
-        guard !state.topicRegistry.topics.isEmpty || state.topicReviews.contains(where: { $0.id == id }) else { return }
+        guard !state.topicRegistry.topics.isEmpty || state.topicRegistry.organization != nil ||
+              state.topicReviews.contains(where: { $0.id == id }) else { return }
         let before = state
         let canonical = state.topicRegistry.canonicalID(id)
+        state.topicRegistry.organization?.lessons.removeValue(forKey: canonical)
+        state.topicRegistry.organization?.kinds.removeValue(forKey: canonical)
+        state.topicRegistry.organization?.pins.remove(canonical)
         let uuid = canonical.hasPrefix("topic:") ? UUID(uuidString: String(canonical.dropFirst("topic:".count))) : nil
         if let uuid, state.topicRegistry.topic(id: uuid) != nil {
             var registry = state.topicRegistry
@@ -1940,6 +1947,7 @@ public actor FileMemoryStore {
         transaction.topicGroups = state.topicGroups.filter { !Set($0.sourceIDs ?? []).isDisjoint(with: actualIDs) }
         transaction.matterCorrections = state.matterCorrections.filter { !Set($0.evidenceIDs).isDisjoint(with: actualIDs) }
         state.matterCorrections.removeAll { !Set($0.evidenceIDs).isDisjoint(with: actualIDs) }
+        state.topicRegistry.organization?.purge(actualIDs)
         state.todayDecisions = state.todayDecisions.filter { $0.value.sources.isDisjoint(with: actualIDs) }
         state.captures.removeAll { actualIDs.contains($0.id) }
         state.dailySummaries.removeAll { summary in removedSummaries.contains(where: { $0.id == summary.id }) }
@@ -2196,6 +2204,8 @@ public actor FileMemoryStore {
         state.dataGeneration = UUID()
         state.captures = []
         state.todayDecisions = [:]
+        state.topicRegistry = TopicRegistry()
+        state.topicAliases = [:]
         state.messages = []
         state.reminders = []
         state.reminderDiscoveryCheckpoint = ReminderDiscoveryCheckpoint()

@@ -221,7 +221,10 @@ public struct MatterMemoryEngine: Sendable {
     public init() {}
 
     public func files(in state: RecallState, calendar: Calendar = .current) -> [MatterFile] {
-        MemoryTopicGroup.applying(state.topicGroups, to: MemoryKnowledgeEngine().files(in: state) ?? sourceFiles(in: state, calendar: calendar))
+        let base = MemoryKnowledgeEngine().files(in: state) ?? sourceFiles(in: state, calendar: calendar)
+        let manual = Set(state.captures.compactMap { $0.manualMatter == nil ? nil : $0.id })
+        let arranged = state.topicRegistry.arranging(base, manual: manual)
+        return MemoryTopicGroup.applying(state.topicGroups, to: arranged)
             .map { state.applyingTopicCompletion(to: $0) }
     }
 
@@ -410,15 +413,15 @@ public struct MatterMemoryEngine: Sendable {
 
     /// Historical results require a concrete shared subject and independent sources. No invented analogy.
     public func experiences(for current: MatterFile, in files: [MatterFile]) -> [ExperienceHint] {
-        let terms = Self.subjectTerms(current.title)
-        return files.flatMap(\.events).compactMap { event -> ExperienceHint? in
-            guard event.date < current.latest.date, event.status == .completed,
-                  Set(event.evidenceIDs).isDisjoint(with: current.latest.evidenceIDs),
+        guard current.latest.status.isOpenMatter else { return [] }
+        return files.filter { $0.id != current.id }.compactMap { file -> ExperienceHint? in
+            guard let feature = TopicMatch.feature(current.title, file.title),
+                  let event = file.events.last(where: { $0.status == .completed }),
+                  event.date < current.latest.date,
+                  Set(event.evidenceIDs).isDisjoint(with: current.evidenceIDs),
                   event.detail != current.latest.detail else { return nil }
-            let matches = terms.filter { (event.title + event.detail).localizedCaseInsensitiveContains($0) }
-            guard matches.count >= 2 else { return nil }
-            return ExperienceHint(currentID: current.id, past: event, matchingTerms: Array(matches.sorted().prefix(4)))
-        }.sorted { $0.past.date > $1.past.date }.prefix(3).map { $0 }
+            return ExperienceHint(currentID: current.id, past: event, matchingTerms: [feature])
+        }.sorted { $0.past.date > $1.past.date }
     }
 
     public static func subjectTerms(_ text: String) -> Set<String> {

@@ -264,7 +264,7 @@ public struct MemoryKnowledgeEngine: Sendable {
     /// 7: topic completion preserves original content; personal updates retain factual history.
     /// 6: one activation rule at merge time. Durable wording only shortens the day requirement,
     /// people expire, and days without a structured review stay in the topic list.
-    public static let organizationVersion = 8
+    public static let organizationVersion = 9
     static func withdrawnSourceIDs(from previous: MemoryKnowledge, to current: MemoryKnowledge)
         -> (all: Set<UUID>, mandatory: Set<UUID>) {
         let states = Dictionary(uniqueKeysWithValues: current.claims.map { ($0.id, $0.state) })

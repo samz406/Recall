@@ -1060,7 +1060,7 @@ struct TopicReentryBriefCard: View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Label(
-                    t("重新进入简报（距上次查看或记录已 \(brief.idleDays) 天）", "Re-entry Brief (\(brief.idleDays) days since last visit)"),
+                    brief.previousVisit == nil ? t("继续跟进", "Resume") : t("距上次查看 \(brief.idleDays) 天", "\(brief.idleDays) days since last visit"),
                     systemImage: "arrow.uturn.forward.circle.fill"
                 )
                 .font(.subheadline.weight(.semibold))
@@ -1076,9 +1076,6 @@ struct TopicReentryBriefCard: View {
                 .buttonStyle(.plain)
             }
 
-            Text(t("上次停在：", "Last stopped at: ") + brief.lastStoppedSummary)
-                .font(.callout)
-                .foregroundStyle(RecallPalette.text)
 
             if !brief.openThreads.isEmpty {
                 VStack(alignment: .leading, spacing: 4) {
@@ -1107,18 +1104,7 @@ struct TopicReentryBriefCard: View {
                 }
             }
 
-            if let relatedTitle = brief.relatedTopicTitle {
-                HStack(spacing: 6) {
-                    Image(systemName: "point.3.connected.trianglepath.dotted")
-                        .font(.caption)
-                        .foregroundStyle(RecallPalette.accent)
-                    Text(t("可能相关的主题：", "Related topic: ") + relatedTitle + (brief.relatedReason.map { "（\($0)）" } ?? ""))
-                        .font(.caption)
-                        .foregroundStyle(RecallPalette.secondary)
-                }
-            }
         }
-        .recallSurface(padding: 16)
     }
 }
 

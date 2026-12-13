@@ -123,7 +123,7 @@ public struct TopicReading: Sendable {
             .split(whereSeparator: { "。！？!?\n".contains($0) }).first.map(String.init)
         let eventHeadline = file.latest.headline?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
         let rawHeadline = summarySentence ?? eventHeadline ?? TopicTimelineEntry(event: file.latest).headline.nilIfEmpty ?? file.latest.detail
-        let resolvedHeadline = String(DailySummaryContentFormatter.normalizingSelfReference(in: rawHeadline).prefix(60))
+        let resolvedHeadline = TopicText.short(DailySummaryContentFormatter.normalizingSelfReference(in: rawHeadline), topic: file.title)
         return TopicCardSummary(headline: resolvedHeadline, timelineCount: seen.count)
     }
 
@@ -212,7 +212,7 @@ public struct TopicReading: Sendable {
             .split(whereSeparator: { "。！？!?\n".contains($0) }).first.map(String.init)
         let eventHeadline = file.latest.headline?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
         let rawHeadline = summarySentence ?? eventHeadline ?? TopicTimelineEntry(event: file.latest).headline.nilIfEmpty ?? file.latest.detail
-        headline = String(DailySummaryContentFormatter.normalizingSelfReference(in: rawHeadline).prefix(60))
+        headline = TopicText.short(DailySummaryContentFormatter.normalizingSelfReference(in: rawHeadline), topic: file.title)
         if let usable, current {
             points = usable.points.map { point in
                 var normalized = point
@@ -305,6 +305,7 @@ public struct TopicReading: Sendable {
             if boilerplate.contains(where: { trimmed.contains($0) }) && trimmed.count <= 16 { return nil }
             return trimmed
         }
+        if file.latest.topicStage == "未确认", file.latest.headline != nil { return nil }
         if let explicit = cleanCandidate(file.latest.nextAction) {
             let fromUser = file.latest.quotes.isEmpty && file.latest.headline == nil
             return (explicit, fromUser ? .userNote : .record)

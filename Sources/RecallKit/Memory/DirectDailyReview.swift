@@ -921,8 +921,14 @@ public struct DirectDailyReviewEngine: Sendable {
             value.reminderID = item.reminderID
             // 归入已有主题时以登记表的名字为准，避免同一主题出现两种写法。
             let known = item.topicID.flatMap { id in input.knownTopics.first { $0.id == id } }
-            value.topicID = known?.id
-            if let known { value.topic = known.title }
+            if let known, !TopicMatch.conflict(known.title, item.title),
+               !TopicMatch.conflict(known.project ?? "", item.title),
+               !TopicMatch.conflict(known.title, value.topic ?? "") {
+                value.topicID = known.id
+                value.topic = known.title
+            } else if let name = value.topic, TopicMatch.conflict(name, item.title) {
+                value.topic = Self.cleanTopic(item.title)
+            }
             items[item] = value
         }
         return ModelReviewResult(overview: draft.overview, items: draft.items.compactMap { items[$0] },

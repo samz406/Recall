@@ -130,6 +130,20 @@ public struct DailyKnowledgeEngine: Sendable {
                         && Set(entry.sources) == Set(highlight.sources))
                 }
             }
+        }.map { original in
+            guard original.knowledge.kind == .matter, let title = original.knowledge.topic else { return original }
+            let registry = state.topicRegistry
+            guard registry.organization?.routes.isEmpty == false else { return original }
+            var probe = MatterEvent(id: original.item.id, title: title, detail: original.item.detail,
+                                    recordedAt: original.summary.day, status: .explored, evidenceIDs: original.sources)
+            probe.headline = original.item.title
+            var entry = original
+            if let target = registry.route(probe) {
+                entry.knowledge.topicID = target.id
+                entry.knowledge.topic = target.title
+            } else { return original }
+            entry.item.knowledge = entry.knowledge
+            return entry
         }
     }
 
@@ -283,11 +297,16 @@ public struct DailyKnowledgeEngine: Sendable {
         let separateSourceIDs = Set(state.matterCorrections.filter { $0.kind == .separate }.flatMap(\.evidenceIDs))
 
         for entry in entries(in: state, alreadyCorrected: alreadyCorrected) where entry.knowledge.kind == .matter && entry.knowledge.ownedByUser {
-            guard let topic = entry.knowledge.topic, !Self.topicKey(topic).isEmpty else { continue }
+            guard var topic = entry.knowledge.topic, !Self.topicKey(topic).isEmpty else { continue }
             // 登记表启用后主题 ID 不再由名字决定；名字只作为显示与匹配依据。
             // 条目自带 topicID 时以它为准，避免改名后接到别的主题上。
-            let registered = entry.knowledge.topicID.flatMap { state.topicRegistry.topic(id: $0) }
+            var registered = entry.knowledge.topicID.flatMap { state.topicRegistry.topic(id: $0) }
                 ?? state.topicRegistry.topic(forName: topic)
+            let moved = state.topicRegistry.organization?.routes[MatterEvent.routingKey(headline: entry.item.title, detail: entry.item.detail, ids: entry.sources)] != nil
+            if !moved, TopicMatch.conflict(registered?.title ?? topic, entry.item.title) {
+                if TopicMatch.conflict(topic, entry.item.title) { topic = entry.item.title }
+                registered = state.topicRegistry.topic(forName: topic)
+            }
             let key = registered.map { "topic:" + $0.id.uuidString }
                 ?? "topic:" + Self.canonicalKey(topic, aliases: state.topicAliases)
             let earliest = entry.sources.compactMap { recordedAt[$0] }.min()
@@ -323,6 +342,7 @@ public struct DailyKnowledgeEngine: Sendable {
             let sourceIDs = Set(ordered.flatMap(\.evidenceIDs))
 
             let hasExplicitUserIntent: Bool = {
+                if ordered.contains(where: state.topicRegistry.wasMoved) { return true }
                 if !sourceIDs.isDisjoint(with: manualOrNotedIDs) { return true }
                 if !sourceIDs.isDisjoint(with: reminderSourceIDs) { return true }
                 if !sourceIDs.isDisjoint(with: separateSourceIDs) { return true }
@@ -337,6 +357,7 @@ public struct DailyKnowledgeEngine: Sendable {
             let shouldPromote: Bool = {
                 if hasExplicitUserIntent { return true }
                 if Self.isMetaActivityTopic(bucket.name) { return false }
+                if TopicMatch.routine(bucket.name, events: ordered) && !bucket.entries.contains(where: { $0.knowledge.explicitCommitment == true }) { return false }
                 let summaryDays = Set(bucket.entries.map { calendar.startOfDay(for: $0.summary.day) }).count
                 let eventDays = Set(ordered.map { calendar.startOfDay(for: $0.date) }).count
                 if max(summaryDays, eventDays) >= 2 { return true }

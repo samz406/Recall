@@ -124,7 +124,7 @@ enum TopicRegistryVerification {
         try expect(afterSecond.topics.first?.lastEventAt.map { Calendar.current.isDate($0, inSameDayAs: day2) } == true, "最近活动时间没有刷新")
     }
 
-    /// 状态推断：完成事件算完成；14 天没有动静算搁置；用户手动标记优先。
+    /// 状态推断：完成事件算完成；无更新不自动搁置；用户手动标记优先。
     private static func lifecycleFollowsEvidenceAndUserMark() throws {
         let calendar = Calendar(identifier: .gregorian)
         let now = calendar.date(from: DateComponents(year: 2026, month: 11, day: 25, hour: 12))!
@@ -136,8 +136,8 @@ enum TopicRegistryVerification {
         }
         try expect(TopicRegistry.lifecycle(for: file(daysAgo: 2, status: .progressed), topic: nil, now: now, calendar: calendar) == .active, "近期未完成应为进行中")
         try expect(TopicRegistry.lifecycle(for: file(daysAgo: 13, status: .progressed), topic: nil, now: now, calendar: calendar) == .active, "不足 14 天仍应保持进行中")
-        try expect(TopicRegistry.lifecycle(for: file(daysAgo: 14, status: .progressed), topic: nil, now: now, calendar: calendar) == .dormant, "满 14 天无新记录应转入已搁置")
-        try expect(TopicRegistry.lifecycle(for: file(daysAgo: 30, status: .progressed), topic: nil, now: now, calendar: calendar) == .dormant, "超过 14 天没有动静应为搁置")
+        try expect(TopicRegistry.lifecycle(for: file(daysAgo: 14, status: .progressed), topic: nil, now: now, calendar: calendar) == .active, "满 14 天无新记录仍保留跟进状态")
+        try expect(TopicRegistry.lifecycle(for: file(daysAgo: 30, status: .progressed), topic: nil, now: now, calendar: calendar) == .active, "超过 14 天没有动静不能推断为主动搁置")
         try expect(TopicRegistry.lifecycle(for: file(daysAgo: 2, status: .completed), topic: nil, now: now, calendar: calendar) == .done, "最近事件完成应为已完成")
         try expect(TopicRegistry.lifecycle(for: file(daysAgo: 2, status: .explored), topic: nil, now: now, calendar: calendar) == .dormant, "仅有 explored 观察记录的主题不应占用进行中")
         try expect(TopicRegistry.lifecycle(for: file(daysAgo: 23, status: .explored), topic: nil, now: now, calendar: calendar) == .dormant, "旧 explored 记录不应永久卡在进行中")

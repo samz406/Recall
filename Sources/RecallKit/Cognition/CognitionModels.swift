@@ -812,6 +812,7 @@ public struct ReentryBrief: Equatable, Identifiable, Sendable {
     public var topicID: UUID
     public var topicTitle: String
     public var idleDays: Int
+    public var previousVisit: Date? = nil
     public var lastStoppedSummary: String
     public var lastStoppedDate: Date?
     public var openThreads: [CognitiveThread]

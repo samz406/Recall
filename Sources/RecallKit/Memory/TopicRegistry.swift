@@ -28,8 +28,9 @@ public struct Topic: Codable, Equatable, Identifiable, Sendable {
     }
 }
 
-/// 主题登记表。只保存名字与状态，不保存任何原文。
+/// 主题登记表及用户确认的归类与经验。旧档案无需迁移。
 public struct TopicRegistry: Codable, Equatable, Sendable {
+    var organization: TopicOrganization?
     public var topics: [Topic] = []
     /// 旧的主题 ID（`topic:<规范键>`）→ 稳定 UUID，迁移后旧引用继续有效。
     public var legacyAliases: [String: UUID] = [:]
@@ -155,6 +156,14 @@ public struct TopicRegistry: Codable, Equatable, Sendable {
 
     /// 删除主题：别名随之消失，挂在它下面的子主题改挂到顶层，不连带删除原始记录。
     public mutating func remove(id: UUID) {
+        let key = "topic:" + id.uuidString
+        organization?.lessons.removeValue(forKey: key)
+        organization?.pins.remove(key)
+        organization?.kinds.removeValue(forKey: key)
+        if var prefs = organization {
+            prefs.routes = prefs.routes.filter { $0.value.target != id }
+            organization = prefs
+        }
         topics.removeAll { $0.id == id }
         for i in topics.indices where topics[i].parentID == id { topics[i].parentID = nil }
         for (legacy, mapped) in legacyAliases where mapped == id { legacyAliases.removeValue(forKey: legacy) }
@@ -173,7 +182,7 @@ public struct TopicRegistry: Codable, Equatable, Sendable {
     }
 
     /// 状态推断：用户手动标记优先；最近事件已完成算完成；仅观察（`.explored`）且从未有实质推进/待办的不占「进行中」；
-    /// 满 14 天没有动静算搁置；手动「先放下（dormant）」后若出现更新的未完进展自动唤醒，若出现完成事件则归入已完成。
+    /// 无更新只影响排序；手动「先放下（dormant）」后若出现更新的未完进展自动唤醒，若出现完成事件则归入已完成。
     public static func lifecycle(for file: MatterFile, topic: Topic?, now: Date = .now,
                                  calendar: Calendar = .current) -> Topic.Lifecycle {
         if let manual = topic?.manualLifecycle {
@@ -185,7 +194,20 @@ public struct TopicRegistry: Codable, Equatable, Sendable {
             }
             return manual
         }
-        if file.latest.status == .completed { return .done }
+        if file.latest.status == .completed {
+            // Finishing one explicitly numbered task does not settle a different open task.
+            if file.latest.resultStatus != .completed {
+                if file.latest.topicStage == "未确认" || file.latest.topicStage == "待验收" { return .active }
+                if let latestKey = LocalBriefing.extractReferenceToken(from: file.latest.detail) {
+                    var seen = Set([latestKey])
+                    for event in file.events.dropLast().reversed() where event.status != .explored {
+                        guard let key = LocalBriefing.extractReferenceToken(from: event.detail), seen.insert(key).inserted else { continue }
+                        if event.status == .blocked || event.status == .pending || event.nextAction != nil { return .active }
+                    }
+                }
+            }
+            return .done
+        }
         if file.latest.status == .explored {
             if let meaningful = file.events.last(where: { $0.status != .explored }) {
                 if meaningful.status == .completed { return .done }
@@ -193,7 +215,6 @@ public struct TopicRegistry: Codable, Equatable, Sendable {
                 return .dormant
             }
         }
-        if file.needsStatusUpdate(at: now, calendar: calendar) { return .dormant }
         return .active
     }
 

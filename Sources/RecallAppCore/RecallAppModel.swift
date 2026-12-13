@@ -32,13 +32,6 @@ package final class RecallAppModel: ObservableObject {
         let language: String
     }
 
-    private struct ExperienceHintCacheKey: Equatable {
-        let mattersRevision: UInt64
-        let enabled: Bool
-        let dismissed: [String]
-        let dismissing: Set<String>
-    }
-
     package struct QueuedWeeklyReview: Identifiable, Equatable {
         package var id: String { versionKey }
         package var versionKey: String { WeeklyReport.versionKey(period: period, template: template, scope: scope) }
@@ -97,6 +90,7 @@ package final class RecallAppModel: ObservableObject {
             globalSearch.update(state, matters: matterFiles)
             todayInputsRevision &+= 1
             cachedCapturesByID = nil
+            cachedDossier = nil
             if oldValue.topicReviews != state.topicReviews || oldValue.topicRegistry != state.topicRegistry
                 || oldValue.topicGroups != state.topicGroups {
                 mattersRevision &+= 1
@@ -129,7 +123,6 @@ package final class RecallAppModel: ObservableObject {
     private(set) var mattersRevision: UInt64 = 0
     private var cachedTodayOverview: (key: TodayOverviewCacheKey, snapshot: TodayOverviewSnapshot)?
     let reviewPresentationCache = ReviewPresentationCache()
-    private var cachedExperienceHint: (key: ExperienceHintCacheKey, hint: ExperienceHint?)?
     private var cachedTopicCardSummaries: [String: TopicReading.TopicCardSummary] = [:]
     private var cachedTopicReviewsByID: [String: TopicModelReview]?
     private var cachedMatterLookup: [String: MatterFile]?
@@ -196,6 +189,7 @@ package final class RecallAppModel: ObservableObject {
             todayInputsRevision &+= 1
             mattersRevision &+= 1
             cachedTopicCardSummaries.removeAll()
+            cachedDossier = nil
             cachedMatterLookup = nil
             globalSearch.update(state, matters: matterFiles)
         }
@@ -899,6 +893,17 @@ package final class RecallAppModel: ObservableObject {
         return snapshot
     }
 
+    // Keep just the open dossier. Typing into the composer must not rescan the archive.
+    private var cachedDossier: (id: String, dossier: TopicDossier, links: [TopicMatch.Link])?
+
+    func dossierContext(for file: MatterFile) -> (id: String, dossier: TopicDossier, links: [TopicMatch.Link]) {
+        if let cachedDossier, cachedDossier.id == file.id { return cachedDossier }
+        let context = (file.id, TopicDossier(file, state: state),
+                       TopicMatch.links(for: file, files: matterFiles, state: state))
+        cachedDossier = context
+        return context
+    }
+
     func topicCardSummary(for file: MatterFile) -> TopicReading.TopicCardSummary {
         if let cached = cachedTopicCardSummaries[file.id] {
             return cached
@@ -961,31 +966,24 @@ package final class RecallAppModel: ObservableObject {
         }
     }
 
-    package var experienceHint: ExperienceHint? {
-        guard state.experienceHintsEnabled else { return nil }
-        let key = ExperienceHintCacheKey(
-            mattersRevision: mattersRevision,
-            enabled: state.experienceHintsEnabled,
-            dismissed: state.dismissedExperienceIDs,
-            dismissing: dismissingExperienceIDs
-        )
-        if let cached = cachedExperienceHint, cached.key == key {
-            return cached.hint
-        }
-        var resolved: ExperienceHint?
-        let dismissedAll = state.dismissedExperienceIDs + Array(dismissingExperienceIDs)
-        for file in matterFiles.filter({ $0.latest.status.isOpenMatter && !$0.needsStatusUpdate() }).prefix(3) {
-            if let hint = MatterMemoryEngine().experiences(for: file, in: matterFiles)
-                .first(where: { !$0.isDismissed(using: dismissedAll) }) {
-                resolved = hint
-                break
+    @discardableResult
+    func editTopics(_ edit: TopicEdit) async -> Bool {
+        do {
+            try await store.editTopics(edit)
+            state = await store.snapshot()
+            switch edit {
+            case .move, .undoMoves:
+                reentryBriefByTopicID.removeAll()
+                rebuildMatterFiles()
+            default: break
             }
+            return true
+        } catch {
+            recordError(error, source: "Memory", message: "未能保存主题调整，请检查记录是否更新或跨越了工作与个人分类")
+            return false
         }
-        cachedExperienceHint = (key, resolved)
-        return resolved
     }
 
-    /// 新建项目并可同时把单个或多个主题移入。
     func createProject(named name: String, moving file: MatterFile?) async {
         await createProject(named: name, moving: file.map { [$0] } ?? [])
     }
@@ -1075,7 +1073,8 @@ package final class RecallAppModel: ObservableObject {
     }
 
     package func completeMatter(_ file: MatterFile) async -> Bool {
-        guard let current = matterFiles.first(where: { $0.id == file.id }), current.latest.status.isOpenMatter,
+        guard let current = matterFiles.first(where: { $0.id == file.id }),
+              TopicListPresentation.lifecycle(for: current, registry: state.topicRegistry) != .done,
               completingMatterIDs.insert(file.id).inserted else { return false }
         defer { completingMatterIDs.remove(file.id) }
         let previousLifecycle = state.topicRegistry.resolvedTopic(for: current)?.manualLifecycle

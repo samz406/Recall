@@ -46,16 +46,21 @@ extension RecallLayoutPreviews {
     }
     @MainActor private static func verifyDismissAction() async throws {
         let now = Date.now.addingTimeInterval(-60)
-        let notes = [ManualMatterNote(title: "Atlas 发布验收", detail: "Atlas 发布的历史验收已完成，保留合成结果。", status: .completed, eventAt: now.addingTimeInterval(-86_400)),
-            ManualMatterNote(title: "Atlas 发布接口", detail: "正在推进合成接口。", status: .progressed, eventAt: now),
-            ManualMatterNote(title: "Atlas 发布页面", detail: "正在推进合成页面。", status: .progressed, eventAt: now)]
+        let notes = [ManualMatterNote(title: "Atlas 账单导出验收", detail: "Atlas 发布的历史验收已完成，保留合成结果。", status: .completed, eventAt: now.addingTimeInterval(-86_400)),
+            ManualMatterNote(title: "Atlas 账单导出接口", detail: "正在推进合成接口。", status: .progressed, eventAt: now),
+            ManualMatterNote(title: "Atlas 账单导出页面", detail: "正在推进合成页面。", status: .progressed, eventAt: now)]
         let records = try notes.map { try $0.capture(recordedAt: now) }
         let model = try RecallAppModel(previewState: RecallState(captures: records, experienceHintsEnabled: true))
         defer { try? FileManager.default.removeItem(at: model.storage.rootURL) }
         while model.isBuildingMatters { try await Task.sleep(for: .milliseconds(5)) }
-        guard let hint = model.experienceHint else { throw MemoryReminderFailure.failed("合成主题没有生成历史经验") }
+        func recommendation() -> ExperienceHint? {
+            guard let file = model.matterFiles.first(where: { $0.latest.status == .progressed }) else { return nil }
+            let links = TopicMatch.links(for: file, files: model.matterFiles, state: model.state)
+            return TopicMatch.recommended(for: file, links: links, state: model.state, excluding: model.dismissingExperienceIDs)
+        }
+        guard let hint = recommendation() else { throw MemoryReminderFailure.failed("合成主题没有生成历史经验") }
         model.dismissExperience(hint)
-        guard model.experienceHint == nil else { throw MemoryReminderFailure.failed("点击后同一经验仍在其他主题显示") }
+        guard recommendation() == nil else { throw MemoryReminderFailure.failed("点击后同一经验仍在其他主题显示") }
         try await waitForDismissal(model)
         let reopened = try FileMemoryStore(storage: model.storage, deferMaintenance: true, credentials: InMemoryCredentialStore())
         guard hint.isDismissed(using: await reopened.snapshot().dismissedExperienceIDs),

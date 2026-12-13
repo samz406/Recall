@@ -8,7 +8,7 @@ public enum TopicListPresentation {
         return TopicRegistry.lifecycle(for: file, topic: resolvedTopic, now: now, calendar: calendar)
     }
 
-    /// 细分三态：进行中、已搁置（手动放一放、仅观察记录或满 14 天无动静）、已完成/归档。
+    /// 细分三态：进行中、已搁置（手动放一放、仅观察记录）、已完成/归档。
     public static func sections(_ files: [MatterFile], now: Date = .now, calendar: Calendar = .current,
                                 registry: TopicRegistry = TopicRegistry()) -> (active: [MatterFile], dormant: [MatterFile], done: [MatterFile]) {
         guard !files.isEmpty else { return ([], [], []) }
@@ -26,7 +26,7 @@ public enum TopicListPresentation {
         return (active, dormant, done)
     }
 
-    /// 进行中：生命周期为 active 的主题；已完成、搁置（14 天没有动静）与归档折叠。
+    /// 进行中：生命周期为 active 的主题；已完成、主动搁置与归档折叠。
     /// 没有登记表时退回按最近事件状态判断。
     public static func group(_ files: [MatterFile], now: Date = .now, calendar: Calendar = .current,
                              registry: TopicRegistry = TopicRegistry()) -> (active: [MatterFile], done: [MatterFile]) {
@@ -118,7 +118,7 @@ public enum TopicListPresentation {
         max(0, calendar.dateComponents([.day], from: calendar.startOfDay(for: date), to: calendar.startOfDay(for: now)).day ?? 0)
     }
 
-    /// Objective quiet-period indicator for active topics without recent records (7–13 days).
+    /// Objective quiet-period indicator for active topics without recent records (7+ days).
     /// Reports only the recorded gap, never inferring procrastination or stagnation.
     public static func quietActiveLabel(
         for file: MatterFile,
@@ -153,7 +153,7 @@ public enum TopicListPresentation {
     }
 
     /// Orders active topics by actionable priority rather than raw chronology, and separates
-    /// recent/urgent items (`focused`) from 7–13 day quiet items (`quiet`).
+    /// recent/urgent items (`focused`) from 7+ day quiet items (`quiet`).
     public static func orderedActive(
         _ files: [MatterFile],
         now: Date = .now,
@@ -161,6 +161,7 @@ public enum TopicListPresentation {
     ) -> (focused: [MatterFile], quiet: [MatterFile]) {
         guard !files.isEmpty else { return ([], []) }
         func priorityRank(_ file: MatterFile) -> Int {
+            if file.latest.status == .pending, file.latest.topicStage == "未确认" { return 3 }
             if file.latest.status == .blocked || file.latest.nextAction != nil { return 0 }
             if file.latest.status == .pending { return 1 }
             if isSubmittedWaiting(file) { return 3 }
@@ -171,7 +172,7 @@ public enum TopicListPresentation {
         focused.reserveCapacity(files.count)
         for file in files {
             let days = daysSince(file.latest.date, now: now, calendar: calendar)
-            let isUrgent = file.latest.status == .blocked || file.latest.nextAction != nil
+            let isUrgent = file.latest.status == .blocked
             if days >= 7 && !isUrgent {
                 quiet.append(file)
             } else {
@@ -231,6 +232,10 @@ public enum TopicListPresentation {
             if abs(candidate.latest.date.timeIntervalSince(file.latest.date)) > 45 * 86_400 {
                 continue
             }
+            let a = state.topicRegistry.resolvedTopic(for: file)?.parentID
+            let b = state.topicRegistry.resolvedTopic(for: candidate)?.parentID
+            guard a == nil || b == nil || a == b, !TopicMatch.conflict(file.title, candidate.title),
+                  TopicMatch.feature(file.title, candidate.title) != nil else { continue }
             let candidateKey = DailyKnowledgeEngine.topicKey(candidate.title)
             let candidateTerms = MatterMemoryEngine.subjectTerms(candidate.title)
             let shared = Array(sourceTerms.intersection(candidateTerms)).sorted()
@@ -258,6 +263,7 @@ public enum TopicListPresentation {
 
     public struct ProjectClusterSuggestion: Identifiable, Equatable, Sendable {
         public let id: String
+        public var dismissalKey: String { id + "|" + files.map(\.id).sorted().joined(separator: "|") }
         public let suggestedProjectTitle: String
         public let existingProjectID: UUID?
         public let files: [MatterFile]

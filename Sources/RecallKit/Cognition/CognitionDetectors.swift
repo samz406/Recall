@@ -1462,18 +1462,14 @@ public enum CognitionDetectors {
     ) -> ReentryBrief? {
         guard state.cognition.settings.enabled,
               let topic = state.topicRegistry.topic(id: topicUUID) else { return nil }
-        let context = makeContext(in: state, vectors: vectors, includeUserEntries: true)
-        let allowedRecords = context.allowedRecords
-        let centeredVectors = context.centeredVectors
-
-        // 找该主题最近一条事项进展
-        let topicEntries = context.userEntries
-            .filter { $0.topicID == topicUUID || DailyKnowledgeEngine.topicKey($0.topicTitle ?? "") == DailyKnowledgeEngine.topicKey(topic.title) }
-            .sorted { $0.day < $1.day }
-
-        let lastEntry = topicEntries.last
-        let lastSummary = lastEntry.map { "\($0.title)\($0.detail.isEmpty ? "" : "：\($0.detail.prefix(80))")" }
-            ?? RecallLocalization.both("暂无近期整理条目", "No recent organized items")
+        let allowedRecords = Dictionary(uniqueKeysWithValues: EvidenceAccess.records(state).map { ($0.id, $0) })
+        let file = MatterMemoryEngine().files(in: state).first {
+            state.topicRegistry.resolvedTopic(for: $0)?.id == topicUUID &&
+                Set($0.evidenceIDs).isSubset(of: Set(allowedRecords.keys))
+        }
+        let lastSummary = file.map { file in
+            TopicText.summary(file, reading: TopicReading(file: file, review: state.topicReviews.first { $0.id == file.id }))
+        } ?? ""
 
         let openThreads = state.cognition.threads.filter {
             $0.isActiveOpen(at: now) && $0.topicIDs.contains(topicUUID)
@@ -1487,45 +1483,23 @@ public enum CognitionDetectors {
             }
             .sorted { $0.day.sortKey > $1.day.sortKey }
 
-        // 寻找可能相关的另一个主题
-        var relatedTitle: String?
-        var relatedID: String?
-        var relatedReason: String?
-        let myConcepts = state.cognition.concepts.filter { $0.topicIDs.contains(topicUUID) }
-        let otherTopics = state.topicRegistry.topics.filter { !$0.isProject && $0.id != topicUUID }
-        var bestRelatedScore = 0.0
-        for other in otherTopics {
-            let otherConcepts = state.cognition.concepts.filter { $0.topicIDs.contains(other.id) }
-            for mc in myConcepts {
-                for oc in otherConcepts {
-                    let sim = ConceptEmbeddingEngine.shared.similarity(between: mc, and: oc, storedVectors: centeredVectors)
-                    if sim >= 0.72 && sim > bestRelatedScore {
-                        bestRelatedScore = sim
-                        relatedTitle = other.title
-                        relatedID = "topic:\(other.id.uuidString)"
-                        relatedReason = RecallLocalization.both("涉及相近概念「\(oc.label)」", "Shares related concept '\(oc.label)'")
-                    }
-                }
-            }
-        }
-
-        var sourceIDs = Set<UUID>()
-        if let lastID = lastEntry?.evidence.captureID { sourceIDs.insert(lastID) }
+        // Connections are computed against the selected file in the dossier, never by product name.
+        var sourceIDs = Set(file?.evidenceIDs ?? [])
         for t in openThreads { sourceIDs.formUnion(t.sourceIDs.filter { allowedRecords[$0] != nil }) }
         for s in priorStances.prefix(3) { sourceIDs.formUnion(s.sourceIDs.filter { allowedRecords[$0] != nil }) }
 
-        guard lastEntry != nil || !openThreads.isEmpty || !priorStances.isEmpty else { return nil }
+        guard file != nil || !openThreads.isEmpty || !priorStances.isEmpty else { return nil }
         return ReentryBrief(
             topicID: topicUUID,
             topicTitle: topic.title,
-            idleDays: max(7, idleDays),
-            lastStoppedSummary: String(lastSummary.prefix(140)),
-            lastStoppedDate: lastEntry?.day ?? topic.lastEventAt,
+            idleDays: idleDays,
+            lastStoppedSummary: lastSummary,
+            lastStoppedDate: file?.latest.date,
             openThreads: Array(openThreads.prefix(3)),
             priorStances: Array(priorStances.prefix(3)),
-            relatedTopicTitle: relatedTitle,
-            relatedTopicID: relatedID,
-            relatedReason: relatedReason,
+            relatedTopicTitle: nil,
+            relatedTopicID: nil,
+            relatedReason: nil,
             sourceIDs: Array(sourceIDs).sorted { $0.uuidString < $1.uuidString }
         )
     }

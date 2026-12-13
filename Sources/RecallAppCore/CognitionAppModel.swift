@@ -345,10 +345,9 @@ extension RecallAppModel {
     func checkReentryBrief(for topicID: String) {
         guard state.cognition.settings.enabled else { return }
         Task {
-            if let brief = try? await store.recordTopicOpenedForReentry(topicID: topicID) {
-                reentryBriefByTopicID[topicID] = brief
-                state = await store.snapshot()
-            }
+            let brief = try? await store.recordTopicOpenedForReentry(topicID: topicID)
+            reentryBriefByTopicID[topicID] = brief
+            state = await store.snapshot()
         }
     }
 
