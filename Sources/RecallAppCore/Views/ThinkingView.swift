@@ -1127,21 +1127,11 @@ struct TopicStanceTimelineCard: View {
     var body: some View {
         let items = stances
         if !items.isEmpty {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack {
-                    Label(t("观点演进（决策日志）", "Stance Evolution (Decision Log)"), systemImage: "arrow.left.arrow.right")
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(RecallPalette.text)
-                    Text("\(items.count)")
-                        .font(.caption)
-                        .foregroundStyle(RecallPalette.secondary)
-                    Spacer()
-                }
-
+            DisclosureGroup {
                 ForEach(items.prefix(8)) { stance in
                     VStack(alignment: .leading, spacing: 4) {
                         HStack(spacing: 8) {
-                            Text("\(stance.day.year)-\(String(format: "%02d-%02d", stance.day.month, stance.day.day))")
+                            Text(verbatim: String(format: "%04d-%02d-%02d", stance.day.year, stance.day.month, stance.day.day))
                                 .font(.caption.monospacedDigit())
                                 .foregroundStyle(RecallPalette.secondary)
                             Text(stance.kind.title)
@@ -1176,8 +1166,12 @@ struct TopicStanceTimelineCard: View {
                     }
                     .padding(.vertical, 4)
                 }
+            } label: {
+                Label(t("观点演进 · \(items.count)", "Decision log · \(items.count)"), systemImage: "arrow.left.arrow.right")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(RecallPalette.text)
             }
-            .recallSurface(padding: 16)
+            .id(topicUUID?.uuidString ?? topicTitle)
         }
     }
 }

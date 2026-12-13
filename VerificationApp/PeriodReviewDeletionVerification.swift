@@ -13,11 +13,25 @@ extension RecallLayoutPreviews {
             template: ReviewTemplate(kind: .work), now: now)
         var sameName = original; sameName.id = UUID()
         var stale = original; stale.id = UUID(); stale.invalidate(at: now)
+        stale.createdAt = now.addingTimeInterval(-120)
+        sameName.createdAt = now.addingTimeInterval(-60)
         sample.weeklyReports = [original, sameName, stale]
         let model = try RecallAppModel(previewState: sample)
         defer { try? FileManager.default.removeItem(at: model.storage.rootURL) }
         while model.isBuildingMatters { try await Task.sleep(for: .milliseconds(5)) }
         guard let revision = model.memoryWorkspace?.revision else { throw PeriodDeletionFailure(errorDescription: "周期回顾夹具没有准备好") }
+        let list = model.weeklyReviewsListSnapshot()
+        guard let group = list.groupByReportID[original.id], group.versions.count == 3 else {
+            throw PeriodDeletionFailure(errorDescription: "同周期的版本没有归到同一行")
+        }
+        let historical = list.row(for: group, selectedID: stale.id)
+        let latest = list.row(for: group, selectedID: nil)
+        guard historical.report.id == stale.id, historical.meta.detail.contains("1/3"),
+              historical.meta.warning == RecallLocalization.both("待更新", "Needs update"),
+              latest.report.id == original.id, latest.meta.detail.contains("3/3"),
+              latest.meta.warning != historical.meta.warning else {
+            throw PeriodDeletionFailure(errorDescription: "历史版本和最新版的行标题或更新状态混淆")
+        }
         let before = await model.store.snapshot()
         model.weeklyReportToOpen = stale.id; model.destination = .review(stale.id)
         let first = Task { @MainActor in await model.deleteWeeklyReport(stale.id) }
@@ -32,6 +46,12 @@ extension RecallLayoutPreviews {
               !model.isGeneratingWeeklyReview, !model.isGeneratingDailySummary,
               model.weeklyReviewMessage == RecallLocalization.both("回顾已删除，可在最近删除中恢复。", "Review deleted. It can be restored from Recently Deleted.") else {
             throw PeriodDeletionFailure(errorDescription: "删除没有移除准确记录、清空详情、反馈结果，或触发了全局任务")
+        }
+        let updated = model.weeklyReviewsListSnapshot()
+        guard let remaining = updated.groupByReportID[original.id],
+              updated.row(for: remaining, selectedID: stale.id).report.id == original.id,
+              updated.row(for: remaining, selectedID: sameName.id).meta.detail.contains("1/2") else {
+            throw PeriodDeletionFailure(errorDescription: "删除历史版本后列表未回到有效版本或重新编号")
         }
         let reopened = try FileMemoryStore(storage: model.storage, deferMaintenance: true, credentials: InMemoryCredentialStore())
         let saved = await reopened.snapshot()

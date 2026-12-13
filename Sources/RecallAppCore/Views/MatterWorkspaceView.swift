@@ -327,7 +327,7 @@ struct MatterWorkspaceView: View {
         return GeometryReader { viewport in
             let splitMode = viewport.size.width >= 840 && !model.matterFiles.isEmpty
             if splitMode {
-                let masterWidth = min(390, max(320, floor(viewport.size.width * 0.35)))
+                let masterWidth = min(360, max(312, floor(viewport.size.width * 0.32)))
                 HStack(spacing: 0) {
                     topicsMasterPane(splitMode: true, projection: projection)
                         .frame(width: masterWidth, height: viewport.size.height, alignment: .topLeading)
@@ -384,6 +384,7 @@ struct MatterWorkspaceView: View {
             VStack(alignment: .leading, spacing: 10) {
                 topicSearchField(placeholder: t("搜索主题、进展或旧名称", "Search topics, progress or old names"))
                 filterChipsRow(split: projection.split, totalCount: projection.totalCount)
+                if !model.matterFiles.isEmpty { topicListControls }
             }
             .padding(.horizontal, 14)
             .padding(.top, 12)
@@ -467,9 +468,44 @@ struct MatterWorkspaceView: View {
     }
 
     private func filterChip(_ title: String, value: TopicListFilter) -> some View {
-        RecallFilterChip(title: title, selected: filter == value, capsule: true) {
-            filter = value
+        let active = filter == value
+        return Button { filter = value } label: {
+            Text(title)
+                .font(.system(size: 12, weight: active ? .semibold : .regular).monospacedDigit())
+                .foregroundStyle(active ? RecallPalette.accent : RecallPalette.secondary)
+                .padding(.horizontal, 6).padding(.vertical, 5)
+                .background(active ? RecallPalette.selected : Color.clear, in: RoundedRectangle(cornerRadius: 7))
+                .contentShape(Rectangle())
         }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(active ? .isSelected : [])
+    }
+
+    private var topicListControls: some View {
+        HStack(spacing: 12) {
+            Menu {
+                Picker(t("排序", "Order"), selection: $order) {
+                    ForEach(Order.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                }.pickerStyle(.inline)
+            } label: {
+                Label(order.rawValue, systemImage: "arrow.up.arrow.down")
+            }
+            .fixedSize()
+            Spacer(minLength: 0)
+            Menu {
+                Picker(t("筛选", "Filter"), selection: $scope) {
+                    ForEach(Scope.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                }.pickerStyle(.inline)
+            } label: {
+                Label(scope.rawValue, systemImage: "line.3.horizontal.decrease.circle")
+            }
+            .fixedSize()
+            .foregroundStyle(scope == .any ? RecallPalette.secondary : RecallPalette.accent)
+        }
+        .font(RecallTypography.annotation)
+        .foregroundStyle(RecallPalette.secondary)
+        .menuStyle(.borderlessButton)
+        .controlSize(.small)
     }
 
     @ViewBuilder
@@ -478,17 +514,8 @@ struct MatterWorkspaceView: View {
         let filteredFiles = projection.filtered
         let selectedIDForList = projection.effectiveSelectedID
         LazyVStack(alignment: .leading, spacing: 2) {
-            if !model.matterFiles.isEmpty {
-                HStack {
-                    Picker("排序", selection: $order) {
-                        ForEach(Order.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-                    }
-                    Picker("筛选", selection: $scope) {
-                        ForEach(Scope.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-                    }
-                }.labelsHidden().controlSize(.small).padding(.bottom, 6)
-            }
             if !splitMode && !model.matterFiles.isEmpty {
+                topicListControls
                 HStack(spacing: 10) {
                     filterChipsRow(split: split, totalCount: projection.totalCount)
                     Spacer(minLength: 8)
@@ -679,36 +706,38 @@ struct MatterWorkspaceView: View {
     }
 
     private func projectSuggestionStrip(_ suggestion: TopicListPresentation.ProjectClusterSuggestion) -> some View {
+        let count = suggestion.files.count
+        let name = suggestion.suggestedProjectTitle
         let prompt = suggestion.existingProjectID != nil
-            ? t("有 \(suggestion.files.count) 个主题可能属于项目「\(suggestion.suggestedProjectTitle)」，要归入吗？",
-                "\(suggestion.files.count) topics look related to “\(suggestion.suggestedProjectTitle)”. Move them?")
-            : t("这 \(suggestion.files.count) 个主题可能属于同一个项目「\(suggestion.suggestedProjectTitle)」，要归到一起吗？",
-                "\(suggestion.files.count) topics share “\(suggestion.suggestedProjectTitle)”. Group into a project?")
-
-        return VStack(alignment: .leading, spacing: 6) {
-            Text(prompt)
-                .font(RecallTypography.annotation)
-                .foregroundStyle(RecallPalette.text.opacity(0.9))
-                .fixedSize(horizontal: false, vertical: true)
-            HStack(spacing: 10) {
-                Button("预览并选择") { previewCluster = suggestion }
-                    .buttonStyle(.bordered).controlSize(.small)
-                Button("忽略这组") {
-                    Task { await model.editTopics(.dismiss(suggestion.dismissalKey)) }
+            ? t("\(count) 个主题可归入「\(name)」", "Move \(count) topics to “\(name)”")
+            : t("\(count) 个主题可新建项目「\(name)」", "Group \(count) topics in a new project “\(name)”")
+        return HStack(spacing: 8) {
+            Button { previewCluster = suggestion } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "folder.badge.plus")
+                    Text(prompt).foregroundStyle(RecallPalette.text).lineLimit(2)
+                    Spacer(minLength: 0)
+                    Text(t("预览", "Preview")).fontWeight(.medium).fixedSize()
                 }
-                .buttonStyle(.plain)
-                .font(RecallTypography.annotation)
-                .foregroundStyle(RecallPalette.secondary)
+                .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
+            .foregroundStyle(RecallPalette.accent)
+            .help(prompt)
+            Button {
+                Task { await model.editTopics(.dismiss(suggestion.dismissalKey)) }
+            } label: {
+                Image(systemName: "xmark").frame(width: 20, height: 20).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(RecallPalette.secondary)
+            .help(t("忽略这组", "Dismiss this group"))
+            .accessibilityLabel(t("忽略这组", "Dismiss this group"))
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 8)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(RecallPalette.surface.opacity(0.85), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .stroke(RecallPalette.border, lineWidth: 1)
-        )
+        .font(RecallTypography.annotation)
+        .padding(.leading, 10).padding(.trailing, 6).padding(.vertical, 6)
+        .background(RecallPalette.surface, in: RoundedRectangle(cornerRadius: 8))
+        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(RecallPalette.border))
         .padding(.horizontal, 4)
     }
 
@@ -955,8 +984,8 @@ private struct TopicListRowView: View {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 if isPinned { Image(systemName: "pin.fill").font(.caption).foregroundStyle(RecallPalette.accent) }
                 Text(file.title)
-                    .font(.system(size: 14, weight: isSelected ? .bold : .semibold))
-                    .foregroundStyle(RecallPalette.text)
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(isSelected ? RecallPalette.accent : RecallPalette.text)
                     .lineLimit(1)
                     .frame(maxWidth: .infinity, alignment: .leading)
 
@@ -997,8 +1026,8 @@ private struct TopicListRowView: View {
                     .fixedSize()
                 } else if let quietLabel {
                     Text(quietLabel)
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(RecallPalette.warning)
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(RecallPalette.secondary)
                         .fixedSize()
                 } else {
                     Text(TopicListPresentation.relativeTime(file.latest.date))
@@ -1195,9 +1224,10 @@ private struct TopicDetailContentView: View {
 
                 dossierHeader(file: file, reading: reading, lifecycle: lifecycle, registered: registered, parentProject: parentProject)
                     .onAppear { model.checkReentryBrief(for: file.id) }
+                Divider()
 
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 20) {
+                    VStack(alignment: .leading, spacing: 16) {
                         if showsInlineComposer {
                             inlineProgressComposer(for: file)
                         }
@@ -1342,7 +1372,7 @@ private struct TopicDetailContentView: View {
                 }
             }
 
-            HStack(spacing: 8) {
+            TopicFlowLayout(spacing: 12, lineSpacing: 6) {
                 lifecyclePillMenu(file: file, lifecycle: lifecycle)
                 Menu {
                     Button("自动识别") { Task { await model.editTopics(.kind(file.id, nil)) } }
@@ -1353,12 +1383,9 @@ private struct TopicDetailContentView: View {
                     Text(model.state.topicRegistry.kind(for: file).rawValue)
                 }.menuStyle(.borderlessButton).fixedSize()
                 projectAssignmentMenu(file: file, parentProject: parentProject)
-                Text("·")
-                    .foregroundStyle(RecallPalette.secondary)
                 Text(headerUpdatedMeta(reading.lastConfirmedDate))
                     .font(RecallTypography.annotation)
                     .foregroundStyle(RecallPalette.secondary)
-                Spacer(minLength: 0)
             }
 
             if !allAliases.isEmpty {
@@ -1369,8 +1396,8 @@ private struct TopicDetailContentView: View {
             }
         }
         .padding(.horizontal, 24)
-        .padding(.top, 18)
-        .padding(.bottom, 6)
+        .padding(.top, 14)
+        .padding(.bottom, 12)
     }
 
     private func projectAssignmentMenu(file: MatterFile, parentProject: Topic?) -> some View {
@@ -1403,6 +1430,7 @@ private struct TopicDetailContentView: View {
                     .font(.system(size: 11))
                 Text(parentProject?.title ?? t("未归入项目", "No project"))
                     .lineLimit(1)
+                    .frame(maxWidth: 180)
                 Image(systemName: "chevron.down")
                     .font(.system(size: 9, weight: .semibold))
             }
@@ -1706,7 +1734,7 @@ private struct TopicDetailContentView: View {
                     Text(dossier.kind.exploratory ? "最近思考" : (dossier.kind == .writing ? "写作进展" : "现状"))
                     Text("· " + (lifecycle == .active && file.latest.topicStage == "已完成" ? "最近事项已完成" : file.latest.topicStage))
                         .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(RecallPalette.secondary)
+                        .foregroundStyle(isBlocked ? RecallPalette.warning : RecallPalette.secondary)
                     Text("· " + anchorLabel)
                         .font(RecallTypography.annotation)
                         .foregroundStyle(RecallPalette.secondary)
@@ -1732,15 +1760,6 @@ private struct TopicDetailContentView: View {
                 }
             }
 
-            if model.state.cognition.settings.enabled, let brief = model.reentryBriefByTopicID[file.id],
-               Set(brief.sourceIDs).isSubset(of: Set(EvidenceAccess.records(model.state).map(\.id))),
-               brief.lastStoppedDate == nil || brief.lastStoppedDate == file.latest.date {
-                Divider()
-                TopicReentryBriefCard(topicID: file.id, brief: brief)
-                if let decision = dossier.decisions.first, let line = decision.decisionSentence, !summary.contains(line) {
-                    Text("上次决定 · " + TopicText.excerpt(line)).font(.callout)
-                }
-            }
             if let blockerText, showsSeparateBlocker {
                 HStack(alignment: .top, spacing: 10) {
                     RoundedRectangle(cornerRadius: 1.5)
@@ -1801,6 +1820,21 @@ private struct TopicDetailContentView: View {
                         .buttonStyle(.plain)
                     }
                 }
+            }
+
+            if model.state.cognition.settings.enabled, let brief = model.reentryBriefByTopicID[file.id],
+               Set(brief.sourceIDs).isSubset(of: Set(EvidenceAccess.records(model.state).map(\.id))),
+               brief.lastStoppedDate == nil || brief.lastStoppedDate == file.latest.date {
+                DisclosureGroup(t("上次跟进", "Previous context")) {
+                    TopicReentryBriefCard(topicID: file.id, brief: brief)
+                        .padding(.top, 6)
+                    if let decision = dossier.decisions.first, let line = decision.decisionSentence, !summary.contains(line) {
+                        Text(t("上次决定 · ", "Previous decision · ") + TopicText.excerpt(line)).font(.callout)
+                    }
+                }
+                .font(RecallTypography.annotation)
+                .foregroundStyle(RecallPalette.secondary)
+                .id(file.id)
             }
 
             if !linkedReminders.isEmpty {
@@ -2333,63 +2367,53 @@ private struct TopicDetailContentView: View {
                     .foregroundStyle(RecallPalette.warning)
             }
 
-            VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
                 if !prompts.isEmpty {
-                    TopicFlowLayout(spacing: 6, lineSpacing: 6) {
+                    Menu {
                         ForEach(prompts, id: \.self) { prompt in
-                            Button {
+                            Button(prompt) {
                                 askFieldFocused = false
                                 quickQuestion = ""
                                 onAsk(file.id, prompt)
-                            } label: {
-                                Text(prompt)
-                                    .font(RecallTypography.annotation)
-                                    .foregroundStyle(RecallPalette.secondary)
-                                    .multilineTextAlignment(.leading)
-                                    .fixedSize(horizontal: false, vertical: true)
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 4)
-                                    .background(RecallPalette.surface, in: Capsule())
-                                    .overlay(Capsule().stroke(RecallPalette.border.opacity(0.8), lineWidth: 1))
                             }
-                            .buttonStyle(.plain)
                         }
+                    } label: {
+                        Label(t("快捷提问", "Quick questions"), systemImage: "bubble.left")
+                            .font(RecallTypography.annotation)
                     }
+                    .menuStyle(.borderlessButton)
+                    .fixedSize()
+                    Divider().frame(height: 16)
+                } else {
+                    Image(systemName: "bubble.left").foregroundStyle(RecallPalette.secondary)
                 }
-
-                HStack(spacing: 8) {
-                    Image(systemName: "bubble.left")
-                        .font(.system(size: 13))
-                        .foregroundStyle(RecallPalette.secondary)
-                    TextField(t("问一问这件事…", "Ask about this…"), text: $quickQuestion)
-                        .textFieldStyle(.plain)
-                        .font(.callout)
-                        .focused($askFieldFocused)
-                        .onSubmit { submitQuickQuestion(for: file) }
-                    Button(action: { submitQuickQuestion(for: file) }) {
-                        Image(systemName: "arrow.up")
-                            .font(.system(size: 11, weight: .bold))
-                            .foregroundStyle(hasTypedQuestion ? RecallPalette.text : RecallPalette.secondary)
-                            .frame(width: 22, height: 22)
-                            .background(RecallPalette.border.opacity(hasTypedQuestion ? 0.55 : 0.28), in: Circle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(hasTypedQuestion ? t("提问", "Ask") : t("打开对话", "Open chat"))
-                    .help(hasTypedQuestion ? t("提问", "Ask") : t("打开对话", "Open chat"))
+                TextField(t("问一问这件事…", "Ask about this…"), text: $quickQuestion)
+                    .textFieldStyle(.plain)
+                    .font(.callout)
+                    .focused($askFieldFocused)
+                    .onSubmit { submitQuickQuestion(for: file) }
+                Button(action: { submitQuickQuestion(for: file) }) {
+                    Image(systemName: "arrow.up")
+                        .font(.system(size: 11, weight: .bold))
+                        .foregroundStyle(hasTypedQuestion ? RecallPalette.text : RecallPalette.secondary)
+                        .frame(width: 22, height: 22)
+                        .background(RecallPalette.border.opacity(hasTypedQuestion ? 0.55 : 0.28), in: Circle())
                 }
-                .padding(.leading, 12)
-                .padding(.trailing, 6)
-                .padding(.vertical, 7)
-                .background(RecallPalette.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .stroke(RecallPalette.border.opacity(askFieldFocused ? 0.95 : 0.65), lineWidth: 1)
-                )
+                .buttonStyle(.plain)
+                .accessibilityLabel(hasTypedQuestion ? t("提问", "Ask") : t("打开对话", "Open chat"))
+                .help(hasTypedQuestion ? t("提问", "Ask") : t("打开对话", "Open chat"))
             }
+            .padding(.leading, 12)
+            .padding(.trailing, 6)
+            .padding(.vertical, 7)
+            .background(RecallPalette.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .stroke(RecallPalette.border.opacity(askFieldFocused ? 0.95 : 0.65), lineWidth: 1)
+            )
         }
         .padding(.horizontal, 24)
-        .padding(.top, 12)
-        .padding(.bottom, 14)
+        .padding(.vertical, 10)
         .background(RecallPalette.background)
     }
 

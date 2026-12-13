@@ -53,6 +53,19 @@ package final class ReviewPresentationCache {
         package let title: String
         package let detail: String
         package let warning: String?
+
+        init(report: WeeklyReport, number: Int, count: Int) {
+            title = report.period.compactLabel
+            let suffix = count > 1 ? RecallLocalization.both(" · 第 \(number)/\(count) 版", " · v\(number)/\(count)") : ""
+            detail = report.displayName + suffix
+            if !report.isReadable {
+                warning = RecallLocalization.both("待更新", "Needs update")
+            } else if !report.hasReadableBody {
+                warning = RecallLocalization.both("无正文", "No body")
+            } else {
+                warning = nil
+            }
+        }
     }
 
     package struct WeeklyListSnapshot {
@@ -61,6 +74,17 @@ package final class ReviewPresentationCache {
         package let byID: [UUID: WeeklyReport]
         package let defaultReportID: UUID?
         package let rowMeta: [UUID: WeeklyRowMeta]
+
+        /// Keep grouping and batch operations on the latest report. Only the active row follows the reader.
+        package func row(for group: ReviewVersionGroup, selectedID: UUID?) -> (report: WeeklyReport, meta: WeeklyRowMeta) {
+            let latest = group.latest
+            let count = group.versions.count
+            if let selectedID, selectedID != latest.id, groupByReportID[selectedID]?.id == group.id,
+               let report = byID[selectedID], let number = group.number(of: selectedID) {
+                return (report, WeeklyRowMeta(report: report, number: number, count: count))
+            }
+            return (latest, rowMeta[latest.id] ?? WeeklyRowMeta(report: latest, number: count, count: count))
+        }
     }
 
     package struct WeeklyDetailSnapshot {
@@ -300,21 +324,8 @@ extension RecallAppModel {
                 groupByReportID[version.id] = group
             }
             let latest = group.latest
-            let versionSuffix = group.versions.count > 1
-                ? RecallLocalization.both(" · 第 \(group.versions.count) 版", " · v\(group.versions.count)")
-                : ""
-            let warning: String?
-            if !latest.isReadable {
-                warning = "待更新"
-            } else if !latest.hasReadableBody {
-                warning = RecallLocalization.both("无正文", "No body")
-            } else {
-                warning = nil
-            }
             rowMeta[latest.id] = ReviewPresentationCache.WeeklyRowMeta(
-                title: latest.period.compactLabel,
-                detail: latest.displayName + versionSuffix,
-                warning: warning
+                report: latest, number: group.versions.count, count: group.versions.count
             )
         }
 

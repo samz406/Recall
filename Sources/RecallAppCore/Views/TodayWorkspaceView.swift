@@ -86,7 +86,7 @@ package struct TodayWorkspaceView: View {
                 }
                 VStack(alignment: .leading, spacing: 8) {
                     HStack(alignment: .center, spacing: 12) {
-                        Text(t("今天", "Today")).font(RecallTypography.page)
+                        Text(t("今天", "Today")).font(selectedTab == .reviews ? RecallTypography.section : RecallTypography.page)
                         Spacer(minLength: 8)
                         overviewActions
                     }
@@ -101,13 +101,13 @@ package struct TodayWorkspaceView: View {
             }
         }
         .padding(.horizontal, 24)
-        .padding(.top, 16)
-        .padding(.bottom, headerSubtitle.isEmpty ? 8 : 12)
+        .padding(.top, selectedTab == .reviews ? 6 : 16)
+        .padding(.bottom, headerSubtitle.isEmpty ? 6 : 12)
     }
 
     private var titleAndTabs: some View {
         HStack(alignment: .center, spacing: 22) {
-            Text(t("今天", "Today")).font(RecallTypography.page)
+            Text(t("今天", "Today")).font(selectedTab == .reviews ? RecallTypography.section : RecallTypography.page)
             tabRow
         }
     }

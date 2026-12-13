@@ -152,13 +152,13 @@ struct RecallListChoice: View {
     var warning: String? = nil
     var isRunning = false
     var isQueued = false
-    /// Plain rows show a single-line summary and reserve the rounded outline for selection.
+    /// Compact review rows use the same leading selection mark as the topic list.
     var plain = false
     var status: Status? = nil
     let action: () -> Void
     var body: some View {
         Button(action: action) {
-            VStack(alignment: .leading, spacing: 7) {
+            VStack(alignment: .leading, spacing: plain ? 4 : 7) {
                 HStack(spacing: 8) {
                     Text(RecallLocalization.text(title)).font(.system(size: 14, weight: .semibold)).lineLimit(2)
                     if isRunning {
@@ -185,11 +185,20 @@ struct RecallListChoice: View {
                     .font(plain ? RecallTypography.annotation : .caption)
                     .foregroundStyle(RecallPalette.secondary.opacity(plain ? 0.85 : 1))
                     .lineLimit(plain ? 1 : 2)
-            }.frame(maxWidth: .infinity, alignment: .leading).padding(13)
-                .foregroundStyle(RecallPalette.text)
-                .background(selected ? RecallPalette.selected.opacity(0.7) : (plain ? Color.clear : RecallPalette.surface), in: RoundedRectangle(cornerRadius: 12))
-                .overlay(RoundedRectangle(cornerRadius: 12).stroke(selected ? RecallPalette.accent : (plain ? Color.clear : RecallPalette.border), lineWidth: 1))
-                .contentShape(RoundedRectangle(cornerRadius: 12))
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, plain ? 10 : 13)
+            .padding(.vertical, plain ? 9 : 13)
+            .foregroundStyle(plain && selected ? RecallPalette.accent : RecallPalette.text)
+            .background(selected ? RecallPalette.selected : (plain ? Color.clear : RecallPalette.surface), in: RoundedRectangle(cornerRadius: plain ? 8 : 12))
+            .overlay(alignment: .leading) {
+                if plain && selected {
+                    Capsule().fill(RecallPalette.accent).frame(width: 3).padding(.vertical, 6)
+                } else if !plain {
+                    RoundedRectangle(cornerRadius: 12).strokeBorder(selected ? RecallPalette.accent : RecallPalette.border)
+                }
+            }
+            .contentShape(Rectangle())
         }.buttonStyle(.plain).accessibilityAddTraits(selected ? .isSelected : [])
     }
 }
