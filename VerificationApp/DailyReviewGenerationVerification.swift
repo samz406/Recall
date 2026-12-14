@@ -10,11 +10,13 @@ extension RecallLayoutPreviews {
         var calls = 0
         let pauseFirst: Bool
         let invalidResponses: Int
+        let overloadResponses: Int
         var waiting = false
         var waiter: CheckedContinuation<Void, Never>?
-        init(pauseFirst: Bool = false, invalidResponses: Int = 0) {
+        init(pauseFirst: Bool = false, invalidResponses: Int = 0, overloadResponses: Int = 0) {
             self.pauseFirst = pauseFirst
             self.invalidResponses = invalidResponses
+            self.overloadResponses = overloadResponses
         }
         func count() -> Int { calls }
         func isWaiting() -> Bool { waiting }
@@ -24,6 +26,7 @@ extension RecallLayoutPreviews {
             // responder the app currently has; answer it without touching the review call accounting below.
             if request.purpose == .personaInsight { return LLMAnswer(content: "{\"traits\":[]}", citedCaptureIDs: []) }
             calls += 1
+            if calls <= overloadResponses { throw LLMResponseFailure(reason: .service, status: 529) }
             if calls <= invalidResponses { return LLMAnswer(content: "{broken", citedCaptureIDs: []) }
             guard request.purpose == .reviewSynthesis, let context = request.context.first,
                   let docs = try JSONSerialization.jsonObject(with: Data(context.ocrText.utf8)) as? [[String: Any]],
@@ -81,6 +84,8 @@ extension RecallLayoutPreviews {
         try await verifyExplicitDailyBatch()
         try await verifyDailyBatchCancellation()
         try await verifyScheduledRefreshWhenNewRecordsArrive()
+        try await verifyPrematureFailedTaskAndOverloadRetry()
+        try await verifyDiagnosticLogChatQuota()
         try await verifyBackfillReviewsAndContinueChat()
         print("PASS: native daily generation saved-date skip, scheduled incremental refresh, manual isolation, deduplication, failed-task supersession, regeneration retry, date-scoped status, batch, cancellation, and chat backfill auto-continue")
     }
@@ -263,6 +268,66 @@ extension RecallLayoutPreviews {
               failingModel.state.dailyReview(on: yesterday)?.id == old.id,
               failingModel.canRetryTask(failedTask) else {
             throw DailyGenerationFailure.failed("定时刷新失败后未保留原回顾或任务不可手动重试")
+        }
+    }
+
+    @MainActor private static func verifyPrematureFailedTaskAndOverloadRetry() async throws {
+        // 1. A failed task recorded BEFORE yesterday's scheduled trigger time (e.g. Sunday 21:00 weekly backfill)
+        // must not block Monday's scheduled summary in the same long-lived app session.
+        let responder = DailyGenerationModel()
+        let model = try dailyGenerationFixture(responder: responder)
+        defer { try? FileManager.default.removeItem(at: model.storage.rootURL) }
+        let yesterday = Calendar.current.startOfDay(for: model.state.captures[0].createdAt)
+        var prematureFailed = RecallTaskStatus(kind: "每日回顾", target: "昨天", phase: "前置补生成失败", reviewDay: yesterday)
+        prematureFailed.state = .failed
+        prematureFailed.startedAt = yesterday.addingTimeInterval(21 * 3600) // Sunday 21:00 < Monday 00:00 trigger
+        model.tasks = [prematureFailed]
+
+        model.generateScheduledDailyReview(on: yesterday)
+        try await waitForDailyGeneration(model)
+        guard await responder.count() == 1,
+              model.state.dailyReview(on: yesterday) != nil,
+              let succeededTask = model.dailyReviewTask(on: yesterday),
+              succeededTask.state == .succeeded || succeededTask.state == .partial else {
+            throw DailyGenerationFailure.failed("早于定时点的旧失败任务阻塞了正式定时每日回顾")
+        }
+
+        // 2. Scheduled HTTP 529 overload releases attempt marker and allows scheduled retry to recover.
+        let overloadResponder = DailyGenerationModel(overloadResponses: 1)
+        let overloadModel = try dailyGenerationFixture(responder: overloadResponder)
+        defer { try? FileManager.default.removeItem(at: overloadModel.storage.rootURL) }
+        let targetDay = Calendar.current.startOfDay(for: overloadModel.state.captures[0].createdAt)
+        overloadModel.generateScheduledDailyReview(on: targetDay)
+        try await waitForDailyGeneration(overloadModel)
+        guard overloadModel.dailyReviewTask(on: targetDay)?.state == .failed,
+              !overloadModel.state.hasAttemptedDailyReview(on: targetDay) else {
+            throw DailyGenerationFailure.failed("定时总结遇到 HTTP 529 过载后错误地锁定了尝试日期")
+        }
+    }
+
+    @MainActor private static func verifyDiagnosticLogChatQuota() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("recall-diag-quota-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let storage = try RecallStorage(rootURL: root)
+        let log = RecallDiagnosticLogStore(storage: storage)
+        for index in 0..<194 {
+            log.record(.info, source: "Chat", message: "问一问耗时", metadata: ["step": "planning-\(index)"])
+        }
+        for index in 0..<25 {
+            log.record(.error, source: "DailySummary", message: "回顾未完成", metadata: ["attempt": "\(index)"])
+        }
+        let nonChatCount = log.entries.filter { $0.source != "Chat" }.count
+        let chatCount = log.entries.filter { $0.source == "Chat" }.count
+        guard log.entries.count == 200, nonChatCount == 25, chatCount == 175 else {
+            throw DailyGenerationFailure.failed("历史 Chat 日志挤占了非 Chat 诊断记录：total=\(log.entries.count), chat=\(chatCount), nonChat=\(nonChatCount)")
+        }
+        for index in 0..<180 {
+            log.record(.info, source: "GlobalEnter", message: "记录已写入", metadata: ["seq": "\(index)"])
+        }
+        let preservedChat = log.entries.filter { $0.source == "Chat" }.count
+        let preservedNonChat = log.entries.filter { $0.source != "Chat" }.count
+        guard log.entries.count == 200, preservedChat == 60, preservedNonChat == 140 else {
+            throw DailyGenerationFailure.failed("诊断日志配额控制不符合预期：chat=\(preservedChat), nonChat=\(preservedNonChat)")
         }
     }
 

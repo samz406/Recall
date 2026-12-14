@@ -43,15 +43,16 @@ package struct RecallDiagnosticEntry: Identifiable, Codable, Equatable {
 /// Stores a short local diagnostic trail for the app itself.
 /// Deliberately excludes API keys, user-entered text, OCR output, screenshots and model responses.
 @MainActor
-final class RecallDiagnosticLogStore {
+package final class RecallDiagnosticLogStore {
     private static let maximumEntryCount = 200
+    private static let maximumChatEntryCount = 60
 
     private let fileURL: URL
     private let encoder: JSONEncoder
     private let decoder: JSONDecoder
-    private(set) var entries: [RecallDiagnosticEntry]
+    package private(set) var entries: [RecallDiagnosticEntry]
 
-    init(storage: RecallStorage, fileManager: FileManager = .default) {
+    package init(storage: RecallStorage, fileManager: FileManager = .default) {
         fileURL = storage.rootURL.appendingPathComponent("diagnostics.json")
         encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
@@ -67,7 +68,7 @@ final class RecallDiagnosticLogStore {
         entries = Array(restored.prefix(Self.maximumEntryCount))
     }
 
-    func record(
+    package func record(
         _ level: RecallDiagnosticLevel,
         source: String,
         message: String,
@@ -79,13 +80,25 @@ final class RecallDiagnosticLogStore {
         }
         let entry = RecallDiagnosticEntry(level: level, source: source, message: message, metadata: safeMetadata)
         entries.insert(entry, at: 0)
-        // Question timings are rare and the only record of why an answer was slow. Busy sources such as the
-        // daily review go first so they cannot push them out.
-        while entries.count > Self.maximumEntryCount {
-            if let index = entries.lastIndex(where: { $0.source != "Chat" }) { entries.remove(at: index) }
-            else { entries.removeLast() }
-        }
+        // Protect recent Chat timings from busy background sources up to a bounded quota,
+        // while keeping plenty of slots for DailySummary / WeeklyReview / Understanding diagnostics.
+        trimEntries()
         persist()
+    }
+
+    private func trimEntries() {
+        var chatCount = entries.reduce(0) { $0 + ($1.source == "Chat" ? 1 : 0) }
+        while entries.count > Self.maximumEntryCount {
+            if chatCount > Self.maximumChatEntryCount,
+               let index = entries.lastIndex(where: { $0.source == "Chat" }) {
+                entries.remove(at: index)
+                chatCount -= 1
+            } else if let index = entries.lastIndex(where: { $0.source != "Chat" }) {
+                entries.remove(at: index)
+            } else {
+                entries.removeLast()
+            }
+        }
     }
 
     func clear() {

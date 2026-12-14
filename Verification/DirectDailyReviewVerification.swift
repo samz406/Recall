@@ -39,7 +39,11 @@ enum DirectDailyReviewVerification {
             let docs = try JSONSerialization.jsonObject(with: Data(request.context[0].ocrText.utf8)) as! [[String: Any]]
             let final = request.question.contains("生成最终回顾，")
             if mode == "fail-final", final { throw LLMResponseFailure(reason: .service) }
+            if mode == "overload-529" { throw LLMResponseFailure(reason: .service, status: 529) }
+            if mode == "service-200" { throw LLMResponseFailure(reason: .service, status: 200, serviceCode: 1008) }
+            if mode == "auth-401" { throw LLMResponseFailure(reason: .authentication, status: 401) }
             if mode == "rate" { throw LLMResponseFailure(reason: .rateLimited) }
+            if mode == "rate-429" { throw LLMResponseFailure(reason: .rateLimited, status: 429) }
             if mode == "offline" { throw URLError(.notConnectedToInternet) }
             if mode == "capacity", docs.count > 2 { throw LLMResponseFailure(reason: .contextLimit) }
             if mode == "bad-json" || (mode == "repair-json" && ordinal == 1) { return LLMAnswer(content: "{broken", citedCaptureIDs: []) }
@@ -104,6 +108,7 @@ enum DirectDailyReviewVerification {
         try await maintenanceAndMigration()
         try await ledgerSyncAndTopicScopedFeedback()
         try await transientNetworkAndCorrectionReleaseAttempt()
+        try await nonScheduledFailureAndTransientServiceOverload()
         try await scheduledRefreshUpdatesOnceWhenNewRecordsArrive()
         try await scheduleTargetDayCalculation()
         print("PASS: direct daily reviews recover same-day progress in one call, preserve current evidence and actions, and retain group provenance")
@@ -799,6 +804,55 @@ enum DirectDailyReviewVerification {
         try await f.store.saveMatterCorrection(MatterCorrection(evidenceIDs: [f.records[0].id], kind: .notMine))
         let afterCorrection = await f.store.snapshot()
         try expect(!afterCorrection.hasAttemptedDailyReview(on: f.records[0].createdAt), "排除来源后应释放当天尝试标记以便重算")
+    }
+
+    static func nonScheduledFailureAndTransientServiceOverload() async throws {
+        // 1. A non-scheduled failure (e.g. manual generation or Sunday 21:00 weekly backfill)
+        // must never mark the day as already attempted for the scheduled daily review.
+        let f = try await ModelReviewVerification.fixture(raw: true)
+        defer { try? FileManager.default.removeItem(at: f.storage.rootURL) }
+        try await f.store.updateDailySummarySettings(DailySummarySettings(isEnabled: true))
+        do {
+            _ = try await generate(f, model: Model("bad-json"), policy: .fillMissing)
+            throw ModelReviewVerification.Failure(message: "非定时补生成坏 JSON 不应保存回顾")
+        } catch let error as ModelReviewError {
+            guard case .validation = error else { throw error }
+        }
+        let afterBackfillFail = await f.store.snapshot()
+        try expect(!afterBackfillFail.hasAttemptedDailyReview(on: f.records[0].createdAt),
+            "非定时补生成失败不应污染 dailyReviewAttemptedDays 导致正式定时总结被跳过")
+        let scheduledAfterBackfill = try await generate(f, model: Model(), policy: .scheduled)
+        try expect(!scheduledAfterBackfill.summary.items.isEmpty, "前置补生成失败后，正式定时总结仍应正常生成")
+
+        // 2. Scheduled HTTP 529 / 429 overload releases the attempt marker so scheduled retry can recover,
+        // whereas HTTP 200 business error or HTTP 401 auth error stays locked to avoid infinite retries.
+        let f2 = try await ModelReviewVerification.fixture(raw: true)
+        defer { try? FileManager.default.removeItem(at: f2.storage.rootURL) }
+        try await f2.store.updateDailySummarySettings(DailySummarySettings(isEnabled: true))
+        for mode in ["overload-529", "rate-429"] {
+            do {
+                _ = try await generate(f2, model: Model(mode), policy: .scheduled)
+                throw ModelReviewVerification.Failure(message: "\(mode) 不应保存回顾")
+            } catch is LLMResponseFailure { }
+            let afterTransient = await f2.store.snapshot()
+            try expect(!afterTransient.hasAttemptedDailyReview(on: f2.records[0].createdAt),
+                "定时总结遇到 \(mode) 瞬态服务过载时应释放尝试标记以便自动重试")
+        }
+        let recovered = try await generate(f2, model: Model(), policy: .scheduled)
+        try expect(!recovered.summary.items.isEmpty, "服务过载恢复后定时总结应能成功生成")
+
+        for mode in ["service-200", "auth-401"] {
+            let f3 = try await ModelReviewVerification.fixture(raw: true)
+            defer { try? FileManager.default.removeItem(at: f3.storage.rootURL) }
+            try await f3.store.updateDailySummarySettings(DailySummarySettings(isEnabled: true))
+            do {
+                _ = try await generate(f3, model: Model(mode), policy: .scheduled)
+                throw ModelReviewVerification.Failure(message: "\(mode) 不应保存回顾")
+            } catch is LLMResponseFailure { }
+            let afterPersistent = await f3.store.snapshot()
+            try expect(afterPersistent.hasAttemptedDailyReview(on: f3.records[0].createdAt),
+                "非瞬态错误 \(mode) 应保持已尝试锁定，避免无限自动重试")
+        }
     }
 
     static func scheduleTargetDayCalculation() async throws {

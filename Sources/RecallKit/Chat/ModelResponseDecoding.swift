@@ -53,6 +53,20 @@ public struct LLMResponseFailure: LocalizedError, Sendable {
         if let serviceCode { fields["providerStatus"] = String(serviceCode) }
         return fields
     }
+
+    /// True for transient upstream overload, timeout, or HTTP 429 throttling where retrying after backoff
+    /// can succeed. Excludes HTTP 200 business errors and 4xx client/auth/context errors.
+    public var isTransientServiceError: Bool {
+        guard let status else { return false }
+        switch reason {
+        case .service:
+            return status == 408 || (500...599).contains(status)
+        case .rateLimited:
+            return status == 429
+        default:
+            return false
+        }
+    }
 }
 
 enum ModelResponseDecoding {

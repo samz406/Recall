@@ -703,7 +703,10 @@ extension RecallAppModel {
         if let retryAfter = scheduledDailyRetryAfter[start], Date.now < retryAfter { return false }
         if (scheduledDailyTransientRetries[start] ?? 0) >= 3 { return false }
         let existingTask = dailyReviewTask(on: start)
-        let blockedByTask = existingTask.map { $0.isRunning || ($0.state == .failed && scheduledDailyTransientRetries[start] == nil) } ?? false
+        let triggerDate = state.dailySummarySettings.scheduledTriggerDate(forTargetDay: start)
+        let blockedByTask = existingTask.map { task in
+            task.isRunning || (task.state == .failed && scheduledDailyTransientRetries[start] == nil && task.startedAt >= triggerDate)
+        } ?? false
         guard !blockedByTask else { return false }
         if existing != nil {
             return state.canRunScheduledDailyReviewRefresh(on: start, now: .now)
@@ -796,7 +799,7 @@ extension RecallAppModel {
                 state = await store.snapshot()
                 let saved = state.dailyReview(on: day)
                 let normalizedDay = calendar.startOfDay(for: day)
-                if !cancelled, reason == .scheduled, FileMemoryStore.isTransientNetworkError(error) {
+                if !cancelled, reason == .scheduled, FileMemoryStore.isTransientScheduledRetryError(error) {
                     let retries = (scheduledDailyTransientRetries[normalizedDay] ?? 0) + 1
                     scheduledDailyTransientRetries[normalizedDay] = retries
                     if retries <= 2 {

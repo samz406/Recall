@@ -133,17 +133,21 @@ extension FileMemoryStore {
             guard activeDailyReviewDays.insert(reviewDay).inserted else { throw DailyReviewSkipped.inProgress }
             defer { activeDailyReviewDays.remove(reviewDay) }
 
-            // Claim the date before requesting the model. Even a failed or interrupted attempt
-            // can then only be repeated by an explicit user action — except for transient network
-            // transport errors (e.g. Wi-Fi still reconnecting right after Mac wake), which release
-            // the attempt marker so scheduled backfill can retry after a backoff.
+            // Claim the date before requesting the model only for scheduled runs. Manual or
+            // pre-trigger backfill attempts (such as Sunday evening weekly backfill before
+            // Monday's scheduled summary time) must not block the scheduled run if they fail.
+            // Transient network or upstream overload errors release the marker so scheduled
+            // backfill can retry with bounded backoff.
             let recordedAttemptNow: Bool
             let recordedRefreshAttemptNow: Bool
             if isScheduledRefresh, let trigger = scheduledRefreshTrigger {
                 recordedAttemptNow = false
                 recordedRefreshAttemptNow = try recordScheduledRefreshAttempt(on: reviewDay, trigger: trigger, now: start, calendar: calendar)
-            } else {
+            } else if policy == .scheduled {
                 recordedAttemptNow = try recordDailyReviewAttempt(on: reviewDay, now: start, calendar: calendar)
+                recordedRefreshAttemptNow = false
+            } else {
+                recordedAttemptNow = false
                 recordedRefreshAttemptNow = false
             }
             let baseline = state
@@ -166,7 +170,7 @@ extension FileMemoryStore {
                     saveCheckpoint: { try await self.saveDailyReviewCheckpoint($0, input: input, baseline: baseline) },
                     onProgress: onProgress, onCacheHit: { await meter.hit() }, responder: meter)
             } catch {
-                if policy == .scheduled && Self.isTransientNetworkError(error) {
+                if policy == .scheduled && Self.isTransientScheduledRetryError(error) {
                     if recordedRefreshAttemptNow, let trigger = scheduledRefreshTrigger {
                         try? releaseScheduledRefreshAttempt(on: reviewDay, trigger: trigger, calendar: calendar)
                     } else if recordedAttemptNow {
@@ -283,6 +287,14 @@ extension FileMemoryStore {
                 NSURLErrorDataNotAllowed, NSURLErrorInternationalRoamingOff
             ].contains(nsError.code)
         }
+        return false
+    }
+
+    /// True when a scheduled daily review failed due to a transient transport or upstream overload error
+    /// (e.g. Wi-Fi reconnecting after wake, HTTP 429/503/529) rather than a persistent format/auth/business error.
+    public static func isTransientScheduledRetryError(_ error: Error) -> Bool {
+        if isTransientNetworkError(error) { return true }
+        if let failure = error as? LLMResponseFailure { return failure.isTransientServiceError }
         return false
     }
 
