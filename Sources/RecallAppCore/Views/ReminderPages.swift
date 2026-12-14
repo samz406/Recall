@@ -1072,14 +1072,13 @@ private struct ReminderCandidateCard: View {
         case .scheduled, .snoozed:
             HStack(spacing: 8) {
                 completionButton
-                Menu(RecallLocalization.text("稍后")) {
+                RecallActionMenu(RecallLocalization.text("稍后")) {
                     ForEach(ReminderSnoozeOption.allCases.filter { $0.isAvailable(now: now) }) { option in
                         Button(option.title(preferredHour: preferredHour)) { snooze(option.date(preferredHour: preferredHour, now: .now)) }
                     }
                     Divider()
                     Button(RecallLocalization.both("选择时间…", "Choose a time…"), action: schedule)
                 }
-                .fixedSize()
                 overflowMenu(removeTitle: RecallLocalization.text("取消提醒"))
             }
         case .proposed:

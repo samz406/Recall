@@ -37,6 +37,7 @@ struct RecallVerifier {
             try await DailyReviewActionVerification.run()
             try await PeriodReviewDeletionVerification.run()
             try await PageExperienceVerification.run()
+            try await ChatFeedbackLearningVerification.run()
             try await AskAgentVerification.run()
             try await AskPerformanceVerification.run()
             try TopicListVerification.run()

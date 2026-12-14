@@ -88,9 +88,9 @@ struct ThinkingJournal: View {
                     if style == .decision {
                         Button(t("记下决定", "Record a decision")) { compose(.answerThread(thread)) }
                     } else {
-                        Menu(t("更多", "More")) {
+                        RecallActionMenu(t("更多", "More"), size: .small) {
                             Button(t("记下结论并结束", "Record conclusion and close")) { compose(.answerThread(thread)) }
-                        }.fixedSize()
+                        }
                     }
                     Button(t("放一放", "Park")) { model.parkCognitiveThread(thread.id) }
                 } else if thread.state == .parked {
@@ -245,11 +245,11 @@ struct PrincipleSuggestions: View {
                             }
                             Button(t("忽略", "Skip")) { model.markCognitiveSignalMovedOn(signal) }
                             Spacer()
-                            Menu(t("查看依据", "Sources")) {
+                            RecallActionMenu(t("查看依据", "Sources"), size: .small) {
                                 ForEach(Array(signal.evidence.enumerated()), id: \.offset) { _, ev in
                                     Button(String(ev.quote.prefix(45))) { model.openEvidenceRecord(id: ev.captureID) }
                                 }
-                            }.fixedSize()
+                            }
                         }.controlSize(.small)
                     }
                 }.padding(.top, 8)

@@ -297,12 +297,12 @@ private struct TodayOverview: View {
                 }
             }.buttonStyle(.plain)
             Spacer()
-            Menu(t("核对", "Check")) {
+            RecallActionMenu(t("核对", "Check")) {
                 Button(t("记下最新进展", "Update")) {
                     openQuickProgress(QuickProgressDraft(topicTitle: item.topicTitle ?? item.title, lockedTopic: false))
                 }
                 itemChoices(item)
-            }.fixedSize()
+            }
         }
     }
 
@@ -492,8 +492,7 @@ private struct TodayOverview: View {
                 Text(item.reason).font(.caption).foregroundStyle(RecallPalette.secondary)
                 Spacer()
                 if item.kind == .openMatter {
-                    Menu(t("调整推荐", "Tune ranking")) { feedback(item) }
-                        .controlSize(.small).fixedSize()
+                    RecallActionMenu(t("调整推荐", "Tune ranking"), size: .small, subtle: true) { feedback(item) }
                 }
             }
             ViewThatFits(in: .horizontal) {
@@ -525,21 +524,18 @@ private struct TodayOverview: View {
         }
 
         if item.kind == .openMatter {
-            Menu(t("处理此项", "Manage item")) { itemChoices(item) }
-                .controlSize(.small).fixedSize()
+            RecallActionMenu(t("处理此项", "Manage item"), size: .small) { itemChoices(item) }
         } else if item.kind == .dueReminder,
                   let id = item.reminderID,
                   let reminder = model.state.reminders.first(where: { $0.id == id }) {
             Button(t("完成提醒", "Done")) { Task { await model.completeResumeItem(item) } }.controlSize(.small)
-            Menu(t("今天先放下", "Snooze")) {
+            RecallActionMenu(t("今天先放下", "Snooze"), size: .small) {
                 ForEach(ReminderSnoozeOption.allCases.filter { $0.isAvailable() }) { option in
                     Button(option.title(preferredHour: model.state.reminderLearningProfile.preferredHour)) {
                         model.snoozeReminder(reminder, until: option.date(preferredHour: model.state.reminderLearningProfile.preferredHour))
                     }
                 }
             }
-            .controlSize(.small)
-            .fixedSize()
         }
     }
 
@@ -1067,15 +1063,13 @@ private struct TodayCompactQueueRow: View {
             } else if item.kind == .dueReminder,
                       let id = item.reminderID,
                       let reminder = model.state.reminders.first(where: { $0.id == id }) {
-                Menu(t("先放下", "Snooze")) {
+                RecallActionMenu(t("先放下", "Snooze"), size: .mini) {
                     ForEach(ReminderSnoozeOption.allCases.filter { $0.isAvailable() }) { option in
                         Button(option.title(preferredHour: model.state.reminderLearningProfile.preferredHour)) {
                             model.snoozeReminder(reminder, until: option.date(preferredHour: model.state.reminderLearningProfile.preferredHour))
                         }
                     }
                 }
-                .controlSize(.mini)
-                .fixedSize()
             }
         }
         .fixedSize()

@@ -139,6 +139,7 @@ public struct RecallState: Codable, Sendable {
     public var dailyReviewScheduledRefreshTriggers: [String: Date] = [:]
     public var summaryFeedback: [SummaryFeedback] = []
     public var summaryFeedbackSettings = SummaryFeedbackSettings()
+    public var chatFeedbackProfile = ChatFeedbackProfile()
     public var topicGroups: [MemoryTopicGroup] = []
     /// 旧主题键 → 规范主题键。用户合并主题后把旧名写进来，换个叫法的新记录仍归到同一主题。
     public var topicAliases: [String: String] = [:]
@@ -235,7 +236,7 @@ public struct RecallState: Codable, Sendable {
         case schemaVersion, workflow
         case topicReviews, understandingJobs, understandingSettings, dailyReviewCheckpoints, pendingDailyReviewMaintenance
         case dailyReviewAttemptedDays, dailyReviewScheduledRefreshTriggers
-        case summaryFeedback, summaryFeedbackSettings
+        case summaryFeedback, summaryFeedbackSettings, chatFeedbackProfile
         case rules, captures, messages, reminders, reminderDiscoveryCheckpoint, reminderLearningProfile, dailySummaries, dailySummarySettings
         case privacy, llmConfiguration, conversationSummary, conversationSummaryCoveredMessageCount
         case weeklyReports, reviewTemplates, reviewSchedules, reviewCategories, memoryKnowledge, memoryKnowledgeSettings
@@ -266,6 +267,7 @@ public struct RecallState: Codable, Sendable {
         dailyReviewScheduledRefreshTriggers = try container.decodeIfPresent([String: Date].self, forKey: .dailyReviewScheduledRefreshTriggers) ?? [:]
         summaryFeedback = try container.decodeIfPresent([SummaryFeedback].self, forKey: .summaryFeedback) ?? []
         summaryFeedbackSettings = try container.decodeIfPresent(SummaryFeedbackSettings.self, forKey: .summaryFeedbackSettings) ?? SummaryFeedbackSettings()
+        chatFeedbackProfile = try container.decodeIfPresent(ChatFeedbackProfile.self, forKey: .chatFeedbackProfile) ?? ChatFeedbackProfile()
         rules = try container.decodeIfPresent([EventRule].self, forKey: .rules) ?? EventRule.defaults()
         captures = try container.decodeIfPresent([CaptureRecord].self, forKey: .captures) ?? []
         messages = try container.decodeIfPresent([ConversationMessage].self, forKey: .messages) ?? []
@@ -2014,6 +2016,7 @@ public actor FileMemoryStore {
         }
         state.reminders.removeAll { reminder in removedReminders.contains(where: { $0.id == reminder.id }) }
         state.reminderLearningProfile.removeHistorySources(actualIDs)
+        state.chatFeedbackProfile.purgeSources(actualIDs)
         state.episodes.removeAll { episode in removedEpisodes.contains(where: { $0.id == episode.id }) }
         state.projects = state.projects.compactMap { project in
             guard actualIDs.contains(where: project.evidenceIDs.contains) else { return project }
@@ -2266,6 +2269,7 @@ public actor FileMemoryStore {
         state.reminders = []
         state.reminderDiscoveryCheckpoint = ReminderDiscoveryCheckpoint()
         state.reminderLearningProfile = ReminderLearningProfile()
+        state.chatFeedbackProfile = ChatFeedbackProfile()
         state.dailySummaries = []
         state.weeklyReports = []
         state.reviewCategories = [:]
@@ -2659,6 +2663,13 @@ public actor FileMemoryStore {
 
     /// 重新回答某条助手消息前：原地移除该轮问答（避免旧坏回答残留在上下文），并返回对应的问题文本。
     public func prepareRegeneration(removingAssistantMessageID id: UUID) throws -> String? {
+        try prepareRegenerationContext(removingAssistantMessageID: id)?.question
+    }
+
+    /// 重新回答某条助手消息前：捕获该条消息已提交的负反馈纠偏信号，再原地移除该轮问答。
+    public func prepareRegenerationContext(
+        removingAssistantMessageID id: UUID
+    ) throws -> (question: String, retryFeedback: ChatRetryFeedback?)? {
         try Task.checkCancellation()
         guard let assistantIndex = state.messages.firstIndex(where: { $0.id == id && $0.role == .assistant }),
               let userIndex = state.messages[..<assistantIndex].lastIndex(where: { $0.role == .user }) else {
@@ -2667,6 +2678,10 @@ public actor FileMemoryStore {
         let previousState = state
         let previousArchive = conversationArchive
         let question = state.messages[userIndex].content
+        let retryFeedback = ChatFeedbackLearning.retryFeedback(
+            for: state.messages[assistantIndex],
+            in: state.chatFeedbackProfile
+        )
         state.messages.removeSubrange(userIndex...)
         if (state.conversationSummaryCoveredMessageCount ?? 0) > state.messages.count {
             state.conversationSummary = nil
@@ -2677,7 +2692,7 @@ public actor FileMemoryStore {
         conversationID = UUID()
         do {
             try persistConversation()
-            return question
+            return (question: question, retryFeedback: retryFeedback)
         } catch {
             state = previousState
             conversationArchive = previousArchive
@@ -2803,11 +2818,72 @@ public actor FileMemoryStore {
         do { try persistConversation() } catch { state = before; throw error }
     }
 
-    public func rateMessage(id: UUID, helpful: Bool?) throws {
+    public func rateMessage(id: UUID, helpful: Bool?, reasons: [ChatFeedbackReason]? = nil) throws {
         guard let index = state.messages.firstIndex(where: { $0.id == id && $0.role == .assistant }) else { return }
-        let previous = state
-        do { state.messages[index].helpful = helpful; try persistConversation() }
-        catch { state = previous; throw error }
+        let previousState = state
+        let previousArchive = conversationArchive
+        let resolvedReasons: [ChatFeedbackReason]
+        if helpful == false {
+            resolvedReasons = (reasons ?? state.messages[index].feedbackReasons ?? []).memoryUnique()
+        } else {
+            resolvedReasons = []
+        }
+        let topicID = conversationArchive.ensureActiveThread().topicID
+        let targetMessage = state.messages[index]
+        do {
+            state.messages[index].helpful = helpful
+            state.messages[index].feedbackReasons = (helpful == false && !resolvedReasons.isEmpty) ? resolvedReasons : nil
+            state.chatFeedbackProfile.record(
+                messageID: targetMessage.id,
+                helpful: helpful,
+                reasons: resolvedReasons,
+                citedSourceIDs: targetMessage.citations,
+                topicID: topicID,
+                answerLength: targetMessage.content.count,
+                hadConclusionLead: ChatFeedbackLearning.hasConclusionLead(targetMessage.content)
+            )
+            try persistConversation()
+            try persist()
+        } catch {
+            state = previousState
+            conversationArchive = previousArchive
+            throw error
+        }
+    }
+
+    public func updateChatFeedbackSettings(_ settings: ChatFeedbackSettings) throws {
+        let previousState = state
+        do {
+            state.chatFeedbackProfile.settings = settings
+            try persist()
+        } catch {
+            state = previousState
+            throw error
+        }
+    }
+
+    public func clearChatFeedbackLearning() throws {
+        let previousState = state
+        let previousArchive = conversationArchive
+        do {
+            state.chatFeedbackProfile.clearEntries()
+            for index in state.messages.indices where state.messages[index].role == .assistant {
+                state.messages[index].helpful = nil
+                state.messages[index].feedbackReasons = nil
+            }
+            for tIdx in conversationArchive.threads.indices {
+                for mIdx in conversationArchive.threads[tIdx].messages.indices where conversationArchive.threads[tIdx].messages[mIdx].role == .assistant {
+                    conversationArchive.threads[tIdx].messages[mIdx].helpful = nil
+                    conversationArchive.threads[tIdx].messages[mIdx].feedbackReasons = nil
+                }
+            }
+            try persistConversation(touchUpdatedAt: false)
+            try persist()
+        } catch {
+            state = previousState
+            conversationArchive = previousArchive
+            throw error
+        }
     }
 
     public func replaceReminders(_ reminders: [ReminderCandidate]) throws {

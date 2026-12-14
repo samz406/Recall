@@ -51,6 +51,7 @@ public struct MemoryRetrievalEngine: Sendable {
         let entityIDs = Set(entities.map(\.id) + matchingGroups.flatMap(\.memberIDs))
         // Filtering and sorting ask for the same relevance repeatedly. Fold/scan each
         // claim once per plan, without caching across questions or privacy snapshots.
+        let feedbackBias = ChatFeedbackLearning.sourceBias(in: state.chatFeedbackProfile)
         var relevanceScores: [UUID: Int] = [:]
         func relevance(_ claim: MemoryClaim) -> Int {
             if let score = relevanceScores[claim.id] { return score }
@@ -58,7 +59,9 @@ public struct MemoryRetrievalEngine: Sendable {
             let count = terms.filter { text.localizedCaseInsensitiveContains($0) }.count
             let entity = entityIDs.contains(claim.subjectID) ? 40 : 0
             let purpose = intent == .solution && claim.kind == .experience ? 12 : 0
-            let score = count * 4 + entity + purpose
+            let base = count * 4 + entity + purpose
+            let bias = base > 0 ? ChatFeedbackLearning.entryBias(sourceIDs: claim.sourceIDs, sourceBias: feedbackBias) : 0
+            let score = base > 0 ? max(1, base + bias) : 0
             relevanceScores[claim.id] = score
             return score
         }
@@ -152,6 +155,13 @@ public struct MemoryRetrievalEngine: Sendable {
                !sourceAnchorIDs.contains(record.id), !mentionsEntity(record) { return false }
             if let time { return record.createdAt >= time.startDate && record.createdAt <= time.endDate }
             return true
+        }
+        if !feedbackBias.isEmpty, raw.count > 1 {
+            raw = raw.enumerated().sorted { lhs, rhs in
+                let leftScore = -lhs.offset + (feedbackBias[lhs.element.id] ?? 0)
+                let rightScore = -rhs.offset + (feedbackBias[rhs.element.id] ?? 0)
+                return leftScore == rightScore ? lhs.offset < rhs.offset : leftScore > rightScore
+            }.map(\.element)
         }
         let poolLimit = time != nil && intent == .overview ? limit * 4 : limit
         for record in raw where evidence.count < poolLimit {

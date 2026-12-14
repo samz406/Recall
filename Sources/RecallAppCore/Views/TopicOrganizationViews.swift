@@ -112,11 +112,11 @@ struct TopicMoveSheet: View {
             }
             HStack {
                 TextField("输入新主题名，或选择已有主题", text: $target).textFieldStyle(.roundedBorder)
-                Menu("已有主题") {
+                RecallActionMenu("已有主题") {
                     ForEach(model.matterFiles.filter { $0.id != file.id && !$0.id.hasPrefix("group:") }) { other in
                         Button(other.title) { target = other.title }
                     }
-                }.fixedSize()
+                }
             }
             Toggle("以后遇到原主题和产品标题完全相同的记录，也按此归类", isOn: $remember)
             if failed { Text("移动失败，请检查名称、来源和工作与个人分类。").foregroundStyle(RecallPalette.warning) }

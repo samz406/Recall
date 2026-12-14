@@ -389,32 +389,42 @@ public enum PersonalMemoryContext {
         }
     }
     /// Resolves both the prompt block and the exact IDs/style badges used so the UI can surface transparent attribution.
-    public static func resolve(in state: RecallState, question: String, topicIDs: Set<String> = [], conversationID: UUID? = nil, includesObservations: Bool = false, now: Date = .now) -> PersonalMemorySelection {
-        guard state.memoryKnowledgeSettings.referencesEnabled else {
-            return PersonalMemorySelection(text: "", claimIDs: [], personaDimensions: [], sourceIDs: [], appliedStyleBadges: [])
-        }
-        let allowed = Set(sourceRecords(in: state).filter { source in state.rules.first { $0.template == source.eventTemplate }?.participatesInChat ?? true }.map(\.id))
-        let eligibleClaims = state.memoryKnowledge.claims.filter {
-            $0.kind.isPersonal && $0.usable(at: now) && state.memoryKnowledgeSettings.references($0)
-                && !$0.sourceIDs.isEmpty && Set($0.sourceIDs).isSubset(of: allowed)
-        }
-        let engine = MemoryRetrievalEngine()
-        let selectedClaims = engine.selectedPersonalClaims(question: question, claims: eligibleClaims, conversationID: conversationID, entities: topicIDs, now: now)
-        let explicit = engine.preferenceContext(question: question, claims: eligibleClaims, conversationID: conversationID, entities: topicIDs, now: now) ?? ""
+    public static func resolve(in state: RecallState, question: String, topicIDs: Set<String> = [], conversationID: UUID? = nil, includesObservations: Bool = false, includeChatFeedback: Bool = false, now: Date = .now) -> PersonalMemorySelection {
+        var selectedClaims: [MemoryClaim] = []
+        var explicit = ""
+        var styleBlock = ""
+        var styleBadges: [String] = []
+        var overriddenSlots: Set<String> = []
 
-        let overriddenSlots = Set(selectedClaims.compactMap { MemoryPersonalization.preferenceSlot($0.content) })
-        let existingTexts = selectedClaims.map(\.content)
-        let stylePrefs = state.memoryKnowledgeSettings.effectiveResponsePreferences
-        let styleLines = stylePrefs.instructions(excludingSlots: overriddenSlots, existingTexts: existingTexts)
-        let styleBlock: String
-        if styleLines.isEmpty {
-            styleBlock = ""
-        } else {
-            styleBlock = "用户设定的回答与整理偏好（当次会话的明确要求优先；不扩大权限，不作为新发生的事实依据）：\n"
-                + styleLines.map { "- " + $0 }.joined(separator: "\n")
+        if state.memoryKnowledgeSettings.referencesEnabled {
+            let allowed = Set(sourceRecords(in: state).filter { source in state.rules.first { $0.template == source.eventTemplate }?.participatesInChat ?? true }.map(\.id))
+            let eligibleClaims = state.memoryKnowledge.claims.filter {
+                $0.kind.isPersonal && $0.usable(at: now) && state.memoryKnowledgeSettings.references($0)
+                    && !$0.sourceIDs.isEmpty && Set($0.sourceIDs).isSubset(of: allowed)
+            }
+            let engine = MemoryRetrievalEngine()
+            selectedClaims = engine.selectedPersonalClaims(question: question, claims: eligibleClaims, conversationID: conversationID, entities: topicIDs, now: now)
+            explicit = engine.preferenceContext(question: question, claims: eligibleClaims, conversationID: conversationID, entities: topicIDs, now: now) ?? ""
+
+            overriddenSlots = Set(selectedClaims.compactMap { MemoryPersonalization.preferenceSlot($0.content) })
+            let existingTexts = selectedClaims.map(\.content)
+            let stylePrefs = state.memoryKnowledgeSettings.effectiveResponsePreferences
+            if stylePrefs.length != .standard { overriddenSlots.insert("response-length") }
+            if stylePrefs.conclusionFirst { overriddenSlots.insert("response-conclusion-first") }
+            let styleLines = stylePrefs.instructions(excludingSlots: Set(selectedClaims.compactMap { MemoryPersonalization.preferenceSlot($0.content) }), existingTexts: existingTexts)
+            if !styleLines.isEmpty {
+                styleBlock = "用户设定的回答与整理偏好（当次会话的明确要求优先；不扩大权限，不作为新发生的事实依据）：\n"
+                    + styleLines.map { "- " + $0 }.joined(separator: "\n")
+                styleBadges = stylePrefs.activeBadges
+            }
         }
-        let appliedBadges = styleLines.isEmpty ? [] : stylePrefs.activeBadges
-        let text = [explicit, styleBlock].filter { !$0.isEmpty }.joined(separator: "\n\n")
+
+        let learnedRules = includeChatFeedback
+            ? ChatFeedbackLearning.activeRules(in: state.chatFeedbackProfile, excludingSlots: overriddenSlots)
+            : []
+        let learnedBlock = ChatFeedbackLearning.promptBlock(for: learnedRules)
+        let appliedBadges = styleBadges + learnedRules.map(\.kind.badgeTitle)
+        let text = [explicit, styleBlock, learnedBlock].filter { !$0.isEmpty }.joined(separator: "\n\n")
         return PersonalMemorySelection(
             text: text,
             claimIDs: selectedClaims.map(\.id),

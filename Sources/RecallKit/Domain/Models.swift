@@ -352,6 +352,8 @@ public struct ConversationMessage: Identifiable, Codable, Hashable, Sendable {
     public var citations: [UUID]
     public var sourceVersions: [String: String]? = nil
     public var helpful: Bool? = nil
+    /// Structured negative-feedback reasons chosen by the user for this assistant message.
+    public var feedbackReasons: [ChatFeedbackReason]? = nil
     /// Days the answer could not cover because they have records but no daily review. The UI offers to generate them.
     public var missingReviewDays: [Date]? = nil
     /// Inline reminder created or drafted directly from 问一问.

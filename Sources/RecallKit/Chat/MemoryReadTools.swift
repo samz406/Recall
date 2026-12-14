@@ -30,12 +30,34 @@ public struct MemoryReadTools: Sendable {
     public var scope: MemoryQueryScope
     public var textIndex: CaptureTextIndex?
     public var calendar: Calendar = .current
+    public var deprioritizedSourceIDs: Set<UUID> = []
 
-    public init(state: RecallState, scope: MemoryQueryScope = .all, textIndex: CaptureTextIndex? = nil, calendar: Calendar = .current) {
+    public init(
+        state: RecallState,
+        scope: MemoryQueryScope = .all,
+        textIndex: CaptureTextIndex? = nil,
+        calendar: Calendar = .current,
+        deprioritizedSourceIDs: Set<UUID> = []
+    ) {
         self.state = state
         self.scope = scope
         self.textIndex = textIndex
         self.calendar = calendar
+        self.deprioritizedSourceIDs = deprioritizedSourceIDs
+    }
+
+    private var feedbackSourceBias: [UUID: Int] {
+        ChatFeedbackLearning.sourceBias(in: state.chatFeedbackProfile, deprioritizedSourceIDs: deprioritizedSourceIDs)
+    }
+
+    private func rerankByFeedback(_ entries: [InterpretedEvidence.Entry]) -> [InterpretedEvidence.Entry] {
+        let bias = feedbackSourceBias
+        guard !bias.isEmpty, entries.count > 1 else { return entries }
+        return entries.enumerated().sorted { lhs, rhs in
+            let leftScore = -lhs.offset + ChatFeedbackLearning.entryBias(sourceIDs: lhs.element.sourceIDs, sourceBias: bias)
+            let rightScore = -rhs.offset + ChatFeedbackLearning.entryBias(sourceIDs: rhs.element.sourceIDs, sourceBias: bias)
+            return leftScore == rightScore ? lhs.offset < rhs.offset : leftScore > rightScore
+        }.map(\.element)
     }
 
     func catalog(now: Date = .now) -> String {
@@ -127,7 +149,7 @@ public struct MemoryReadTools: Sendable {
                 }
             }
         }
-        return Array(InterpretedEvidence.deduplicate(entries).prefix(limit)).map { item in
+        return Array(rerankByFeedback(InterpretedEvidence.deduplicate(entries)).prefix(limit)).map { item in
             var copy = item
             if copy.text.count > 600 { copy.text = String(copy.text.prefix(599)) + "…" }
             return copy
@@ -384,7 +406,7 @@ public struct MemoryReadTools: Sendable {
         let found = interpreted.entries(forRecords: matches.prefix(60).map(\.id), reviews: reviews)
         var combined = directEntries
         for entry in found.entries where !combined.contains(where: { InterpretedEvidence.isDuplicate(entry, of: $0) }) { combined.append(entry) }
-        let entries = Array(InterpretedEvidence.deduplicate(combined).prefix(24))
+        let entries = Array(rerankByFeedback(InterpretedEvidence.deduplicate(combined)).prefix(24))
         // Days that already have a saved DailySummary are never "missing a review" just because an auxiliary screenshot wasn't cited.
         let missing = Array(Set(found.uncovered.map { calendar.startOfDay(for: $0.createdAt) }).subtracting(reviewDays)).sorted()
         guard !entries.isEmpty || !missing.isEmpty else { return note("没有匹配的记录。") }
@@ -408,6 +430,7 @@ public struct MemoryReadTools: Sendable {
             return total
         }
 
+        let bias = feedbackSourceBias
         var scored: [(entry: InterpretedEvidence.Entry, score: Int)] = []
         var seen: Set<UUID> = []
         let filteredReviews = reviews.filter { review in
@@ -418,7 +441,10 @@ public struct MemoryReadTools: Sendable {
         for review in filteredReviews {
             for item in interpreted.entries(of: review, budget: .max) where Set(item.sourceIDs).isSubset(of: allowedIDs) {
                 let s = score(item.text)
-                if s > 0, seen.insert(item.id).inserted { scored.append((item, s)) }
+                if s > 0, seen.insert(item.id).inserted {
+                    let adjusted = s + ChatFeedbackLearning.entryBias(sourceIDs: item.sourceIDs, sourceBias: bias)
+                    scored.append((item, adjusted))
+                }
             }
         }
         for claim in state.memoryKnowledge.claims where claim.usable() && !claim.sourceIDs.isEmpty && Set(claim.sourceIDs).isSubset(of: allowedIDs)
@@ -429,7 +455,8 @@ public struct MemoryReadTools: Sendable {
                 let mapped = entry(claim, label: "主题")
                 if seen.insert(mapped.id).inserted,
                    !scored.contains(where: { InterpretedEvidence.isDuplicate(mapped, of: $0.entry) }) {
-                    scored.append((mapped, s))
+                    let adjusted = s + ChatFeedbackLearning.entryBias(sourceIDs: mapped.sourceIDs, sourceBias: bias)
+                    scored.append((mapped, adjusted))
                 }
             }
         }

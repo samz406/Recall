@@ -2499,7 +2499,7 @@ private struct MatterCorrectionHistorySheet: View {
                             }
                             let sources = model.state.captures.filter { correction.evidenceIDs.contains($0.id) }
                             HStack {
-                                Menu("查看来源（\(sources.count)）") {
+                                RecallActionMenu("查看来源（\(sources.count)）") {
                                     ForEach(sources) { capture in
                                         Button((capture.sourceAppName ?? "记录") + " · " + capture.createdAt.formatted()) { source = capture }
                                     }

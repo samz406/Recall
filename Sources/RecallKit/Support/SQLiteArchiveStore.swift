@@ -622,6 +622,7 @@ public final class SQLiteArchiveStore: @unchecked Sendable {
         if let data = kv["meeting_brief_settings"] { state.meetingBriefSettings = try decode(MeetingBriefSettings.self, from: data) }
         if let data = kv["cognition_settings"] { state.cognition.settings = try decode(CognitionSettings.self, from: data) }
         if let data = kv["reminder_learning_profile"] { state.reminderLearningProfile = try decode(ReminderLearningProfile.self, from: data) }
+        if let data = kv["chat_feedback_profile"] { state.chatFeedbackProfile = try decode(ChatFeedbackProfile.self, from: data) }
         if let data = kv["reminder_discovery_checkpoint"] { state.reminderDiscoveryCheckpoint = try decode(ReminderDiscoveryCheckpoint.self, from: data) }
         if let data = kv["topic_registry"] { state.topicRegistry = try decode(TopicRegistry.self, from: data) }
         if let data = kv["memory_knowledge_meta"] {
@@ -1308,6 +1309,7 @@ public final class SQLiteArchiveStore: @unchecked Sendable {
         try upsertKVUnlocked("meeting_brief_settings", value: state.meetingBriefSettings)
         try upsertKVUnlocked("cognition_settings", value: state.cognition.settings)
         try upsertKVUnlocked("reminder_learning_profile", value: state.reminderLearningProfile)
+        try upsertKVUnlocked("chat_feedback_profile", value: state.chatFeedbackProfile)
         try upsertKVUnlocked("reminder_discovery_checkpoint", value: state.reminderDiscoveryCheckpoint)
         try upsertKVUnlocked("topic_registry", value: state.topicRegistry)
         try upsertKVUnlocked("memory_knowledge_meta", value: Self.memoryKnowledgeMeta(from: state.memoryKnowledge))
@@ -1329,6 +1331,7 @@ public final class SQLiteArchiveStore: @unchecked Sendable {
         if prev.meetingBriefSettings != next.meetingBriefSettings { try upsertKVUnlocked("meeting_brief_settings", value: next.meetingBriefSettings) }
         if prev.cognition.settings != next.cognition.settings { try upsertKVUnlocked("cognition_settings", value: next.cognition.settings) }
         if prev.reminderLearningProfile != next.reminderLearningProfile { try upsertKVUnlocked("reminder_learning_profile", value: next.reminderLearningProfile) }
+        if prev.chatFeedbackProfile != next.chatFeedbackProfile { try upsertKVUnlocked("chat_feedback_profile", value: next.chatFeedbackProfile) }
         if prev.reminderDiscoveryCheckpoint != next.reminderDiscoveryCheckpoint { try upsertKVUnlocked("reminder_discovery_checkpoint", value: next.reminderDiscoveryCheckpoint) }
         try upsertKVIfEncodedChangedUnlocked("topic_registry", prev: prev.topicRegistry, next: next.topicRegistry)
 

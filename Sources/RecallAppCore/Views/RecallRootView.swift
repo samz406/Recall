@@ -718,7 +718,22 @@ private struct TimelineContentView: View {
                 Toggle(RecallLocalization.text("搜索全部日期"), isOn: $workspace.query.searchAllDates)
                 Toggle(RecallLocalization.text("合并相同内容"), isOn: $collapseDuplicates)
                 Toggle(RecallLocalization.text("隐藏记录标题"), isOn: $hideTitles)
-            } label: { Image(systemName: "line.3.horizontal.decrease") }.fixedSize().help(RecallLocalization.text("搜索范围与显示选项"))
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "line.3.horizontal.decrease")
+                    Image(systemName: "chevron.down").font(.system(size: 8.5, weight: .semibold)).foregroundStyle(RecallPalette.secondary)
+                }
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(RecallPalette.text)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 5)
+                .background(RecallPalette.border.opacity(0.42), in: Capsule())
+                .overlay(Capsule().strokeBorder(RecallPalette.border, lineWidth: 1))
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .help(RecallLocalization.text("搜索范围与显示选项"))
             Picker(RecallLocalization.text("来源"), selection: $workspace.query.source) {
                 Text(RecallLocalization.text("全部来源")).tag("")
                 ForEach(workspace.sources, id: \.self) { Text($0).tag($0) }
@@ -2532,7 +2547,14 @@ private struct RecallMessageCard: View {
                 Menu {
                     Button(RecallLocalization.text("复制并附来源")) { model.exportAnswer(message, toFile: false) }
                     Button(RecallLocalization.text("导出 Markdown")) { model.exportAnswer(message, toFile: true) }
-                } label: { Image(systemName: "square.and.arrow.up") }.disabled(message.citations.isEmpty)
+                } label: {
+                    Image(systemName: "square.and.arrow.up")
+                        .foregroundStyle(RecallPalette.secondary)
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .disabled(message.citations.isEmpty)
                 Button(RecallLocalization.text("重新回答")) { model.regenerateChatAnswer(message) }.disabled(model.isThinking)
                 Button { model.rateChatMessage(message, helpful: true) } label: {
                     Image(systemName: message.helpful == true ? "hand.thumbsup.fill" : "hand.thumbsup")
@@ -2549,7 +2571,15 @@ private struct RecallMessageCard: View {
             .opacity(showsActions ? 1 : 0)
             .animation(.easeOut(duration: 0.14), value: showsActions)
 
-            if message.helpful == false {
+            if message.helpful == true {
+                Text(
+                    model.state.chatFeedbackProfile.settings.learningEnabled
+                        ? RecallLocalization.both("已记录反馈，将用于优化后续回答与来源排序", "Feedback saved to improve future answers and source ranking")
+                        : RecallLocalization.both("已保存标记（问一问反馈学习已暂停）", "Saved (Ask feedback learning is paused)")
+                )
+                .font(.caption2)
+                .foregroundStyle(RecallPalette.secondary)
+            } else if message.helpful == false {
                 dislikeTroubleshootingRow
             }
         }
@@ -2570,67 +2600,80 @@ private struct RecallMessageCard: View {
             return ChatSourceIndex.NumberedCitation(number: entry.number, id: entry.id)
         }
         let hasPersonalContext = !(message.appliedMemoryClaimIDs ?? []).isEmpty || !(message.appliedStyleBadges ?? []).isEmpty
+        let selectedReasons = Set(message.feedbackReasons ?? [])
+        let learningEnabled = model.state.chatFeedbackProfile.settings.learningEnabled
 
-        HStack(spacing: 8) {
-            if !numberedCitations.isEmpty {
-                Button {
-                    if numberedCitations.count == 1, let first = numberedCitations.first,
-                       let record = model.chatSources.record(id: first.id) {
-                        model.sourceToOpen = record
-                    } else {
-                        showsDislikeSources = true
-                    }
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "doc.text.magnifyingglass")
-                            .font(.system(size: 10.5))
-                        Text(RecallLocalization.both("核对或排除引用来源", "Check or exclude sources"))
-                    }
-                    .font(.caption)
-                    .foregroundStyle(RecallPalette.text.opacity(0.88))
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 4.5)
-                    .background(RecallPalette.surface, in: Capsule())
-                    .overlay(Capsule().strokeBorder(RecallPalette.border.opacity(0.75), lineWidth: 1))
-                }
-                .buttonStyle(.plain)
-                .popover(isPresented: $showsDislikeSources, arrowEdge: .bottom) {
-                    ChatSourcesPopover(
-                        workspace: model.chatSources,
-                        numberedCitations: numberedCitations,
-                        onOpen: { id in
-                            showsDislikeSources = false
-                            if let record = model.chatSources.record(id: id) {
-                                model.sourceToOpen = record
+        VStack(alignment: .leading, spacing: 8) {
+            SettingsChipFlow(spacing: 6) {
+                ForEach(ChatFeedbackReason.allCases) { reason in
+                    let active = selectedReasons.contains(reason)
+                    Button {
+                        model.toggleChatFeedbackReason(message, reason: reason)
+                    } label: {
+                        HStack(spacing: 3) {
+                            if active {
+                                Image(systemName: "checkmark")
+                                    .font(.system(size: 9.5, weight: .semibold))
                             }
+                            Text(reason.title)
                         }
-                    )
+                        .font(.caption)
+                        .foregroundStyle(active ? RecallPalette.warning : RecallPalette.secondary)
+                        .padding(.horizontal, 8.5)
+                        .padding(.vertical, 3.5)
+                        .background(active ? RecallPalette.warning.opacity(0.14) : RecallPalette.surface, in: Capsule())
+                        .overlay(
+                            Capsule().strokeBorder(
+                                active ? RecallPalette.warning.opacity(0.5) : RecallPalette.border.opacity(0.75),
+                                lineWidth: 1
+                            )
+                        )
+                    }
+                    .buttonStyle(.plain)
                 }
             }
 
-            Button {
-                if isLatestAssistant {
-                    model.ask(RecallLocalization.both("请把上一轮回答精简为最核心的几条结论", "Please simplify the last answer to the core points."))
-                } else {
-                    model.regenerateChatAnswer(message)
+            HStack(spacing: 8) {
+                if !numberedCitations.isEmpty {
+                    Button {
+                        if numberedCitations.count == 1, let first = numberedCitations.first,
+                           let record = model.chatSources.record(id: first.id) {
+                            model.sourceToOpen = record
+                        } else {
+                            showsDislikeSources = true
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "doc.text.magnifyingglass")
+                                .font(.system(size: 10.5))
+                            Text(RecallLocalization.both("核对或排除引用来源", "Check or exclude sources"))
+                        }
+                        .font(.caption)
+                        .foregroundStyle(RecallPalette.text.opacity(0.88))
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4.5)
+                        .background(RecallPalette.surface, in: Capsule())
+                        .overlay(Capsule().strokeBorder(RecallPalette.border.opacity(0.75), lineWidth: 1))
+                    }
+                    .buttonStyle(.plain)
+                    .popover(isPresented: $showsDislikeSources, arrowEdge: .bottom) {
+                        ChatSourcesPopover(
+                            workspace: model.chatSources,
+                            numberedCitations: numberedCitations,
+                            onOpen: { id in
+                                showsDislikeSources = false
+                                if let record = model.chatSources.record(id: id) {
+                                    model.sourceToOpen = record
+                                }
+                            }
+                        )
+                    }
                 }
-            } label: {
-                Text(RecallLocalization.both("精简重答", "Answer more concisely"))
-                    .font(.caption)
-                    .foregroundStyle(RecallPalette.text.opacity(0.88))
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 4.5)
-                    .background(RecallPalette.surface, in: Capsule())
-                    .overlay(Capsule().strokeBorder(RecallPalette.border.opacity(0.75), lineWidth: 1))
-            }
-            .buttonStyle(.plain)
-            .disabled(model.isThinking)
 
-            if hasPersonalContext {
                 Button {
-                    model.regenerateChatAnswer(message, skipPersonalContext: true)
+                    model.simplifyDislikedAnswer(message, isLatestAssistant: isLatestAssistant)
                 } label: {
-                    Text(RecallLocalization.both("不带个人偏好重答", "Retry without preferences"))
+                    Text(RecallLocalization.both("精简重答", "Answer more concisely"))
                         .font(.caption)
                         .foregroundStyle(RecallPalette.text.opacity(0.88))
                         .padding(.horizontal, 9)
@@ -2640,23 +2683,49 @@ private struct RecallMessageCard: View {
                 }
                 .buttonStyle(.plain)
                 .disabled(model.isThinking)
+
+                if hasPersonalContext {
+                    Button {
+                        model.regenerateChatAnswer(message, skipPersonalContext: true)
+                    } label: {
+                        Text(RecallLocalization.both("不带个人偏好重答", "Retry without preferences"))
+                            .font(.caption)
+                            .foregroundStyle(RecallPalette.text.opacity(0.88))
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 4.5)
+                            .background(RecallPalette.surface, in: Capsule())
+                            .overlay(Capsule().strokeBorder(RecallPalette.border.opacity(0.75), lineWidth: 1))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(model.isThinking)
+                }
+
+                if model.chatScope.isRestricted {
+                    Button {
+                        model.broadenScopeAndRegenerate(message)
+                    } label: {
+                        Text(RecallLocalization.both("切换全部记忆重答", "Retry across all memories"))
+                            .font(.caption)
+                            .foregroundStyle(RecallPalette.accent)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 4.5)
+                            .background(RecallPalette.selected, in: Capsule())
+                            .overlay(Capsule().strokeBorder(RecallPalette.accent.opacity(0.28), lineWidth: 1))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(model.isThinking)
+                }
             }
 
-            if model.chatScope.isRestricted {
-                Button {
-                    model.broadenScopeAndRegenerate(message)
-                } label: {
-                    Text(RecallLocalization.both("切换全部记忆重答", "Retry across all memories"))
-                        .font(.caption)
-                        .foregroundStyle(RecallPalette.accent)
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 4.5)
-                        .background(RecallPalette.selected, in: Capsule())
-                        .overlay(Capsule().strokeBorder(RecallPalette.accent.opacity(0.28), lineWidth: 1))
-                }
-                .buttonStyle(.plain)
-                .disabled(model.isThinking)
-            }
+            Text(
+                !learningEnabled
+                    ? RecallLocalization.both("已保存标记（问一问反馈学习已暂停，可在设置中开启）", "Saved (Ask feedback learning is paused in Settings)")
+                    : (selectedReasons.isEmpty
+                        ? RecallLocalization.both("已记录反馈；可选具体原因，重答和后续提问将自动针对性调整", "Feedback saved; pick a reason to guide retries and future answers")
+                        : RecallLocalization.both("已记入反馈学习，重新回答或后续提问时将自动调整", "Saved to feedback learning for retries and future answers"))
+            )
+            .font(.caption2)
+            .foregroundStyle(RecallPalette.secondary)
         }
         .transition(.opacity.combined(with: .move(edge: .top)))
     }

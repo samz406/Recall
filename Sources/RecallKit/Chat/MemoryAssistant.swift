@@ -36,7 +36,8 @@ public final class MemoryAssistant: Sendable {
         scheduleReminder: (@Sendable (ReminderCandidate) async throws -> String?)? = nil,
         cancelScheduledReminder: (@Sendable (ReminderCandidate) async -> Void)? = nil,
         limits: AskLimits = .standard,
-        skipPersonalContext: Bool = false
+        skipPersonalContext: Bool = false,
+        retryFeedback: ChatRetryFeedback? = nil
     ) async throws -> ConversationMessage {
         try Task.checkCancellation()
         if ChatCommand.parse(question) == .clear {
@@ -187,7 +188,7 @@ public final class MemoryAssistant: Sendable {
         if let answer = try await cloudAgentAnswer(
             question: question, conversationID: conversation.id, sessionID: sessionID, userMessageID: userMessage.id, scope: scope,
             fullState: fullState, state: state, originalState: activeOriginalState, originalCaptureRevision: activeCaptureRevision, textIndex: textIndex,
-            model: model, limits: limits, skipPersonalContext: skipPersonalContext, onPartial: onPartial, onStatus: onStatus, onStep: onStep, onRetrievalWarning: onRetrievalWarning, onEvidenceReady: onEvidenceReady
+            model: model, limits: limits, skipPersonalContext: skipPersonalContext, retryFeedback: retryFeedback, onPartial: onPartial, onStatus: onStatus, onStep: onStep, onRetrievalWarning: onRetrievalWarning, onEvidenceReady: onEvidenceReady
         ) { return answer }
         let retrievalStarted = clock.now
 
@@ -254,15 +255,21 @@ public final class MemoryAssistant: Sendable {
                 question: retrievalText,
                 topicIDs: Set([scope.topicID].compactMap { $0 }),
                 conversationID: sessionID,
-                includesObservations: state.privacy.cloudUseEnabled && state.llmConfiguration.provider != .localOnly
+                includesObservations: state.privacy.cloudUseEnabled && state.llmConfiguration.provider != .localOnly,
+                includeChatFeedback: true
             )
-        let effectivePreferences: String? = if skipPersonalContext {
+        let basePreferences: String? = if skipPersonalContext {
             nil
-        } else if let prefs = retrieval.preferences {
-            prefs
+        } else if !fallbackPersonal.text.isEmpty {
+            fallbackPersonal.text
         } else {
-            fallbackPersonal.text.isEmpty ? nil : fallbackPersonal.text
+            retrieval.preferences
         }
+        let combinedPreferences = [basePreferences, retryFeedback?.guidanceText]
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .joined(separator: "\n\n")
+        let effectivePreferences: String? = combinedPreferences.isEmpty ? nil : combinedPreferences
         let requiresFreshEvidenceTurn = timeRange != nil
         let request = LLMRequest(
             question: question,
@@ -494,6 +501,7 @@ public final class MemoryAssistant: Sendable {
         model: (any LLMResponding)?,
         limits: AskLimits,
         skipPersonalContext: Bool,
+        retryFeedback: ChatRetryFeedback?,
         onPartial: (@MainActor @Sendable (String) -> Void)?,
         onStatus: (@MainActor @Sendable (String) -> Void)?,
         onStep: (@MainActor @Sendable (String, Int) -> Void)?,
@@ -541,7 +549,7 @@ public final class MemoryAssistant: Sendable {
             outcome = try await AskAgent.answer(
                 question: question, conversationID: sessionID, scoped: state, scope: scope, textIndex: textIndex, responder: responder,
                 history: scopedHistory.messages, conversationSummary: effectiveSummary, coveredMessageCount: effectiveCovered,
-                previousSourceIDs: previousSources, limits: limits, skipPersonalContext: skipPersonalContext,
+                previousSourceIDs: previousSources, limits: limits, skipPersonalContext: skipPersonalContext, retryFeedback: retryFeedback,
                 onPartial: onPartial, onStatus: onStatus, onStep: onStep
             )
         } catch is CancellationError {

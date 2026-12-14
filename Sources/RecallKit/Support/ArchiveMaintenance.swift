@@ -174,6 +174,7 @@ extension RecallState {
         }
         self.reminders.removeAll { $0.sourceCaptureIDs.contains(id) }
         self.reminderLearningProfile.removeHistorySources([id])
+        self.chatFeedbackProfile.purgeSources([id])
         self.messages.removeAll { $0.role == .assistant && $0.citations.contains(id) }
         self.conversationSummary = nil
         self.conversationSummaryCoveredMessageCount = 0

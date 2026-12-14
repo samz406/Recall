@@ -96,6 +96,115 @@ struct RecallStatusBadge: View {
     }
 }
 
+/// Reusable pull-down menu trigger with explicit RecallPalette styling.
+/// Avoids macOS default bezeled Menu rendering dark text on dark surfaces in Dark Mode.
+struct RecallActionMenu<Content: View>: View {
+    enum Size {
+        case mini
+        case small
+        case regular
+
+        var font: Font {
+            switch self {
+            case .mini: .system(size: 11, weight: .medium)
+            case .small: .system(size: 12, weight: .medium)
+            case .regular: .system(size: 12.5, weight: .medium)
+            }
+        }
+
+        var chevronSize: CGFloat {
+            switch self {
+            case .mini: 8
+            case .small: 8.5
+            case .regular: 9
+            }
+        }
+
+        var horizontalPadding: CGFloat {
+            switch self {
+            case .mini: 8
+            case .small: 10
+            case .regular: 11
+            }
+        }
+
+        var verticalPadding: CGFloat {
+            switch self {
+            case .mini: 2.5
+            case .small: 4
+            case .regular: 5
+            }
+        }
+    }
+
+    @Environment(\.isEnabled) private var isEnabled
+    @State private var isHovered = false
+
+    let title: String
+    var size: Size = .regular
+    var subtle: Bool = false
+    @ViewBuilder let content: () -> Content
+
+    init(
+        _ title: String,
+        size: Size = .regular,
+        subtle: Bool = false,
+        @ViewBuilder content: @escaping () -> Content
+    ) {
+        self.title = title
+        self.size = size
+        self.subtle = subtle
+        self.content = content
+    }
+
+    private var foreground: Color {
+        if subtle {
+            return isHovered ? RecallPalette.text : RecallPalette.secondary
+        }
+        return RecallPalette.text
+    }
+
+    private var fill: Color {
+        if subtle {
+            return isHovered ? RecallPalette.border.opacity(0.55) : RecallPalette.border.opacity(0.28)
+        }
+        return isHovered ? RecallPalette.border.opacity(0.65) : RecallPalette.border.opacity(0.42)
+    }
+
+    private var stroke: Color {
+        if isHovered {
+            return RecallPalette.accent.opacity(0.45)
+        }
+        return RecallPalette.border.opacity(subtle ? 0.75 : 1)
+    }
+
+    var body: some View {
+        Menu {
+            content()
+        } label: {
+            HStack(spacing: size == .mini ? 4 : 5) {
+                Text(title).lineLimit(1)
+                Image(systemName: "chevron.down")
+                    .font(.system(size: size.chevronSize, weight: .semibold))
+                    .foregroundStyle(subtle ? foreground : RecallPalette.secondary)
+            }
+            .font(size.font)
+            .foregroundStyle(foreground)
+            .padding(.horizontal, size.horizontalPadding)
+            .padding(.vertical, size.verticalPadding)
+            .background(fill, in: Capsule())
+            .overlay(Capsule().strokeBorder(stroke, lineWidth: 1))
+            .contentShape(Capsule())
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .opacity(isEnabled ? 1 : 0.45)
+        .onHover { isHovered = $0 }
+        .accessibilityLabel(title)
+    }
+}
+
 struct RecallThinScrollerConfigurator: NSViewRepresentable {
     func makeNSView(context: Context) -> NSView {
         let view = NSView(frame: .zero)
@@ -656,7 +765,7 @@ private struct SourceEvidenceCard: View {
                     .buttonStyle(.borderless)
                     .foregroundStyle(RecallPalette.secondary)
                 Spacer(minLength: 0)
-                Menu(RecallLocalization.text("更正这条记录")) {
+                RecallActionMenu(RecallLocalization.text("更正这条记录"), size: .small) {
                     Button(RecallLocalization.both("另归为一件事…", "Move to another topic…")) { onSeparate() }
                     Divider()
                     Button(RecallLocalization.text("不是我说的"), role: .destructive) { onExclude(.notMine) }

@@ -51,6 +51,7 @@ public enum AskAgent {
         previousSourceIDs: [UUID] = [],
         limits: AskLimits = .standard,
         skipPersonalContext: Bool = false,
+        retryFeedback: ChatRetryFeedback? = nil,
         onPartial: (@MainActor @Sendable (String) -> Void)? = nil,
         onStatus: (@MainActor @Sendable (String) -> Void)? = nil,
         onStep: (@MainActor @Sendable (String, Int) -> Void)? = nil,
@@ -61,10 +62,17 @@ public enum AskAgent {
         }
         let resolvedProfile = skipPersonalContext
             ? PersonalMemorySelection(text: "", claimIDs: [], personaDimensions: [], sourceIDs: [])
-            : PersonalMemoryContext.resolve(in: scoped, question: question, topicIDs: Set([scope.topicID].compactMap { $0 }), conversationID: conversationID, includesObservations: true, now: now)
+            : PersonalMemoryContext.resolve(in: scoped, question: question, topicIDs: Set([scope.topicID].compactMap { $0 }), conversationID: conversationID, includesObservations: true, includeChatFeedback: true, now: now)
         let profile = PrivacyEngine().redact(resolvedProfile.text)
+        let retryGuidance = retryFeedback.map { PrivacyEngine().redact($0.guidanceText) } ?? ""
+        let planningSupplementary = [profile, retryGuidance].filter { !$0.isEmpty }.joined(separator: "\n\n")
         let profileIDs = resolvedProfile.sourceIDs
-        let tools = MemoryReadTools(state: scoped, scope: scope, textIndex: textIndex)
+        let tools = MemoryReadTools(
+            state: scoped,
+            scope: scope,
+            textIndex: textIndex,
+            deprioritizedSourceIDs: retryFeedback?.deprioritizedSourceIDs ?? []
+        )
         var reading = Reading()
         let hasDialogueContext = history.contains(where: { $0.role == .user || $0.role == .assistant })
             || !(conversationSummary?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
@@ -198,7 +206,7 @@ public enum AskAgent {
             let request = LLMRequest(
                 question: planningQuestion(question, history: conversation, catalog: round == 1 ? tools.catalog(now: now) : "", transcript: reading.summary, round: round, hasCandidates: !candidates.isEmpty, includeCatalog: round == 1, cognitionEnabled: scoped.cognition.settings.enabled),
                 context: numbered(material),
-                supplementaryContext: profile.isEmpty ? nil : profile,
+                supplementaryContext: planningSupplementary.isEmpty ? nil : planningSupplementary,
                 purpose: .chatPlanning,
                 outputTokenLimit: 3_000
             )
@@ -247,11 +255,12 @@ public enum AskAgent {
         let followUpDeltaNote = (carriesHistory && !metaFollowUp)
             ? "\n补充约束：这是同一对话中的连续追问，请聚焦回答当前问题的新角度；前文已交代过的背景或“尚无后续记录”说明最多一句话带过，不要把上一轮的段落原样复述一遍。"
             : ""
-        let taskGuidance = baseGuidance + followUpDeltaNote
+        let retryNote = retryGuidance.isEmpty ? "" : "\n" + retryGuidance
+        let taskGuidance = baseGuidance + followUpDeltaNote + retryNote
         let request = LLMRequest(
             question: conversation + question + "\n" + taskGuidance + "\n\n" + answerRules,
             context: numbered(reading.shown),
-            supplementaryContext: [reading.notes, profile].filter { !$0.isEmpty }.joined(separator: "\n"),
+            supplementaryContext: [reading.notes, profile, retryGuidance].filter { !$0.isEmpty }.joined(separator: "\n"),
             purpose: .chat,
             outputTokenLimit: 3_000,
             reducesReasoning: true

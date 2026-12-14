@@ -185,10 +185,14 @@ extension RecallAppModel {
         guard !isThinking else { return }
         Task {
             do {
-                guard let question = try await store.prepareRegeneration(removingAssistantMessageID: message.id) else { return }
+                guard let context = try await store.prepareRegenerationContext(removingAssistantMessageID: message.id) else { return }
                 state = await store.snapshot()
                 chatSessions = await store.conversationSessions()
-                ask(question, skipPersonalContext: skipPersonalContext)
+                ask(
+                    context.question,
+                    skipPersonalContext: skipPersonalContext,
+                    retryFeedback: skipPersonalContext ? nil : context.retryFeedback
+                )
             } catch {
                 recordError(error, source: "Chat", message: "准备重新回答失败")
             }
@@ -202,10 +206,10 @@ extension RecallAppModel {
         Task {
             do {
                 try await store.updateConversationScope(topicID: nil, recentDays: nil)
-                guard let question = try await store.prepareRegeneration(removingAssistantMessageID: message.id) else { return }
+                guard let context = try await store.prepareRegenerationContext(removingAssistantMessageID: message.id) else { return }
                 state = await store.snapshot()
                 chatSessions = await store.conversationSessions()
-                ask(question)
+                ask(context.question, retryFeedback: context.retryFeedback)
             } catch {
                 recordError(error, source: "Chat", message: "切换范围并重查失败")
             }
@@ -227,7 +231,12 @@ extension RecallAppModel {
         }
     }
 
-    func ask(_ question: String, startingNewSession: Bool = false, skipPersonalContext: Bool = false) {
+    func ask(
+        _ question: String,
+        startingNewSession: Bool = false,
+        skipPersonalContext: Bool = false,
+        retryFeedback: ChatRetryFeedback? = nil
+    ) {
         let question = question.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !question.isEmpty else { return }
         let isClear = ChatCommand.parse(question) == .clear
@@ -302,7 +311,8 @@ extension RecallAppModel {
                     cancelScheduledReminder: { [weak self] candidate in
                         await self?.cancelChatReminderSchedule(candidate)
                     },
-                    skipPersonalContext: skipPersonalContext
+                    skipPersonalContext: skipPersonalContext,
+                    retryFeedback: retryFeedback
                 )
                 let snapshot = await store.snapshot()
                 let sessions = await store.conversationSessions()
@@ -470,8 +480,82 @@ extension RecallAppModel {
 
     func rateChatMessage(_ message: ConversationMessage, helpful: Bool) {
         Task {
-            do { try await store.rateMessage(id: message.id, helpful: message.helpful == helpful ? nil : helpful); state = await store.snapshot() }
-            catch { recordError(error, source: "Chat", message: "保存回答反馈失败") }
+            do {
+                let nextHelpful: Bool? = message.helpful == helpful ? nil : helpful
+                try await store.rateMessage(id: message.id, helpful: nextHelpful)
+                state = await store.snapshot()
+            } catch {
+                recordError(error, source: "Chat", message: "保存回答反馈失败")
+            }
+        }
+    }
+
+    func toggleChatFeedbackReason(_ message: ConversationMessage, reason: ChatFeedbackReason) {
+        Task {
+            do {
+                var reasons = message.feedbackReasons ?? []
+                if let index = reasons.firstIndex(of: reason) {
+                    reasons.remove(at: index)
+                } else {
+                    reasons.append(reason)
+                }
+                try await store.rateMessage(id: message.id, helpful: false, reasons: reasons)
+                state = await store.snapshot()
+            } catch {
+                recordError(error, source: "Chat", message: "保存反馈原因失败")
+            }
+        }
+    }
+
+    func simplifyDislikedAnswer(_ message: ConversationMessage, isLatestAssistant: Bool) {
+        guard !isThinking else { return }
+        Task {
+            var reasons = message.feedbackReasons ?? []
+            if !reasons.contains(.tooVerbose) {
+                reasons.append(.tooVerbose)
+                try? await store.rateMessage(id: message.id, helpful: false, reasons: reasons)
+                state = await store.snapshot()
+            }
+            if isLatestAssistant {
+                ask(RecallLocalization.both("请把上一轮回答精简为最核心的几条结论", "Please simplify the last answer to the core points."))
+            } else {
+                regenerateChatAnswer(message)
+            }
+        }
+    }
+
+    func updateChatFeedbackSettings(_ settings: ChatFeedbackSettings) {
+        Task {
+            do {
+                try await store.updateChatFeedbackSettings(settings)
+                state = await store.snapshot()
+            } catch {
+                recordError(error, source: "Chat", message: "更新问一问反馈学习设置失败")
+            }
+        }
+    }
+
+    func toggleChatFeedbackRule(_ kind: ChatFeedbackRuleKind, disabled: Bool) {
+        var settings = state.chatFeedbackProfile.settings
+        if disabled {
+            if !settings.disabledRules.contains(kind) {
+                settings.disabledRules.append(kind)
+            }
+        } else {
+            settings.disabledRules.removeAll { $0 == kind }
+        }
+        updateChatFeedbackSettings(settings)
+    }
+
+    func clearChatFeedbackLearning() {
+        Task {
+            do {
+                try await store.clearChatFeedbackLearning()
+                state = await store.snapshot()
+                noticeMessage = RecallLocalization.both("已清空问一问反馈学习记录", "Cleared Ask feedback learning records")
+            } catch {
+                recordError(error, source: "Chat", message: "清空问一问反馈学习失败")
+            }
         }
     }
 

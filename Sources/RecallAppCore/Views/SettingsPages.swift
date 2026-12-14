@@ -458,6 +458,77 @@ struct PrivacyAndModelView: View {
                         .settingsSecondaryButton()
                 }
             }
+            chatFeedbackLearningCard
+        }
+    }
+    private var chatFeedbackLearningCard: some View {
+        let profile = model.state.chatFeedbackProfile
+        let summary = ChatFeedbackLearning.summary(in: profile)
+        return SettingsCard(
+            title: RecallLocalization.both("问一问反馈学习", "Ask feedback learning"),
+            subtitle: RecallLocalization.both(
+                "仅根据你在问一问中主动提交的赞/踩和原因标签，在本地学习回答偏好与来源排序权重；不保存聊天正文，可随时暂停、单项停用或清空。",
+                "Learns bounded answer preferences and source ranking weights locally from your explicit Ask feedback. Stores no chat text and can be paused or cleared anytime."
+            )
+        ) {
+            RecallSwitchRow(
+                title: RecallLocalization.both("在后续提问和重答中应用反馈学习", "Apply feedback learning in future answers & retries"),
+                detail: RecallLocalization.both(
+                    "显式「关于我」设置始终优先于反馈学习；关闭后立即停用所有学习规则与来源权重调整。",
+                    "Explicit About Me preferences always take precedence. Turning off immediately disables learned rules and source ranking bias."
+                ),
+                isOn: Binding(
+                    get: { model.state.chatFeedbackProfile.settings.learningEnabled },
+                    set: { enabled in
+                        var updated = model.state.chatFeedbackProfile.settings
+                        updated.learningEnabled = enabled
+                        model.updateChatFeedbackSettings(updated)
+                    }
+                )
+            )
+            SettingsDivider()
+            SettingsRow(
+                title: RecallLocalization.both("已收集反馈", "Collected feedback"),
+                detail: RecallLocalization.both(
+                    "有帮助 \(summary.helpfulCount) 次 · 不准确 \(summary.unhelpfulCount) 次 · 来源权重调整 \(summary.boostedSourceCount + summary.deprioritizedSourceCount) 条",
+                    "\(summary.helpfulCount) helpful · \(summary.unhelpfulCount) unhelpful · \(summary.boostedSourceCount + summary.deprioritizedSourceCount) source adjustments"
+                )
+            ) {
+                Button(RecallLocalization.both("清空记录", "Clear")) {
+                    model.clearChatFeedbackLearning()
+                }
+                .settingsSecondaryButton()
+                .disabled(summary.totalFeedbackCount == 0)
+            }
+            if !summary.learnedRules.isEmpty {
+                SettingsDivider()
+                VStack(alignment: .leading, spacing: 10) {
+                    Text(RecallLocalization.both("已学到的表达与核对偏好", "Learned answer preferences"))
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(RecallPalette.secondary)
+                    ForEach(summary.learnedRules) { rule in
+                        HStack(alignment: .top, spacing: 12) {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(rule.kind.title)
+                                    .font(.callout.weight(.medium))
+                                    .foregroundStyle(rule.isDisabled ? RecallPalette.secondary : RecallPalette.text)
+                                Text(RecallLocalization.both(
+                                    "基于 \(rule.supportCount) 次反馈 · \(rule.kind.instruction)",
+                                    "From \(rule.supportCount) feedback items · \(rule.kind.instruction)"
+                                ))
+                                .font(.caption)
+                                .foregroundStyle(RecallPalette.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                            }
+                            Spacer(minLength: 8)
+                            Button(rule.isDisabled ? RecallLocalization.both("恢复", "Enable") : RecallLocalization.both("停用", "Disable")) {
+                                model.toggleChatFeedbackRule(rule.kind, disabled: !rule.isDisabled)
+                            }
+                            .settingsSecondaryButton()
+                        }
+                    }
+                }
+            }
         }
     }
     private var diagnosticsPanel: some View {
