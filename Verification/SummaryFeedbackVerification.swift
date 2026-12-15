@@ -73,9 +73,10 @@ enum SummaryFeedbackVerification {
         try await rejectionAndRaces()
         try await deletionAndPause()
         try await periodRepair()
+        try await largePeriodFeedbackAndPreLocation()
         try await supplementAndUndo()
         try await correctionChain()
-        print("PASS: feedback covers durable queue, bounded patches, exact facts, scoped learning, audit rejection, concurrency, pause, deletion and undo")
+        print("PASS: feedback covers durable queue, bounded patches, exact facts, scoped learning, audit rejection, concurrency, pause, deletion, large-report pre-location and undo")
     }
     private static func persistenceAndRecovery() async throws {
         let f = try await fixture()
@@ -244,5 +245,156 @@ enum SummaryFeedbackVerification {
         // rather than the pre-restart Date values that still contain fractional seconds.
         try check(undone.weeklyReports.first?.items == persistedBefore.items && undone.weeklyReports.first?.digestTopicIDs == persistedBefore.digestTopicIDs,
                   "增量撤销没有恢复周报原条目、顺序与精选范围")
+    }
+
+    private actor InspectingFeedbackResponder: LLMResponding {
+        var calls: [(purpose: LLMRequestPurpose, contextIDs: [UUID])] = []
+        let locateJSON: String
+        let resolveJSON: String
+        init(locateJSON: String = "{\"itemIDs\":[],\"searchTerms\":[],\"ruleOnly\":false}", resolveJSON: String) {
+            self.locateJSON = locateJSON
+            self.resolveJSON = resolveJSON
+        }
+        func answer(to request: LLMRequest) async throws -> LLMAnswer {
+            calls.append((request.purpose, request.context.map(\.id)))
+            switch request.purpose {
+            case .summaryFeedbackLocate:
+                return LLMAnswer(content: locateJSON, citedCaptureIDs: [])
+            case .summaryFeedbackAudit:
+                return LLMAnswer(content: "{\"addressesFeedback\":true,\"supported\":true,\"preservesOthers\":true,\"correctAttribution\":true,\"preservesTime\":true,\"rulesExplicit\":true}", citedCaptureIDs: [])
+            default:
+                return LLMAnswer(content: resolveJSON, citedCaptureIDs: [])
+            }
+        }
+    }
+
+    private static func largePeriodFeedbackAndPreLocation() async throws {
+        let f = try await fixture()
+        defer { try? FileManager.default.removeItem(at: f.storage.rootURL) }
+        let now = Date.now
+        let start = Calendar.current.startOfDay(for: now)
+        let period = ReviewPeriod(start: start, end: now)
+        var captures: [CaptureRecord] = []
+        var items: [ReviewItem] = []
+        for i in 1...26 {
+            let title = i == 24 ? "515976 Z舱规则统一" : (i == 25 ? "星云财务对账脚本改造" : "日常迭代事项 \(i)")
+            let text = "事项 \(i)：\(title)，当前状态待确认。"
+            let capture = CaptureRecord(
+                eventTemplate: .workCheckpoint,
+                createdAt: now.addingTimeInterval(Double(-i * 30)),
+                sourceAppName: "测试记录",
+                sourceBundleIdentifier: "example.work",
+                contentHash: "large-period-\(i)",
+                ocrText: text
+            )
+            try await f.store.addCapture(capture)
+            captures.append(capture)
+            let excerpt = ReviewExcerpt(id: UUID(), date: capture.createdAt, text: text, status: .progressed, sourceIDs: [capture.id])
+            items.append(ReviewItem(
+                id: "topic:large-\(i)",
+                title: title,
+                category: .work,
+                section: .progress,
+                previous: nil,
+                excerpts: [excerpt],
+                featuredIDs: [excerpt.id],
+                nextAction: nil,
+                nextActionSourceIDs: [],
+                narrative: ReviewNarrative(title: title, summary: "已完成基础梳理，当前仍在核对细节与交付结果。", evidenceIDs: [excerpt.id])
+            ))
+        }
+        let stateBeforeCommit = await f.store.snapshot()
+        let versions = Dictionary(uniqueKeysWithValues: captures.compactMap { c in
+            WeeklyReviewEngine.sourceVersion(id: c.id, state: stateBeforeCommit).map { (c.id, $0) }
+        })
+        var report = try await WeeklyReviewEngine().generate(in: stateBeforeCommit, period: period, template: ReviewTemplate(kind: .personal))
+        report.items = items
+        report.digestTopicIDs = items.map(\.id)
+        report.sourceVersions = versions
+        report.modelAssisted = true
+        report.dailySynthesisVersion = 2
+        let saved = try await f.store.commitWeeklyReport(report)
+        try check(saved.digestRows.count == 26, "大周报构造未达到 26 条，实际 \(saved.digestRows.count)")
+
+        // 1. Validation errors distinguish bad text from model-result invalidity.
+        do {
+            _ = try await f.store.submitSummaryFeedback(target: .period(saved), text: "短")
+            throw Failure(text: "过短反馈未被拦截")
+        } catch let error as SummaryFeedbackError {
+            if case .invalidText = error {} else { throw Failure(text: "过短反馈抛出了错误类型 \(error)") }
+        }
+
+        // 2. Direct keyword match on item #25 (>20 items): submits cleanly, skips pre-location, only sends matched source.
+        let target25 = items[24]
+        let source25 = captures[24]
+        let entryDirect = try await f.store.submitSummaryFeedback(target: .period(saved), text: "星云财务对账脚本改造其实已经全量验收通过。")
+        try check(entryDirect.sourceVersions.isEmpty, "大篇幅整篇反馈提交时不应全量快照所有无关来源")
+        guard let jobDirect = try await f.store.claimSummaryFeedback(modelAvailable: true) else { throw Failure(text: "未领取大周报反馈") }
+        let directJSON: [String: Any] = [
+            "diagnosis": "expression", "message": "已更新对账脚本验收状态。", "corrections": [], "rules": [],
+            "changes": [["itemID": target25.id, "remove": false, "title": "星云财务对账脚本完成验收",
+                         "detail": "星云财务对账脚本改造已全量验收通过并交付。", "section": "progress", "sourceIDs": [source25.id.uuidString]]]
+        ]
+        let directResponder = InspectingFeedbackResponder(resolveJSON: String(decoding: try JSONSerialization.data(withJSONObject: directJSON), as: UTF8.self))
+        let directPlan = try await SummaryFeedbackEngine().resolve(jobDirect, in: await f.store.snapshot(), responder: directResponder)
+        let directCalls = await directResponder.calls
+        try check(!directCalls.contains(where: { $0.purpose == .summaryFeedbackLocate }), "本地高置信命中时不应多发预定位请求")
+        let directResolveCall = directCalls.first { $0.purpose == .summaryFeedback }
+        try check(directResolveCall?.contextIDs.contains(source25.id) == true && (directResolveCall?.contextIDs.count ?? 99) <= 4,
+                  "大周报反馈未精准携带目标条目来源或发送了过多无关来源")
+        try await f.store.finishSummaryFeedback(jobDirect, plan: directPlan, configuration: f.config, privacy: f.privacy)
+        let afterDirect = await f.store.snapshot()
+        try check(afterDirect.weeklyReports.first?.digestRows.contains { $0.title == "星云财务对账脚本完成验收" } == true, "大周报局部修订未生效")
+        try check(afterDirect.summaryFeedback.first { $0.id == jobDirect.id }?.target.items.count == 1, "大周报应用后未裁剪无关条目快照")
+        try await f.store.withdrawSummaryFeedback(jobDirect.id)
+
+        // 3. Semantic paraphrase without literal overlap triggers Plan B directory pre-location (zero OCR), then fetches only located item #24.
+        let reloadedReport = (await f.store.snapshot()).weeklyReports.first { $0.id == saved.id }!
+        let target24 = items[23]
+        let source24 = captures[23]
+        _ = try await f.store.submitSummaryFeedback(target: .period(reloadedReport), text: "把买票改签那条改一下，分支其实已经推上去了。")
+        guard let jobLocate = try await f.store.claimSummaryFeedback(modelAvailable: true) else { throw Failure(text: "未领取预定位反馈") }
+        let locatePayload = String(decoding: try JSONSerialization.data(withJSONObject: ["itemIDs": [target24.id], "searchTerms": [], "ruleOnly": false]), as: UTF8.self)
+        let locateResolveJSON: [String: Any] = [
+            "diagnosis": "expression", "message": "已更新改签规则推送状态。", "corrections": [], "rules": [],
+            "changes": [["itemID": target24.id, "remove": false, "title": "515976 Z舱规则统一已推送",
+                         "detail": "515976 Z舱规则统一的相关分支已确认推送完成。", "section": "progress", "sourceIDs": [source24.id.uuidString]]]
+        ]
+        let locateResponder = InspectingFeedbackResponder(locateJSON: locatePayload, resolveJSON: String(decoding: try JSONSerialization.data(withJSONObject: locateResolveJSON), as: UTF8.self))
+        let locatePlan = try await SummaryFeedbackEngine().resolve(jobLocate, in: await f.store.snapshot(), responder: locateResponder)
+        let locateCalls = await locateResponder.calls
+        guard let locateCall = locateCalls.first(where: { $0.purpose == .summaryFeedbackLocate }) else { throw Failure(text: "大周报无关键词命中时未触发目录预定位") }
+        try check(locateCall.contextIDs.isEmpty, "目录预定位请求不应携带任何原始 OCR 证据")
+        let locateResolveCall = locateCalls.first { $0.purpose == .summaryFeedback }
+        try check(locateResolveCall?.contextIDs.contains(source24.id) == true && (locateResolveCall?.contextIDs.count ?? 99) == 2,
+                  "预定位后应仅发送命中条目的最小化来源与反馈本身")
+        try await f.store.finishSummaryFeedback(jobLocate, plan: locatePlan, configuration: f.config, privacy: f.privacy)
+        let afterLocate = await f.store.snapshot()
+        try check(afterLocate.weeklyReports.first?.digestRows.contains { $0.title == "515976 Z舱规则统一已推送" } == true, "预定位修订未写入周报")
+
+        // 4. Pure global style preference on large report sends ZERO OCR captures.
+        let latestReport = afterLocate.weeklyReports.first { $0.id == saved.id }!
+        _ = try await f.store.submitSummaryFeedback(target: .period(latestReport), text: "以后周报都先写结果，表达尽量简洁。")
+        guard let jobRule = try await f.store.claimSummaryFeedback(modelAvailable: true) else { throw Failure(text: "未领取全局偏好反馈") }
+        let ruleLocatePayload = "{\"itemIDs\":[],\"searchTerms\":[],\"ruleOnly\":true}"
+        let ruleResolveJSON: [String: Any] = [
+            "diagnosis": "expression", "message": "已记住后续周报先写结果。", "changes": [], "corrections": [],
+            "rules": [["kind": "outcomesFirst", "quote": "以后周报都先写结果", "allReviews": false]]
+        ]
+        let ruleResponder = InspectingFeedbackResponder(locateJSON: ruleLocatePayload, resolveJSON: String(decoding: try JSONSerialization.data(withJSONObject: ruleResolveJSON), as: UTF8.self))
+        let rulePlan = try await SummaryFeedbackEngine().resolve(jobRule, in: await f.store.snapshot(), responder: ruleResponder)
+        let ruleCalls = await ruleResponder.calls
+        try check(ruleCalls.first(where: { $0.purpose == .summaryFeedback })?.contextIDs == [jobRule.id], "纯全局偏好反馈不应上传任何截图原文")
+        try await f.store.finishSummaryFeedback(jobRule, plan: rulePlan, configuration: f.config, privacy: f.privacy)
+        let afterRule = await f.store.snapshot()
+        try check(SummaryFeedbackLearning.rules(in: afterRule, kind: .period, templateID: latestReport.template.id).contains { $0.kind == .outcomesFirst },
+                  "大周报提交的长期偏好未生效")
+
+        // 5. Deleting a capture referenced by a pending large whole-report feedback purges the pending feedback cleanly.
+        let pendingReport = afterRule.weeklyReports.first { $0.id == saved.id }!
+        let pending = try await f.store.submitSummaryFeedback(target: .period(pendingReport), text: "请核对一下整周的进展措辞。")
+        _ = try await f.store.moveCapturesToRecentlyDeleted(ids: [captures[0].id], reason: .noLongerNeeded, suppressSimilar: false)
+        let afterDelete = await f.store.snapshot()
+        try check(!afterDelete.summaryFeedback.contains { $0.id == pending.id }, "删除来源后大周报待处理反馈快照未被清理")
     }
 }

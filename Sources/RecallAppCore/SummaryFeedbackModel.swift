@@ -3,13 +3,16 @@ import RecallKit
 
 @MainActor
 extension RecallAppModel {
-    func sendSummaryFeedback(_ target: SummaryFeedbackTarget, text: String) async -> Bool {
+    func sendSummaryFeedback(_ target: SummaryFeedbackTarget, text: String) async -> String? {
         do {
             _ = try await store.submitSummaryFeedback(target: target, text: text)
             await refresh()
             noticeMessage = "反馈已保存，处理结果可在回顾下方查看。"
-            return true
-        } catch { recordError(error, source: "Feedback", message: "保存反馈失败"); noticeMessage = error.localizedDescription; return false }
+            return nil
+        } catch {
+            recordError(error, source: "Feedback", message: "保存反馈失败")
+            return error.localizedDescription
+        }
     }
     package func startSummaryFeedbackWorker() {
         if !maintenanceCoordinator.scheduler.isScheduled(.summaryFeedback) {

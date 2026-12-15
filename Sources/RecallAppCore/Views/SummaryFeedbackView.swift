@@ -65,6 +65,7 @@ struct SummaryFeedbackSheet: View {
     let target: SummaryFeedbackTarget
     @State private var text = ""
     @State private var saving = false
+    @State private var errorMessage: String?
     @FocusState private var focused: Bool
     private let examples = ["事实不对：", "漏了内容：", "这不是待办：", "表达可以改为："]
     var body: some View {
@@ -91,16 +92,40 @@ struct SummaryFeedbackSheet: View {
                 .padding(10).frame(height: 140).focused($focused)
                 .background(RecallPalette.surface, in: RoundedRectangle(cornerRadius: 12))
                 .overlay(RoundedRectangle(cornerRadius: 12).stroke(RecallPalette.border))
-            Text(RecallLocalization.text("说明实际情况会更有帮助。想让后续回顾也这样写，可以加上“以后”。"))
-                .font(.caption).foregroundStyle(RecallPalette.secondary)
+                .onChange(of: text) { _, _ in errorMessage = nil }
+            VStack(alignment: .leading, spacing: 6) {
+                Text(RecallLocalization.text("说明实际情况会更有帮助。想让后续回顾也这样写，可以加上“以后”。"))
+                if target.itemID == nil && target.items.count > 20 {
+                    Text(RecallLocalization.text("这份回顾条目较多；若只需修正某一条，也可以直接点该条目下的「纠偏反馈」。"))
+                }
+            }
+            .font(.caption).foregroundStyle(RecallPalette.secondary)
+            if let errorMessage {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(RecallPalette.warning)
+                    Text(RecallLocalization.text(errorMessage))
+                        .font(.callout)
+                        .foregroundStyle(RecallPalette.warning)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 0)
+                }
+                .padding(12)
+                .background(RecallPalette.warning.opacity(0.1), in: RoundedRectangle(cornerRadius: 10))
+            }
             HStack {
                 Text("\(text.count)/1200").font(.caption).foregroundStyle(RecallPalette.secondary)
                 Spacer()
                 Button(RecallLocalization.text("取消")) { dismiss() }.disabled(saving)
                 Button(saving ? "正在保存…" : "提交反馈") {
                     saving = true
+                    errorMessage = nil
                     Task {
-                        if await model.sendSummaryFeedback(target, text: text) { dismiss() }
+                        if let error = await model.sendSummaryFeedback(target, text: text) {
+                            errorMessage = error
+                        } else {
+                            dismiss()
+                        }
                         saving = false
                     }
                 }.buttonStyle(.borderedProminent).disabled(saving || text.trimmingCharacters(in: .whitespacesAndNewlines).count < 2 || text.count > 1_200)

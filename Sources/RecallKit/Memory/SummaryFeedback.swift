@@ -170,12 +170,15 @@ public struct SummaryFeedbackSettings: Codable, Equatable, Sendable {
     public init() {}
 }
 public enum SummaryFeedbackError: LocalizedError {
-    case changed, invalid, rejected
+    case changed, invalid, rejected, invalidText, emptyTarget, tooManyItems
     public var errorDescription: String? {
         switch self {
         case .changed: "回顾或来源已变化，请针对最新内容重新反馈。"
         case .invalid: "反馈处理结果不完整，未修改原内容。"
         case .rejected: "修订尚未通过核对，原内容已保留。"
+        case .invalidText: "反馈内容请填写 2–1200 字。"
+        case .emptyTarget: "这份回顾暂无可供反馈的条目。"
+        case .tooManyItems: "这份回顾条目过多，请针对具体条目点击「纠偏反馈」。"
         }
     }
 }
@@ -251,7 +254,10 @@ public enum SummaryFeedbackLearning {
                     }
                 }
         }.suffix(4).map { entry in
-            "原回顾范围：" + entry.target.period.label + "；相关内容：" + entry.target.items.map(\.title).joined(separator: "；") + "；用户更正（仅限同一事项、同一历史状态，不扩展为新事实）：" + String(entry.text.prefix(400))
+            let changedIDs = Set(entry.resolution?.changes.compactMap(\.itemID) ?? [])
+            let matched = changedIDs.isEmpty ? Array(entry.target.items.prefix(6)) : entry.target.items.filter { changedIDs.contains($0.id) }
+            let titles = (matched.isEmpty ? Array(entry.target.items.prefix(6)) : matched).map(\.title)
+            return "原回顾范围：" + entry.target.period.label + "；相关内容：" + titles.joined(separator: "；") + "；用户更正（仅限同一事项、同一历史状态，不扩展为新事实）：" + String(entry.text.prefix(400))
         }
         guard !policies.isEmpty || !cases.isEmpty else { return "" }
         return "用户在相同回顾范围内明确提出的要求（不得改变事实、状态和归属；模板篇幅限制仍有效）：\n"

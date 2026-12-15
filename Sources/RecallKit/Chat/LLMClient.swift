@@ -123,7 +123,7 @@ public struct LLMConfiguration: Codable, Hashable, Sendable {
 }
 
 public enum LLMRequestPurpose: Equatable, Sendable {
-    case chat, chatPlanning, answerVerification, dailySummary, reviewSynthesis, reviewAudit, weeklySelection, weeklyComposition, weeklyAudit, memoryLookup, summaryFeedback, summaryFeedbackAudit, captureUnderstanding, captureUnderstandingAudit, reminderDiscovery, reminderDiscoveryAudit, personaInsight, personalMemoryRefinement, cognitionRefinement, cognitionBridge, cognitionReflection
+    case chat, chatPlanning, answerVerification, dailySummary, reviewSynthesis, reviewAudit, weeklySelection, weeklyComposition, weeklyAudit, memoryLookup, summaryFeedbackLocate, summaryFeedback, summaryFeedbackAudit, captureUnderstanding, captureUnderstandingAudit, reminderDiscovery, reminderDiscoveryAudit, personaInsight, personalMemoryRefinement, cognitionRefinement, cognitionBridge, cognitionReflection
 }
 
 public struct LLMRequest: Sendable {
@@ -817,6 +817,7 @@ public struct CompatibleLLM: LLMResponding {
             case .captureUnderstandingAudit: role = "独立核对 OCR 结构化记忆的事实、角色和条件"
             case .reminderDiscovery: role = "识别有原文依据、归属于用户且尚待处理的具体行动"
             case .reminderDiscoveryAudit: role = "独立核对提醒的角色、对象、状态、条件和真实期限"
+            case .summaryFeedbackLocate: role = "根据用户反馈从回顾目录中定位可能相关的条目 ID"
             case .summaryFeedback: role = "按用户反馈提出有限的回顾修订"
             case .summaryFeedbackAudit: role = "独立核验回顾反馈修订"
             case .chatPlanning: role = "决定要读取哪些本地记忆，或在材料足够时直接回答"

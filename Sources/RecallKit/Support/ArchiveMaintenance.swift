@@ -8,9 +8,10 @@ extension RecallState {
         let excludedIDs = Set(self.captures.filter { self.privacy.excludedBundleIdentifiers.contains($0.sourceBundleIdentifier ?? "") }.map(\.id))
         let invalidIDs = Set(self.matterCorrections.filter { $0.kind == .notMine || $0.kind == .inaccurate }.flatMap(\.evidenceIDs))
         let feedbackIDs = Set(self.summaryFeedback.map(\.id))
-        var droppedIDs = Set(self.summaryFeedback.filter {
-            !Set($0.sourceVersions.keys).isSubset(of: liveIDs) || !Set($0.sourceVersions.keys).isDisjoint(with: excludedIDs.union(invalidIDs))
-                || !Set($0.dependencyFeedbackIDs ?? []).isSubset(of: feedbackIDs)
+        var droppedIDs = Set(self.summaryFeedback.filter { entry in
+            let referenced = Set(entry.sourceVersions.keys).union(entry.target.items.flatMap(\.sourceIDs))
+            return !referenced.isSubset(of: liveIDs) || !referenced.isDisjoint(with: excludedIDs.union(invalidIDs))
+                || !Set(entry.dependencyFeedbackIDs ?? []).isSubset(of: feedbackIDs)
         }.map(\.id))
         for _ in self.summaryFeedback.indices {
             let more = Set(self.summaryFeedback.filter { !Set($0.dependencyFeedbackIDs ?? []).isDisjoint(with: droppedIDs) }.map(\.id))

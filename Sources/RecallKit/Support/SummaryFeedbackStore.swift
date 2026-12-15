@@ -10,16 +10,24 @@ extension FileMemoryStore {
     @discardableResult
     public func submitSummaryFeedback(target: SummaryFeedbackTarget, text: String, now: Date = .now) throws -> SummaryFeedback {
         let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard (2...1_200).contains(text.count), !target.items.isEmpty, target.items.count <= 20 else { throw SummaryFeedbackError.invalid }
+        guard (2...1_200).contains(text.count) else { throw SummaryFeedbackError.invalidText }
+        guard !target.items.isEmpty else { throw SummaryFeedbackError.emptyTarget }
+        guard target.items.count <= 200 else { throw SummaryFeedbackError.tooManyItems }
         guard SummaryFeedbackLearning.targetIsCurrent(target, in: state) else { throw SummaryFeedbackError.changed }
         let ids = Set(target.items.flatMap(\.sourceIDs))
-        let sources = state.captures.filter { ids.contains($0.id) }
+        let byID = Dictionary(uniqueKeysWithValues: state.captures.map { ($0.id, $0) })
+        let sources = ids.compactMap { byID[$0] }
         guard sources.count == ids.count, !sources.contains(where: { state.privacy.excludedBundleIdentifiers.contains($0.sourceBundleIdentifier ?? "") }) else { throw SummaryFeedbackError.changed }
         // Double clicks and retrying a submission don't create two jobs/rules.
         if let existing = state.summaryFeedback.last(where: { $0.target == target && $0.text == text && $0.state != .withdrawn }) { return existing }
         let before = state
-        var entry = SummaryFeedback(target: target, text: text,
-            sourceVersions: Dictionary(uniqueKeysWithValues: sources.map { ($0.id, SummaryFeedbackLearning.rawVersion($0)) }))
+        // For single-item or compact feedback, snapshot source versions upfront.
+        // For large whole-report feedback, rely on target.revision at submission time and lock
+        // only the actually selected/touched sourceVersions during background resolution.
+        let initialVersions: [UUID: String] = (target.itemID != nil || sources.count <= 16)
+            ? Dictionary(uniqueKeysWithValues: sources.map { ($0.id, SummaryFeedbackLearning.rawVersion($0)) })
+            : [:]
+        var entry = SummaryFeedback(target: target, text: text, sourceVersions: initialVersions)
         entry.createdAt = now; entry.updatedAt = now
         if target.editedText != nil {
             entry.state = .needsDetail; entry.message = "这份回顾有手工编辑的正文，已保留反馈。请在编辑中修改正文，或对自动整理的具体条目反馈。"
@@ -91,6 +99,9 @@ extension FileMemoryStore {
             entry.sourceVersions.merge(plan.sourceVersions) { _, new in new }
             if plan.resolution.diagnosis == .unclear || (plan.resolution.changes.isEmpty && plan.resolution.corrections.isEmpty && plan.resolution.rules.isEmpty && plan.resolution.supplement == nil) {
                 entry.state = .needsDetail; entry.message = plan.resolution.message.isEmpty ? "请补充哪一条不对，以及实际发生了什么。" : plan.resolution.message
+                if entry.target.itemID == nil && entry.target.items.count > 20 {
+                    entry.target.items = []
+                }
                 state.summaryFeedback[index] = entry; try persist(); return
             }
             if let supplement = plan.resolution.supplement {
@@ -231,6 +242,11 @@ extension FileMemoryStore {
                 let changed = Set(plan.resolution.changes.compactMap(\.itemID))
                 backup.items.removeAll { !changed.contains($0.id) }
                 entry.weeklyBefore = backup
+            }
+            if entry.target.itemID == nil && entry.target.items.count > 20 {
+                // Keep only the touched item snapshots so large whole-report feedback doesn't pin unrelated items.
+                let changed = Set(plan.resolution.changes.compactMap(\.itemID))
+                entry.target.items.removeAll { !changed.contains($0.id) }
             }
             state.summaryFeedback[index] = entry
             try persist()
