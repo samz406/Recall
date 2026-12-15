@@ -206,23 +206,48 @@ struct RecallActionMenu<Content: View>: View {
 }
 
 struct RecallThinScrollerConfigurator: NSViewRepresentable {
+    final class Coordinator {
+        weak var lastScrollView: NSScrollView?
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
     func makeNSView(context: Context) -> NSView {
         let view = NSView(frame: .zero)
         view.translatesAutoresizingMaskIntoConstraints = false
         return view
     }
 
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: NSView, context: Context) -> CGSize? {
+        .zero
+    }
+
     func updateNSView(_ nsView: NSView, context: Context) {
+        if let scroll = nsView.enclosingScrollView,
+           context.coordinator.lastScrollView === scroll,
+           scroll.verticalScroller is RecallThinScroller,
+           scroll.scrollerStyle == .overlay,
+           scroll.autohidesScrollers,
+           scroll.hasVerticalScroller {
+            return
+        }
         DispatchQueue.main.async {
             guard let scroll = nsView.enclosingScrollView else { return }
-            scroll.scrollerStyle = .overlay
-            scroll.autohidesScrollers = true
+            context.coordinator.lastScrollView = scroll
+            if scroll.scrollerStyle != .overlay {
+                scroll.scrollerStyle = .overlay
+            }
+            if !scroll.autohidesScrollers {
+                scroll.autohidesScrollers = true
+            }
             if !(scroll.verticalScroller is RecallThinScroller) {
                 let scroller = RecallThinScroller()
                 scroller.scrollerStyle = .overlay
                 scroll.verticalScroller = scroller
             }
-            scroll.hasVerticalScroller = true
+            if !scroll.hasVerticalScroller {
+                scroll.hasVerticalScroller = true
+            }
         }
     }
 }

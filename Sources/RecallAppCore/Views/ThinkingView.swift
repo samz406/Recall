@@ -1114,13 +1114,16 @@ struct TopicStanceTimelineCard: View {
     let topicTitle: String
 
     private var stances: [StanceSnapshot] {
-        guard model.state.cognition.settings.enabled else { return [] }
-        let allowedIDs = Set(EvidenceAccess.records(model.state).map(\.id))
+        guard model.state.cognition.settings.enabled, !model.state.cognition.stances.isEmpty else { return [] }
         let normTitle = DailyKnowledgeEngine.topicKey(topicTitle)
-        return model.state.cognition.stances.filter { stance in
-            guard Set(stance.sourceIDs).isSubset(of: allowedIDs) else { return false }
+        let matching = model.state.cognition.stances.filter { stance in
             if let topicUUID, stance.topicID == topicUUID { return true }
             return DailyKnowledgeEngine.topicKey(stance.subjectLabel) == normTitle
+        }
+        guard !matching.isEmpty else { return [] }
+        let allowedIDs = Set(EvidenceAccess.records(model.state).map(\.id))
+        return matching.filter { stance in
+            Set(stance.sourceIDs).isSubset(of: allowedIDs)
         }.sorted { $0.day.sortKey == $1.day.sortKey ? $0.createdAt > $1.createdAt : $0.day.sortKey > $1.day.sortKey }
     }
 
