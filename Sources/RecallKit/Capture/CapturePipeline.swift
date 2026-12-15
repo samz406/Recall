@@ -74,6 +74,15 @@ public final class ScreenCaptureService: ScreenCapturing {
                     && $0.owningApplication?.bundleIdentifier == target.bundleIdentifier && $0.isOnScreen
             }) else { throw CapturePipelineError.noShareableWindow }
             let filter = SCContentFilter(desktopIndependentWindow: selectedWindow)
+            if let dimensions = Self.capturePixelDimensions(
+                contentRect: filter.contentRect,
+                fallbackSize: selectedWindow.frame.size,
+                pointPixelScale: filter.pointPixelScale
+            ) {
+                configuration.width = dimensions.width
+                configuration.height = dimensions.height
+                configuration.scalesToFit = true
+            }
             let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: configuration)
             return CapturePayload(
                 imageData: NSImage(cgImage: image, size: .zero).pngData(),
@@ -84,6 +93,15 @@ public final class ScreenCaptureService: ScreenCapturing {
         case .activeDisplay:
             guard let display = content.displays.first(where: { $0.displayID == target?.displayID }) else { throw CapturePipelineError.noShareableWindow }
             let filter = SCContentFilter(display: display, excludingWindows: [])
+            if let dimensions = Self.capturePixelDimensions(
+                contentRect: filter.contentRect,
+                fallbackSize: CGSize(width: display.width, height: display.height),
+                pointPixelScale: filter.pointPixelScale
+            ) {
+                configuration.width = dimensions.width
+                configuration.height = dimensions.height
+                configuration.scalesToFit = true
+            }
             let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: configuration)
             // Without a title a full-display record cannot be linked to the same session's window captures.
             let frontTitle = content.windows.first(where: { window in
@@ -99,6 +117,30 @@ public final class ScreenCaptureService: ScreenCapturing {
         case .textOnly:
             fatalError("Text-only scope returns before ScreenCaptureKit is used.")
         }
+    }
+
+    /// Computes exact pixel dimensions for ScreenCaptureKit output so window screenshots
+    /// match the window aspect ratio instead of leaving transparent 1920×1080 padding.
+    public nonisolated static func capturePixelDimensions(
+        contentRect: CGRect,
+        fallbackSize: CGSize,
+        pointPixelScale: Float,
+        maxPixelDimension: Int = 3840
+    ) -> (width: Int, height: Int)? {
+        let sourceSize = (contentRect.width > 0 && contentRect.height > 0) ? contentRect.size : fallbackSize
+        guard sourceSize.width.isFinite, sourceSize.height.isFinite,
+              sourceSize.width > 0, sourceSize.height > 0 else { return nil }
+        let scale = CGFloat(pointPixelScale.isFinite && pointPixelScale > 0 ? pointPixelScale : 1)
+        var width = sourceSize.width * scale
+        var height = sourceSize.height * scale
+        let limit = CGFloat(max(64, maxPixelDimension))
+        let longest = max(width, height)
+        if longest > limit {
+            let ratio = limit / longest
+            width *= ratio
+            height *= ratio
+        }
+        return (max(1, Int(width.rounded())), max(1, Int(height.rounded())))
     }
 }
 

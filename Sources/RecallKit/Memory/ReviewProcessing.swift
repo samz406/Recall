@@ -26,7 +26,7 @@ public enum ModelValidationIssue: String, Codable, Sendable {
         case .structure: "检查字段、唯一 ID、条目数及标题和正文的长度；标题完整，正文不重复标题；不要截取半句话。"
         case .coverage: "逐一核对全部输入 ID；每个主片段恰好出现一次，不给 contextOnly 片段独立生成事实。"
         case .evidence: "引用必须逐字出现在给定原文，blockID/factIDs 只能用输入已有 ID；删除无依据的主张，不编造引用。"
-        case .attribution: "重新核对角色标记、引用性质、说话人与负责人；未知保留未知，其他人和资料不能成为本人行动。"
+        case .attribution: "重新核对角色标记、引用性质、说话人与负责人；未知保留未知，其他人和资料不能成为本人行动，无本人原话支撑时正文中不得以“我”作动作主语。"
         case .time: "保留原文明示的时间、用途和条件；不能确定则 null，不用采集时间补写发生时间或截止时间。"
         case .actionState: "行动和后续安排仅保留有原话证明由我执行、仍未完成且无条件的事项。发给工具或他人的请求归进展，标题直接写事，不复述承诺；status 为 completed 或 cancelled、kind 为 reference 或标注“非本人”的输入不得写成行动或后续安排，改写为进展或记录。"
         case .importantContentMissing: "重新阅读所有主片段与输入事实，补回遗漏的重要结果、变化、限制和阻碍；不靠将其改标 noise/background 消除遗漏。"

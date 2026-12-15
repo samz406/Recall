@@ -134,18 +134,27 @@ public enum ConversationImageLayout {
     public static func detect(in image: CGImage, style: ConversationLayoutStyle = .alternating, lines: [PositionedTextLine] = []) -> ConversationOCRLayout? {
         guard let raster = ChatRaster(image) else { return nil }
         let width = raster.width, height = raster.height
+        let frame = raster.opaqueBounds()
+        let frameLeft = frame.x, frameRight = frame.maxX, frameWidth = frame.w
+        let frameTop = frame.y, frameBottom = frame.maxY, frameHeight = frame.h
+        guard frameWidth >= 160 && frameHeight >= 160 else { return nil }
         func verticalScore(_ x: Int, _ range: Range<Int>) -> Double {
             Double(range.filter { raster.distance(x, $0, x + 1, $0) > 2 }.count) / Double(range.count)
         }
-        let full = height / 25..<height * 24 / 25, lower = height * 8 / 10..<height * 94 / 100
+        let full = (frameTop + frameHeight / 25)..<(frameTop + frameHeight * 24 / 25)
+        let lower = (frameTop + frameHeight * 8 / 10)..<(frameTop + frameHeight * 94 / 100)
         // A bubble can occupy most of the screen. A real column divider also
         // persists into the lower composer strip; a bubble edge normally doesn't.
-        let splits = (width / 10..<width * 65 / 100).filter { verticalScore($0, full) > 0.55 && verticalScore($0, lower) > 0.9 }
-        let left = splits.last.map { $0 + 2 } ?? 0
-        let edges = (width * 7 / 10..<width - 2).filter { verticalScore($0, full) > 0.65 && verticalScore($0, lower) > 0.9 }
-        let right = edges.last.map { $0 + 1 } ?? width
+        let splits = ((frameLeft + frameWidth / 10)..<(frameLeft + frameWidth * 65 / 100)).filter {
+            verticalScore($0, full) > 0.55 && verticalScore($0, lower) > 0.9
+        }
+        let left = splits.last.map { $0 + 2 } ?? frameLeft
+        let edges = ((frameLeft + frameWidth * 7 / 10)..<(frameRight - 2)).filter {
+            verticalScore($0, full) > 0.65 && verticalScore($0, lower) > 0.9
+        }
+        let right = edges.last.map { $0 + 1 } ?? frameRight
         let paneWidth = right - left
-        guard paneWidth >= width / 3 else { return nil }
+        guard paneWidth >= frameWidth / 3 else { return nil }
         func horizontalScore(_ y: Int, _ range: Range<Int>) -> Double {
             Double(range.filter { raster.distance($0, y, $0, y + 1) > 2 }.count) / Double(range.count)
         }
@@ -155,11 +164,11 @@ public enum ConversationImageLayout {
                 && horizontalScore(y, left + max(3, paneWidth / 50)..<left + max(5, paneWidth * 5 / 100)) > 0.4
                 && horizontalScore(y, right - max(5, paneWidth * 5 / 100)..<right - max(3, paneWidth / 50)) > 0.4
         }
-        let header = (height * 3 / 100..<height / 4).last(where: isSeparator)
-        let composer = (height * 45 / 100..<height * 98 / 100).first(where: isSeparator)
-        var top = header.map { $0 + 2 } ?? 0, bottom = composer ?? height
+        let header = ((frameTop + frameHeight * 3 / 100)..<(frameTop + frameHeight / 4)).last(where: isSeparator)
+        let composer = ((frameTop + frameHeight * 45 / 100)..<(frameTop + frameHeight * 98 / 100)).first(where: isSeparator)
+        var top = header.map { $0 + 2 } ?? frameTop, bottom = composer ?? frameBottom
         guard bottom - top > 50 else { return nil }
-        let fontHeights = lines.map { Int($0.boundingBox.height * CGFloat(height)) }.filter { $0 >= 4 && $0 < height / 12 }.sorted()
+        let fontHeights = lines.map { Int($0.boundingBox.height * CGFloat(height)) }.filter { $0 >= 4 && $0 < frameHeight / 12 }.sorted()
         let font = fontHeights.isEmpty ? 8 : fontHeights[fontHeights.count / 2]
         if style == .channel {
             // Slack has unboxed, left-aligned messages, not alternating bubbles.
@@ -204,7 +213,7 @@ public enum ConversationImageLayout {
         }
         surfaces.removeAll { avatars.contains($0) }
         // A centered footer input has different anchors from either side's messages.
-        for rect in surfaces where rect.y > height * 86 / 100 && rect.x > left + paneWidth * 6 / 100
+        for rect in surfaces where rect.y > frameTop + frameHeight * 86 / 100 && rect.x > left + paneWidth * 6 / 100
             && rect.maxX < left + paneWidth * 9 / 10 && rect.w > paneWidth * 55 / 100 {
             bottom = min(bottom, rect.y)
         }
@@ -214,12 +223,12 @@ public enum ConversationImageLayout {
                 let r = raster.pixels(line.boundingBox)
                 let besideHeaderAvatar = surfaces.contains { avatar in
                     abs(avatar.w - avatar.h) < max(4, avatar.h / 5) && avatar.h >= font * 2 && avatar.h <= font * 5
-                        && avatar.x >= left && avatar.x < left + paneWidth * 12 / 100 && avatar.y < height * 8 / 100
+                        && avatar.x >= left && avatar.x < left + paneWidth * 12 / 100 && avatar.y < frameTop + frameHeight * 8 / 100
                         && r.x >= avatar.maxX && r.x - avatar.maxX < paneWidth * 15 / 100
                         && r.y >= avatar.y && r.maxY <= avatar.maxY + font / 2
                 }
                 return besideHeaderAvatar && r.x >= left + paneWidth / 40 && r.x < left + paneWidth * 35 / 100
-                    && r.y >= 0 && r.maxY < height * 12 / 100
+                    && r.y >= frameTop && r.maxY < frameTop + frameHeight * 12 / 100
                     && !surfaces.contains { $0.contains(r) && $0.h > r.h * 3 / 2 }
             }
             if let titleEnd = titleLines.map({ raster.pixels($0.boundingBox).maxY }).max() { top = max(top, titleEnd + font * 3 / 4) }
@@ -228,7 +237,7 @@ public enum ConversationImageLayout {
         let toolLabels: Set<String> = ["收藏", "AI听记", "PDF转格式", "更多", "快速会议"]
         let utility = lines.filter { line in
             let r = raster.pixels(line.boundingBox)
-            return r.x >= left && r.y > height * 65 / 100 && r.y < bottom
+            return r.x >= left && r.y > frameTop + frameHeight * 65 / 100 && r.y < bottom
                 && toolLabels.contains(line.text.trimmingCharacters(in: .whitespacesAndNewlines))
                 && !surfaces.contains { $0.contains(r) && $0.w > paneWidth / 5 }
         }
@@ -243,7 +252,17 @@ public enum ConversationImageLayout {
             let speaker: ConversationSpeaker
             switch style {
             case .alternating:
-                if trailing >= 0.78 && trailing <= 0.975 && leading >= 0.1 { speaker = .user }
+                if trailing >= 0.78 && trailing <= 0.975 && leading >= 0.1 {
+                    let tint = raster.medianColor(in: rect)
+                    let chroma = (tint.max() ?? 0) - (tint.min() ?? 0)
+                    let hasLeftAvatar = avatars.contains { avatar in
+                        rect.x > avatar.maxX && rect.x - avatar.maxX < max(font * 3, paneWidth / 12)
+                            && abs(rect.y - avatar.y) < max(font, avatar.h / 3)
+                    }
+                    // A neutral gray/white card or an embedded screenshot with a left-side avatar
+                    // on the right column is forwarded/pasted content, not the user's own text bubble.
+                    speaker = (chroma < 10 || hasLeftAvatar) ? .unknown : .user
+                }
                 else if leading >= 0.015 && leading <= 0.24 && trailing < 0.92 { speaker = .other }
                 else { continue }
             case .channel: continue
@@ -302,6 +321,28 @@ private struct ChatRaster {
         guard success else { return nil }; rgba = data
     }
     func color(_ x: Int, _ y: Int) -> [Int] { let i = (y * width + x) * 4; return [Int(rgba[i]), Int(rgba[i + 1]), Int(rgba[i + 2])] }
+    func alpha(_ x: Int, _ y: Int) -> Int { Int(rgba[(y * width + x) * 4 + 3]) }
+    /// Tight pixel bounds of non-transparent window content inside the raster.
+    /// Handles window screenshots that sit inside a larger transparent canvas (e.g. 1920×1080).
+    func opaqueBounds() -> ChatPixelRect {
+        let alphaThreshold = 16
+        let minColCoverage = max(1, height / 20)
+        let minRowCoverage = max(1, width / 20)
+        var minX = 0, maxX = width - 1, minY = 0, maxY = height - 1
+        let cols = (0..<width).filter { x in
+            stride(from: 0, to: height, by: 2).reduce(0) { $0 + (alpha(x, $1) >= alphaThreshold ? 1 : 0) } * 2 >= minColCoverage
+        }
+        let rows = (0..<height).filter { y in
+            stride(from: 0, to: width, by: 2).reduce(0) { $0 + (alpha($1, y) >= alphaThreshold ? 1 : 0) } * 2 >= minRowCoverage
+        }
+        if let firstX = cols.first, let lastX = cols.last, lastX - firstX + 1 >= 160 {
+            minX = firstX; maxX = lastX
+        }
+        if let firstY = rows.first, let lastY = rows.last, lastY - firstY + 1 >= 160 {
+            minY = firstY; maxY = lastY
+        }
+        return ChatPixelRect(x: minX, y: minY, w: maxX - minX + 1, h: maxY - minY + 1)
+    }
     func distance(_ x: Int, _ y: Int, _ a: Int, _ b: Int) -> Int {
         let i = (y * width + x) * 4, j = (b * width + a) * 4
         return max(abs(Int(rgba[i]) - Int(rgba[j])), abs(Int(rgba[i + 1]) - Int(rgba[j + 1])), abs(Int(rgba[i + 2]) - Int(rgba[j + 2])))

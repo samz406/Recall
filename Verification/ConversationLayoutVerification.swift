@@ -144,6 +144,93 @@ enum ConversationLayoutVerification {
                     "浏览器里的 ChatGPT 不再按对话处理")
         let fallback = ConversationOCRFormatter.format([PositionedTextLine(text: "无法确认说话人", boundingBox: CGRect(x: 0, y: 0, width: 0.2, height: 0.1))], context: .conversation)
         try require(fallback.hasPrefix("[聊天·角色未知]"), "未验证的会话布局仍按整图左右猜角色")
+
+        // Single-window screenshot dimension helper: matches window aspect ratio instead of 1920x1080 padding.
+        let retinaDims = ScreenCaptureService.capturePixelDimensions(
+            contentRect: CGRect(x: 0, y: 0, width: 596, height: 540),
+            fallbackSize: CGSize(width: 100, height: 100),
+            pointPixelScale: 2
+        )
+        try require(retinaDims?.width == 1192 && retinaDims?.height == 1080, "窗口截图像素尺寸未按 contentRect × pointPixelScale 计算")
+        let fallbackDims = ScreenCaptureService.capturePixelDimensions(
+            contentRect: .zero,
+            fallbackSize: CGSize(width: 800, height: 600),
+            pointPixelScale: 1
+        )
+        try require(fallbackDims?.width == 800 && fallbackDims?.height == 600, "空 contentRect 未回退到窗口尺寸")
+        let cappedDims = ScreenCaptureService.capturePixelDimensions(
+            contentRect: CGRect(x: 0, y: 0, width: 2560, height: 1440),
+            fallbackSize: .zero,
+            pointPixelScale: 2,
+            maxPixelDimension: 3840
+        )
+        try require(cappedDims?.width == 3840 && cappedDims?.height == 2160, "超大窗口尺寸上限裁剪破坏了宽高比")
+
+        // Narrow chat window (~62% width) sitting inside a larger transparent 1920x1080 canvas,
+        // plus a right-column pasted screenshot containing a neutral gray bubble with a left avatar.
+        do {
+            let canvasW = 1920, canvasH = 1080
+            let winW = 1192, sidebarX = 380, headerY = 76, composerY = 580
+            var pixels = [UInt8](repeating: 0, count: canvasW * canvasH * 4) // alpha=0 outside window
+            func fillRGBA(_ x: Int, _ y: Int, _ w: Int, _ h: Int, _ color: [UInt8], alpha: UInt8 = 255) {
+                for row in y..<min(canvasH, y + h) {
+                    for col in x..<min(canvasW, x + w) {
+                        let i = (row * canvasW + col) * 4
+                        pixels[i] = color[0]; pixels[i + 1] = color[1]; pixels[i + 2] = color[2]; pixels[i + 3] = alpha
+                    }
+                }
+            }
+            fillRGBA(0, 0, winW, canvasH, [254, 254, 254])
+            fillRGBA(0, 0, sidebarX, canvasH, [238, 238, 238])
+            fillRGBA(sidebarX - 1, 0, 2, canvasH, [210, 210, 210])
+            fillRGBA(sidebarX, headerY, winW - sidebarX, 2, [215, 215, 215])
+            fillRGBA(sidebarX, composerY, winW - sidebarX, 2, [215, 215, 215])
+            // Left gray bubble (other)
+            fillRGBA(402, 120, 38, 38, [180, 120, 80]) // other avatar
+            fillRGBA(456, 120, 230, 52, [237, 237, 237])
+            // Right-column pasted screenshot card: embedded left avatar + neutral gray inner bubble
+            fillRGBA(520, 220, 34, 34, [180, 120, 80]) // embedded other avatar inside forwarded screenshot
+            fillRGBA(570, 220, 505, 110, [236, 236, 236]) // neutral gray inner bubble
+            fillRGBA(1130, 215, 38, 38, [70, 130, 180]) // self avatar beside forwarded screenshot
+            // Genuine right-aligned blue bubble (user)
+            fillRGBA(860, 410, 252, 56, [199, 229, 255])
+            fillRGBA(1130, 410, 38, 38, [70, 130, 180]) // self avatar
+
+            func normLine(_ text: String, _ x: Int, _ y: Int, _ w: Int = 200, _ h: Int = 22) -> PositionedTextLine {
+                PositionedTextLine(
+                    text: text,
+                    boundingBox: CGRect(
+                        x: Double(x) / Double(canvasW),
+                        y: 1 - Double(y + h) / Double(canvasH),
+                        width: Double(w) / Double(canvasW),
+                        height: Double(h) / Double(canvasH)
+                    )
+                )
+            }
+            let paddedLines = [
+                normLine("侧栏群聊列表", 40, 200, 180),
+                normLine("对方测试成员", 420, 24, 180),
+                normLine("我在应用市场下载吗", 470, 135, 190),
+                normLine("转发截图里的验证反馈：构建正常", 590, 260, 420),
+                normLine("开始配置灰度发布", 880, 428, 210)
+            ]
+            let provider = CGDataProvider(data: Data(pixels) as CFData)!
+            let paddedImage = CGImage(
+                width: canvasW, height: canvasH, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: canvasW * 4,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue),
+                provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent
+            )!
+            guard let paddedLayout = ConversationImageLayout.detect(in: paddedImage, style: .alternating, lines: paddedLines) else {
+                throw VerificationError.failed("带右侧透明黑边的窄聊天窗口未能识别版面")
+            }
+            let paddedText = ConversationOCRFormatter.format(Array(paddedLines.reversed()), context: .messaging, layout: paddedLayout)
+            try require(!paddedText.contains("侧栏群聊列表") && !paddedText.contains("对方测试成员"), "带透明边的窄聊天窗口未过滤侧栏或顶栏")
+            try require(paddedText.contains("[聊天·对方] 我在应用市场下载吗"), "窄聊天窗口中的对方左侧灰泡未识别")
+            try require(paddedText.contains("[聊天·自己] 开始配置灰度发布"), "窄聊天窗口中的本人右侧蓝泡未识别")
+            try require(paddedText.contains("[聊天·角色未知] 转发截图里的验证反馈：构建正常") && !paddedText.contains("[聊天·自己] 转发截图里的验证反馈"),
+                        "右侧转发的中性灰底聊天截图被误标为本人发言：\(paddedText)")
+        }
     }
 
     static func runVision() async throws {

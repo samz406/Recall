@@ -88,6 +88,7 @@ enum DirectDailyReviewVerification {
         try await explicitActionAndStableID()
         try await requestOwnershipAndWording()
         try await othersAndReferencesAreNotMyActions()
+        try await unknownSpeakerCannotClaimFirstPersonNarrative()
         try await knownCompletionCannotBecomeAction()
         try await targetedRepairs()
         try await ledgerProgressReachesTheReview()
@@ -978,6 +979,67 @@ enum DirectDailyReviewVerification {
             throw ModelReviewVerification.Failure(message: "非瞬态失败的定时刷新在重启后又自动重跑")
         } catch DailyReviewSkipped.alreadyAttempted { }
         print("PASS: scheduled daily review refreshes once when newer uncovered records arrive, preserves old versions, retries transient network errors and avoids infinite retries")
+    }
+
+    private actor UnknownSpeakerFirstPersonModel: LLMResponding {
+        let stubborn: Bool
+        var calls = 0
+        var questions: [String] = []
+        init(stubborn: Bool) { self.stubborn = stubborn }
+        func stats() -> (Int, [String]) { (calls, questions) }
+        func answer(to request: LLMRequest) async throws -> LLMAnswer {
+            calls += 1
+            questions.append(request.question)
+            let docs = try JSONSerialization.jsonObject(with: Data(request.context[0].ocrText.utf8)) as! [[String: Any]]
+            let id = docs[0]["id"] as! String
+            let detail = (calls == 1 || stubborn)
+                ? "强更前需要验证最新上传包。我按群内提供的下载地址完成核验，反馈下载结果为 3.5.0 且生单正常；随后相关人员开始配置强更。"
+                : "强更前需要验证最新上传包。群内提供下载地址后，相关人员完成核验并反馈下载结果为 3.5.0 且生单正常，随后启动强更配置。"
+            let item: [String: Any] = [
+                "section": "progress",
+                "title": "合成客户端 3.5 包核验并启动强更",
+                "detail": detail,
+                "topic": "合成客户端 3.5 强更",
+                "kind": "reference",
+                "category": "work",
+                "owner": "unknown",
+                "status": "inProgress",
+                "explicitCommitment": false,
+                "condition": NSNull(),
+                "evidence": [["id": id, "quote": "下载后是 3.5.0 的包且生单正常"]]
+            ]
+            let coverage = docs.map { ["id": $0["id"]!, "disposition": "used"] as [String: Any] }
+            let value: [String: Any] = ["overview": "记录了 3.5 包验证与强更配置。", "items": [item], "coverage": coverage]
+            return LLMAnswer(content: String(decoding: try JSONSerialization.data(withJSONObject: value), as: UTF8.self), citedCaptureIDs: [])
+        }
+    }
+
+    static func unknownSpeakerCannotClaimFirstPersonNarrative() async throws {
+        try expect(DirectDailyReviewEngine.claimsFirstPersonAction("我按群内提供的下载地址完成核验，反馈正常。"), "未拦截以“我”作主语的正文")
+        try expect(DirectDailyReviewEngine.claimsFirstPersonAction("当天上午我复核了配置并通知上线。"), "未拦截句中以“我”作主语的正文")
+        try expect(DirectDailyReviewEngine.claimsFirstPersonAction("I verified the Android package and reported success."), "未拦截英文第一人称归属")
+        try expect(!DirectDailyReviewEngine.claimsFirstPersonAction("群内询问“我在应用市场下载吗？”，随后反馈下载结果为 3.5.0。"), "引号内原话被误判为第一人称动作")
+        try expect(!DirectDailyReviewEngine.claimsFirstPersonAction("笔记介绍了日志策略。这些是所读资料的观点，不作为我已掌握或实践的结论。"), "免责声明被误判为第一人称动作")
+        try expect(!DirectDailyReviewEngine.claimsFirstPersonAction("推进自我复盘并遵循我国行业规范。"), "包含“自我/我国”的普通词汇被误判")
+        try expect(!DirectDailyReviewEngine.claimsFirstPersonAction("群内提供下载地址后，有成员反馈下载结果为 3.5.0 且生单正常。"), "中性表述被误判")
+
+        let unknownChat = "[聊天·角色未知] 这是刚上传的最新包，需要验证下。\n[聊天·角色未知] 下载后是 3.5.0 的包且生单正常\n[聊天·角色未知] 开始配置强更了"
+        let f = try await ModelReviewVerification.fixture(raw: true, text: unknownChat)
+        defer { try? FileManager.default.removeItem(at: f.storage.rootURL) }
+        let repairModel = UnknownSpeakerFirstPersonModel(stubborn: false)
+        let repaired = try await f.store.generateDirectDailyReview(day: f.records[0].createdAt, period: f.period, responder: repairModel)
+        let (repairCalls, questions) = await repairModel.stats()
+        try expect(repairCalls == 2 && questions[1].contains("不得以“我”作动作主语"), "无本人证据时正文写“我”没有触发归属定向修正")
+        try expect(repaired.summary.items.count == 1 && !DirectDailyReviewEngine.claimsFirstPersonAction(repaired.summary.items[0].detail),
+                   "修正后的无本人证据条目仍包含第一人称动作表述")
+
+        let stubbornModel = UnknownSpeakerFirstPersonModel(stubborn: true)
+        do {
+            _ = try await f.store.generateDirectDailyReview(day: f.records[0].createdAt, period: f.period, responder: stubbornModel)
+            throw ModelReviewVerification.Failure(message: "重试后仍强写“我”的无本人证据条目不应通过校验")
+        } catch let error as ModelReviewError {
+            guard case .validation = error else { throw error }
+        }
     }
 }
 

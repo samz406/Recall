@@ -338,7 +338,7 @@ public struct DirectDailyReviewEngine: Sendable {
         basis=raw 脱敏原文，understood 已有整理，summary 分组小结。meta 和 raw.roles 标记说话人/资料（block从1计），仅供归属，不可引用或改字。firstSeen/lastSeen 仅为采集时间。读完全部材料合并重复并保留最终状态。资料/文章/助手建议/对方的话不等于我的经历、成果或承诺，未知说话人不可猜成我；若同窗含我指令或本机操作及工具执行结果，属我推进的 matter（owner=user），须并引指令与结果。
         按事项盘点结果、决策、进展和限制。progress 写清对象、实际变化和待核验环节。区分代码提交、发布、初步验证和验收，不能把一项的完成状态套给另一项。
         分类：progress=实际进展、结果或有价值的已发起事项；actions=我明确接下、尚未完成且无前置条件的具体待办；insights=有价值的新结论。无则省略。给 AI、工具或他人的指令、提问、委托不是我的待办；零碎指令归 background。文章、错误提示、日期、提交编号和菜单不算待办。同句另有我接下的工作，单独引用该分句。阅读不等于实践，单次跑通不等于长期稳定。
-        标题3–70字，matter/reference省略“我”，写对象和状态，阅读写“阅读+主题”，委托写发起或等待，actions写动词+对象，勿以我承诺、我将、我计划开头。detail 8–300字，不重复或截取标题；overview ≤160字。用自然主动句，区分角色时用“我”，不自称本人或用户。偏好和原则保留“我”，人物写清主语。只改表达，不补执行人或结论；易误解时简述未完成环节，未见结果不等于未完成，勿追加“现有证据只有”“不能证明”等套话。每项1–8条最短充分连续原文，quote逐字取自原文/quotes，4–180字。不要输出 Markdown、引用数字、置信度、行为模式等术语。
+        标题3–70字，matter/reference省略“我”，写对象和状态，阅读写“阅读+主题”，委托写发起或等待，actions写动词+对象，勿以我承诺、我将、我计划开头。detail 8–300字，不重复或截取标题；overview ≤160字。用自然主动句，仅 owner=user 时区分角色用“我”，owner≠user 禁用“我”作动作主语，不自称本人或用户。偏好和原则保留“我”，人物写清主语。只改表达，不补执行人或结论；易误解时简述未完成环节，未见结果不等于未完成，勿追加“现有证据只有”“不能证明”等套话。每项1–8条最短充分连续原文，quote逐字取自原文/quotes，4–180字。不要输出 Markdown、引用数字、置信度、行为模式等术语。
         owner=user/other/unknown。仅发起或回复收到用 status=unknown，实际执行或明确开工才用 inProgress；blocked/completed/cancelled须有对应证据。仅actions用 owner=user,status=pending,explicitCommitment=true,condition=null，须引用我明确接下该动作的原话，保留主语。其余explicitCommitment=false，条件放condition，未明示为null，不编造日期。
         每个输入 id 必须恰好返回一条 coverage，disposition=used/background/uncertain。items 或 ledger 引用了该材料就标 used。原文缺上下文用 uncertain，重复材料、界面噪声或无新增价值用 background。
         每项还要给出：topic=这件事所属持续性主题或功能模块的稳定名称（4–30字，具体到业务对象或模块，如“发布流程页面改版”；单个 PR、小修复或单步操作写在 title 里，topic 优先归入所属模块或已有项目主线，不要按单个 PR 号拆成碎主题；不要用应用名、日期、“工作/学习”泛称，也不要把“当日工作学习记录”“每日笔记整理”这类记笔记动作本身当作 topic，笔记里记下的具体事项按各自事项分别命名；同一件事在不同日子用同一个名字）；kind=matter（我有实际推进、产出、决策、阻塞或明确后续行动的事项；具体需求、接口、字段、定时任务或缺陷修复里的业务规则与技术结论一律归为 matter，不得标为 preference 或 agreement）、preference（我明确表达的跨事项长期个人工作或沟通偏好）、agreement（我明确提出的跨项目长期个人原则或边界红线，不含单个需求的业务逻辑）、person（我记录中提及的人物身份、关系或专属术语解释）、reference（读到的资料、文章、他人内容，以及单纯浏览商品搜索页未下单、随手看行情资讯、一次性试玩网页且无我产出或后续承诺的记录，不要强行标为 matter）。资料类 topic 可以为 null。preference/agreement/person 只在原文由我明确说出且跨单次任务长期有效时才用，其 title 必须写成脱离原对话仍主语清晰、独立完整的陈述句（禁止“所以…”等残句）。category=这件事的类别：work（工作、项目、代码、交付、客户）、personal（家庭、生活、健康、运动、出行、娱乐）、learning（学习、阅读、课程、练习）；拿不准为 null，不要硬猜。
@@ -541,14 +541,20 @@ public struct DirectDailyReviewEngine: Sendable {
             item.evidence = Array(item.evidence.flatMap(resolve).filter { seen.insert($0).inserted }.prefix(8))
             // Leave an unresolved highlight for the first validation pass so it gets a repair.
             if demoteOwnership, item.evidence.isEmpty { return nil }
+            let hasUserProof = Self.isOwnedByUser(.user, proofs: matched(item, documents: byID))
             let allowDemote = demoteOwnership || (summaryOnly && item.section != "actions" && !item.evidence.isEmpty)
-            if allowDemote, item.owner == .user, !Self.isOwnedByUser(.user, proofs: matched(item, documents: byID)) {
+            if allowDemote, item.owner == .user, !hasUserProof {
                 if item.section == "actions" { return nil }
                 item.owner = .unknown
                 item.explicitCommitment = false
                 item.kind = Self.cleanKind(item.kind, owned: false)
             }
-            return normalized(item, documents: byID)
+            item = normalized(item, documents: byID)
+            if allowDemote, !hasUserProof,
+               Self.claimsFirstPersonAction(item.title) || Self.claimsFirstPersonAction(item.detail) {
+                return nil
+            }
+            return item
         }
         let limit = final ? 7 : 16
         let highlights = draft.items.compactMap(cleaned)
@@ -745,7 +751,11 @@ public struct DirectDailyReviewEngine: Sendable {
             (4...180).contains(e.quote.count) && documents[e.id]?.proofs.contains { $0.text.contains(e.quote) } == true
         }) else { throw ModelReviewError.validation(.evidence) }
         let proofs = matched(item, documents: documents)
-        if item.owner == .user && !Self.isOwnedByUser(.user, proofs: proofs) { throw ModelReviewError.validation(.attribution) }
+        let hasUserProof = Self.isOwnedByUser(.user, proofs: proofs)
+        if item.owner == .user && !hasUserProof { throw ModelReviewError.validation(.attribution) }
+        if !hasUserProof && (Self.claimsFirstPersonAction(item.title) || Self.claimsFirstPersonAction(item.detail)) {
+            throw ModelReviewError.validation(.attribution)
+        }
         if item.section == "actions" {
             guard (item.kind == nil || item.kind == "matter"), item.owner == .user, item.status == .pending, item.explicitCommitment, item.condition?.isEmpty ?? true,
                   proofs.contains(where: { !$0.isReference && $0.speaker == .user && $0.actor != .other
@@ -998,6 +1008,38 @@ public struct DirectDailyReviewEngine: Sendable {
     static func isOwnedByUser(_ owner: UnderstandingSpeaker, proofs: [DailyReviewProof]) -> Bool {
         guard owner == .user else { return false }
         return proofs.contains { !$0.isReference && $0.speaker == .user && $0.actor != .other }
+    }
+    private static let quotedSpanRegex = try! NSRegularExpression(
+        pattern: #"“[^”]*”|"[^"]*"|「[^」]*」|『[^』]*』"#
+    )
+    private static let chineseFirstPersonRegex = try! NSRegularExpression(
+        pattern: #"(?<![自忘敌无超本])我(?![国])"#
+    )
+    private static let englishFirstPersonRegex = try! NSRegularExpression(
+        pattern: #"(?:^|[.!?;,\s])I(?:\s|'(?:m|ve|ll|d)\b)"#
+    )
+    /// Detects narrative clauses attributing actions or statements to first-person "我" / "I"
+    /// outside verbatim quotes and explicit non-ownership disclaimers.
+    public static func claimsFirstPersonAction(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        let full = NSRange(trimmed.startIndex..<trimmed.endIndex, in: trimmed)
+        let unquoted = quotedSpanRegex.stringByReplacingMatches(in: trimmed, range: full, withTemplate: " ")
+        let disclaimers = [
+            "不作为我", "不代表我", "并非我", "不是我", "非我", "未见我", "未显示我",
+            "未体现我", "无我", "不等于我", "不等同于我", "不能证明我", "无法确认我", "未确认我"
+        ]
+        for rawClause in unquoted.split(whereSeparator: { "，。！？；：,;!?（）()\n".contains($0) }) {
+            let clause = rawClause.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !clause.isEmpty else { continue }
+            if disclaimers.contains(where: { clause.contains($0) }) { continue }
+            let range = NSRange(clause.startIndex..<clause.endIndex, in: clause)
+            if chineseFirstPersonRegex.firstMatch(in: clause, range: range) != nil
+                || englishFirstPersonRegex.firstMatch(in: clause, range: range) != nil {
+                return true
+            }
+        }
+        return false
     }
     /// Verifier entry: a model may label the row as the user, but unknown speakers still do not count.
     public static func countsAsUser(speakers: [UnderstandingSpeaker], references: [Bool] = []) -> Bool {
