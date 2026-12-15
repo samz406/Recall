@@ -7,7 +7,7 @@ struct WeeklyBriefView<Detail: View>: View {
     let report: WeeklyReport
     let detail: (ReviewDigestRow) -> Detail
     @State private var brief: WeeklyBrief?
-    @State private var displayedKey = ""
+    @State private var displayedReportID: UUID?
     @State private var thought: ThinkingSheetContext?
     @State private var expanded = Set<String>()
     @State private var saving = false
@@ -23,13 +23,16 @@ struct WeeklyBriefView<Detail: View>: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 20) {
-            if let brief, displayedKey == key {
-                if brief.lines.isEmpty {
+            if let brief, displayedReportID == report.id {
+                let visibleLines = model.state.cognition.settings.isRunningAllowed
+                    ? brief.lines
+                    : brief.lines.filter { $0.insight == nil }
+                if visibleLines.isEmpty {
                     Text(RecallLocalization.both("本期没有需要放到摘要里的内容，可展开下方记录查看。",
                                                   "Nothing to highlight. Expand the records below."))
                         .foregroundStyle(RecallPalette.secondary)
                 }
-                ForEach(brief.lines) { line in
+                ForEach(visibleLines) { line in
                     section(line)
                 }
                 Divider()
@@ -86,7 +89,7 @@ struct WeeklyBriefView<Detail: View>: View {
             }.value
             guard !Task.isCancelled, key == token else { return }
             brief = value
-            displayedKey = token
+            displayedReportID = target.id
         }
         .sheet(item: $thought) { context in
             ThoughtComposerSheet(context: context).environmentObject(model)

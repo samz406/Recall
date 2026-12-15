@@ -76,12 +76,19 @@ enum RecallLayoutPreviews {
             try await verifyPeriodReviewDeletion()
             try await verifyPeriodReviewGeneration()
             try await verifyReviewSwitchPerformance()
+            try await verifyWeeklyReviewScrollStability()
             return
         }
         if let onlyIndex = args.firstIndex(of: "--only"), args.count > onlyIndex + 1, args[onlyIndex + 1] == "review-switch" {
             NSApp.setActivationPolicy(.regular)
             NSApp.activate(ignoringOtherApps: true)
             try await verifyReviewSwitchPerformance()
+            return
+        }
+        if let onlyIndex = args.firstIndex(of: "--only"), args.count > onlyIndex + 1, args[onlyIndex + 1] == "weekly-scroll" {
+            NSApp.setActivationPolicy(.regular)
+            NSApp.activate(ignoringOtherApps: true)
+            try await verifyWeeklyReviewScrollStability()
             return
         }
         let directory: URL
@@ -113,6 +120,7 @@ enum RecallLayoutPreviews {
             try await verifyPeriodReviewGeneration()
             try await verifyMemoryReliabilityEntries()
             try await verifyReviewSwitchPerformance()
+            try await verifyWeeklyReviewScrollStability()
         }
         let model = try RecallAppModel(previewState: try await fixture())
         defer { try? FileManager.default.removeItem(at: model.storage.rootURL) }

@@ -7,15 +7,16 @@ struct PersonalReviewView: View {
     var report: WeeklyReport? = nil
     var review: ((StanceSnapshot) -> Void)? = nil
     @State private var lens: PersonalReviewLens?
-    @State private var renderedKey: String?
+    @State private var renderedTargetID: String?
+    private var targetID: String { report?.id.uuidString ?? "journal" }
     private var key: String {
-        "\(model.todayInputsRevision)|\(model.state.cognition.revision)|\(report?.id.uuidString ?? "journal")|\(RecallLocalization.isEnglish)"
+        "\(model.todayInputsRevision)|\(model.state.cognition.revision)|\(targetID)|\(RecallLocalization.isEnglish)"
     }
 
     var body: some View {
         if model.state.cognition.settings.isRunningAllowed {
             VStack(alignment: .leading, spacing: 12) {
-                if let lens, renderedKey == key {
+                if let lens, renderedTargetID == targetID {
                     if report == nil { archive(lens) }
                     if !lens.insights.isEmpty {
                         Label(RecallLocalization.both("Recall 的观察 · 待核对", "Recall observations · For review"),
@@ -54,13 +55,13 @@ struct PersonalReviewView: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .task(id: key) {
-                let snapshot = model.state, target = report, token = key
+                let snapshot = model.state, target = report, token = key, targetToken = targetID
                 let result = await Task.detached(priority: .utility) {
                     PersonalReviewLens(in: snapshot, report: target)
                 }.value
                 guard !Task.isCancelled, token == key else { return }
                 lens = result
-                renderedKey = token
+                renderedTargetID = targetToken
             }
         }
     }

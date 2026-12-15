@@ -54,6 +54,7 @@ struct ReviewWorkspaceView: View {
             )
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .onAppear {
             let shouldOpenWeekly = initialPeriod || model.weeklyReportToOpen != nil || model.reviewTopicToOpen != nil
             if period != shouldOpenWeekly {
@@ -139,8 +140,9 @@ private struct ReviewWorkspaceToolbar: View {
                 )
             }
         }
+        .padding(.vertical, 6)
+        .frame(minHeight: 40)
         .padding(.horizontal, 24)
-        .padding(.vertical, 8)
     }
 }
 

@@ -11,7 +11,7 @@ extension RecallAppModel {
             return true
         } catch { recordError(error, source: "Feedback", message: "保存反馈失败"); noticeMessage = error.localizedDescription; return false }
     }
-    func startSummaryFeedbackWorker() {
+    package func startSummaryFeedbackWorker() {
         if !maintenanceCoordinator.scheduler.isScheduled(.summaryFeedback) {
             maintenanceCoordinator.scheduler.schedule(id: .summaryFeedback, interval: 30, repeats: true) { [weak self] in
                 self?.startSummaryFeedbackWorker()
@@ -29,7 +29,11 @@ extension RecallAppModel {
                     let config = snapshot.llmConfiguration
                     let available = snapshot.privacy.cloudUseEnabled && config.provider != .localOnly && config.hasCredential
                     guard let job = try await self.store.claimSummaryFeedback(modelAvailable: available) else {
-                        self.state = await self.store.snapshot(); break
+                        let latest = await self.store.snapshot()
+                        if latest.summaryFeedback != self.state.summaryFeedback {
+                            self.state = latest
+                        }
+                        break
                     }
                     self.state = await self.store.snapshot()
                     let taskID = self.beginTask("处理反馈", target: job.target.title, phase: "核对反馈与相关记录")

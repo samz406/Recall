@@ -17,7 +17,6 @@ package struct TodayWorkspaceView: View {
     @EnvironmentObject private var model: RecallAppModel
     @AppStorage("recall.today.tab") private var tab = TodayTab.overview.rawValue
     @State private var quickProgressDraft: QuickProgressDraft?
-    @State private var reminderSubtitle = ""
     enum TodayTab: String { case overview, reviews, reminders }
 
     package init() {}
@@ -59,14 +58,12 @@ package struct TodayWorkspaceView: View {
                 RemindersView()
             }
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         // Navigation can switch to Today before this view exists, so read the request on appear as well.
         .onAppear { followDestination(); if model.reviewsRequested { tab = TodayTab.reviews.rawValue } }
         .onChange(of: model.navigationRevision) { _, _ in followDestination() }
         .onReceive(NotificationCenter.default.publisher(for: .recallOpenReminders)) { _ in tab = TodayTab.reminders.rawValue }
         .onChange(of: model.reviewsRequested) { _, requested in if requested { tab = TodayTab.reviews.rawValue } }
-        .onPreferenceChange(ReminderPageSubtitlePreference.self) { [subtitle = $reminderSubtitle] value in
-            subtitle.wrappedValue = value
-        }
         .sheet(item: $quickProgressDraft) { draft in
             QuickProgressSheet(draft: draft, recentTopics: recentTopicTitles) { note in
                 await model.saveManualMatter(note)
@@ -77,37 +74,34 @@ package struct TodayWorkspaceView: View {
     private var selectedTab: TodayTab { TodayTab(rawValue: tab) ?? .overview }
 
     private var todayHeader: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            ViewThatFits(in: .horizontal) {
-                HStack(alignment: .center, spacing: 22) {
-                    titleAndTabs
-                    Spacer(minLength: 12)
+        ViewThatFits(in: .horizontal) {
+            HStack(alignment: .center, spacing: 22) {
+                titleAndTabs
+                Spacer(minLength: 12)
+                overviewActions
+            }
+            .frame(minHeight: 38)
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(alignment: .center, spacing: 12) {
+                    Text(t("今天", "Today"))
+                        .font(RecallTypography.section)
+                        .foregroundStyle(RecallPalette.text)
+                    Spacer(minLength: 8)
                     overviewActions
                 }
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack(alignment: .center, spacing: 12) {
-                        Text(t("今天", "Today")).font(selectedTab == .reviews ? RecallTypography.section : RecallTypography.page)
-                        Spacer(minLength: 8)
-                        overviewActions
-                    }
-                    tabRow
-                }
-            }
-            if !headerSubtitle.isEmpty {
-                Text(headerSubtitle)
-                    .font(.subheadline)
-                    .foregroundStyle(RecallPalette.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+                tabRow
             }
         }
         .padding(.horizontal, 24)
-        .padding(.top, selectedTab == .reviews ? 6 : 16)
-        .padding(.bottom, headerSubtitle.isEmpty ? 6 : 12)
+        .padding(.vertical, 6)
+        .background(RecallPalette.background)
     }
 
     private var titleAndTabs: some View {
         HStack(alignment: .center, spacing: 22) {
-            Text(t("今天", "Today")).font(selectedTab == .reviews ? RecallTypography.section : RecallTypography.page)
+            Text(t("今天", "Today"))
+                .font(RecallTypography.section)
+                .foregroundStyle(RecallPalette.text)
             tabRow
         }
     }
@@ -139,19 +133,6 @@ package struct TodayWorkspaceView: View {
         }
     }
 
-    private var headerSubtitle: String {
-        switch selectedTab {
-        case .overview:
-            return t("十秒看清上次停在哪，先做最要紧的一件", "See where you stopped in seconds and tackle what matters first")
-        case .reviews:
-            return ""
-        case .reminders:
-            return reminderSubtitle.isEmpty
-                ? t("管理你要处理的事项", "Manage what you want to handle")
-                : reminderSubtitle
-        }
-    }
-
     private func followDestination() {
         switch model.destination {
         case .daily?, .review?: tab = TodayTab.reviews.rawValue
@@ -161,9 +142,13 @@ package struct TodayWorkspaceView: View {
     }
 
     private func tabButton(_ title: String, _ value: TodayTab, badge: Int = 0) -> some View {
-        Button { tab = value.rawValue } label: {
+        let selected = tab == value.rawValue
+        return Button { tab = value.rawValue } label: {
             HStack(spacing: 6) {
-                Text(title).font(.system(size: 15, weight: tab == value.rawValue ? .semibold : .regular))
+                ZStack {
+                    Text(title).font(.system(size: 15, weight: .semibold)).hidden()
+                    Text(title).font(.system(size: 15, weight: selected ? .semibold : .regular))
+                }
                 if badge > 0 {
                     Text("\(badge)")
                         .font(.caption.weight(.medium))
@@ -172,16 +157,16 @@ package struct TodayWorkspaceView: View {
                         .background(RecallPalette.selected, in: Capsule())
                 }
             }
-            .foregroundStyle(tab == value.rawValue ? RecallPalette.accent : RecallPalette.secondary)
+            .foregroundStyle(selected ? RecallPalette.accent : RecallPalette.secondary)
             .padding(.vertical, 9)
             .overlay(alignment: .bottom) {
-                if tab == value.rawValue {
+                if selected {
                     Rectangle().fill(RecallPalette.accent).frame(height: 2)
                 }
             }
         }
         .buttonStyle(.plain)
-        .accessibilityAddTraits(tab == value.rawValue ? .isSelected : [])
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 }
 

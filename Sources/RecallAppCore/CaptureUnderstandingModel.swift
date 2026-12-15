@@ -60,7 +60,11 @@ extension RecallAppModel {
                     guard !Task.isCancelled, !isThinking, !isGeneratingDailySummary, !isGeneratingWeeklyReview,
                           topicReviewTask == nil, state.understandingSettings.enabled else { return }
                     guard let job = try await store.claimCaptureUnderstanding() else {
-                        self.state = await store.snapshot(); return
+                        let latest = await store.snapshot()
+                        if latest.understandingJobs != self.state.understandingJobs {
+                            self.state = latest
+                        }
+                        return
                     }
                     let snapshot = await store.snapshot()
                     self.state = snapshot

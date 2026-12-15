@@ -4,14 +4,6 @@ import SwiftUI
 import AppKit
 import UniformTypeIdentifiers
 
-struct ReminderPageSubtitlePreference: PreferenceKey {
-    static let defaultValue = ""
-    static func reduce(value: inout String, nextValue: () -> String) {
-        let next = nextValue()
-        if !next.isEmpty { value = next }
-    }
-}
-
 struct RemindersView: View {
     @EnvironmentObject private var model: RecallAppModel
     @State private var reminderBeingScheduled: ReminderCandidate?
@@ -23,14 +15,18 @@ struct RemindersView: View {
     @State private var scheduledPage = 1
     @State private var creationResult: ReminderCreationResult?
     @State private var highlightedReminderID: UUID?
-    @State private var lists = ReminderPageLists()
+    @State private var lists: ReminderPageLists?
     @State private var isConfirmingAddAll = false
     @State private var remindingAgain: ReminderCandidate?
     private let pageSize = 6
 
-    // Filtered and sorted once per reminder change instead of on every property access.
-    private var proposed: [ReminderCandidate] { lists.proposed }
-    private var scheduled: [ReminderCandidate] { lists.active }
+    // Filtered and sorted once per reminder change instead of on every property access;
+    // falls back synchronously on the very first frame before onAppear caches it so switching tabs never flashes empty.
+    private var currentLists: ReminderPageLists {
+        lists ?? ReminderPageLists(model.state.reminders, captures: model.state.captures)
+    }
+    private var proposed: [ReminderCandidate] { currentLists.proposed }
+    private var scheduled: [ReminderCandidate] { currentLists.active }
 
     let previewHistoryHover: Bool
     init(initialTab: Int = 0, previewHistoryHover: Bool = false) {
@@ -93,8 +89,8 @@ struct RemindersView: View {
             reminderDiscoveryFeedback.padding(.horizontal, 24).padding(.vertical, 12)
             }
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .background(RecallPalette.background)
-        .preference(key: ReminderPageSubtitlePreference.self, value: pageSubtitle)
         .onAppear { lists = ReminderPageLists(model.state.reminders, captures: model.state.captures); openRequestedReminder() }
         .onChange(of: model.state.reminders) { _, reminders in lists = ReminderPageLists(reminders, captures: model.state.captures) }
         .onChange(of: model.navigationRevision) { _, _ in openRequestedReminder() }
@@ -160,14 +156,6 @@ struct RemindersView: View {
         }
     }
 
-    private var pageSubtitle: String {
-        switch reminderTab {
-        case 1: RecallLocalization.both("确认要从记录里跟进的事项", "Confirm actions you want to follow up")
-        case 2: RecallLocalization.both("已经处理过的提醒", "Reminders you have already handled")
-        default: RecallLocalization.both("管理你要处理的事项", "Manage what you want to handle")
-        }
-    }
-
     private var showsPageActions: Bool {
         switch reminderTab {
         case 0: !scheduled.isEmpty
@@ -191,9 +179,14 @@ struct RemindersView: View {
         let selected = reminderTab == tab
         return Button { reminderTab = tab } label: {
             HStack(spacing: 6) {
-                Text(RecallLocalization.text(title))
-                    .font(.system(size: 14, weight: selected ? .semibold : .regular))
-                    .foregroundStyle(selected ? RecallPalette.accent : RecallPalette.secondary)
+                ZStack {
+                    Text(RecallLocalization.text(title))
+                        .font(.system(size: 14, weight: .semibold))
+                        .hidden()
+                    Text(RecallLocalization.text(title))
+                        .font(.system(size: 14, weight: selected ? .semibold : .regular))
+                        .foregroundStyle(selected ? RecallPalette.accent : RecallPalette.secondary)
+                }
                 if badge && count > 0 {
                     Text("\(count)")
                         .font(.system(size: 11, weight: .bold))
@@ -203,11 +196,11 @@ struct RemindersView: View {
                         .background(RecallPalette.accent, in: Capsule())
                 } else {
                     Text("\(count)")
-                        .font(.system(size: 13, weight: selected ? .semibold : .regular))
+                        .font(.system(size: 13, weight: selected ? .semibold : .regular).monospacedDigit())
                         .foregroundStyle(count == 0 ? RecallPalette.secondary.opacity(0.45) : (selected ? RecallPalette.accent : RecallPalette.secondary))
                 }
             }
-            .padding(.vertical, 12)
+            .padding(.vertical, 10)
             .overlay(alignment: .bottom) { if selected { Rectangle().fill(RecallPalette.accent).frame(height: 2) } }
         }
         .buttonStyle(.plain)
@@ -227,12 +220,12 @@ struct RemindersView: View {
         HStack(spacing: 22) {
             reminderTabButton("待处理", count: scheduled.count, tab: 0)
             reminderTabButton("待确认", count: proposed.count, tab: 1, badge: true)
-            reminderTabButton("历史", count: lists.historyRows, tab: 2)
+            reminderTabButton("历史", count: currentLists.historyRows, tab: 2)
             Spacer(minLength: 12)
             headerActions
         }
+        .frame(minHeight: 40)
         .padding(.horizontal, 24)
-        .padding(.vertical, 4)
     }
 
     private var headerActions: some View {
@@ -252,7 +245,7 @@ struct RemindersView: View {
 
     private var emptyState: some View {
         let pending = reminderTab == 0
-        let finished = pending && lists.historyRows > 0
+        let finished = pending && currentLists.historyRows > 0
         let title = pending
             ? (finished
                ? RecallLocalization.both("待处理的提醒都完成了", "Pending reminders are done")
