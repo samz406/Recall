@@ -23,6 +23,7 @@ struct RecallApp: App {
             else if startup.failure == nil { Text(startup.phase) }
             else { Button(RecallLocalization.both("打开恢复页面", "Open recovery")) { RecallAppDelegate.activateMainWindow() } }
         }
+        .menuBarExtraStyle(.window)
 
         Settings {
             Group {
