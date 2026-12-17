@@ -832,7 +832,17 @@ public enum LocalBriefing {
                 hidden.append(item)
             } else if item.stage == .unconfirmed || (decision?.until?.sortKey != LocalDay(today, timeZone: calendar.timeZone).sortKey &&
                       (age >= 7 || (age >= 3 && [.validation, .local].contains(item.stage) && !item.hasUserNextStep))) {
-                checks.append(item)
+                let statusRaw: String = switch item.status {
+                case .blocked: "blocked"
+                case .pending: "pending"
+                case .completed: "completed"
+                case .explored: "explored"
+                case .progressed: "progressed"
+                case nil: "unknown"
+                }
+                if item.stage == .unconfirmed || item.hasUserNextStep || !isSelfContainedCompletedOutcome(title: item.title, detail: item.fullDetail, status: statusRaw) {
+                    checks.append(item)
+                }
             } else if item.kind == .waitingOnOthers { waiting.append(item) }
             else { open.append(item) }
         }
@@ -912,6 +922,32 @@ public enum LocalBriefing {
         let day = calendar.startOfDay(for: last.createdAt)
         guard day >= (calendar.date(byAdding: .day, value: -3, to: today) ?? today), state.dailyReview(on: day, calendar: calendar) == nil else { return nil }
         return day
+    }
+
+    private static let completedOutcomeHeadlineRegex = try? NSRegularExpression(
+        pattern: #"已(?:定位并)?修复|已完成|完成.+并通过(?:测试|验证|验收)|(?:已|完成)?(?:合并|合入)并(?:部署|发布)|已(?:解决|交付|上线|闭环|验收通过)|(?:去掉|移除|修正|修复).+(?:并修正|并修复|并通过(?:测试|验证))"#
+    )
+
+    private static let unfinishedCaveatRegex = try? NSRegularExpression(
+        pattern: #"仍待|尚无|尚未|还未|未完成|未解决|未闭环|未合并|未发布|未通过|待测试|待测|待核验|待验收|待确认|待合并|待发布|待处理|待跟进|待补|但缺|缺少|仍关闭|开关关闭|下一步|还需|继续|收尾|实机核验|真机验收"#
+    )
+
+    /// Detects daily-review progress entries whose headline is already an unambiguous closed outcome
+    /// with zero unresolved caveats (e.g. "问题已定位并修复", "完成五处改动并通过测试").
+    public static func isSelfContainedCompletedOutcome(title: String, detail: String, status: String) -> Bool {
+        guard status == "progressed" || status == "inProgress" else { return false }
+        let trimmedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedTitle.isEmpty, let doneRegex = completedOutcomeHeadlineRegex else { return false }
+        let titleRange = NSRange(location: 0, length: (trimmedTitle as NSString).length)
+        guard doneRegex.firstMatch(in: trimmedTitle, range: titleRange) != nil else { return false }
+        let fullText = trimmedTitle + " " + detail
+        if let caveatRegex = unfinishedCaveatRegex {
+            let fullRange = NSRange(location: 0, length: (fullText as NSString).length)
+            if caveatRegex.firstMatch(in: fullText, range: fullRange) != nil {
+                return false
+            }
+        }
+        return true
     }
 
     private static func statusLabel(_ status: String) -> String {

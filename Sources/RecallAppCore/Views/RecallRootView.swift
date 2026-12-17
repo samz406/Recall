@@ -203,16 +203,31 @@ package struct RecallRootView: View {
         }
     }
 
-    /// Idle: a compact clock icon (tooltip and accessibility label kept). Running or failed: spell out the status.
+    /// Idle: a compact clock icon (tooltip and accessibility label kept). Running or failed: spell out the specific local activity.
     @ViewBuilder private var activityButton: some View {
-        let running = model.tasks.contains(where: \.isRunning)
+        let runningTasks = model.tasks.filter(\.isRunning)
+        let activeTask = runningTasks.first
+        let running = activeTask != nil
         let failed = !running && model.tasks.contains { $0.state == .failed }
         let name = RecallLocalization.text("后台进度")
-        let status = running ? name + RecallLocalization.both(" · 运行中", " · Running")
-            : failed ? name + RecallLocalization.both(" · 有失败", " · Failed") : name
+        let status: String = if let activeTask {
+            runningActivityTitle(for: activeTask, count: runningTasks.count)
+        } else if failed {
+            name + RecallLocalization.both(" · 有失败", " · Failed")
+        } else {
+            name
+        }
+        let helpText: String = if let activeTask {
+            [activeTask.kind, activeTask.target, activeTask.phase]
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+                .joined(separator: " · ")
+        } else {
+            RecallLocalization.text("查看处理进度和结果")
+        }
         let icon = running ? "clock.badge" : failed ? "exclamationmark.triangle" : "clock"
         let button = Button { model.showsTaskHistory.toggle() } label: { Label(status, systemImage: icon) }
-            .help(RecallLocalization.text("查看处理进度和结果"))
+            .help(helpText)
             .accessibilityLabel(status)
             .popover(isPresented: $model.showsTaskHistory) { RecallTaskHistory().environmentObject(model) }
         if running || failed {
@@ -220,6 +235,33 @@ package struct RecallRootView: View {
         } else {
             button.labelStyle(.iconOnly)
         }
+    }
+
+    private func runningActivityTitle(for task: RecallTaskStatus, count: Int) -> String {
+        let base: String
+        if task.isCancelling {
+            base = RecallLocalization.both("正在取消…", "Cancelling…")
+        } else {
+            switch task.kind {
+            case "主题小结":
+                base = RecallLocalization.both("正在整理小结…", "Summarizing topic…")
+            case "每日回顾":
+                base = RecallLocalization.both("正在整理今日回顾…", "Building daily review…")
+            case "周期回顾":
+                base = RecallLocalization.both("正在整理周期回顾…", "Building review…")
+            case "整理记录", "整理记忆":
+                base = RecallLocalization.both("正在本地整理记录…", "Organizing records…")
+            case "发现待办":
+                base = RecallLocalization.both("正在识别待办…", "Checking action items…")
+            case "处理反馈":
+                base = RecallLocalization.both("正在应用反馈…", "Applying feedback…")
+            case "重新分析认知脉络", "Rebuild cognition":
+                base = RecallLocalization.both("正在整理认知脉络…", "Updating cognition…")
+            default:
+                base = RecallLocalization.isEnglish ? "Running \(task.kind)…" : "正在\(task.kind)…"
+            }
+        }
+        return count > 1 ? "\(base) (\(count))" : base
     }
 
     private var activityToolbarItem: some ToolbarContent {

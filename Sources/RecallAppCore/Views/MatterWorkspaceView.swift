@@ -852,7 +852,7 @@ struct MatterWorkspaceView: View {
             quickProgressDraft = QuickProgressDraft(topicTitle: file.title, lockedTopic: true)
         }
         if lifecycle == .active {
-            Button(t("完成主题", "Complete topic")) {
+            Button(t("标记已完成", "Mark as done")) {
                 Task { await model.completeMatter(file) }
             }
             .disabled(model.completingMatterIDs.contains(file.id))
@@ -865,7 +865,7 @@ struct MatterWorkspaceView: View {
                 Task { await model.reopenTopic(file) }
             }
             if lifecycle == .dormant {
-                Button(t("完成主题", "Complete topic")) {
+                Button(t("标记已完成", "Mark as done")) {
                     Task { await model.completeMatter(file) }
                 }
             }
@@ -1274,11 +1274,12 @@ private struct TopicDetailContentView: View {
                 }
                 .clipped()
 
-                Divider()
                 TopicDetailActionFooter(
                     file: file,
                     reading: reading,
                     lifecycle: lifecycle,
+                    embedded: embedded,
+                    isComposerPresented: showsInlineComposer,
                     isShelving: isShelving,
                     shelvingFailed: shelvingFailed,
                     onToggleComposer: {
@@ -1372,7 +1373,28 @@ private struct TopicDetailContentView: View {
 
                 Spacer(minLength: 8)
 
-                headerOverflowMenu(file: file, reading: reading, lifecycle: lifecycle, parentProject: parentProject)
+                if !embedded {
+                    Button {
+                        model.openTopicInWorkspace(file.id)
+                    } label: {
+                        HStack(spacing: 4) {
+                            Text(t("在记忆中查看", "Open in Memory"))
+                            Image(systemName: "arrow.up.right")
+                                .font(.system(size: 10, weight: .semibold))
+                        }
+                        .font(RecallTypography.annotation.weight(.medium))
+                        .foregroundStyle(RecallPalette.secondary)
+                        .padding(.horizontal, 9)
+                        .frame(height: 28)
+                        .background(RecallPalette.surface.opacity(0.6), in: RoundedRectangle(cornerRadius: 6))
+                        .overlay(RoundedRectangle(cornerRadius: 6).stroke(RecallPalette.border.opacity(0.75), lineWidth: 1))
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help(t("在「记忆」完整时间线中打开这个主题", "Open full timeline in Memory"))
+                }
+
+                headerOverflowMenu(file: file, hasAliases: !allAliases.isEmpty)
 
                 if !embedded, let onDismiss {
                     Button(action: onDismiss) {
@@ -1465,76 +1487,19 @@ private struct TopicDetailContentView: View {
 
     private func headerOverflowMenu(
         file: MatterFile,
-        reading: TopicReading,
-        lifecycle: Topic.Lifecycle,
-        parentProject: Topic?
+        hasAliases: Bool
     ) -> some View {
-        let projects = model.state.topicRegistry.topics.filter(\.isProject)
+        let canEditEntityAliases = hasAliases && model.state.memoryKnowledge.entities.contains(where: { $0.id == file.id })
         return Menu {
-            if !embedded {
-                Button {
-                    model.openTopicInWorkspace(file.id)
-                } label: {
-                    Label(t("在记忆中查看", "Open in Memory"), systemImage: "sidebar.left")
-                }
-            }
             let pinned = model.state.topicRegistry.pinned(file.id)
-            Button(pinned ? "取消置顶" : "置顶主题") { Task { await model.editTopics(.pin(file.id, !pinned)) } }
-            Button("拆分或移动记录…") { movingRecords = true }
-            Button(t("给下次留一句…", "Leave a note for next time…")) {
-                withAnimation(.easeInOut(duration: 0.16)) {
-                    progressStatus = .pending
-                    composerMarksNextStep = true
-                    showsInlineComposer = true
-                }
-            }
-            if !file.latest.evidenceIDs.isEmpty {
-                Button(t("设为提醒…", "Schedule reminder…")) {
-                    openScheduleReminder(file: file, reading: reading)
-                }
-            }
-            if !file.evidenceIDs.isEmpty {
-                Button(t("查看全部来源（\(file.evidenceIDs.count)）", "View all sources (\(file.evidenceIDs.count))")) {
-                    let allQuotes = file.events.reversed().flatMap(\.quotes)
-                    let context = ([file.title, reading.conciseStatusLine] + file.events.suffix(3).map(\.detail))
-                        .filter { !$0.isEmpty }
-                        .joined(separator: " ")
-                    sourcesSheet = TopicSourcesSheetRequest(
-                        title: file.title,
-                        evidenceIDs: file.evidenceIDs,
-                        quotes: allQuotes,
-                        context: context
-                    )
-                }
-            }
-            Divider()
-            Menu(t("归入项目", "Project")) {
-                ForEach(projects) { project in
-                    Button {
-                        Task { await model.assignProject("topic:" + project.id.uuidString, to: file) }
-                    } label: {
-                        if parentProject?.id == project.id {
-                            Label(project.title, systemImage: "checkmark")
-                        } else {
-                            Text(project.title)
-                        }
-                    }
-                }
-                if parentProject != nil {
-                    Divider()
-                    Button(t("移出项目", "Remove from project")) {
-                        Task { await model.assignProject(nil, to: file) }
-                    }
-                }
-                if !projects.isEmpty { Divider() }
-                Button(t("新建项目…", "New project…")) {
-                    requestNewProject(file)
-                }
+            Button(pinned ? t("取消置顶", "Unpin topic") : t("置顶主题", "Pin topic")) {
+                Task { await model.editTopics(.pin(file.id, !pinned)) }
             }
             Button(t("重命名…", "Rename…")) {
                 renameDraft = file.title
                 isRenaming = true
             }
+            Button(t("拆分或移动记录…", "Split or move records…")) { movingRecords = true }
             Button(t("合并到其他主题…", "Merge with another topic…")) {
                 requestMergeTopic(file)
             }
@@ -1543,8 +1508,8 @@ private struct TopicDetailContentView: View {
                     model.undoTopicMerge(file.id)
                 }
             }
-            if model.state.memoryKnowledge.entities.contains(where: { $0.id == file.id }) {
-                Button(t("管理已识别旧名称…", "Manage entity aliases…")) { aliases = true }
+            if canEditEntityAliases {
+                Button(t("合并曾用名…", "Manage former names…")) { aliases = true }
             }
             Divider()
             Button(t("重新整理小结", "Refresh summary")) {
@@ -1552,13 +1517,13 @@ private struct TopicDetailContentView: View {
             }
             .disabled(model.generatingTopicID != nil)
 
+            Button(t("小结整理偏好…", "Summary preferences…")) {
+                agreement = true
+            }
             Button(t("整理成报告…", "Create report…")) {
                 model.reviewTopicToOpen = WeeklyReviewEngine.topicID(for: file)
                 model.reviewsRequested = true
                 onDismiss?()
-            }
-            Button(t("记住这个主题的要求…", "Remember topic instruction…")) {
-                agreement = true
             }
             Divider()
             Button(t("删除主题（保留原始记录）…", "Delete topic (keep records)…"), role: .destructive) {
@@ -1578,6 +1543,20 @@ private struct TopicDetailContentView: View {
         .fixedSize()
         .help(t("更多操作", "More actions"))
         .accessibilityLabel(t("更多操作", "More actions"))
+    }
+
+    private func openAllTopicSources(file: MatterFile, reading: TopicReading) {
+        guard !file.evidenceIDs.isEmpty else { return }
+        let allQuotes = file.events.reversed().flatMap(\.quotes)
+        let context = ([file.title, reading.conciseStatusLine] + file.events.suffix(3).map(\.detail))
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+        sourcesSheet = TopicSourcesSheetRequest(
+            title: file.title,
+            evidenceIDs: file.evidenceIDs,
+            quotes: allQuotes,
+            context: context
+        )
     }
 
     private func openScheduleReminder(file: MatterFile, reading: TopicReading) {
@@ -1613,18 +1592,23 @@ private struct TopicDetailContentView: View {
         switch lifecycle {
         case .done, .archived:
             tone = .accent
-            labelText = t("已做完", "Done")
+            labelText = t("已完成", "Done")
         case .dormant:
             tone = .neutral
             labelText = t("已搁置", "Shelved")
         case .active:
-            tone = .accent
-            labelText = t("进行中", "Active")
+            if file.latest.status == .blocked {
+                tone = .warning
+                labelText = t("卡住了", "Blocked")
+            } else {
+                tone = .accent
+                labelText = t("推进中", "In progress")
+            }
         }
 
         return Menu {
             if lifecycle != .active {
-                Button(t("恢复跟进（进行中）", "Resume (Active)")) {
+                Button(t("恢复跟进（推进中）", "Resume (In progress)")) {
                     Task { await model.reopenTopic(file) }
                 }
             }
@@ -1634,19 +1618,9 @@ private struct TopicDetailContentView: View {
                 }
             }
             if lifecycle != .done {
-                Button(t("完成整个主题", "Complete topic")) {
+                Button(t("标记已完成", "Mark as done")) {
                     Task { await model.completeMatter(file) }
                 }
-            }
-            Divider()
-            Button(t("记一条「推进中」进展…", "Log progress (Active)…")) {
-                openComposer(status: .progressed, markNextStep: false)
-            }
-            Button(t("记一条「卡住了」说明…", "Log blocker…")) {
-                openComposer(status: .blocked, markNextStep: false)
-            }
-            Button(t("记一条「还没做」待办…", "Log to-do…")) {
-                openComposer(status: .pending, markNextStep: true)
             }
         } label: {
             HStack(spacing: 5) {
@@ -1665,7 +1639,7 @@ private struct TopicDetailContentView: View {
         .menuIndicator(.hidden)
         .fixedSize()
         .disabled(isShelving)
-        .help(t("点击更改主题状态或记录最新进展", "Change topic status or log an update"))
+        .help(t("点击切换主题状态", "Change topic status"))
     }
 
     private func openComposer(status: WorkEpisodeStatus, markNextStep: Bool) {
@@ -1765,6 +1739,21 @@ private struct TopicDetailContentView: View {
                         }
                         .buttonStyle(.plain)
                     }
+                    if !file.evidenceIDs.isEmpty {
+                        Button {
+                            openAllTopicSources(file: file, reading: reading)
+                        } label: {
+                            HStack(spacing: 3) {
+                                Text(t("\(file.evidenceIDs.count) 条依据", "\(file.evidenceIDs.count) \(file.evidenceIDs.count == 1 ? "source" : "sources")"))
+                                Image(systemName: "chevron.right")
+                                    .font(.system(size: 9.5, weight: .semibold))
+                            }
+                            .font(RecallTypography.annotation.weight(.medium))
+                            .foregroundStyle(RecallPalette.secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .help(t("查看全部关联记录与引用依据", "View all linked source records and quotes"))
+                    }
                 }
                 if lifecycle != .active || reading.openNextAction != summary {
                     Text(summary)
@@ -1798,7 +1787,8 @@ private struct TopicDetailContentView: View {
                 .background(RecallPalette.warning.opacity(0.08), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
             }
 
-            if lifecycle == .active {
+            let suggestion = (reading.openNextAction == nil && !dossier.kind.exploratory) ? dossier.suggestion : nil
+            if lifecycle == .active, (reading.openNextAction != nil || suggestion != nil || !showsInlineComposer) {
                 Divider().opacity(0.5)
                 if let next = reading.openNextAction {
                     let provenance = reading.nextActionOrigin == .userNote
@@ -1822,18 +1812,20 @@ private struct TopicDetailContentView: View {
                     }
                 } else {
                     HStack(spacing: 8) {
-                        if let suggestion = dossier.suggestion, reading.openNextAction == nil, !dossier.kind.exploratory {
+                        if let suggestion {
                             Text("建议 · " + suggestion).font(.callout).foregroundStyle(RecallPalette.secondary)
                         }
                         Spacer(minLength: 8)
-                        Button {
-                            openComposer(status: file.latest.status == .blocked ? .blocked : .pending, markNextStep: true)
-                        } label: {
-                            Label(t("留一句下次从哪开始", "Add next step"), systemImage: "plus")
-                                .font(.system(size: 12, weight: .medium))
-                                .foregroundStyle(RecallPalette.accent)
+                        if !showsInlineComposer {
+                            Button {
+                                openComposer(status: file.latest.status == .blocked ? .blocked : .progressed, markNextStep: true)
+                            } label: {
+                                Label(t("留一句下次从哪开始", "Add next step"), systemImage: "plus")
+                                    .font(.system(size: 12, weight: .medium))
+                                    .foregroundStyle(RecallPalette.accent)
+                            }
+                            .buttonStyle(.plain)
                         }
-                        .buttonStyle(.plain)
                     }
                 }
             }
@@ -2008,7 +2000,7 @@ private struct TopicDetailContentView: View {
     private func agreementsBanner(_ claims: [MemoryClaim]) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
-                Label(t("已记住的主题要求", "Topic instructions"), systemImage: "pin.fill")
+                Label(t("已启用小结整理偏好", "Summary preferences"), systemImage: "pin.fill")
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(RecallPalette.accent)
                 Spacer()
@@ -2271,8 +2263,8 @@ private struct TopicInlineProgressComposer: View {
                     .font(.subheadline.weight(.semibold))
                 Spacer()
                 HStack(spacing: 6) {
-                    ForEach([WorkEpisodeStatus.progressed, .pending, .blocked, .completed], id: \.self) { item in
-                        RecallFilterChip(title: item.progressChoiceLabel, selected: status == item, capsule: true) {
+                    ForEach([WorkEpisodeStatus.progressed, .blocked, .completed], id: \.self) { item in
+                        RecallFilterChip(title: item.progressChoiceLabel, selected: (status == .pending ? .progressed : status) == item, capsule: true) {
                             status = item
                         }
                     }
@@ -2295,14 +2287,14 @@ private struct TopicInlineProgressComposer: View {
             HStack {
                 if status != .completed {
                     Toggle(
-                        t("作为下次接手提醒（在「今天 · 接着干」排到首位）", "Pin as my next step on Today"),
+                        t("置顶为下次首办（排到「今天」第一位）", "Pin to top of Today for next time"),
                         isOn: $marksNextStep
                     )
                     .toggleStyle(.checkbox)
                     .font(RecallTypography.annotation)
                     .foregroundStyle(RecallPalette.secondary)
                 } else {
-                    Text(t("保存后该主题会归入已做完", "Saving marks this topic as done"))
+                    Text(t("保存后该主题会归入已完成", "Saving marks this topic as done"))
                         .font(RecallTypography.annotation)
                         .foregroundStyle(RecallPalette.secondary)
                 }
@@ -2318,14 +2310,15 @@ private struct TopicInlineProgressComposer: View {
                 .disabled(isSaving)
 
                 Button(isSaving ? t("保存中…", "Saving…") : t("保存", "Save")) {
+                    let effectiveStatus: WorkEpisodeStatus = status == .pending ? .progressed : status
                     let trimmed = progressText.trimmingCharacters(in: .whitespacesAndNewlines)
-                    let nextStep: String? = (status != .completed && marksNextStep && !trimmed.isEmpty)
+                    let nextStep: String? = (effectiveStatus != .completed && marksNextStep && !trimmed.isEmpty)
                         ? (ManualMatterNote.extractedNextAction(from: trimmed) ?? LocalBriefing.firstClause(trimmed))
                         : nil
                     let note = ManualMatterNote(
                         title: file.title,
                         detail: progressText,
-                        status: status,
+                        status: effectiveStatus,
                         eventAt: .now,
                         nextAction: nextStep
                     )
@@ -2354,6 +2347,8 @@ private struct TopicDetailActionFooter: View {
     let file: MatterFile
     let reading: TopicReading
     let lifecycle: Topic.Lifecycle
+    let embedded: Bool
+    let isComposerPresented: Bool
     let isShelving: Bool
     let shelvingFailed: Bool
     let onToggleComposer: () -> Void
@@ -2362,6 +2357,7 @@ private struct TopicDetailActionFooter: View {
     let onAsk: (String, String?) -> Void
 
     @State private var quickQuestion = ""
+    @State private var isAskExpanded = false
     @FocusState private var askFieldFocused: Bool
 
     var body: some View {
@@ -2370,106 +2366,136 @@ private struct TopicDetailActionFooter: View {
             ? [kind.prompt, "梳理关键决定与变化"] : Array(reading.suggestedPrompts(for: file).prefix(3))
         let hasTypedQuestion = !quickQuestion.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let isBlocked = lifecycle == .active && file.latest.status == .blocked
+        let prefersCompactAsk = !embedded && file.evidenceIDs.count <= 2
+        let showsAskBar = !prefersCompactAsk || isAskExpanded || hasTypedQuestion
+        let showsShelveError = shelvingFailed && lifecycle == .active
 
-        return VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 8) {
-                Button(action: onToggleComposer) {
-                    Label(t("记下进展", "Log progress"), systemImage: "plus")
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.regular)
+        if !isComposerPresented || showsAskBar || showsShelveError {
+            VStack(spacing: 0) {
+                Divider()
+                VStack(alignment: .leading, spacing: 10) {
+                    if !isComposerPresented {
+                        HStack(spacing: 8) {
+                            Button(action: onToggleComposer) {
+                                Label(t("记下进展", "Log progress"), systemImage: "plus")
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.regular)
 
-                if lifecycle == .active {
-                    if isBlocked {
-                        shelveButton
-                        markDoneButton
-                    } else {
-                        markDoneButton
-                        shelveButton
-                    }
-                } else {
-                    Button {
-                        Task { await model.reopenTopic(file) }
-                    } label: {
-                        Label(t("恢复跟进", "Resume"), systemImage: "arrow.uturn.backward")
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.regular)
+                            if lifecycle == .active {
+                                if isBlocked {
+                                    shelveButton
+                                    markDoneButton
+                                } else {
+                                    markDoneButton
+                                    shelveButton
+                                }
+                            } else {
+                                Button {
+                                    Task { await model.reopenTopic(file) }
+                                } label: {
+                                    Label(t("恢复跟进", "Resume"), systemImage: "arrow.uturn.backward")
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.regular)
 
-                    if lifecycle == .dormant {
-                        markDoneButton
-                    }
-                }
+                                if lifecycle == .dormant {
+                                    markDoneButton
+                                }
+                            }
 
-                Spacer(minLength: 0)
-                if !file.latest.evidenceIDs.isEmpty {
-                    Button(action: onScheduleReminder) {
-                        Image(systemName: "bell.badge")
-                    }.help("设为提醒")
-                }
-            }
+                            Spacer(minLength: 0)
 
-            if shelvingFailed && lifecycle == .active {
-                Label(t("未能放下这件事，请重试。", "Could not shelve this topic. Please retry."), systemImage: "exclamationmark.circle")
-                    .font(RecallTypography.annotation)
-                    .foregroundStyle(RecallPalette.warning)
-            }
+                            if !showsAskBar {
+                                Button {
+                                    withAnimation(.easeInOut(duration: 0.16)) {
+                                        isAskExpanded = true
+                                    }
+                                    DispatchQueue.main.async {
+                                        askFieldFocused = true
+                                    }
+                                } label: {
+                                    Label(t("问一问", "Ask"), systemImage: "bubble.left")
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.regular)
+                                .help(t("围绕这个主题提问", "Ask about this topic"))
+                            }
 
-            HStack(spacing: 8) {
-                if !prompts.isEmpty {
-                    Menu {
-                        ForEach(prompts, id: \.self) { prompt in
-                            Button(prompt) {
-                                askFieldFocused = false
-                                quickQuestion = ""
-                                onAsk(file.id, prompt)
+                            if !file.latest.evidenceIDs.isEmpty {
+                                Button(action: onScheduleReminder) {
+                                    Image(systemName: "bell.badge")
+                                }
+                                .help(t("设为提醒", "Set reminder"))
                             }
                         }
-                    } label: {
-                        Label(t("快捷提问", "Quick questions"), systemImage: "bubble.left")
-                            .font(RecallTypography.annotation)
                     }
-                    .menuStyle(.borderlessButton)
-                    .fixedSize()
-                    Divider().frame(height: 16)
-                } else {
-                    Image(systemName: "bubble.left").foregroundStyle(RecallPalette.secondary)
+
+                    if showsShelveError {
+                        Label(t("未能放下这件事，请重试。", "Could not shelve this topic. Please retry."), systemImage: "exclamationmark.circle")
+                            .font(RecallTypography.annotation)
+                            .foregroundStyle(RecallPalette.warning)
+                    }
+
+                    if showsAskBar {
+                        HStack(spacing: 8) {
+                            if !prompts.isEmpty {
+                                Menu {
+                                    ForEach(prompts, id: \.self) { prompt in
+                                        Button(prompt) {
+                                            askFieldFocused = false
+                                            quickQuestion = ""
+                                            onAsk(file.id, prompt)
+                                        }
+                                    }
+                                } label: {
+                                    Label(t("快捷提问", "Quick questions"), systemImage: "bubble.left")
+                                        .font(RecallTypography.annotation)
+                                }
+                                .menuStyle(.borderlessButton)
+                                .fixedSize()
+                                Divider().frame(height: 16)
+                            } else {
+                                Image(systemName: "bubble.left").foregroundStyle(RecallPalette.secondary)
+                            }
+                            TextField(t("问一问这件事…", "Ask about this…"), text: $quickQuestion)
+                                .textFieldStyle(.plain)
+                                .font(.callout)
+                                .focused($askFieldFocused)
+                                .onSubmit(submitQuickQuestion)
+                            Button(action: submitQuickQuestion) {
+                                Image(systemName: "arrow.up")
+                                    .font(.system(size: 11, weight: .bold))
+                                    .foregroundStyle(hasTypedQuestion ? RecallPalette.text : RecallPalette.secondary)
+                                    .frame(width: 22, height: 22)
+                                    .background(RecallPalette.border.opacity(hasTypedQuestion ? 0.55 : 0.28), in: Circle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(hasTypedQuestion ? t("提问", "Ask") : t("打开对话", "Open chat"))
+                            .help(hasTypedQuestion ? t("提问", "Ask") : t("打开对话", "Open chat"))
+                        }
+                        .padding(.leading, 12)
+                        .padding(.trailing, 6)
+                        .padding(.vertical, 7)
+                        .background(RecallPalette.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .stroke(RecallPalette.border.opacity(askFieldFocused ? 0.95 : 0.65), lineWidth: 1)
+                        )
+                    }
                 }
-                TextField(t("问一问这件事…", "Ask about this…"), text: $quickQuestion)
-                    .textFieldStyle(.plain)
-                    .font(.callout)
-                    .focused($askFieldFocused)
-                    .onSubmit(submitQuickQuestion)
-                Button(action: submitQuickQuestion) {
-                    Image(systemName: "arrow.up")
-                        .font(.system(size: 11, weight: .bold))
-                        .foregroundStyle(hasTypedQuestion ? RecallPalette.text : RecallPalette.secondary)
-                        .frame(width: 22, height: 22)
-                        .background(RecallPalette.border.opacity(hasTypedQuestion ? 0.55 : 0.28), in: Circle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(hasTypedQuestion ? t("提问", "Ask") : t("打开对话", "Open chat"))
-                .help(hasTypedQuestion ? t("提问", "Ask") : t("打开对话", "Open chat"))
+                .padding(.horizontal, 24)
+                .padding(.vertical, 10)
+                .background(RecallPalette.background)
             }
-            .padding(.leading, 12)
-            .padding(.trailing, 6)
-            .padding(.vertical, 7)
-            .background(RecallPalette.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .stroke(RecallPalette.border.opacity(askFieldFocused ? 0.95 : 0.65), lineWidth: 1)
-            )
         }
-        .padding(.horizontal, 24)
-        .padding(.vertical, 10)
-        .background(RecallPalette.background)
     }
 
     private var markDoneButton: some View {
         Button {
             Task { await model.completeMatter(file) }
         } label: {
-            Label(model.state.topicRegistry.kind(for: file).exploratory ? "结束跟进" : "完成主题", systemImage: "checkmark")
+            Label(model.state.topicRegistry.kind(for: file).exploratory ? t("结束跟进", "Finish") : t("标记已完成", "Mark done"), systemImage: "checkmark")
         }
         .buttonStyle(.bordered)
         .controlSize(.regular)

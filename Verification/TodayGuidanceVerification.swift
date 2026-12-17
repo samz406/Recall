@@ -168,6 +168,37 @@ enum TodayGuidanceVerification {
         withoutDone.dailySummaries[withoutDone.dailySummaries.count - 1].items.removeAll { $0.knowledge?.status == "completed" || $0.title.contains("缓存") }
         try check(overview(withoutDone).changes.isEmpty && overview(withoutDone).reviewID != nil, "无成果时没有降级为最近回顾入口")
 
+        // Closed outcome phrasing vs unfinished caveat filtering
+        try check(LocalBriefing.isSelfContainedCompletedOutcome(title: "合成进度条去掉百分比并修正步数显示", detail: "已合入主干。", status: "progressed"),
+                  "纯闭环结果句未被识别为已完结")
+        try check(!LocalBriefing.isSelfContainedCompletedOutcome(title: "合成开关功能合并并部署生产，功能开关仍关闭", detail: "", status: "progressed"),
+                  "含未完结转折尾巴的记录被误判为已完结")
+        try check(!LocalBriefing.isSelfContainedCompletedOutcome(title: "合成问题已定位并修复", detail: "", status: "blocked"),
+                  "受阻状态不应被判定为自动完结")
+        var closedFilterState = state
+        func addHistorical(_ topicName: String, _ title: String, _ detail: String, _ date: Date) {
+            let topic = Topic(title: topicName)
+            let source = CaptureRecord(eventTemplate: .workCheckpoint, createdAt: date, sourceAppName: "Editor",
+                contentHash: UUID().uuidString, ocrText: detail, textOrigin: .userInput)
+            closedFilterState.captures.append(source)
+            var info = DailyItemKnowledge(topic: topic.title, kind: .matter, status: "progressed", ownedByUser: true, quotes: [detail])
+            info.topicID = topic.id
+            let item = DailySummaryItem(section: .progress, title: title, detail: detail, evidenceIDs: [source.id], knowledge: info)
+            closedFilterState.dailySummaries.append(DailySummary(day: calendar.startOfDay(for: date), content: detail,
+                sourceCaptureIDs: [source.id], todos: [], generationKind: .cloud, items: [item]))
+        }
+        addHistorical("FixClosedA", "合成气泡异常问题已定位并修复", "定位状态判断分支并完成修复。", day(-20))
+        addHistorical("FixClosedB", "合成主题配色优化完成五处改动并通过测试", "五处样式统一且单测通过。", day(-22))
+        addHistorical("FixCaveatA", "合成开关功能合并并部署生产，功能开关仍关闭", "生产环境默认未开启。", day(-18))
+        addHistorical("FixCaveatB", "合成骨架方案已完成改造，动画效果待核验", "还需确认帧率表现。", day(-16))
+        let closedFilterOverview = overview(closedFilterState)
+        let allActiveAndChecks = closedFilterOverview.brief.actionItems + closedFilterOverview.brief.checks
+        try check(!allActiveAndChecks.contains { $0.topicTitle == "FixClosedA" || $0.topicTitle == "FixClosedB" },
+                  "标题已明确闭环且无遗留尾巴的历史进展仍掉入了待续或待核对列表")
+        try check(closedFilterOverview.brief.checks.contains { $0.topicTitle == "FixCaveatA" }
+                  && closedFilterOverview.brief.checks.contains { $0.topicTitle == "FixCaveatB" },
+                  "含未完结尾巴（仍关闭/待核验）的历史记录被误过滤")
+
         let checks = data.brief.checks
         try check(checks.count >= 4, "待核对数量不足以验证批量收起")
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
