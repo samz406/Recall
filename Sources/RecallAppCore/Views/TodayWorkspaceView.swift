@@ -12,6 +12,12 @@ struct QuickProgressDraft: Identifiable, Equatable {
     var defaultStatus: WorkEpisodeStatus = .progressed
     /// Lets a one-tap "unblock" save with an empty body; the sheet fills in a neutral line.
     var allowsEmptyDetail = false
+    /// Original check item when opened from "可能遗漏 · 待核对" so renaming the topic retires the superseded check row.
+    var sourceCheckItem: LocalBriefing.ResumeItem? = nil
+
+    static func == (lhs: QuickProgressDraft, rhs: QuickProgressDraft) -> Bool {
+        lhs.id == rhs.id
+    }
 }
 
 /// "Today": ten-second context recovery — focus on the top #1 matter, scan the urgency-sorted queue,
@@ -78,7 +84,15 @@ package struct TodayWorkspaceView: View {
         }
         .sheet(item: $quickProgressDraft) { draft in
             QuickProgressSheet(draft: draft, recentTopics: recentTopicTitles) { note in
-                await model.saveManualMatter(note)
+                let saved = await model.saveManualMatter(note)
+                if saved, let sourceCheck = draft.sourceCheckItem {
+                    let oldKey = DailyKnowledgeEngine.topicKey(sourceCheck.topicTitle ?? sourceCheck.title)
+                    let newKey = DailyKnowledgeEngine.topicKey(note.title)
+                    if oldKey != newKey {
+                        await model.changeToday(sourceCheck, .dropped)
+                    }
+                }
+                return saved
             }
         }
     }
@@ -378,7 +392,11 @@ private struct TodayOverview: View {
             item: item,
             onOpenEvidence: { model.openSources(item.evidenceIDs) },
             onLogProgress: {
-                openQuickProgress(QuickProgressDraft(topicTitle: item.topicTitle ?? item.title, lockedTopic: true))
+                openQuickProgress(QuickProgressDraft(
+                    topicTitle: item.topicTitle ?? item.title,
+                    lockedTopic: true,
+                    sourceCheckItem: item
+                ))
             },
             onMarkDone: { Task { await model.finishTodayItem(item) } },
             onDrop: { choose(item, .dropped) }
@@ -1301,30 +1319,13 @@ private struct TodayCheckRowView: View {
             }
             .buttonStyle(.plain)
 
-            if isHovered {
-                HStack(spacing: 5) {
-                    Button(t("✓ 已完结", "✓ Done"), action: onMarkDone)
-                        .buttonStyle(.bordered)
-                        .controlSize(.mini)
-                        .help(t("标记为已完结", "Mark as done"))
-                    Button(t("✕ 不跟进", "✕ Dismiss"), action: onDrop)
-                        .buttonStyle(.bordered)
-                        .controlSize(.mini)
-                        .help(t("从今天收起，不再跟进", "Stop following"))
-                    Button(t("记进展", "Log"), action: onLogProgress)
-                        .buttonStyle(.plain)
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(RecallPalette.accent)
-                        .padding(.leading, 2)
-                }
-                .fixedSize()
-            } else {
-                RecallActionMenu(t("核对", "Check")) {
-                    Button(t("还在推进…", "Still working on it…"), action: onLogProgress)
-                    Button(t("其实做完了", "Actually done"), action: onMarkDone)
-                    Button(t("不再跟进", "Stop following"), action: onDrop)
-                }
+            RecallActionMenu(t("核对", "Check")) {
+                Button(t("还在推进…", "Still working on it…"), action: onLogProgress)
+                Button(t("其实做完了", "Actually done"), action: onMarkDone)
+                Button(t("不再跟进", "Stop following"), action: onDrop)
             }
+            .opacity(isHovered ? 0 : 1)
+            .allowsHitTesting(!isHovered)
         }
         .padding(.vertical, 4)
         .padding(.horizontal, 6)
@@ -1332,6 +1333,40 @@ private struct TodayCheckRowView: View {
             RoundedRectangle(cornerRadius: 8, style: .continuous)
                 .fill(isHovered ? RecallPalette.selected.opacity(0.65) : Color.clear)
         )
+        .overlay(alignment: .trailing) {
+            if isHovered {
+                HStack(spacing: 0) {
+                    LinearGradient(
+                        colors: [RecallPalette.surface.opacity(0), RecallPalette.surface],
+                        startPoint: .leading,
+                        endPoint: .trailing
+                    )
+                    .frame(width: 24)
+                    .allowsHitTesting(false)
+
+                    HStack(spacing: 5) {
+                        Button(t("✓ 已完结", "✓ Done"), action: onMarkDone)
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                            .help(t("标记为已完结", "Mark as done"))
+                        Button(t("✕ 不跟进", "✕ Dismiss"), action: onDrop)
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                            .help(t("从今天收起，不再跟进", "Stop following"))
+                        Button(t("记进展", "Log"), action: onLogProgress)
+                            .buttonStyle(.plain)
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(RecallPalette.accent)
+                            .padding(.leading, 2)
+                    }
+                    .padding(.vertical, 4)
+                    .padding(.trailing, 6)
+                    .background(RecallPalette.surface, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                }
+                .fixedSize()
+                .transition(.opacity)
+            }
+        }
         .contentShape(Rectangle())
         .onHover { isHovered = $0 }
     }

@@ -1098,7 +1098,7 @@ struct TopicDetailView: View {
 
     private var preferredHeight: CGFloat {
         let count = model.matterFiles.first(where: { $0.id == topicID })?.events.count ?? 2
-        return min(720, max(440, 340 + CGFloat(min(count, 4)) * 80))
+        return min(720, max(480, 380 + CGFloat(min(count, 4)) * 80))
     }
 
     var body: some View {
@@ -1263,16 +1263,29 @@ private struct TopicDetailContentView: View {
 
                         TopicStanceTimelineCard(topicUUID: registered?.id, topicTitle: file.title)
 
-                        storyTimelineSection(file: file, reading: reading, dossier: dossier)
+                        if embedded || reading.timelineEntries.count > 1 || reading.hasUpdatedSummary {
+                            storyTimelineSection(file: file, reading: reading, dossier: dossier)
+                        }
                     }
                     .padding(.horizontal, 24)
                     .padding(.top, 16)
-                    .padding(.bottom, 24)
+                    .padding(.bottom, embedded ? 24 : 28)
                     .frame(maxWidth: 880, alignment: .leading)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .background(RecallThinScrollerConfigurator())
                 }
                 .clipped()
+                .overlay(alignment: .bottom) {
+                    if !embedded {
+                        LinearGradient(
+                            colors: [RecallPalette.background.opacity(0), RecallPalette.background.opacity(0.92)],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                        .frame(height: 18)
+                        .allowsHitTesting(false)
+                    }
+                }
 
                 TopicDetailActionFooter(
                     file: file,
@@ -1410,7 +1423,7 @@ private struct TopicDetailContentView: View {
                 }
             }
 
-            TopicFlowLayout(spacing: 12, lineSpacing: 6) {
+            TopicFlowLayout(spacing: 10, lineSpacing: 6) {
                 lifecyclePillMenu(file: file, lifecycle: lifecycle)
                 Menu {
                     Button("自动识别") { Task { await model.editTopics(.kind(file.id, nil)) } }
@@ -1418,8 +1431,23 @@ private struct TopicDetailContentView: View {
                         Button(kind.rawValue) { Task { await model.editTopics(.kind(file.id, kind)) } }
                     }
                 } label: {
-                    Text(model.state.topicRegistry.kind(for: file).rawValue)
-                }.menuStyle(.borderlessButton).fixedSize()
+                    HStack(spacing: 4) {
+                        Text(model.state.topicRegistry.kind(for: file).rawValue)
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 9, weight: .semibold))
+                    }
+                    .font(RecallTypography.annotation)
+                    .foregroundStyle(RecallPalette.secondary)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(RecallPalette.surface, in: Capsule())
+                    .overlay(Capsule().stroke(RecallPalette.border, lineWidth: 1))
+                    .contentShape(Capsule())
+                }
+                .menuStyle(.button)
+                .buttonStyle(.plain)
+                .menuIndicator(.hidden)
+                .fixedSize()
                 projectAssignmentMenu(file: file, parentProject: parentProject)
                 Text(headerUpdatedMeta(reading.lastConfirmedDate))
                     .font(RecallTypography.annotation)
@@ -1478,8 +1506,10 @@ private struct TopicDetailContentView: View {
             .padding(.vertical, 4)
             .background(RecallPalette.surface, in: Capsule())
             .overlay(Capsule().stroke(RecallPalette.border, lineWidth: 1))
+            .contentShape(Capsule())
         }
-        .menuStyle(.borderlessButton)
+        .menuStyle(.button)
+        .buttonStyle(.plain)
         .menuIndicator(.hidden)
         .fixedSize()
         .help(t("点击归入或更换所属项目", "Assign or change project"))
@@ -1538,7 +1568,8 @@ private struct TopicDetailContentView: View {
                 .overlay(RoundedRectangle(cornerRadius: 6).stroke(RecallPalette.border.opacity(0.75), lineWidth: 1))
                 .contentShape(Rectangle())
         }
-        .menuStyle(.borderlessButton)
+        .menuStyle(.button)
+        .buttonStyle(.plain)
         .menuIndicator(.hidden)
         .fixedSize()
         .help(t("更多操作", "More actions"))
@@ -1634,8 +1665,10 @@ private struct TopicDetailContentView: View {
             .padding(.vertical, 4)
             .background(tone.background, in: Capsule())
             .overlay(Capsule().stroke(tone.foreground.opacity(0.35), lineWidth: 1))
+            .contentShape(Capsule())
         }
-        .menuStyle(.borderlessButton)
+        .menuStyle(.button)
+        .buttonStyle(.plain)
         .menuIndicator(.hidden)
         .fixedSize()
         .disabled(isShelving)
@@ -1929,9 +1962,11 @@ private struct TopicDetailContentView: View {
                     }.labelsHidden().pickerStyle(.segmented).fixedSize()
                 }
                 Spacer()
-                Button("拆分或移动…") { movingRecords = true }.buttonStyle(.plain)
-                    .font(RecallTypography.annotation.monospacedDigit())
-                    .foregroundStyle(RecallPalette.secondary)
+                if embedded {
+                    Button("拆分或移动…") { movingRecords = true }.buttonStyle(.plain)
+                        .font(RecallTypography.annotation.monospacedDigit())
+                        .foregroundStyle(RecallPalette.secondary)
+                }
             }
 
             LazyVStack(alignment: .leading, spacing: 0) {
