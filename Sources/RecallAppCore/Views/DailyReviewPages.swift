@@ -376,17 +376,19 @@ private struct DailySummaryCard: View {
                     .background(RecallPalette.selected.opacity(0.65), in: RoundedRectangle(cornerRadius: 10))
                 }
                 if let overview = detail?.cleanedOverview {
-                    VStack(alignment: .leading, spacing: 10) {
-                        Text(RecallLocalization.text("当天概览")).font(.caption).foregroundStyle(RecallPalette.secondary)
-                        // This is body copy under a section label. At 17pt medium it
-                        // outranked the section headings below it.
-                        Text(overview)
-                            .font(RecallTypography.body).lineSpacing(7)
-                            .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
-                    }.padding(.vertical, 8).padding(.bottom, 8)
+                    DailyOverviewCard(
+                        overview: overview,
+                        coverageNotice: summary.modelCoverage?.notice
+                    )
+                    .padding(.top, 2)
+                    .padding(.bottom, 4)
                 }
                 if !summary.items.isEmpty {
-                    DailyReviewContentView(summary: summary, snapshot: detail)
+                    DailyReviewContentView(
+                        summary: summary,
+                        snapshot: detail,
+                        showsCoverageNotice: detail?.cleanedOverview == nil
+                    )
                 } else if summary.generationKind == .cloud {
                     MarkdownDocumentView(markdown: displayContent)
                         .textSelection(.enabled)
@@ -448,6 +450,73 @@ private struct DailySummaryCard: View {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(markdown, forType: .string)
         model.noticeMessage = RecallLocalization.both("已复制当天回顾", "Copied daily review")
+    }
+}
+
+private struct DailyOverviewCard: View {
+    let overview: String
+    let coverageNotice: String?
+
+    private var bulletPoints: [String] {
+        let chunks = overview.split { $0 == "；" || $0 == ";" }.map { chunk -> String in
+            var text = chunk.trimmingCharacters(in: .whitespacesAndNewlines)
+            while text.last == "。" || text.last == "." { text.removeLast() }
+            return text.trimmingCharacters(in: .whitespacesAndNewlines)
+        }.filter { !$0.isEmpty }
+        return chunks.count >= 2 ? chunks : []
+    }
+
+    var body: some View {
+        let points = bulletPoints
+        VStack(alignment: .leading, spacing: 9) {
+            Text(RecallLocalization.text("当天概览"))
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(RecallPalette.accent)
+            if !points.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(Array(points.enumerated()), id: \.offset) { _, point in
+                        HStack(alignment: .firstTextBaseline, spacing: 8) {
+                            Text("·")
+                                .font(.system(size: 14, weight: .bold))
+                                .foregroundStyle(RecallPalette.accent.opacity(0.75))
+                            Text(point)
+                                .font(.system(size: 14))
+                                .lineSpacing(5)
+                                .foregroundStyle(RecallPalette.text.opacity(0.92))
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                }
+                .textSelection(.enabled)
+            } else {
+                Text(overview)
+                    .font(.system(size: 14))
+                    .lineSpacing(6)
+                    .foregroundStyle(RecallPalette.text.opacity(0.92))
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+            }
+            if let coverageNotice, !coverageNotice.isEmpty {
+                Divider().opacity(0.55)
+                Label(RecallLocalization.text(coverageNotice), systemImage: "info.circle")
+                    .font(RecallTypography.annotation)
+                    .foregroundStyle(RecallPalette.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(.leading, 15)
+        .padding(.trailing, 14)
+        .padding(.vertical, 12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RecallPalette.selected.opacity(0.65), in: RoundedRectangle(cornerRadius: 10))
+        .overlay(alignment: .leading) {
+            RoundedRectangle(cornerRadius: 10)
+                .fill(RecallPalette.accent)
+                .frame(width: 3)
+                .padding(.vertical, 8)
+                .padding(.leading, 1)
+                .allowsHitTesting(false)
+        }
     }
 }
 
