@@ -306,8 +306,8 @@ struct WeeklyReviewView: View {
                 }
                 Button(RecallLocalization.text("取消"), role: .cancel) { batchUpdateIDs = [] }
             } message: {
-                Text(RecallLocalization.both("将依次补齐所需的每日回顾并更新。可在「处理任务」中查看和取消。",
-                                             "Missing daily reviews will be filled before each update. View or cancel jobs in Tasks."))
+                Text(RecallLocalization.both("将依次补齐所需的每日回顾并更新。可在「后台进度」中查看和取消。",
+                                             "Missing daily reviews will be filled before each update. View or cancel jobs in Activity."))
             }
             ScrollViewReader { proxy in
                 ScrollView {

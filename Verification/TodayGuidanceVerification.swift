@@ -119,7 +119,113 @@ enum TodayGuidanceVerification {
         _ = try await reopened.deleteCapture(id: recording.evidenceIDs[0])
         try check(!overview(await reopened.snapshot(), now).brief.setAside.contains { $0.id == recording.id }, "删除来源后仍有暂放条目")
         try await commitments(now: now)
+        try await overviewImprovements(now: now, calendar: calendar)
         print("PASS: Today guidance, independent status, evidence, goals, local choices, archive reopen, time windows and commitment attribution")
+    }
+
+    /// Cross-day dedupe, batch check dismissal, cross-column changes, generic-word hints and hint dismissal. Synthetic data only.
+    private static func overviewImprovements(now: Date, calendar: Calendar) async throws {
+        func day(_ n: Int) -> Date { calendar.date(byAdding: .day, value: n, to: now)! }
+        var state = RecallState()
+        let gamma = Topic(title: "Gamma", isProject: true)
+        let delta = Topic(title: "Delta", isProject: true)
+        let echo = Topic(title: "Echo", isProject: true)
+        state.topicRegistry = TopicRegistry(topics: [gamma, delta, echo])
+        @discardableResult
+        func row(_ topic: Topic, _ title: String, _ detail: String, _ status: String, _ date: Date) -> CaptureRecord {
+            let source = CaptureRecord(eventTemplate: .workCheckpoint, createdAt: date, sourceAppName: "Editor",
+                contentHash: UUID().uuidString, ocrText: detail, textOrigin: .userInput)
+            state.captures.append(source)
+            var info = DailyItemKnowledge(topic: topic.title, kind: .matter, status: status, ownedByUser: true, quotes: [detail])
+            info.topicID = topic.id
+            let item = DailySummaryItem(section: .progress, title: title, detail: detail, evidenceIDs: [source.id], knowledge: info)
+            if let i = state.dailySummaries.firstIndex(where: { calendar.isDate($0.day, inSameDayAs: date) }) {
+                state.dailySummaries[i].items.append(item)
+                state.dailySummaries[i].sourceCaptureIDs.append(source.id)
+            } else {
+                state.dailySummaries.append(DailySummary(day: calendar.startOfDay(for: date), content: detail,
+                    sourceCaptureIDs: [source.id], todos: [], generationKind: .cloud, items: [item]))
+            }
+            return source
+        }
+        row(gamma, "Gamma 初稿梳理", "大模型接口初稿已梳理。", "progressed", day(-3))
+        row(gamma, "Gamma 联调推进", "大模型接口联调推进中。", "progressed", day(-1))
+        row(delta, "Delta 查词功能", "查词功能调试中。", "progressed", day(-1))
+        row(delta, "Delta 缓存功能", "缓存功能调试中。", "progressed", day(-1))
+        row(echo, "Echo 发布完成", "发布已完成。", "completed", day(-1))
+        for n in 1...4 { row(Topic(title: "Old\(n)"), "旧事项 \(n)", "结果未确认", "pending", day(-1)) }
+        func overview(_ value: RecallState) -> LocalBriefing.TodayOverviewData {
+            LocalBriefing.todayOverviewData(in: value, matters: [], now: now, calendar: calendar)
+        }
+        let data = overview(state)
+        let gammaItems = (data.brief.actionItems + data.brief.checks).filter { $0.topicTitle == "Gamma" }
+        try check(gammaItems.count == 1 && gammaItems[0].title.contains("联调"), "跨日单线同主题没有由最新进展接替")
+        try check(data.brief.actionItems.filter { $0.topicTitle == "Delta" }.count == 2, "同日多分支子项被误合并")
+        try check(data.sameTopicExtraCount.values.contains(1) || data.collapsedActionItems.filter { $0.topicTitle == "Delta" }.count == 1,
+                  "首屏队列没有按主题去重")
+        try check(data.changes.first == "Echo 发布完成" && !data.changes.contains("Gamma 联调推进") && !data.changes.contains("Delta 查词功能"), "关键变化没有保留成果并去除左栏重复项")
+        var withoutDone = state
+        withoutDone.dailySummaries[withoutDone.dailySummaries.count - 1].items.removeAll { $0.knowledge?.status == "completed" || $0.title.contains("缓存") }
+        try check(overview(withoutDone).changes.isEmpty && overview(withoutDone).reviewID != nil, "无成果时没有降级为最近回顾入口")
+
+        let checks = data.brief.checks
+        try check(checks.count >= 4, "待核对数量不足以验证批量收起")
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let storage = try RecallStorage(rootURL: root)
+        let quote = "我更看重大模型接口优化，应该先对比实际结果。"
+        let origin = CaptureRecord(eventTemplate: .manualMoment, createdAt: day(-12), contentHash: UUID().uuidString,
+                                   ocrText: quote, textOrigin: .userInput)
+        state.captures.append(origin)
+        state.cognition.settings.enabled = true
+        let raw: [String: Any] = ["captureID": origin.id.uuidString, "quote": quote, "fragment": 0, "speaker": "user",
+            "recordedAt": origin.createdAt.timeIntervalSinceReferenceDate, "sourceVersion": CaptureUnderstandingEngine.sourceVersion(origin, in: state)]
+        let proof = try JSONDecoder().decode(MemoryEvidence.self, from: JSONSerialization.data(withJSONObject: raw))
+        state.cognition.stances = [.init(subjectKey: "model", subjectLabel: "大模型接口", statement: quote,
+            kind: .principle, day: LocalDay(origin.createdAt), evidence: [proof])]
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        try encoder.encode(state).write(to: storage.stateURL)
+        let store = try FileMemoryStore(storage: storage, deferMaintenance: true, credentials: InMemoryCredentialStore())
+
+        try check(await store.dismissTodayChecks(checks, now: now, calendar: calendar) == checks.count, "批量收起数量不符")
+        let dismissed = overview(await store.snapshot())
+        try check(dismissed.brief.checks.isEmpty && dismissed.brief.setAside.count >= checks.count, "批量收起后仍有待核对或未进入已处理")
+        try await store.restoreTodayChecks(checks, now: now, calendar: calendar)
+        try check(overview(await store.snapshot()).brief.checks.count == checks.count, "批量撤销没有恢复全部待核对")
+        try await store.updateToday(checks[0], choice: .dropped, now: now, calendar: calendar)
+        try await store.updateToday(checks[0], choice: .restore, now: now, calendar: calendar)
+        try check(overview(await store.snapshot()).brief.checks.count == checks.count, "单条恢复失败")
+
+        // 大模型/接口 are generic: a stance sharing only those words must not attach to the focus.
+        try check(!overview(await store.snapshot()).hints.contains { $0.id == "past" }, "泛技术词误触发历史想法")
+        var anchored = state
+        let focusTitle = data.brief.actionItems.first?.topicTitle ?? "Gamma"
+        anchored.cognition.stances[0].subjectLabel = focusTitle
+        anchored.cognition.stances[0].subjectKey = focusTitle.lowercased()
+        try encoder.encode(anchored).write(to: storage.stateURL)
+        let second = try FileMemoryStore(storage: storage, deferMaintenance: true, credentials: InMemoryCredentialStore())
+        // Cognition is injected in memory, as above; the store only owns captures and the dismissal record.
+        func current() async -> LocalBriefing.TodayOverviewData {
+            var active = await second.snapshot()
+            active.cognition = anchored.cognition
+            return overview(active)
+        }
+        let shown = await current()
+        guard let hint = shown.hints.first(where: { $0.id == "past" }) else { throw Failure(errorDescription: "主题重合的历史想法没有展示") }
+        let focus = shown.brief.actionItems.first
+        try await second.dismissTodayHint(hint, focus: focus, now: now)
+        try check(!(await current()).hints.contains { $0.id == "past" }, "不相关没有立即隐藏")
+        try await second.restoreTodayHint(hint, focus: focus)
+        try check((await current()).hints.contains { $0.id == "past" }, "撤销不相关没有恢复提示")
+        try await second.dismissTodayHint(hint, focus: focus, now: now)
+        func dismissalCount(_ value: RecallState) throws -> Int {
+            let json = try JSONSerialization.jsonObject(with: encoder.encode(value)) as? [String: Any]
+            return (json?["dismissedTodayHints"] as? [String: Any])?.count ?? 0
+        }
+        try check(try dismissalCount(await second.snapshot()) == 1, "忽略记录没有落盘")
+        _ = try await second.deleteCapture(id: origin.id)
+        try check(try dismissalCount(await second.snapshot()) == 0, "删除来源后忽略记录没有清理")
     }
 
     private static func commitments(now: Date) async throws {

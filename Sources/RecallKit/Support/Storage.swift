@@ -162,6 +162,7 @@ public struct RecallState: Codable, Sendable {
     public var reviewAttemptMetrics: [ReviewAttemptMetric] = []
     public var attentionSettings = AttentionSettings()
     var todayDecisions: [String: TodayDecision] = [:]
+    var dismissedTodayHints: [String: TodayHintDismissal] = [:]
     /// Proactive notices that went past the daily budget wait here instead of interrupting.
     public var attentionInbox: [AttentionNotice] = []
     public var meetingBriefSettings = MeetingBriefSettings()
@@ -245,7 +246,7 @@ public struct RecallState: Codable, Sendable {
         case pendingPersonaRefresh, personaTraitObservations, personaTraits
         case personaProfileSettings, personaRefreshJobs, personaProfileRevision, personaProfileVersion, rejectedPersonaEvidence
         case dismissedPersonaDimensions
-        case todayDecisions, reviewAttemptMetrics, attentionSettings, attentionInbox, meetingBriefSettings, aboutMeCleanResetVersion
+        case todayDecisions, dismissedTodayHints, reviewAttemptMetrics, attentionSettings, attentionInbox, meetingBriefSettings, aboutMeCleanResetVersion
         case cognition
     }
 
@@ -312,6 +313,7 @@ public struct RecallState: Codable, Sendable {
         reviewAttemptMetrics = try container.decodeIfPresent([ReviewAttemptMetric].self, forKey: .reviewAttemptMetrics) ?? []
         attentionSettings = try container.decodeIfPresent(AttentionSettings.self, forKey: .attentionSettings) ?? AttentionSettings()
         todayDecisions = try container.decodeIfPresent([String: TodayDecision].self, forKey: .todayDecisions) ?? [:]
+        dismissedTodayHints = try container.decodeIfPresent([String: TodayHintDismissal].self, forKey: .dismissedTodayHints) ?? [:]
         attentionInbox = try container.decodeIfPresent([AttentionNotice].self, forKey: .attentionInbox) ?? []
         meetingBriefSettings = try container.decodeIfPresent(MeetingBriefSettings.self, forKey: .meetingBriefSettings) ?? MeetingBriefSettings()
         aboutMeCleanResetVersion = try container.decodeIfPresent(Int.self, forKey: .aboutMeCleanResetVersion)
@@ -2007,6 +2009,7 @@ public actor FileMemoryStore {
         state.matterCorrections.removeAll { !Set($0.evidenceIDs).isDisjoint(with: actualIDs) }
         state.topicRegistry.organization?.purge(actualIDs)
         state.todayDecisions = state.todayDecisions.filter { $0.value.sources.isDisjoint(with: actualIDs) }
+        state.dismissedTodayHints = state.dismissedTodayHints.filter { $0.value.sources.isDisjoint(with: actualIDs) }
         state.captures.removeAll { actualIDs.contains($0.id) }
         state.dailySummaries.removeAll { summary in removedSummaries.contains(where: { $0.id == summary.id }) }
         state.messages.removeAll { message in removedMessages.contains(where: { $0.id == message.id }) }
@@ -2245,6 +2248,7 @@ public actor FileMemoryStore {
             state.todayDecisions[key]?.vote = nil
         }
         state.todayDecisions = state.todayDecisions.filter { $0.value.disposition != nil }
+        state.dismissedTodayHints = [:]
         state.memoryKnowledge = MemoryKnowledge()
         state.episodes = []
         state.projects = []
@@ -2263,6 +2267,7 @@ public actor FileMemoryStore {
         state.dataGeneration = UUID()
         state.captures = []
         state.todayDecisions = [:]
+        state.dismissedTodayHints = [:]
         state.topicRegistry = TopicRegistry()
         state.topicAliases = [:]
         state.messages = []

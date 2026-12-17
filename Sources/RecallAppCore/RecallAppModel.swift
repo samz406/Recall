@@ -152,6 +152,7 @@ package final class RecallAppModel: ObservableObject {
     @Published package var showsMeetingPanel = false
     @Published var addedTodayUndo: ReminderCandidate?
     @Published package var topicActionUndo: TopicActionUndo?
+    @Published var todayUndo: TodayUndoNotice?
     @Published var selectedWorkspaceTopicID: String?
     @Published var openMattersSectionRequested = false
     @Published var lastExternalTarget: CaptureTarget?

@@ -1,6 +1,16 @@
 import Foundation
 import RecallKit
 
+struct TodayUndoNotice: Identifiable, Equatable {
+    enum Kind: Equatable {
+        case items([LocalBriefing.ResumeItem])
+        case hint(LocalBriefing.Hint, focus: LocalBriefing.ResumeItem?)
+    }
+    let id = UUID()
+    let label: String
+    let kind: Kind
+}
+
 package struct TopicActionUndo: Identifiable, Equatable {
     package let id = UUID()
     package let label: String
@@ -184,6 +194,67 @@ package extension RecallAppModel {
             recordError(error, source: "Today", message: "保存概览选择失败")
             noticeMessage = RecallLocalization.both("未能保存这次选择，请刷新后重试。", "Could not save. Refresh and try again.")
             return false
+        }
+    }
+
+    /// Finishing one item stays reversible from a bottom bar; the underlying records are untouched.
+    @discardableResult
+    func finishTodayItem(_ item: LocalBriefing.ResumeItem) async -> Bool {
+        guard await completeResumeItem(item) else { return false }
+        if item.kind == .openMatter || item.kind == .waitingOnOthers {
+            todayUndo = TodayUndoNotice(
+                label: RecallLocalization.both("已标记「\(item.compactTitle)」完成", "Marked “\(item.compactTitle)” done"),
+                kind: .items([item]))
+        }
+        return true
+    }
+
+    @discardableResult
+    func dismissTodayChecks(_ items: [LocalBriefing.ResumeItem]) async -> Bool {
+        do {
+            let count = try await store.dismissTodayChecks(items)
+            state = await store.snapshot()
+            todayUndo = TodayUndoNotice(
+                label: RecallLocalization.both("已收起 \(count) 件待核对事项", "Dismissed \(count) items to check"),
+                kind: .items(items))
+            return true
+        } catch {
+            recordError(error, source: "Today", message: "批量收起待核对失败")
+            noticeMessage = RecallLocalization.both("未能保存这次选择，请刷新后重试。", "Could not save. Refresh and try again.")
+            return false
+        }
+    }
+
+    @discardableResult
+    func dismissTodayHint(_ hint: LocalBriefing.Hint, focus: LocalBriefing.ResumeItem?) async -> Bool {
+        do {
+            try await store.dismissTodayHint(hint, focus: focus)
+            state = await store.snapshot()
+            todayUndo = TodayUndoNotice(
+                label: RecallLocalization.both("已收起这条历史想法提示", "Hid this earlier-thought hint"),
+                kind: .hint(hint, focus: focus))
+            return true
+        } catch {
+            recordError(error, source: "Today", message: "收起概览提示失败")
+            noticeMessage = RecallLocalization.both("未能保存这次选择，请刷新后重试。", "Could not save. Refresh and try again.")
+            return false
+        }
+    }
+
+    func undoTodayAction() {
+        guard let undo = todayUndo else { return }
+        todayUndo = nil
+        Task {
+            do {
+                switch undo.kind {
+                case .items(let items): try await store.restoreTodayChecks(items)
+                case .hint(let hint, let focus): try await store.restoreTodayHint(hint, focus: focus)
+                }
+                state = await store.snapshot()
+            } catch {
+                recordError(error, source: "Today", message: "撤销概览操作失败")
+                noticeMessage = RecallLocalization.both("未能撤销，请在「已处理与暂放」中恢复。", "Could not undo. Restore it from Handled or paused.")
+            }
         }
     }
 

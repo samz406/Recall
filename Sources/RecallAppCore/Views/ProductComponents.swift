@@ -196,7 +196,9 @@ struct RecallActionMenu<Content: View>: View {
             .overlay(Capsule().strokeBorder(stroke, lineWidth: 1))
             .contentShape(Capsule())
         }
-        .menuStyle(.borderlessButton)
+        // The custom label already draws the one trailing chevron; a plain button style keeps AppKit from adding its own.
+        .menuStyle(.button)
+        .buttonStyle(.plain)
         .menuIndicator(.hidden)
         .fixedSize()
         .opacity(isEnabled ? 1 : 0.45)

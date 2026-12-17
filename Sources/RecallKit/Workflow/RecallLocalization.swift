@@ -371,7 +371,7 @@ public enum RecallLocalization {
         "管理": "Manage",
         "返回": "Back",
         "搜索记忆": "Search memory",
-        "处理任务": "Tasks",
+        "后台进度": "Activity",
         "查看处理进度和结果": "View task progress and results",
         "记录此刻": "Record a moment",
         "记录此刻  ⌥↩": "Record a moment",

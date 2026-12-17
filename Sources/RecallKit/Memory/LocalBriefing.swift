@@ -154,6 +154,7 @@ public enum LocalBriefing {
         public var until: LocalDay?
         var category: String?
         var score = 0
+        public var canonicalTopic: String { topicID ?? topicTitle ?? id }
         public var suggestedAction: String { LocalBriefing.suggestion(self) }
 
         public init(
@@ -205,6 +206,8 @@ public enum LocalBriefing {
         public var hints: [Hint] = []
         public var changes: [String] = []
         public var reviewID: UUID?
+        /// For first-screen items: how many other items of the same topic are folded away.
+        public var sameTopicExtraCount: [String: Int] = [:]
 
         public init(brief: TodayBrief, collapsedActionItems: [ResumeItem], iOweCommitments: [Commitment]) {
             self.brief = brief
@@ -236,8 +239,16 @@ public enum LocalBriefing {
             matterLimit: expandedMatterLimit
         )
         var openSeen = 0
+        var shownTopics = Set<String>()
+        var extraByTopic: [String: Int] = [:]
         let collapsed = brief.actionItems.filter { item in
             guard item.kind == .openMatter else { return true }
+            // One slot per topic on the first screen; the rest stay reachable in the full queue.
+            let topic = item.canonicalTopic
+            if !shownTopics.insert(topic).inserted {
+                extraByTopic[topic, default: 0] += 1
+                return false
+            }
             guard openSeen < max(0, collapsedMatterLimit) else { return false }
             openSeen += 1
             return true
@@ -245,6 +256,9 @@ public enum LocalBriefing {
         let iOwe = allCommitments.filter { $0.direction == .iOwe }
         var overview = TodayOverviewData(brief: brief, collapsedActionItems: collapsed, iOweCommitments: iOwe)
         overview.moment = Moment.at(calendar.component(.hour, from: now))
+        overview.sameTopicExtraCount = Dictionary(uniqueKeysWithValues: collapsed.compactMap { item in
+            extraByTopic[item.canonicalTopic].map { (item.id, $0) }
+        })
         overview.addContext(in: state, records: usableRecords, now: now, calendar: calendar)
         return overview
     }
@@ -620,16 +634,10 @@ public enum LocalBriefing {
         // Merge chronologically inside a topic. A shared screen is not a shared task.
         // Multiple explicit feature titles on one day establish independent threads.
         for (topic, events) in Dictionary(grouping: mentions.filter { $0.day >= horizon && $0.day <= today }, by: \.key) {
-            let topicFeatures = events.filter { event in
-                guard let label = event.topic, !label.isEmpty else { return false }
-                let prefix = DailyKnowledgeEngine.topicKey(label)
-                return event.feature.hasPrefix(prefix) && event.feature.count >= prefix.count + 2
-            }
-            let namedFeatures = events.filter { event in
-                event.feature.count >= 3 && event.feature != DailyKnowledgeEngine.topicKey(event.title) &&
-                event.title.range(of: "待开发|待验收|待实现|受阻|已提交|已完成|已上线|已取消", options: .regularExpression) != nil
-            }
-            let split = Set(namedFeatures.map(\.feature)).count > 1 || Set(topicFeatures.map(\.feature)).count > 1 || Dictionary(grouping: events, by: \.day).values.contains { day in
+            // A topic only splits into feature threads when one day records several independent sub-items,
+            // or an older slice still holds the user's own unresolved next step. Single-line progress across
+            // days is one thread: the newest record replaces the older slices.
+            let sameDayBranches = Dictionary(grouping: events, by: \.day).values.contains { day in
                 Set(day.filter { $0.isHighlight && !$0.isManualNote }.map(\.feature)).count > 1 ||
                 Set(day.filter { !$0.isHighlight }.map(\.feature)).count > 1
             }
@@ -641,6 +649,11 @@ public enum LocalBriefing {
                 if left.open != right.open { return left.open }
                 return left.title < right.title
             }
+            let newest = ordered.last
+            let pinnedOlderStep = newest.map { newest in
+                !newest.userLeftNextStep && events.contains { $0.userLeftNextStep && $0.open && $0.feature != newest.feature }
+            } ?? false
+            let split = sameDayBranches || pinnedOlderStep
             for mention in ordered {
                 let identity = split ? topic + "|" + mention.feature : topic
                 latest[identity] = mention
@@ -843,6 +856,10 @@ public enum LocalBriefing {
                 let rest = String(result.dropFirst((candidate + sep).count)).trimmingCharacters(in: .whitespacesAndNewlines)
                 if !rest.isEmpty { result = rest }
             }
+        }
+        for candidate in [headline, topic].compactMap({ $0 }) {
+            let trimmed = trimmingSharedPrefix(result, against: candidate)
+            if trimmed != result { return trimmed }
         }
         return result
     }

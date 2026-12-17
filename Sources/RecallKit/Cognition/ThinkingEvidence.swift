@@ -88,6 +88,20 @@ public enum ThinkingEvidence {
         })
     }
 
+    /// Words that appear in nearly every technical note and say nothing about the subject.
+    private static let commonTechnicalWords = ["大模型", "模型", "接口", "页面", "功能", "优化", "系统", "工具", "内容", "数据", "代码", "界面", "应用", "服务", "项目", "开发", "测试", "设计", "逻辑"]
+
+    /// Terms left after removing generic technical words, so they cannot match on their own.
+    static func distinctiveTerms(_ text: String) -> Set<String> {
+        var stripped = text
+        for word in commonTechnicalWords { stripped = stripped.replacingOccurrences(of: word, with: " ") }
+        return terms(stripped)
+    }
+
+    static func distinctiveOverlap(_ lhs: String, _ rhs: String) -> Int {
+        distinctiveTerms(lhs).intersection(distinctiveTerms(rhs)).count
+    }
+
     static func related(_ lhs: String, _ rhs: String) -> Bool {
         let common = terms(lhs).intersection(terms(rhs))
         return common.count >= 2 || common.contains { $0.count >= 4 }

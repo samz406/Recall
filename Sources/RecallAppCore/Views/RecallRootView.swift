@@ -63,8 +63,7 @@ package struct RecallRootView: View {
                             .labelStyle(.titleAndIcon)
                     }
                     ToolbarItem(id: "recall-tasks", placement: .automatic) {
-                        Button { model.showsTaskHistory.toggle() } label: { Label(RecallLocalization.text("处理任务"), systemImage: model.tasks.contains(where: \.isRunning) ? "clock.badge" : "clock") }
-                            .labelStyle(.titleAndIcon).help(RecallLocalization.text("查看处理进度和结果")).popover(isPresented: $model.showsTaskHistory) { RecallTaskHistory().environmentObject(model) }
+                        activityButton
                     }
                     ToolbarItem(id: "recall-trailing-inset", placement: .automatic) {
                         Color.clear.frame(width: 16, height: 12).accessibilityHidden(true)
@@ -201,6 +200,25 @@ package struct RecallRootView: View {
             #else
             activityToolbarItem
             #endif
+        }
+    }
+
+    /// Idle: a compact clock icon (tooltip and accessibility label kept). Running or failed: spell out the status.
+    @ViewBuilder private var activityButton: some View {
+        let running = model.tasks.contains(where: \.isRunning)
+        let failed = !running && model.tasks.contains { $0.state == .failed }
+        let name = RecallLocalization.text("后台进度")
+        let status = running ? name + RecallLocalization.both(" · 运行中", " · Running")
+            : failed ? name + RecallLocalization.both(" · 有失败", " · Failed") : name
+        let icon = running ? "clock.badge" : failed ? "exclamationmark.triangle" : "clock"
+        let button = Button { model.showsTaskHistory.toggle() } label: { Label(status, systemImage: icon) }
+            .help(RecallLocalization.text("查看处理进度和结果"))
+            .accessibilityLabel(status)
+            .popover(isPresented: $model.showsTaskHistory) { RecallTaskHistory().environmentObject(model) }
+        if running || failed {
+            button.labelStyle(.titleAndIcon)
+        } else {
+            button.labelStyle(.iconOnly)
         }
     }
 

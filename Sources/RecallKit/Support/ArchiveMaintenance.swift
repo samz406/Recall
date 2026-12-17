@@ -161,6 +161,7 @@ extension RecallState {
         let removed = self.captures.remove(at: index)
         self.topicRegistry.organization?.purge([id])
         self.todayDecisions = todayDecisions.filter { !$0.value.sources.contains(id) }
+        self.dismissedTodayHints = dismissedTodayHints.filter { !$0.value.sources.contains(id) }
         self.matterCorrections.removeAll { $0.evidenceIDs.contains(id) }
         // 总结正文可能包含这条记录的内容；删除来源时一并删除受影响总结，避免残留可识别文本。
         self.dailySummaries.removeAll { $0.sourceCaptureIDs.contains(id) }

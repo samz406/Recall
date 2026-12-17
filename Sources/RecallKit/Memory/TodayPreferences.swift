@@ -24,20 +24,92 @@ extension LocalBriefing.ResumeItem {
         if let topic = topicTitle, text.hasPrefix(topic) {
             let rest = text.dropFirst(topic.count).trimmingCharacters(in: CharacterSet(charactersIn: " ·:：-，"))
             if !rest.isEmpty { text = rest } else { text = compactContext }
+        } else if let topic = topicTitle {
+            text = LocalBriefing.trimmingSharedPrefix(text, against: topic)
         }
         return LocalBriefing.shortText(text)
+    }
+}
+
+extension LocalBriefing {
+    /// Drops a repeated lead-in (4+ identical leading characters) plus the connector after it,
+    /// keeping the incremental part. Never empties the text.
+    static func trimmingSharedPrefix(_ text: String, against reference: String?) -> String {
+        let body = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let reference = reference?.trimmingCharacters(in: .whitespacesAndNewlines), !reference.isEmpty else { return text }
+        let shared = zip(body, reference).prefix { $0 == $1 }.count
+        guard shared >= 4, shared < body.count else { return text }
+        let rest = String(body.dropFirst(shared))
+            .trimmingCharacters(in: CharacterSet(charactersIn: " ·:：-—，,、；;。").union(.whitespacesAndNewlines))
+        return rest.count >= 2 ? rest : text
+    }
+}
+
+/// Local, reversible "not relevant" feedback for one hint paired with one focus topic.
+/// Only a hash key, evidence IDs and a timestamp are stored; no hint or record text.
+struct TodayHintDismissal: Codable, Equatable, Sendable {
+    var sources: Set<UUID>
+    var updated: Date
+}
+
+extension LocalBriefing {
+    static func hintDismissalKey(_ hint: Hint, focus: ResumeItem?) -> String {
+        CognitionHash.sha256(hint.id + "|" + (focus?.topicHash ?? "") + "|" + hint.sources.map(\.uuidString).sorted().joined(separator: ","))
     }
 }
 
 extension FileMemoryStore {
     public func updateToday(_ item: LocalBriefing.ResumeItem, choice: TodayChoice,
                             now: Date = .now, calendar: Calendar = .current) throws {
-        let ids = Set(item.evidenceIDs)
-        guard item.kind == .openMatter || item.kind == .waitingOnOthers,
-              !ids.isEmpty, ids.isSubset(of: Set(EvidenceAccess.records(state).map(\.id))) else {
+        let live = Set(EvidenceAccess.records(state).map(\.id))
+        var decisions = state.todayDecisions
+        guard Self.applyToday(item, choice: choice, to: &decisions, live: live, now: now, calendar: calendar) else {
             throw CocoaError(.fileNoSuchFile)
         }
+        state.todayDecisions = decisions
+        try persistReviewState(invalidateAnalysis: false)
+    }
+
+    /// Applies one choice to many items with a single write. Returns how many items changed.
+    @discardableResult
+    public func updateToday(_ items: [LocalBriefing.ResumeItem], choice: TodayChoice,
+                            now: Date = .now, calendar: Calendar = .current) throws -> Int {
+        let live = Set(EvidenceAccess.records(state).map(\.id))
         var decisions = state.todayDecisions
+        let changed = items.filter { Self.applyToday($0, choice: choice, to: &decisions, live: live, now: now, calendar: calendar) }.count
+        guard changed > 0 else { throw CocoaError(.fileNoSuchFile) }
+        state.todayDecisions = decisions
+        try persistReviewState(invalidateAnalysis: false)
+        return changed
+    }
+
+    /// Stops following every listed "worth checking" item in one write.
+    @discardableResult
+    public func dismissTodayChecks(_ items: [LocalBriefing.ResumeItem], now: Date = .now, calendar: Calendar = .current) throws -> Int {
+        try updateToday(items, choice: .dropped, now: now, calendar: calendar)
+    }
+
+    @discardableResult
+    public func restoreTodayChecks(_ items: [LocalBriefing.ResumeItem], now: Date = .now, calendar: Calendar = .current) throws -> Int {
+        try updateToday(items, choice: .restore, now: now, calendar: calendar)
+    }
+
+    public func dismissTodayHint(_ hint: LocalBriefing.Hint, focus: LocalBriefing.ResumeItem?, now: Date = .now) throws {
+        let ids = Set(hint.sources)
+        guard ids.isSubset(of: Set(EvidenceAccess.records(state).map(\.id))) else { throw CocoaError(.fileNoSuchFile) }
+        state.dismissedTodayHints[LocalBriefing.hintDismissalKey(hint, focus: focus)] = TodayHintDismissal(sources: ids, updated: now)
+        try persistReviewState(invalidateAnalysis: false)
+    }
+
+    public func restoreTodayHint(_ hint: LocalBriefing.Hint, focus: LocalBriefing.ResumeItem?) throws {
+        state.dismissedTodayHints[LocalBriefing.hintDismissalKey(hint, focus: focus)] = nil
+        try persistReviewState(invalidateAnalysis: false)
+    }
+
+    private static func applyToday(_ item: LocalBriefing.ResumeItem, choice: TodayChoice, to decisions: inout [String: TodayDecision],
+                                   live: Set<UUID>, now: Date, calendar: Calendar) -> Bool {
+        let ids = Set(item.evidenceIDs)
+        guard item.kind == .openMatter || item.kind == .waitingOnOthers, !ids.isEmpty, ids.isSubset(of: live) else { return false }
         let key = item.decisionKey
         var decision = decisions[key] ?? TodayDecision(sources: ids, topicHash: item.topicHash, updated: now)
         decision.updated = now
@@ -55,8 +127,7 @@ extension FileMemoryStore {
             }
         }
         decisions[key] = decision.vote == nil && decision.disposition == nil ? nil : decision
-        state.todayDecisions = decisions
-        try persistReviewState(invalidateAnalysis: false)
+        return true
     }
 }
 
@@ -77,6 +148,8 @@ extension LocalBriefing.ResumeItem {
                 !sentence.isEmpty && sentence != nextAction && sentence != topicTitle &&
                 !["新增行数", "SQLite dylib", "目标版本警告", "构建警告未"].contains(where: sentence.contains)
             }
-        return cleaned.first ?? LocalBriefing.shortText(title)
+        let first = cleaned.first ?? LocalBriefing.shortText(title)
+        let trimmed = LocalBriefing.trimmingSharedPrefix(first, against: topicTitle)
+        return trimmed == first ? LocalBriefing.trimmingSharedPrefix(first, against: title) : trimmed
     }
 }

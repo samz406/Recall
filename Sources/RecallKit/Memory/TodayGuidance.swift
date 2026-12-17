@@ -189,7 +189,19 @@ extension LocalBriefing.TodayOverviewData {
                    !row.title.contains("失败"), info.status != "blocked" { return false }
                 return ["completed", "progressed", "inProgress", "blocked"].contains(info.status)
             }
-            for row in entries.filter({ $0.knowledge?.status == "completed" }) + entries.filter({ $0.knowledge?.status != "completed" }) {
+            // Finished work always reads as a result. Open work already on the left is not repeated on the right.
+            let visible = collapsedActionItems.filter { $0.kind == .openMatter }
+            func repeatsVisibleItem(_ row: DailySummaryItem) -> Bool {
+                let name = DailyKnowledgeEngine.topicKey(row.title)
+                guard !name.isEmpty else { return false }
+                return visible.contains { item in
+                    let sameTopic = row.knowledge?.topicID.map { item.topicID?.hasSuffix($0.uuidString) == true } == true ||
+                        (row.knowledge?.topic).map { !$0.isEmpty && DailyKnowledgeEngine.topicKey($0) == DailyKnowledgeEngine.topicKey(item.topicTitle ?? "") } == true
+                    let other = DailyKnowledgeEngine.topicKey(item.title)
+                    return sameTopic && !other.isEmpty && (name == other || name.contains(other) || other.contains(name))
+                }
+            }
+            for row in entries.filter({ $0.knowledge?.status == "completed" }) + entries.filter({ $0.knowledge?.status != "completed" && !repeatsVisibleItem($0) }) {
                 let title = LocalBriefing.shortText(row.title)
                 guard seen.insert(DailyKnowledgeEngine.topicKey(row.knowledge?.topic ?? title)).inserted else { continue }
                 changes.append(title)
@@ -216,6 +228,9 @@ extension LocalBriefing.TodayOverviewData {
                 text: RecallLocalization.both("\(names) 都有「\(stage.title)」的记录。", "\(names) share the stage “\(stage.title)”. ") + question, sources: Array(sources.prefix(3))))
             break
         }
+        defer {
+            hints.removeAll { state.dismissedTodayHints[LocalBriefing.hintDismissalKey($0, focus: brief.actionItems.first)] != nil }
+        }
         guard state.cognition.settings.isRunningAllowed, !state.cognition.settings.disabledKinds.contains(.bridge),
               let focus = brief.actionItems.first else { return }
         let text = [focus.topicTitle ?? "", focus.title, focus.fullDetail].joined(separator: " ")
@@ -224,7 +239,8 @@ extension LocalBriefing.TodayOverviewData {
             guard stance.day.date < today, stance.supersededBy == nil,
                   stance.kind == .principle || state.cognition.analysis.permits(stance),
                   !stance.evidence.isEmpty, Set(stance.originSummaryIDs).isSubset(of: summaries),
-                  ThinkingEvidence.acceptable(stance.statement), ThinkingEvidence.related(stance.statement, text),
+                  ThinkingEvidence.acceptable(stance.statement),
+                  anchoredToFocus(stance, focus: focus, text: text),
                   stance.evidence.allSatisfy({ ev in
                       guard let record = live[ev.captureID], ev.recordedAt < today, !focus.evidenceIDs.contains(ev.captureID),
                             state.cognition.analysis.labels[ThinkingAnalysis.key(ev)]?.personal != false,
@@ -238,5 +254,17 @@ extension LocalBriefing.TodayOverviewData {
                 sources: stance.evidence.map(\.captureID)))
             break
         }
+    }
+}
+
+extension LocalBriefing.TodayOverviewData {
+    /// A past thought is only offered when it is about the focus topic itself, or shares at least two
+    /// distinctive domain words with it. Generic technical words never count.
+    fileprivate func anchoredToFocus(_ stance: StanceSnapshot, focus: LocalBriefing.ResumeItem, text: String) -> Bool {
+        let label = DailyKnowledgeEngine.topicKey(stance.subjectLabel)
+        let names = [focus.topicTitle, focus.title].compactMap { $0 }.map(DailyKnowledgeEngine.topicKey).filter { !$0.isEmpty }
+        if ThinkingEvidence.distinctiveTerms(stance.subjectLabel).count > 0, label.count >= 2,
+           names.contains(where: { $0.contains(label) || label.contains($0) }) { return true }
+        return ThinkingEvidence.distinctiveOverlap(stance.statement, text) >= 2
     }
 }
