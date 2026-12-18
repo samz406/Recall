@@ -195,7 +195,7 @@ struct DailyReviewContentView: View {
         for section in DailySummarySection.displaySections {
             let rows = rowsBySection[section] ?? []
             if section == .progress {
-                let split = DailyReviewPresentation.splittingUnresolved(rows)
+                let split = DailyReviewPresentation.splittingUnresolved(rows.map { DailyReviewPresentation.resolvingStatus($0, in: model.state) })
                 groups.append(DisplayGroup(id: "progress", section: .progress, title: sectionTitle(.progress),
                     systemImage: section.systemImage, isWarning: false, rows: split.progress))
                 groups.append(DisplayGroup(id: "unresolved", section: .progress, title: RecallLocalization.text("尚未解决"),
@@ -222,7 +222,12 @@ struct DailyReviewContentView: View {
         }.accessibilityAddTraits(.isHeader)
     }
 
-    private func itemRow(_ item: DailySummaryItem, highlighted: AttributedString?, liveSourceCount: Int) -> some View {
+    private func itemRow(_ original: DailySummaryItem, highlighted: AttributedString?, liveSourceCount: Int) -> some View {
+        // The badge shows the status the user would call true: a manual "done" wins over the model's guess.
+        let manual = DailyReviewPresentation.manualCompletions(for: original, in: model.state)
+        let item = DailyReviewPresentation.resolvingStatus(original, in: model.state)
+        let isProgress = original.section.canonical == .progress
+        let canMarkDone = isProgress && manual.isEmpty && original.knowledge?.status != "completed"
         let action = DailyReviewPresentation.action(for: item, in: summary)
         let reminder = action.flatMap { DailyReviewPresentation.reminder(for: $0, item: item, in: model.state) }
         let topicName = item.knowledge?.topic?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -249,7 +254,9 @@ struct DailyReviewContentView: View {
             onOpenTopic: { model.destination = .topic($0) },
             onInspectEvidence: { inspectingEvidence = $0 },
             onFeedback: { model.summaryFeedbackTarget = .daily(summary, item: item) },
-            onExcludeSources: { kind in pendingCorrection = (item.evidenceIDs, kind) }
+            onExcludeSources: { kind in pendingCorrection = (item.evidenceIDs, kind) },
+            onMarkDone: canMarkDone ? { model.markDailyItemDone(item) } : nil,
+            onUndoDone: isProgress && !manual.isEmpty ? { model.undoDailyItemDone(manual) } : nil
         )
     }
 }
@@ -344,6 +351,10 @@ private struct DailySummaryItemRow: View {
     let onInspectEvidence: (DailyEvidenceInspection) -> Void
     let onFeedback: () -> Void
     let onExcludeSources: (MatterCorrectionKind) -> Void
+    /// nil when the item cannot be marked done here: it is already done, or it is an action (which has its own button).
+    var onMarkDone: (() -> Void)? = nil
+    /// Set when the user marked this item done by hand, so the same menu can take it back.
+    var onUndoDone: (() -> Void)? = nil
     @State private var isHovered = false
 
     var body: some View {
@@ -443,6 +454,13 @@ private struct DailySummaryItemRow: View {
 
     private var correctionMenu: some View {
         Menu {
+            if let onMarkDone {
+                Button(RecallLocalization.both("标记为已完成", "Mark as done"), action: onMarkDone)
+            }
+            if let onUndoDone {
+                Button(RecallLocalization.both("改回未完成", "Mark as not done"), action: onUndoDone)
+            }
+            if onMarkDone != nil || onUndoDone != nil { Divider() }
             Button(RecallLocalization.both("纠偏这条内容…", "Feedback on this item…"), action: onFeedback)
             if liveSourceCount > 0 {
                 Button(RecallLocalization.both("查看来源与原话", "View sources and quotes")) {

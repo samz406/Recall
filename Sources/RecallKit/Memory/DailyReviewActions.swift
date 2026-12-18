@@ -7,6 +7,28 @@ public enum DailyReviewPresentation {
             .folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
             .filter { $0.isLetter || $0.isNumber }
     }
+    /// The user's own "mark done" corrections that cover this item. Newest last.
+    public static func manualCompletions(for item: DailySummaryItem, in state: RecallState) -> [MatterCorrection] {
+        let sources = Set(item.evidenceIDs)
+        guard !sources.isEmpty else { return [] }
+        return state.matterCorrections.filter {
+            $0.kind == .completed && !$0.isTopicCompletion && !sources.isDisjoint(with: $0.evidenceIDs)
+        }
+    }
+    /// What the page shows. A manual completion overrides the model's status for a progress item, so the
+    /// badge, the "unresolved" group and the weekly review all read the same answer. Actions already
+    /// have their own completion flow and are left alone.
+    public static func effectiveStatus(of item: DailySummaryItem, in state: RecallState) -> String? {
+        if item.section.canonical == .progress, !manualCompletions(for: item, in: state).isEmpty { return "completed" }
+        return item.knowledge?.status
+    }
+    /// Same item with its displayed status resolved. Only the status changes; the stored review is untouched.
+    public static func resolvingStatus(_ item: DailySummaryItem, in state: RecallState) -> DailySummaryItem {
+        guard let status = effectiveStatus(of: item, in: state), status != item.knowledge?.status else { return item }
+        var copy = item
+        copy.knowledge?.status = status
+        return copy
+    }
     /// A progress item the day's own record marks as blocked is an unresolved problem, not a result.
     /// This is a display split only: the stored section stays `progress`, so saved reviews, topics and
     /// reminders are unchanged and the split can be removed without a migration.

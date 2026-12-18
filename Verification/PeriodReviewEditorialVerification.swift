@@ -81,6 +81,50 @@ enum PeriodReviewEditorialVerification {
         try check(blocked.section == .progress && DailyReviewPresentation.isUnresolved(blocked), "拆分不应改动存储的栏目")
     }
 
+    /// A manual "done" is a status overlay: the page, the unresolved group and the weekly review agree, it
+    /// can be taken back, and it never queues the day for regeneration.
+    private static func verifyManualCompletion() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let storage = try RecallStorage(rootURL: root)
+        let store = try FileMemoryStore(storage: storage, deferMaintenance: true, credentials: InMemoryCredentialStore())
+        var draft = await store.snapshot()
+        add(-1, "网关巡检", "网关巡检持续失败", "巡检任务持续失败，尚无修复结果。", "blocked", to: &draft)
+        add(-1, "反馈学习", "赞踩接入反馈学习链路", "赞踩已接入来源重排。", "inProgress", to: &draft)
+        for capture in draft.captures { try await store.addCapture(capture) }
+        try await store.upsertDailySummary(draft.dailySummaries[0])
+        let state = await store.snapshot()
+        let summary = state.dailySummaries[0]
+        let items = DailyReviewPresentation.items(in: summary, state: state)
+        let blocked = items.first { $0.title.contains("网关") }!
+        let running = items.first { $0.title.contains("赞踩") }!
+
+        try check(DailyReviewPresentation.effectiveStatus(of: blocked, in: state) == "blocked", "没有人工标记时状态被改动")
+        try check(DailyReviewPresentation.splittingUnresolved(items).unresolved.count == 1, "受阻条目没有进入未解决分组")
+
+        let attemptedBefore = state.hasAttemptedDailyReview(on: summary.day)
+        try await store.saveMatterCorrection(MatterCorrection(evidenceIDs: blocked.evidenceIDs, kind: .completed))
+        let after = await store.snapshot()
+        let shown = DailyReviewPresentation.items(in: after.dailySummaries[0], state: after)
+        let resolved = shown.map { DailyReviewPresentation.resolvingStatus($0, in: after) }
+        try check(resolved.first { $0.title.contains("网关") }?.knowledge?.status == "completed", "标记完成后状态没有变化")
+        try check(resolved.first { $0.title.contains("赞踩") }?.knowledge?.status == "inProgress", "标记一条影响了其他条目")
+        try check(DailyReviewPresentation.splittingUnresolved(resolved).unresolved.isEmpty, "标记完成后仍留在未解决分组")
+        try check(after.dailySummaries[0].items.first { $0.title.contains("网关") }?.knowledge?.status == "blocked",
+                  "标记完成不应改写已保存的回顾")
+        try check(after.hasAttemptedDailyReview(on: summary.day) == attemptedBefore, "标记完成不应改变当天回顾的生成记录")
+
+        let manual = DailyReviewPresentation.manualCompletions(for: blocked, in: after)
+        try check(manual.count == 1 && DailyReviewPresentation.manualCompletions(for: running, in: after).isEmpty,
+                  "人工完成记录没有按来源准确定位")
+        for correction in manual { try await store.removeMatterCorrection(id: correction.id) }
+        let undone = await store.snapshot()
+        try check(DailyReviewPresentation.effectiveStatus(of: blocked, in: undone) == "blocked"
+                  && DailyReviewPresentation.splittingUnresolved(
+                    DailyReviewPresentation.items(in: undone.dailySummaries[0], state: undone)).unresolved.count == 1,
+                  "改回未完成后状态没有恢复")
+    }
+
     static func run() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -140,6 +184,7 @@ enum PeriodReviewEditorialVerification {
         let keptReport = kept.draft.weeklyReport(period: period, template: template, scope: ReviewScope(), in: alone)
         try check(keptReport.items.contains { $0.title.contains("消歧尚未确认") }, "没有后期结果时，旧快照被误删")
         try verifyUnresolvedSplit()
+        try await verifyManualCompletion()
         print("PASS: weekly editorial keeps unresolved problems open, leads with delivery and folds stale snapshots")
     }
 }

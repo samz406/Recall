@@ -306,10 +306,13 @@ extension RecallState {
                                 mandatoryWithdrawals: withdrawn.mandatory)
     }
 
+    /// `keepingDailyReviewText` is for a status-only change such as "mark done": the saved daily review text
+    /// stays, while every report built on top of it is dropped so it is rebuilt with the new status.
     mutating func invalidateMemoryOutputs(sourceIDs: Set<UUID>, preservingDailyReviews: Bool = false,
+                                          keepingDailyReviewText: Bool = false,
                                           mandatoryWithdrawals: Set<UUID> = []) {
         guard !sourceIDs.isEmpty else { return }
-        if !preservingDailyReviews {
+        if !preservingDailyReviews && !keepingDailyReviewText {
             dailyReviewCheckpoints.removeAll { !Set($0.sourceVersions.keys).isDisjoint(with: sourceIDs) }
             dailySummaries.removeAll { !Set($0.sourceCaptureIDs).isDisjoint(with: sourceIDs) }
         }

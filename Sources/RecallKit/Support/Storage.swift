@@ -965,8 +965,12 @@ public actor FileMemoryStore {
         if correction.kind == .notMine || correction.kind == .inaccurate {
             state.topicRegistry.organization?.purge(Set(correction.evidenceIDs))
         }
-        invalidateMemoryOutputs(sourceIDs: Set(correction.evidenceIDs))
-        if !affectedDays.isEmpty {
+        // Marking a result done only changes a status overlay. The saved daily review stays valid, so it is
+        // kept (and its day is neither treated as unattempted nor queued for regeneration). Everything built
+        // on top of it, such as weekly reviews and topic reviews, is still invalidated and rebuilt.
+        // Excluding or disputing a source changes the evidence itself, so those still drop the review.
+        state.invalidateMemoryOutputs(sourceIDs: Set(correction.evidenceIDs), keepingDailyReviewText: correction.kind == .completed)
+        if !affectedDays.isEmpty, correction.kind != .completed {
             state.dailyReviewAttemptedDays.removeAll { affectedDays.contains(calendar.startOfDay(for: $0)) }
             for day in affectedDays {
                 state.dailyReviewScheduledRefreshTriggers.removeValue(forKey: RecallState.dailyReviewDayKey(for: day, calendar: calendar))
@@ -1013,8 +1017,10 @@ public actor FileMemoryStore {
             try persistReviewState()
             return
         }
-        let sourceIDs = Set(state.matterCorrections.filter { $0.id == id }.flatMap(\.evidenceIDs))
-        invalidateMemoryOutputs(sourceIDs: sourceIDs)
+        let removed = state.matterCorrections.filter { $0.id == id }
+        let sourceIDs = Set(removed.flatMap(\.evidenceIDs))
+        // Taking back a "done" mark is also a status-only change: keep the saved daily review text.
+        state.invalidateMemoryOutputs(sourceIDs: sourceIDs, keepingDailyReviewText: !removed.isEmpty && removed.allSatisfy { $0.kind == .completed })
         state.matterCorrections.removeAll { $0.id == id }
         state.conversationSummary = nil
         state.conversationSummaryCoveredMessageCount = 0

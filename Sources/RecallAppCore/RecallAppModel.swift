@@ -1127,11 +1127,31 @@ package final class RecallAppModel: ObservableObject {
                     } else {
                         noticeMessage = RecallLocalization.both("已更正；当天暂无其他可整理记录，原始记录仍然保留。", "Corrected. No other records remain for that day; originals are kept.")
                     }
+                } else if correction.kind == .completed {
+                    noticeMessage = RecallLocalization.both("已标记为完成。", "Marked as done.")
                 } else {
                     noticeMessage = "已更正；原始记录仍然保留。"
                 }
             } catch { recordError(error, source: "Memory", message: "保存纠错失败") }
         }
+    }
+
+    /// Marks one daily-review result as done. It reuses the source-level "done" correction, so the weekly
+    /// review, reminders and the Today overview agree with the page. Nothing is regenerated.
+    func markDailyItemDone(_ item: DailySummaryItem) {
+        let live = Set(state.captures.map(\.id))
+        let sources = item.evidenceIDs.filter(live.contains)
+        guard !sources.isEmpty else {
+            noticeMessage = RecallLocalization.both("来源记录已变化，无法标记。", "The source records changed, so this cannot be marked.")
+            return
+        }
+        correctMatter(MatterCorrection(evidenceIDs: sources, kind: .completed))
+    }
+
+    /// Takes back a manual "done". Several corrections can cover one item, so all of them are removed.
+    func undoDailyItemDone(_ corrections: [MatterCorrection]) {
+        for correction in corrections { removeMatterCorrection(correction.id) }
+        noticeMessage = RecallLocalization.both("已改回未完成。", "Marked as not done.")
     }
 
     package func removeMatterCorrection(_ id: UUID) {
