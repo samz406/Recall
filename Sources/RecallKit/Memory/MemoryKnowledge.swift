@@ -792,13 +792,18 @@ public struct MemoryKnowledgeEngine: Sendable {
 
     public func files(in state: RecallState) -> [MatterFile]? {
         guard state.memoryKnowledge.updatedAt != nil,
-              state.memoryKnowledge.organizationVersion == Self.organizationVersion,
-              state.memoryKnowledge.dailyFingerprint == DailyKnowledgeEngine().fingerprint(in: state.correctedForAnalysis()),
-              state.memoryKnowledge.sourceVersions == Dictionary(uniqueKeysWithValues: state.correctedForAnalysis().captures.filter {
-                  !state.privacy.excludedBundleIdentifiers.contains($0.sourceBundleIdentifier ?? "")
-              }.map {
-                  ($0.id.uuidString, Self.version(of: $0, corrections: state.matterCorrections))
-              }) else { return nil }
+              state.memoryKnowledge.organizationVersion == Self.organizationVersion else { return nil }
+        if let storedStamp = state.memoryKnowledge.ledgerInputStamp {
+            guard storedStamp == Self.inputStamp(for: state) else { return nil }
+        } else {
+            let safe = state.correctedForAnalysis()
+            guard state.memoryKnowledge.dailyFingerprint == DailyKnowledgeEngine().fingerprint(in: safe),
+                  state.memoryKnowledge.sourceVersions == Dictionary(uniqueKeysWithValues: safe.captures.filter {
+                      !state.privacy.excludedBundleIdentifiers.contains($0.sourceBundleIdentifier ?? "")
+                  }.map {
+                      ($0.id.uuidString, Self.version(of: $0, corrections: state.matterCorrections))
+                  }) else { return nil }
+        }
         let groups = Dictionary(grouping: state.memoryKnowledge.claims.filter { $0.kind == .event && $0.usable() }, by: \.subjectID)
         var files: [MatterFile] = []
         for (key, claims) in groups {

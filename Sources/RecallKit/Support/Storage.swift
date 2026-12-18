@@ -1325,7 +1325,7 @@ public actor FileMemoryStore {
 
         state.topicGroups = remainingGroups + [resolvedGroup]
         invalidateGroupedReports(Set(uniqueMembers + Array(supersededIDs) + [resolvedGroup.id]))
-        do { try persist() } catch { state = before; throw error }
+        do { try persistReviewState() } catch { state = before; throw error }
         return (state.applyingTopicCompletion(to: mergedFile), state, backupPending)
     }
     /// 写入主题别名（旧键 → 规范键）。合并主题时自动调用，也用于迁移。
@@ -1584,7 +1584,7 @@ public actor FileMemoryStore {
             state.topicRegistry = registry
         }
         invalidateGroupedReports(Set(group.memberIDs + [id]))
-        do { try persist() } catch { state = before; throw error }
+        do { try persistReviewState() } catch { state = before; throw error }
     }
     private func invalidateGroupedReports(_ ids: Set<String>) {
         for i in state.weeklyReports.indices where state.weeklyReports[i].items.contains(where: { ids.contains($0.id) }) { state.weeklyReports[i].invalidate() }

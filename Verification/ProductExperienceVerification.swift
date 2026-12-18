@@ -9,6 +9,7 @@ enum ProductExperienceVerification {
         try monthlyCalendar()
         try groupingAndClusters()
         try await mergeLifecycle()
+        try await mergeLargeArchivePerformance()
         try await searchLifecycle()
         try await dailyVersionsAndActions()
         try legacyDecoding()
@@ -143,6 +144,33 @@ enum ProductExperienceVerification {
         let afterUndoChain = await store.snapshot()
         try expect(afterUndoChain.topicGroups.isEmpty && MatterMemoryEngine().files(in: afterUndoChain).count == 3,
                    "拆分追加合并后的主题应完整恢复 3 个独立主题并清理对应别名")
+    }
+    static func mergeLargeArchivePerformance() async throws {
+        let f = try StartupLoadingVerification.fixture(count: 2_500)
+        defer { try? FileManager.default.removeItem(at: f.storage.rootURL) }
+        let store = try verificationStore(storage: f.storage, deferMaintenance: true)
+        let a = try note("Atlas 合并性能甲")
+        let b = try note("Atlas 合并性能乙")
+        try await store.addCapture(a)
+        try await store.addCapture(b)
+        try await store.organizeMemory(force: true)
+        let before = await store.snapshot()
+        let targets = MatterMemoryEngine().files(in: before).filter { $0.title == "Atlas 合并性能甲" || $0.title == "Atlas 合并性能乙" }
+        try expect(targets.count == 2, "大档案合并性能测试缺少目标主题")
+        let revBefore = await store.captureContentRevision()
+        let group = MemoryTopicGroup(title: "Atlas 合并性能总览", memberIDs: targets.map(\.id))
+        let clock = ContinuousClock()
+        let mergeStart = clock.now
+        let saved = try await store.saveTopicGroup(group)
+        let mergeElapsed = mergeStart.duration(to: clock.now)
+        let undoStart = clock.now
+        try await store.undoTopicGroup(saved.file.id)
+        let undoElapsed = undoStart.duration(to: clock.now)
+        let revAfter = await store.captureContentRevision()
+        try expect(revAfter == revBefore, "合并或撤销主题不应改写原始截图修订号")
+        try expect(mergeElapsed < .seconds(2), "大档案合并主题耗时过长：\(mergeElapsed)")
+        try expect(undoElapsed < .seconds(2), "大档案撤销合并耗时过长：\(undoElapsed)")
+        print("PERF: merge topic on 2502 synthetic records \(mergeElapsed); undo \(undoElapsed)")
     }
     static func searchLifecycle() async throws {
         let source = try note("Atlas 账单验收")

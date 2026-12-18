@@ -120,7 +120,10 @@ extension TopicRegistry {
     public func kind(for file: MatterFile) -> TopicKind {
         organization?.kinds[canonicalID(file.id)] ?? TopicKind.infer(file.title)
     }
-    public func dismissed(_ key: String) -> Bool { organization?.dismissed.contains(CognitionHash.sha256(key)) == true }
+    public func dismissed(_ key: String) -> Bool {
+        guard let dismissed = organization?.dismissed, !dismissed.isEmpty else { return false }
+        return dismissed.contains(CognitionHash.sha256(key))
+    }
     public var hasDismissals: Bool { organization?.dismissed.isEmpty == false }
     public func helpful(_ key: String) -> Bool { organization?.helpful.contains(CognitionHash.sha256(key)) == true }
     public func wasMoved(_ event: MatterEvent) -> Bool { organization?.routes[event.routingKey] != nil }

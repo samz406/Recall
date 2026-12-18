@@ -2721,9 +2721,10 @@ struct TopicDetailOverlay: View {
     @EnvironmentObject private var model: RecallAppModel
     let topicID: String
 
-    private var panelHeight: CGFloat {
-        let count = model.matterFiles.first(where: { $0.id == topicID })?.events.count ?? 2
-        return min(680, max(480, 400 + CGFloat(min(count, 4)) * 64))
+    private func panelHeight(for containerHeight: CGFloat) -> CGFloat {
+        let maxAvailable = max(480, containerHeight - 72)
+        let desired = max(680, containerHeight * 0.84)
+        return min(860, min(maxAvailable, desired))
     }
 
     private func close() {
@@ -2741,18 +2742,24 @@ struct TopicDetailOverlay: View {
             .contentShape(Rectangle())
             .onTapGesture(perform: close)
 
-            TopicDetailView(topicID: topicID, onDismiss: close)
-                .frame(width: 760, height: panelHeight)
-                .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 16, style: .continuous)
-                        .stroke(Color.white.opacity(0.08), lineWidth: 1)
-                )
-                .background {
-                    RoundedRectangle(cornerRadius: 16, style: .continuous)
-                        .fill(RecallPalette.background)
-                        .shadow(color: Color.black.opacity(0.55), radius: 36, y: 18)
-                }
+            GeometryReader { proxy in
+                TopicDetailView(topicID: topicID, onDismiss: close)
+                    .frame(
+                        width: min(780, max(640, proxy.size.width - 72)),
+                        height: panelHeight(for: proxy.size.height)
+                    )
+                    .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            .stroke(Color.white.opacity(0.08), lineWidth: 1)
+                    )
+                    .background {
+                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            .fill(RecallPalette.background)
+                            .shadow(color: Color.black.opacity(0.55), radius: 36, y: 18)
+                    }
+                    .frame(width: proxy.size.width, height: proxy.size.height)
+            }
         }
     }
 }

@@ -313,6 +313,18 @@ public struct MatterMemoryEngine: Sendable {
     func observedFiles(in state: RecallState, calendar: Calendar = .current) -> [MatterFile] {
         let safe = state.correctedForAnalysis()
         let captured = Dictionary(uniqueKeysWithValues: state.captures.map { ($0.id, $0) })
+        var correctionsByCapture: [UUID: [MatterCorrection]] = [:]
+        for correction in state.matterCorrections where !correction.isTopicCompletion {
+            for id in correction.evidenceIDs {
+                correctionsByCapture[id, default: []].append(correction)
+            }
+        }
+        var episodeNameByCapture: [UUID: String] = [:]
+        for episode in safe.episodes {
+            for id in episode.evidenceIDs where episodeNameByCapture[id] == nil {
+                episodeNameByCapture[id] = episode.projectName
+            }
+        }
         var groups: [String: [MatterEvent]] = [:]
         var names: [String: String] = [:]
         var seen: Set<String> = []
@@ -320,7 +332,7 @@ public struct MatterMemoryEngine: Sendable {
         // Apply the same exclusions and corrections as automatically extracted evidence.
         for record in safe.captures {
             guard record.textOrigin == .userInput, let note = record.manualMatter, note.isValid else { continue }
-            let corrections = state.matterCorrections.filter { !$0.isTopicCompletion && $0.evidenceIDs.contains(record.id) }
+            let corrections = correctionsByCapture[record.id] ?? []
             let renamed = corrections.last { $0.kind == .separate && !$0.text.isEmpty }
             let title = renamed?.text ?? note.title
             let key = (renamed == nil ? "topic:" : "user:") + MatterEvidence.key(title)
@@ -340,8 +352,8 @@ public struct MatterMemoryEngine: Sendable {
         for record in safe.captures where record.memoryDirective == nil {
                 let id = record.id
                 if record.manualMatter != nil && record.textOrigin == .userInput { continue }
-                let proposed = safe.episodes.first { $0.evidenceIDs.contains(id) }?.projectName ?? record.windowTitle ?? ""
-                let corrections = state.matterCorrections.filter { !$0.isTopicCompletion && $0.evidenceIDs.contains(id) }
+                let proposed = episodeNameByCapture[id] ?? record.windowTitle ?? ""
+                let corrections = correctionsByCapture[id] ?? []
                 let separated = corrections.last { $0.kind == .separate && !$0.text.isEmpty }
                 if let understood = record.understanding {
                     for fact in understood.facts where fact.isPersonalEvent {

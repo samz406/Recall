@@ -743,6 +743,9 @@ struct TopicMergeSheet: View {
 
     let partnerID: String?
     @State private var projectFilter: UUID?
+    @State private var rankedCandidates: [(file: MatterFile, reason: String)] = []
+    @State private var rankedAnchorID: String?
+    @State private var rankedMattersRevision: UInt64 = .max
 
     init(initialMemberID: String? = nil, partnerID: String? = nil) {
         self.initialMemberID = initialMemberID
@@ -754,13 +757,23 @@ struct TopicMergeSheet: View {
         model.matterFiles.first { $0.id == initialMemberID } ?? picked.first
     }
 
+    private func refreshRankedCandidates(force: Bool = false) {
+        guard !saving else { return }
+        let nextAnchor = anchor
+        let nextAnchorID = nextAnchor?.id
+        guard force || rankedAnchorID != nextAnchorID || rankedMattersRevision != model.mattersRevision else { return }
+        rankedAnchorID = nextAnchorID
+        rankedMattersRevision = model.mattersRevision
+        if let nextAnchor {
+            let links = TopicMatch.links(for: nextAnchor, files: model.matterFiles, state: model.state, includeUnrelated: true)
+            rankedCandidates = [(nextAnchor, "当前主题")] + links.map { ($0.file, $0.reason) }
+        } else {
+            rankedCandidates = model.matterFiles.map { ($0, "") }
+        }
+    }
+
     private var candidates: [(file: MatterFile, reason: String)] {
-        let all: [(file: MatterFile, reason: String)]
-        if let anchor {
-            let links = TopicMatch.links(for: anchor, files: model.matterFiles, state: model.state, includeUnrelated: true)
-            all = [(anchor, "当前主题")] + links.map { ($0.file, $0.reason) }
-        } else { all = model.matterFiles.map { ($0, "") } }
-        return all.filter { item in
+        rankedCandidates.filter { item in
             let topic = model.state.topicRegistry.resolvedTopic(for: item.file)
             guard projectFilter == nil || projectFilter == topic?.parentID else { return false }
             return search.isEmpty || item.file.title.localizedCaseInsensitiveContains(search) ||
@@ -836,9 +849,26 @@ struct TopicMergeSheet: View {
             HStack {
                 Text("已选 \(selected.count) 个主题").font(.caption)
                 Spacer(); Button(RecallLocalization.text("取消")) { dismiss() }.disabled(saving)
-                Button(RecallLocalization.text("合并主题")) {
+                Button {
                     saving = true
-                    Task { if await model.mergeTopics(title: title, members: selected) { dismiss() } else { error = "未能合并：工作与个人生活主题不能混并，或列表已更新。"; }; saving = false }
+                    error = nil
+                    Task {
+                        if await model.mergeTopics(title: title, members: selected) {
+                            dismiss()
+                        } else {
+                            error = "未能合并：工作与个人生活主题不能混并，或列表已更新。"
+                            saving = false
+                        }
+                    }
+                } label: {
+                    if saving {
+                        HStack(spacing: 6) {
+                            ProgressView().controlSize(.small)
+                            Text(RecallLocalization.both("合并中…", "Merging…"))
+                        }
+                    } else {
+                        Text(RecallLocalization.text("合并主题"))
+                    }
                 }.buttonStyle(.borderedProminent).disabled(saving || model.isMergingTopics || selected.count < 2 || title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
         }.padding(24).frame(width: 660, height: 600).interactiveDismissDisabled(saving)
@@ -849,6 +879,13 @@ struct TopicMergeSheet: View {
                 if let partnerID { selected.insert(partnerID) }
                 if title.isEmpty { title = file.title }
             }
+            refreshRankedCandidates(force: true)
+        }
+        .onChange(of: selected) { _, _ in
+            refreshRankedCandidates()
+        }
+        .onChange(of: model.mattersRevision) { _, _ in
+            refreshRankedCandidates()
         }
     }
 }
