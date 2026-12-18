@@ -85,6 +85,8 @@ struct DailySummariesView: View {
     @State private var managing: DailySummary?
     @State private var internalConfirmingRegeneration = false
     @State private var visibleCount = 30
+    /// The reading pane grows with the window. The cap keeps a line short enough to read.
+    private static let readingMaxWidth: CGFloat = 1000
 
     private var selectedIDBinding: Binding<UUID?> { externalSelectedID ?? $internalSelectedID }
     private var selectedDateBinding: Binding<Date> { externalSelectedDate ?? $internalSelectedDate }
@@ -186,7 +188,7 @@ struct DailySummariesView: View {
                                     }
                                 }.frame(maxWidth: .infinity, minHeight: 360).recallSurface()
                             }
-                        }.frame(maxWidth: 720, alignment: .leading)
+                        }.frame(maxWidth: Self.readingMaxWidth, alignment: .leading)
                             .frame(maxWidth: .infinity, alignment: .leading).padding(.bottom, 24)
                     }
                     .clipped()
@@ -220,7 +222,9 @@ struct DailySummariesView: View {
 
     private func dateList(snapshot: ReviewPresentationCache.DailyListSnapshot, selectedID: UUID?) -> some View {
         let summaries = snapshot.summaries
-        return ScrollView {
+        // The list still scrolls, but only the reading pane shows a scroll bar. Two bars side by side
+        // read as a rendering glitch.
+        return ScrollView(showsIndicators: false) {
             LazyVStack(alignment: .leading, spacing: 8) {
                 Text(RecallLocalization.both("已保存 \(summaries.count) 天", "\(summaries.count) days saved"))
                     .font(RecallTypography.annotation)
@@ -239,7 +243,6 @@ struct DailySummariesView: View {
             }
         }
         .clipped()
-        .background(RecallThinScrollerConfigurator())
     }
 
     private func select(_ id: UUID, in snapshot: ReviewPresentationCache.DailyListSnapshot) {
