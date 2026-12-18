@@ -407,6 +407,16 @@ public struct WeeklyReport: Codable, Identifiable, Equatable, Sendable {
                 }
             }
         }
+        // One checklist for every conclusion that still needs a hands-on check, titles only.
+        var pending: [String] = []
+        for row in digest where row.item.interpretation?.needsAcceptance == true && !row.isSourceOnly {
+            if !pending.contains(row.title) { pending.append(row.title) }
+        }
+        if !pending.isEmpty {
+            lines += ["## " + RecallLocalization.both("待验收清单", "Pending acceptance"), ""]
+            lines += pending.map { "- [ ] " + $0 }
+            lines.append("")
+        }
         if !deferredReferenceRows.isEmpty {
             lines += ["## " + RecallLocalization.both("留存的资料与参考", "Saved References & Notes"), ""]
             for row in deferredReferenceRows {

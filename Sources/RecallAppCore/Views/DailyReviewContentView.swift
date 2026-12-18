@@ -24,7 +24,7 @@ struct DailyReviewContentView: View {
     @State private var inspectingEvidence: DailyEvidenceInspection?
     /// Direct daily reviews already cap featured highlights at 7; only collapse
     /// unusually long legacy or edited sections so overview items stay visible.
-    @State private var expandedSections: Set<DailySummarySection> = []
+    @State private var expandedGroups: Set<String> = []
     static let visiblePerSection = 7
 
     var body: some View {
@@ -45,11 +45,12 @@ struct DailyReviewContentView: View {
                     .font(.caption).foregroundStyle(RecallPalette.secondary)
             }
             if !prepared.hasRows && completed.isEmpty { Text(RecallLocalization.text("这一天暂无可以可靠整理的内容，原始记录仍可在时间线查看。")) }
-            ForEach(DailySummarySection.displaySections) { section in
-                if let sectionRows = prepared.rowsBySection[section], !sectionRows.isEmpty {
+            ForEach(displayGroups(prepared.rowsBySection)) { group in
+                let sectionRows = group.rows
+                if !sectionRows.isEmpty {
                     VStack(alignment: .leading, spacing: 14) {
-                        sectionHeading(section, count: sectionRows.count)
-                        let expanded = expandedSections.contains(section)
+                        sectionHeading(group, count: sectionRows.count)
+                        let expanded = expandedGroups.contains(group.id)
                         let visible = expanded ? sectionRows : Array(sectionRows.prefix(Self.visiblePerSection))
                         VStack(alignment: .leading, spacing: 16) {
                             // A hairline between items gives the eye a stopping point;
@@ -64,10 +65,10 @@ struct DailyReviewContentView: View {
                             }
                             if sectionRows.count > Self.visiblePerSection {
                                 let remaining = sectionRows.count - Self.visiblePerSection
-                                let sectionName = sectionTitle(section)
+                                let sectionName = group.title
                                 Button {
                                     withAnimation(.easeInOut(duration: 0.16)) {
-                                        if expanded { expandedSections.remove(section) } else { expandedSections.insert(section) }
+                                        if expanded { expandedGroups.remove(group.id) } else { expandedGroups.insert(group.id) }
                                     }
                                 } label: {
                                     Label(
@@ -175,15 +176,43 @@ struct DailyReviewContentView: View {
         }
     }
 
+    /// A display group is a stored section, except that blocked progress rows form their own group.
+    private struct DisplayGroup: Identifiable {
+        let id: String
+        let section: DailySummarySection
+        let title: String
+        let systemImage: String
+        let isWarning: Bool
+        let rows: [DailySummaryItem]
+    }
+
     private func sectionTitle(_ section: DailySummarySection) -> String {
         RecallLocalization.text(section == .progress ? "主线进展" : (section == .insights ? "值得留意" : "接下来要处理"))
     }
 
-    private func sectionHeading(_ section: DailySummarySection, count: Int) -> some View {
+    private func displayGroups(_ rowsBySection: [DailySummarySection: [DailySummaryItem]]) -> [DisplayGroup] {
+        var groups: [DisplayGroup] = []
+        for section in DailySummarySection.displaySections {
+            let rows = rowsBySection[section] ?? []
+            if section == .progress {
+                let split = DailyReviewPresentation.splittingUnresolved(rows)
+                groups.append(DisplayGroup(id: "progress", section: .progress, title: sectionTitle(.progress),
+                    systemImage: section.systemImage, isWarning: false, rows: split.progress))
+                groups.append(DisplayGroup(id: "unresolved", section: .progress, title: RecallLocalization.text("尚未解决"),
+                    systemImage: "exclamationmark.circle", isWarning: true, rows: split.unresolved))
+            } else {
+                groups.append(DisplayGroup(id: section.rawValue, section: section, title: sectionTitle(section),
+                    systemImage: section.systemImage, isWarning: section == .actions, rows: rows))
+            }
+        }
+        return groups
+    }
+
+    private func sectionHeading(_ group: DisplayGroup, count: Int) -> some View {
         HStack(spacing: 8) {
-            Image(systemName: section.systemImage).font(.system(size: 16, weight: .medium))
-                .foregroundStyle(section == .actions ? RecallPalette.warning : RecallPalette.accent).frame(width: 18)
-            Text(sectionTitle(section))
+            Image(systemName: group.systemImage).font(.system(size: 16, weight: .medium))
+                .foregroundStyle(group.isWarning ? RecallPalette.warning : RecallPalette.accent).frame(width: 18)
+            Text(group.title)
                 .font(.system(size: 16.5, weight: .semibold)).foregroundStyle(RecallPalette.text)
             if count > 1 {
                 Text(RecallLocalization.both("\(count) 项", "\(count)"))

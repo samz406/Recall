@@ -7,6 +7,16 @@ public enum DailyReviewPresentation {
             .folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
             .filter { $0.isLetter || $0.isNumber }
     }
+    /// A progress item the day's own record marks as blocked is an unresolved problem, not a result.
+    /// This is a display split only: the stored section stays `progress`, so saved reviews, topics and
+    /// reminders are unchanged and the split can be removed without a migration.
+    public static func isUnresolved(_ item: DailySummaryItem) -> Bool {
+        item.section.canonical == .progress && item.knowledge?.status == "blocked"
+    }
+    /// Splits the progress rows into results and unresolved problems, keeping their order.
+    public static func splittingUnresolved(_ rows: [DailySummaryItem]) -> (progress: [DailySummaryItem], unresolved: [DailySummaryItem]) {
+        (rows.filter { !isUnresolved($0) }, rows.filter(isUnresolved))
+    }
     public static func action(for item: DailySummaryItem, in summary: DailySummary) -> DailySummaryTodo? {
         if let id = item.actionCandidateID, let action = summary.todos.first(where: { $0.id == id }) { return action }
         let matches = summary.todos.filter { !key(item.title).isEmpty && key($0.title) == key(item.title) }

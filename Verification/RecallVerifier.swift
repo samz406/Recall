@@ -16,6 +16,7 @@ struct RecallVerifier {
             }
             if CommandLine.arguments.suffix(2).elementsEqual(["--only", "period-review"]) {
                 try await PeriodIntelligenceVerification.run()
+                try await PeriodReviewEditorialVerification.run()
                 try PeriodReviewPresentationVerification.run()
                 try await PeriodReviewDeletionVerification.run()
                 try await PeriodReviewCoverageVerification.run()
@@ -25,6 +26,7 @@ struct RecallVerifier {
                 return
             }
             try await PeriodIntelligenceVerification.run()
+            try await PeriodReviewEditorialVerification.run()
             try await TodayGuidanceVerification.run()
             try SQLiteIntelligenceIndexVerification.run()
             try await SQLiteAuthoritativeStoreVerification.run()

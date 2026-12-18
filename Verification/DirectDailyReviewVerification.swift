@@ -227,7 +227,7 @@ enum DirectDailyReviewVerification {
         }
     }
     private actor CompletenessModel: LLMResponding {
-        enum Mode { case ledger, onlyAction, empty, updatedCedar, providerCapacity }
+        enum Mode { case ledger, onlyAction, empty, updatedCedar, providerCapacity, renamedTopic }
         static let cedarUpdate = "Cedar 验收的部署后验证已经完成，所有合成用例已通过。"
         static let records = [
             (topic: "Nova 导出", quote: "Nova 导出已合并，批量写入的回归用例已经通过。", section: "progress", status: "completed"),
@@ -253,7 +253,7 @@ enum DirectDailyReviewVerification {
                     "explicitCommitment": record.section == "actions", "condition": NSNull(),
                     "evidence": [["id": document["id"]!, "quote": record.quote]]]
             }
-            let onlyAction = mode == .onlyAction || mode == .updatedCedar
+            let onlyAction = mode == .onlyAction || mode == .updatedCedar || mode == .renamedTopic
             let action = rows.first { ($0["section"] as? String) == "actions" }
             var items = mode == .empty ? [] : (action ?? (onlyAction ? nil : rows.first)).map { [$0] } ?? []
             var ledger = onlyAction || mode == .empty ? [] : rows
@@ -262,6 +262,12 @@ enum DirectDailyReviewVerification {
                 invalid["title"] = "无依据的合成进展"
                 invalid["evidence"] = [["id": docs[0]["id"]!, "quote": "原始材料中不存在的文字"]]
                 ledger.append(invalid)
+            }
+            if mode == .renamedTopic, let doc = docs.first(where: { ($0["text"] as! String).contains(Self.records[0].quote) }) {
+                items.append(["section": "progress", "title": "批量导出能力已合并", "detail": Self.records[0].quote,
+                    "topic": "批量导出能力", "kind": "matter", "owner": "user", "status": "completed",
+                    "explicitCommitment": false, "condition": NSNull(),
+                    "evidence": [["id": doc["id"]!, "quote": Self.records[0].quote]]])
             }
             if mode == .updatedCedar, let doc = docs.first(where: { ($0["text"] as! String).contains(Self.cedarUpdate) }) {
                 items.append(["section": "progress", "title": "Cedar 部署验收已完成", "detail": Self.cedarUpdate,
@@ -374,6 +380,21 @@ enum DirectDailyReviewVerification {
             responder: CompletenessModel(.onlyAction)).summary
         try expect(unverifiable.items.map(\.section) == [.actions] && unverifiable.modelCoverage?.isPartial == true,
             "恢复沿用了未能完整核对引文的历史条目，或把未确认材料算成已覆盖")
+        try await renamedTopicDoesNotResurrectOldSnapshot()
+    }
+    /// 模型把同一批来源换了主题名与标题重新归纳时，历史里的旧条目不能被当成“缺失”再恢复成并列的一条。
+    private static func renamedTopicDoesNotResurrectOldSnapshot() async throws {
+        let fixture = try await completenessFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.storage.rootURL) }
+        let day = fixture.records[0].createdAt
+        let old = try await fixture.store.generateDirectDailyReview(day: day, period: fixture.period,
+            responder: CompletenessModel(.ledger)).summary
+        try await fixture.store.upsertDailySummary(old)
+        let renamed = try await fixture.store.generateDirectDailyReview(day: day, period: fixture.period,
+            responder: CompletenessModel(.renamedTopic)).summary
+        let nova = renamed.items.filter { $0.section == .progress && $0.evidenceIDs.contains(fixture.records[0].id) }
+        try expect(nova.count == 1 && nova.first?.title.contains("批量导出") == true,
+            "同一来源换了主题名后，旧版进展被恢复成并列的第二条")
     }
     private static func ledgerSurvivesProviderCapacityFallback() async throws {
         let fixture = try await completenessFixture(long: true)

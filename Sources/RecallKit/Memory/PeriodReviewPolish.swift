@@ -195,7 +195,8 @@ extension PeriodReviewFromDaily {
                 return draft
             }
             mergedItems.append(Draft.Item(section: item.section, title: item.title, detail: item.detail, evidence: combinedEvidence,
-                                          feature: sources.count == 1 ? sources.first?.feature : nil))
+                                          feature: sources.count == 1 ? sources.first?.feature : nil,
+                                          acceptancePending: sources.contains { $0.acceptancePending == true } ? true : nil))
         }
 
         // Strict lossless contract: every Stage-1 item index must be accounted for.

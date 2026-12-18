@@ -25,6 +25,9 @@ public struct PeriodInterpretation: Codable, Hashable, Sendable {
     var topic: String? = nil
     var featureID: String? = nil
     var matchedGoal: Bool? = nil
+    /// Set locally when the conclusion itself says a hands-on check is still outstanding. The report
+    /// collects these into one checklist instead of leaving the same caveat on every item.
+    var needsAcceptance: Bool? = nil
 }
 
 extension ReviewPeriod {
@@ -92,6 +95,11 @@ extension PeriodReviewFromDaily {
         cues.contains { text.localizedCaseInsensitiveContains($0) }
     }
 
+    private static let unresolvedProblemCues = [
+        "持续失败", "持续超时", "连接超时", "无法产出", "无法归因", "无法恢复", "尚无修复", "尚未修复", "未见修复",
+        "尚未定位", "未定位", "没有原因定位", "未能定位", "仍无法", "没有修复结果", "尚无修复结果"
+    ]
+
     private static func stateFor(_ row: Row) -> Interpretation.State {
         let text = row.title + " " + row.detail
         if row.status == "cancelled" || contains(text, ["已取消该事项", "决定取消计划", "放弃该方案"]) { return .cancelled }
@@ -100,6 +108,9 @@ extension PeriodReviewFromDaily {
         if row.status == "blocked" { return .blocked }
         if row.status == "completed" { return .completed }
         if contains(text, ["受阻", "仍阻塞", "阻碍上线", "授权过期", "无法发布", "依赖未解除"]) { return .blocked }
+        // A concrete unresolved problem stays in "open" even when its status field is unknown.
+        // A later fix in the same text ("已修复") means the problem is no longer open.
+        if contains(text, Self.unresolvedProblemCues), !contains(text, ["已修复", "已解决", "已恢复"]) { return .blocked }
         if contains(text, ["尚未合并", "尚未推送", "尚未部署", "尚未发布", "仍未完成", "尚未实现", "仍需处理"]) { return .unfinished }
         if ["inProgress", "progressed"].contains(row.status) { return .advancing }
         if contains(text, ["未单独确认", "缺少回执", "缺少提交回执", "尚无回执", "没有后续提交回执", "未见回执", "没有完成证据", "没有后续记录", "暂无记录", "未见结果", "不确定是否", "缺少证据"]) { return .unconfirmed }
@@ -124,6 +135,15 @@ extension PeriodReviewFromDaily {
             of: #"[，。；](?:完整实现结果未单独确认|没有后续故障闭环|暂不能视为已通过原型验收|没有后续提交回执|也没有后续故障闭环|暂无更多记录|尚未记录落实行动|尚未形成专项实践记录|尚未证明已在项目中实践|没有后续实践记录|尚无后续记录|尚未记录具体行动)[。]?$"#,
             with: "。", options: .regularExpression)
         return shorter.count >= 12 && ReviewDigest.readable(shorter) ? shorter : detail
+    }
+
+    private static let acceptanceCues = ["待实机验收", "待点按验收", "待人工验收", "尚未验收", "待验收", "未完成验收", "仍需实机验证", "待新构建安装后确认"]
+
+    /// True when the text names an outstanding acceptance step. Text that also reports a passed
+    /// acceptance, or that negates the cue, does not count.
+    static func needsAcceptance(_ text: String) -> Bool {
+        guard contains(text, acceptanceCues) else { return false }
+        return !contains(text, ["验收通过", "已通过验收", "已完成验收", "无需验收"])
     }
 
     private static func rationale(_ text: String) -> String? {
@@ -196,6 +216,49 @@ extension PeriodReviewFromDaily {
             var item = group[target]
             item.evidence = group.flatMap(\.evidence)
             return [item]
+        }
+        return result
+    }
+
+    /// A stale "unconfirmed" or "unfinished" progress snapshot of a topic is folded into a strictly
+    /// later completed or advancing item of the same topic. Without this, an old "not yet verified"
+    /// line stays beside the later result and the review contradicts itself. The proof list is a
+    /// union, so nothing is lost. Same-day items and different topics are never merged.
+    static func foldingStaleSnapshots(_ draft: Draft, prepared: Prepared) -> Draft {
+        let index = FeatureIndex(prepared)
+        func topicKey(_ item: Draft.Item) -> String? {
+            let rows = index.owned(item)
+            guard !rows.isEmpty else { return nil }
+            let keys = Set(rows.map { row -> String in
+                if let id = prepared.entries[row.id]?.knowledge.topicID { return "id:" + id.uuidString }
+                return "key:" + DailyKnowledgeEngine.topicKey(row.topic ?? "")
+            })
+            guard keys.count == 1, let key = keys.first, key != "key:" else { return nil }
+            return key
+        }
+        func lastRow(_ item: Draft.Item) -> Row? { index.owned(item).last }
+        var absorbed: [Int: [Draft.Evidence]] = [:], dropped = Set<Int>()
+        for (i, old) in draft.items.enumerated() where old.section == "progress" {
+            guard let key = topicKey(old), let oldLast = lastRow(old),
+                  [.unconfirmed, .unfinished].contains(stateFor(oldLast)) else { continue }
+            let target = draft.items.indices.filter { j in
+                guard j != i, !dropped.contains(j), draft.items[j].section == "progress",
+                      topicKey(draft.items[j]) == key, let last = lastRow(draft.items[j]) else { return false }
+                return last.date > oldLast.date && [.completed, .advancing].contains(stateFor(last))
+            }.max { (lastRow(draft.items[$0])?.date ?? "") < (lastRow(draft.items[$1])?.date ?? "") }
+            guard let target else { continue }
+            absorbed[target, default: []] += old.evidence
+            dropped.insert(i)
+        }
+        guard !dropped.isEmpty else { return draft }
+        var result = draft
+        result.items = draft.items.enumerated().compactMap { i, item in
+            if dropped.contains(i) { return nil }
+            guard let extra = absorbed[i] else { return item }
+            var merged = item
+            var seen = Set(item.evidence.map { $0.id + "\u{1}" + $0.quote })
+            merged.evidence += extra.filter { seen.insert($0.id + "\u{1}" + $0.quote).inserted }
+            return merged
         }
         return result
     }
@@ -352,14 +415,19 @@ extension PeriodReviewFromDaily {
                                      reason: reason, priority: score, project: projects.count == 1 ? projects.first : nil,
                                      topic: topics.count == 1 ? topics.first : nil,
                                      featureID: index.key(item).map { CognitionHash.sha256($0) },
-                                     matchedGoal: goalMatch))
+                                     matchedGoal: goalMatch,
+                                     needsAcceptance: item.acceptancePending == true || Self.needsAcceptance(item.title + " " + item.detail) ? true : nil))
             output.items.append(item)
         }
         if refresh {
             var primary = output
             var seen = Set<String>()
+            // Delivered results lead the headline. A blocker or environment fault must not outrank them
+            // just because it spans several days or carries the "blocked" bonus.
+            func headlineRank(_ i: Int) -> Int { output.items[i].section == "progress" ? 0 : 1 }
             primary.items = output.items.indices.sorted {
-                annotations[$0].priority == annotations[$1].priority ? $0 < $1 : annotations[$0].priority > annotations[$1].priority
+                if headlineRank($0) != headlineRank($1) { return headlineRank($0) < headlineRank($1) }
+                return annotations[$0].priority == annotations[$1].priority ? $0 < $1 : annotations[$0].priority > annotations[$1].priority
             }.compactMap { i in
                 guard annotations[i].role != .routine, annotations[i].state != .closed,
                       !owned(output.items[i]).isEmpty else { return nil }
