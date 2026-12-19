@@ -143,6 +143,7 @@ package final class RecallAppModel: ObservableObject {
     @Published var pendingEvidenceURL: URL?
     @Published var showsOnboarding = false
     @Published package var showsTextEntry = false
+    @Published var showsHistoricalRecordSheet = false
     @Published var showsThoughtComposer = false
     @Published var openThinkingTabRequested = false
     @Published var isRunningCognition = false

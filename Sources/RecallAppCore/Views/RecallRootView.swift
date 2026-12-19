@@ -51,6 +51,7 @@ package struct RecallRootView: View {
                                 Button(RecallLocalization.both("记录：", "Record: ") + target.appName) { model.record(rule: rule, targetOverride: target) }.disabled(model.isRecording || model.state.privacy.screenCapturePaused)
                             }
                             Button(RecallLocalization.both("写一条记录", "Write a record")) { model.showsTextEntry = true }
+                            Button(RecallLocalization.both("补记历史时间的记录…", "Backdate a record…")) { model.showsHistoricalRecordSheet = true }
                             Button(RecallLocalization.both("记下一个想法 / 问题…", "Record a thought or question…")) { model.showsThoughtComposer = true }
                             Button(RecallLocalization.both("保存剪贴板文字", "Save clipboard text")) { model.saveClipboard() }
                             Button(RecallLocalization.both("导入文件…", "Import files…")) { importFilesPanel() }
@@ -103,6 +104,9 @@ package struct RecallRootView: View {
         .sheet(isPresented: $model.showsOnboarding) { FirstMomentView().environmentObject(model) }
         .sheet(isPresented: $model.showsMeetingPanel) { MeetingMomentsSheet().environmentObject(model) }
         .sheet(isPresented: $model.showsTextEntry) { TextEvidenceEntrySheet().environmentObject(model) }
+        .sheet(isPresented: $model.showsHistoricalRecordSheet) {
+            ManualMatterSheet { await model.saveManualMatter($0) }
+        }
         .sheet(isPresented: $model.showsThoughtComposer) { ThoughtComposerSheet().environmentObject(model) }
         .onChange(of: model.navigationRevision) { _, _ in
             let target = model.destination

@@ -117,6 +117,11 @@ extension MatterEvent {
 
 extension TopicRegistry {
     public func pinned(_ id: String) -> Bool { organization?.pins.contains(canonicalID(id)) == true }
+    public mutating func setPinned(_ id: String, _ enabled: Bool) {
+        var prefs = organization ?? TopicOrganization()
+        if enabled { prefs.pins.insert(canonicalID(id)) } else { prefs.pins.remove(canonicalID(id)) }
+        organization = prefs
+    }
     public func kind(for file: MatterFile) -> TopicKind {
         organization?.kinds[canonicalID(file.id)] ?? TopicKind.infer(file.title)
     }

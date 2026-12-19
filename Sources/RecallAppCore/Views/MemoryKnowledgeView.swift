@@ -949,6 +949,36 @@ struct MemoryOrganizationSettings: View {
             RecallSwitchRow(title: "保留我明确要求记住的内容", detail: "只整理已保存的文本。截图与文本按记录管理中的期限清理；你明确要求记住的必要文字单独保留，直到停用、删除或关闭此项。应用关闭时，到期清理在下次启动后执行。", isOn: Binding(get: { model.state.memoryKnowledgeSettings.retainExplicitMemories }, set: { value in
                 var settings = model.state.memoryKnowledgeSettings; settings.retainExplicitMemories = value; model.updateMemorySettings(settings)
             }))
+            SettingsDivider()
+            RecallSwitchRow(
+                title: RecallLocalization.text("显示历史经验提示"),
+                detail: RecallLocalization.both("开启后，在主题详情中匹配已完成的相关历史主题作为参考，可随时关闭或忽略单条提示。", "When enabled, surfaces relevant past completed topics as optional references inside topic details."),
+                isOn: Binding(
+                    get: { model.state.experienceHintsEnabled },
+                    set: { model.setExperienceHints($0) }
+                )
+            )
+            SettingsDivider()
+            SettingsRow(
+                title: RecallLocalization.text("更新记忆"),
+                detail: RecallLocalization.both("手动触发一次本地记录与主题整理，不会自动外发数据。", "Manually refresh local memory organization.")
+            ) {
+                Button(RecallLocalization.both("立即更新", "Update now")) { model.organizeMemoryNow() }
+                    .settingsSecondaryButton()
+                    .disabled(model.isBuildingMatters || model.isOrganizingMemory)
+            }
+            if model.state.topicRegistry.hasDismissals {
+                SettingsDivider()
+                SettingsRow(
+                    title: RecallLocalization.both("项目归组建议", "Project grouping suggestions"),
+                    detail: RecallLocalization.both("重新显示此前已忽略的项目归组建议。", "Restore previously dismissed project grouping suggestions.")
+                ) {
+                    Button(RecallLocalization.both("恢复显示", "Restore")) {
+                        Task { await model.editTopics(.resetSuggestions) }
+                    }
+                    .settingsSecondaryButton()
+                }
+            }
         }.toggleStyle(.switch).controlSize(.small)
     }
 }
@@ -974,52 +1004,176 @@ private struct MemoryOrganizationDetails: View {
 struct MemoryReferenceBrowser: View {
     @EnvironmentObject private var model: RecallAppModel
     @Environment(\.dismiss) private var dismiss
+    var embedded: Bool = false
+    var onPromoted: (() -> Void)? = nil
     @State private var query = ""
     @State private var limit = 20
     @State private var selected: MemoryClaim?
-    var body: some View {
+
+    private var content: some View {
         let rows = model.state.memoryKnowledge.claims.filter { claim in
             claim.kind == .reference && claim.usable() && (query.isEmpty || (claim.title + claim.content).localizedCaseInsensitiveContains(query))
         }
-        VStack(alignment: .leading, spacing: 18) {
-            HStack { Text(RecallLocalization.text("资料与线索")).font(.title2.bold()); Spacer(); Button(RecallLocalization.text("完成")) { dismiss() } }
-            Text(RecallLocalization.text("回看保存过的内容。资料中的观点和他人的话不会作为你的个人偏好。"))
-                .foregroundStyle(RecallPalette.secondary)
-            TextField(RecallLocalization.text("搜索保存的内容"), text: $query).textFieldStyle(.roundedBorder)
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 14) {
-                    if rows.isEmpty { Text(RecallLocalization.text("暂时没有匹配的资料，可以在时间线查看原始记录。")).foregroundStyle(RecallPalette.secondary) }
-                    ForEach(Array(rows.prefix(limit))) { claim in
-                        VStack(alignment: .leading, spacing: 8) {
-                            Text(claim.title).font(.headline)
-                            if claim.title != claim.content { Text(claim.content).lineLimit(5) }
-                            HStack(spacing: 10) {
-                                Button(RecallLocalization.text("查看原始来源")) { selected = claim }
-                                Button(RecallLocalization.both("转为跟进主题", "Track as topic")) {
-                                    Task {
-                                        if await model.promoteReferenceToTopic(claim) {
-                                            dismiss()
-                                        }
-                                    }
-                                }
-                                .buttonStyle(.bordered)
-                                .controlSize(.small)
-                            }
-                        }.padding(18).frame(maxWidth: .infinity, alignment: .leading)
-                            .background(RecallPalette.surface, in: RoundedRectangle(cornerRadius: 12))
-                    }
-                    if rows.count > limit { Button(RecallLocalization.text("再显示 20 条")) { limit += 20 } }
+        return VStack(alignment: .leading, spacing: 14) {
+            if !embedded {
+                HStack {
+                    Text(RecallLocalization.text("资料与线索")).font(.title2.bold())
+                    Spacer()
+                    Button(RecallLocalization.text("完成")) { dismiss() }
                 }
             }
-        }.padding(28).frame(width: 720, height: 600).onChange(of: query) { _, _ in limit = 20 }
-            .sheet(item: $selected) { claim in
-                RecallSourcesView(
-                    title: claim.title,
-                    ids: claim.sourceIDs,
-                    quotes: claim.evidence.map(\.quote),
-                    context: [claim.title, claim.content].joined(separator: " ")
-                ).environmentObject(model)
+            HStack(alignment: .center, spacing: 12) {
+                Text(RecallLocalization.text("回看保存过的内容。资料中的观点和他人的话不会作为你的个人偏好。"))
+                    .font(.callout)
+                    .foregroundStyle(RecallPalette.secondary)
+                Spacer(minLength: 8)
+                HStack(spacing: 6) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 12))
+                        .foregroundStyle(RecallPalette.secondary)
+                    TextField(RecallLocalization.text("搜索保存的内容"), text: $query)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 13))
+                    if !query.isEmpty {
+                        Button { query = "" } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.system(size: 12))
+                                .foregroundStyle(RecallPalette.secondary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .frame(maxWidth: 280)
+                .background(RecallPalette.surface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(RecallPalette.border, lineWidth: 1))
             }
+
+            LazyVStack(alignment: .leading, spacing: 10) {
+                if rows.isEmpty {
+                    Text(RecallLocalization.text("暂时没有匹配的资料，可以在时间线查看原始记录。"))
+                        .foregroundStyle(RecallPalette.secondary)
+                        .padding(.vertical, 12)
+                }
+                ForEach(Array(rows.prefix(limit))) { claim in
+                    ReferenceClaimCard(
+                        claim: claim,
+                        onInspect: { selected = claim },
+                        onPromote: {
+                            Task {
+                                if await model.promoteReferenceToTopic(claim) {
+                                    if embedded {
+                                        onPromoted?()
+                                    } else {
+                                        dismiss()
+                                    }
+                                }
+                            }
+                        }
+                    )
+                }
+                if rows.count > limit {
+                    Button(RecallLocalization.text("再显示 20 条")) { limit += 20 }
+                        .buttonStyle(.plain)
+                        .font(.callout.weight(.medium))
+                        .foregroundStyle(RecallPalette.accent)
+                        .padding(.top, 4)
+                }
+            }
+        }
+        .onChange(of: query) { _, _ in limit = 20 }
+        .sheet(item: $selected) { claim in
+            RecallSourcesView(
+                title: claim.title,
+                ids: claim.sourceIDs,
+                quotes: claim.evidence.map(\.quote),
+                context: [claim.title, claim.content].joined(separator: " ")
+            ).environmentObject(model)
+        }
+    }
+
+    var body: some View {
+        if embedded {
+            ScrollView {
+                content
+                    .padding(24)
+                    .frame(maxWidth: 960, alignment: .leading)
+                    .frame(maxWidth: .infinity)
+            }
+            .clipped()
+        } else {
+            ScrollView {
+                content
+                    .padding(28)
+            }
+            .frame(width: 720, height: 600)
+        }
+    }
+}
+
+private struct ReferenceClaimCard: View {
+    let claim: MemoryClaim
+    let onInspect: () -> Void
+    let onPromote: () -> Void
+    @State private var isHovered = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(claim.title)
+                .font(.system(size: 14.5, weight: .semibold))
+                .foregroundStyle(RecallPalette.text)
+                .fixedSize(horizontal: false, vertical: true)
+            if claim.title != claim.content {
+                Text(claim.content)
+                    .font(.system(size: 13.5))
+                    .foregroundStyle(RecallPalette.text.opacity(0.88))
+                    .lineSpacing(3.5)
+                    .lineLimit(5)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            HStack(spacing: 12) {
+                Button(action: onInspect) {
+                    HStack(spacing: 4) {
+                        Text(RecallLocalization.text("查看原始来源"))
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 9.5, weight: .semibold))
+                    }
+                    .font(RecallTypography.annotation.weight(.medium))
+                    .foregroundStyle(RecallPalette.secondary)
+                }
+                .buttonStyle(.plain)
+
+                Spacer(minLength: 8)
+
+                Button(action: onPromote) {
+                    Label(RecallLocalization.both("转为跟进主题", "Track as topic"), systemImage: "arrow.up.right.square")
+                        .font(RecallTypography.annotation.weight(.medium))
+                        .foregroundStyle(RecallPalette.accent)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(RecallPalette.selected.opacity(0.7), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .opacity(isHovered ? 1 : 0)
+                .animation(.easeOut(duration: 0.14), value: isHovered)
+                .help(RecallLocalization.both("将这条资料提升为跟进中的主题", "Promote this reference into an active topic"))
+            }
+            .padding(.top, 2)
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RecallPalette.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .stroke(isHovered ? RecallPalette.border.opacity(1.2) : RecallPalette.border.opacity(0.65), lineWidth: 1)
+        )
+        .contentShape(Rectangle())
+        .onHover { isHovered = $0 }
+        .contextMenu {
+            Button(RecallLocalization.text("查看原始来源"), action: onInspect)
+            Button(RecallLocalization.both("转为跟进主题", "Track as topic"), action: onPromote)
+        }
     }
 }
 

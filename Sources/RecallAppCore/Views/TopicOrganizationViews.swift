@@ -75,64 +75,192 @@ struct TopicMoveSheet: View {
     @EnvironmentObject private var model: RecallAppModel
     @Environment(\.dismiss) private var dismiss
     let file: MatterFile
-    @State private var selected = Set<UUID>()
+    let event: MatterEvent
     @State private var target = ""
-    @State private var remember = false
     @State private var saving = false
     @State private var failed = false
-    private var chosen: [MatterEvent] { file.events.filter { selected.contains($0.id) } }
+    @FocusState private var fieldFocused: Bool
+
     private var name: String { target.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var canSubmit: Bool { name.count >= 2 && name.count <= 80 && name != file.title }
+
+    private var candidateTopics: [MatterFile] {
+        let others = model.matterFiles.filter { $0.id != file.id && !$0.id.hasPrefix("group:") }
+        guard !name.isEmpty else { return others }
+        return others.filter { candidate in
+            if candidate.title.localizedCaseInsensitiveContains(name) { return true }
+            let aliases = model.state.topicRegistry.resolvedTopic(for: candidate)?.aliases ?? []
+            return aliases.contains { $0.localizedCaseInsensitiveContains(name) }
+        }
+    }
+
+    private var hasExactExistingMatch: Bool {
+        let others = model.matterFiles.filter { $0.id != file.id && !$0.id.hasPrefix("group:") }
+        return others.contains { $0.title.compare(name, options: [.caseInsensitive, .diacriticInsensitive]) == .orderedSame }
+    }
 
     private func apply(_ change: TopicEdit) {
+        guard !saving else { return }
         saving = true
+        failed = false
         Task {
             if await model.editTopics(change) { dismiss() } else { failed = true }
             saving = false
         }
     }
 
+    private func submitMove() {
+        guard canSubmit else { return }
+        apply(.move(file, [event.id], name, false))
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text("从「\(file.title)」拆分或移动记录").font(.title2.bold())
-            Text("只调整所选记录的归属，同一来源里的其他记录保持原样。").foregroundStyle(.secondary)
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 14) {
-                    ForEach(file.events.reversed()) { event in
-                        Toggle(isOn: Binding(get: { selected.contains(event.id) }, set: { on in
-                            if on { selected.insert(event.id) } else { selected.remove(event.id) }
-                        })) {
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text(event.date.formatted(date: .abbreviated, time: .shortened) + " · " + event.topicStage)
-                                    .font(.caption).foregroundStyle(.secondary)
-                                Text(event.detail).textSelection(.enabled)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(RecallLocalization.both("移动这条记录", "Move this record"))
+                    .font(.title2.bold())
+                Text(RecallLocalization.both("从「\(file.title)」移到其他主题，原始记录和其他条目保持原样。",
+                                             "Move out of “\(file.title)” without affecting source records or other entries."))
+                    .font(.callout)
+                    .foregroundStyle(RecallPalette.secondary)
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text(event.date.formatted(date: .abbreviated, time: .shortened))
+                    .font(.caption)
+                    .foregroundStyle(RecallPalette.secondary)
+                Text(event.detail)
+                    .font(.callout)
+                    .lineLimit(3)
+                    .textSelection(.enabled)
+            }
+            .padding(12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(RecallPalette.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(RecallPalette.border, lineWidth: 1))
+
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 7) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(RecallPalette.secondary)
+                    TextField(
+                        RecallLocalization.both("搜索已有主题，或输入新主题名…", "Search existing topics or type a new name…"),
+                        text: $target
+                    )
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 13.5))
+                    .focused($fieldFocused)
+                    .onSubmit(submitMove)
+                    if !target.isEmpty {
+                        Button { target = "" } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.system(size: 12))
+                                .foregroundStyle(RecallPalette.secondary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .background(RecallPalette.surface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .stroke(fieldFocused ? RecallPalette.accent : RecallPalette.border, lineWidth: 1)
+                )
+
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 2) {
+                        if canSubmit && !hasExactExistingMatch {
+                            Button(action: submitMove) {
+                                HStack(spacing: 8) {
+                                    Image(systemName: "plus.circle.fill")
+                                        .foregroundStyle(RecallPalette.accent)
+                                    Text(RecallLocalization.both("新建主题「\(name)」并移入", "Create “\(name)” and move here"))
+                                        .font(.system(size: 13, weight: .medium))
+                                        .foregroundStyle(RecallPalette.accent)
+                                        .lineLimit(1)
+                                    Spacer()
+                                }
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 8)
+                                .background(RecallPalette.selected.opacity(0.65), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                        }
+
+                        if candidateTopics.isEmpty && !canSubmit {
+                            Text(RecallLocalization.both("没有匹配的已有主题，输入至少 2 个字即可新建主题。",
+                                                         "No matching topics. Type at least 2 characters to create a new one."))
+                                .font(.caption)
+                                .foregroundStyle(RecallPalette.secondary)
+                                .padding(10)
+                        } else {
+                            ForEach(candidateTopics.prefix(40)) { other in
+                                let isSelected = other.title == name
+                                Button {
+                                    target = other.title
+                                } label: {
+                                    HStack(spacing: 8) {
+                                        Text(other.title)
+                                            .font(.system(size: 13, weight: isSelected ? .semibold : .regular))
+                                            .foregroundStyle(isSelected ? RecallPalette.accent : RecallPalette.text)
+                                            .lineLimit(1)
+                                        Spacer(minLength: 8)
+                                        if isSelected {
+                                            Image(systemName: "checkmark")
+                                                .font(.system(size: 11, weight: .bold))
+                                                .foregroundStyle(RecallPalette.accent)
+                                        }
+                                    }
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 7)
+                                    .background(isSelected ? RecallPalette.selected : Color.clear, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
                             }
                         }
                     }
+                    .padding(4)
                 }
+                .frame(height: 196)
+                .background(RecallPalette.surface.opacity(0.5), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(RecallPalette.border, lineWidth: 1))
             }
+
+            if failed {
+                Text(RecallLocalization.both("移动失败，请检查名称、来源和工作与个人分类。", "Could not move record. Please check the target name and category."))
+                    .font(.caption)
+                    .foregroundStyle(RecallPalette.warning)
+            }
+
             HStack {
-                TextField("输入新主题名，或选择已有主题", text: $target).textFieldStyle(.roundedBorder)
-                RecallActionMenu("已有主题") {
-                    ForEach(model.matterFiles.filter { $0.id != file.id && !$0.id.hasPrefix("group:") }) { other in
-                        Button(other.title) { target = other.title }
+                if model.state.topicRegistry.wasMoved(event) {
+                    Button(RecallLocalization.both("撤销归属纠正", "Undo move")) {
+                        apply(.undoMoves([event]))
                     }
                 }
-            }
-            Toggle("以后遇到原主题和产品标题完全相同的记录，也按此归类", isOn: $remember)
-            if failed { Text("移动失败，请检查名称、来源和工作与个人分类。").foregroundStyle(RecallPalette.warning) }
-            HStack {
-                Button("全选") { selected = Set(file.events.map(\.id)) }
-                Button("清空") { selected.removeAll() }
-                if !chosen.isEmpty && chosen.allSatisfy(model.state.topicRegistry.wasMoved) {
-                    Button("撤销所选归属纠正") { apply(.undoMoves(chosen)) }
-                }
                 Spacer()
-                Button("取消") { dismiss() }
-                Button("移动 \(selected.count) 条") { apply(.move(file, selected, name, remember)) }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(selected.isEmpty || name.count < 2 || name.count > 80 || name == file.title)
+                Button(RecallLocalization.text("取消")) { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                Button(canSubmit
+                       ? RecallLocalization.both(hasExactExistingMatch ? "移入主题" : "新建并移入", hasExactExistingMatch ? "Move to topic" : "Create & move")
+                       : RecallLocalization.both("确认移动", "Move")) {
+                    submitMove()
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(!canSubmit)
             }
-        }.padding(24).frame(width: 620, height: 500).disabled(saving).interactiveDismissDisabled(saving)
+        }
+        .padding(24)
+        .frame(width: 520)
+        .disabled(saving)
+        .interactiveDismissDisabled(saving)
+        .onAppear {
+            DispatchQueue.main.async { fieldFocused = true }
+        }
     }
 }
 

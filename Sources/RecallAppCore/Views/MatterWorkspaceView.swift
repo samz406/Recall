@@ -4,7 +4,7 @@ import RecallKit
 
 private func t(_ chinese: String, _ english: String) -> String { RecallLocalization.both(chinese, english) }
 
-private enum MatterWorkspaceTab: String { case topics = "记忆主题", thinking = "思考", knowledge = "长期记忆", timeline = "时间线" }
+private enum MatterWorkspaceTab: String { case topics = "记忆主题", references = "资料", thinking = "思考", knowledge = "长期记忆", timeline = "时间线" }
 
 private enum TopicListFilter: Int, CaseIterable {
     case active = 0, dormant = 1, completed = 2, all = 3
@@ -17,7 +17,7 @@ struct MatterWorkspaceView: View {
     @State private var filter: TopicListFilter = .active
     @State private var collapsedProjectIDs: Set<UUID> = []
     private enum Order: String, CaseIterable { case smart = "智能排序", recent = "最近进展", opened = "最近查看", important = "重要程度", project = "按项目" }
-    private enum Scope: String, CaseIterable { case any = "所有事项", pinned = "置顶", recent = "近期活跃", pending = "待处理", blocked = "受阻", quiet = "7 天以上无更新" }
+    private enum Scope: String, CaseIterable { case any = "所有事项", pinned = "置顶", pending = "待处理", blocked = "卡住了" }
     @State private var order: Order = .smart
     @State private var scope: Scope = .any
     @State private var previewCluster: TopicListPresentation.ProjectClusterSuggestion?
@@ -27,7 +27,6 @@ struct MatterWorkspaceView: View {
     @State private var pendingProjectRename: Topic?
     @State private var renameProjectDraft = ""
     @State private var pendingProjectFor: MatterFile?
-    @State private var creatingStandaloneProject = false
     @State private var newProjectName = ""
     @State private var limit = 30
     @State private var quickProgressDraft: QuickProgressDraft?
@@ -35,8 +34,6 @@ struct MatterWorkspaceView: View {
     @State private var addingMemory = false
     @State private var merging = false
     @State private var mergeInitialMemberID: String?
-    @State private var corrections = false
-    @State private var references = false
     let continueChat: (String) -> Void
 
     private func matchesSearch(_ file: MatterFile) -> Bool {
@@ -48,8 +45,7 @@ struct MatterWorkspaceView: View {
 
     private struct TopicsProjection {
         let split: (active: [MatterFile], dormant: [MatterFile], done: [MatterFile])
-        let activeFocused: [MatterFile]
-        let activeQuiet: [MatterFile]
+        let cooledIDs: Set<String>
         let totalCount: Int
         let filtered: [MatterFile]
         let effectiveSelectedID: String?
@@ -62,14 +58,11 @@ struct MatterWorkspaceView: View {
             switch scope {
             case .any: return true
             case .pinned: return registry.pinned(file.id)
-            case .recent: return TopicListPresentation.daysSince(file.latest.date) < 7
             case .pending: return file.latest.topicStage != "未确认" && (file.latest.status == .pending || file.latest.nextAction != nil || file.latest.topicStage == "待验收")
             case .blocked: return file.latest.status == .blocked
-            case .quiet: return TopicListPresentation.daysSince(file.latest.date) >= 7
             }
         }
-        let rawSplit = TopicListPresentation.sections(searched, registry: model.state.topicRegistry)
-        let orderedActive = TopicListPresentation.orderedActive(rawSplit.active)
+        let buckets = TopicListPresentation.workspaceBuckets(searched, registry: registry)
         func sorted(_ files: [MatterFile]) -> [MatterFile] {
             func lastOpened(_ file: MatterFile) -> Date {
                 guard let id = registry.resolvedTopic(for: file)?.id else { return .distantPast }
@@ -86,8 +79,7 @@ struct MatterWorkspaceView: View {
                 return a.latest.date > b.latest.date
             }
         }
-        let sortedActive = sorted(orderedActive.focused + orderedActive.quiet)
-        let split = (active: sortedActive, dormant: sorted(rawSplit.dormant), done: sorted(rawSplit.done))
+        let split = (active: sorted(buckets.active), dormant: sorted(buckets.shelved), done: sorted(buckets.done))
         let allItems = split.active + split.dormant + split.done
         let filtered: [MatterFile] = switch filter {
         case .active: split.active
@@ -103,8 +95,7 @@ struct MatterWorkspaceView: View {
         }
         return TopicsProjection(
             split: split,
-            activeFocused: orderedActive.focused,
-            activeQuiet: order == .smart && scope == .any ? orderedActive.quiet.filter { !registry.pinned($0.id) } : [],
+            cooledIDs: buckets.cooledIDs,
             totalCount: allItems.count,
             filtered: filtered,
             effectiveSelectedID: resolvedID
@@ -112,7 +103,7 @@ struct MatterWorkspaceView: View {
     }
 
     private var recentTopicTitles: [String] {
-        Array(TopicListPresentation.sections(model.matterFiles, registry: model.state.topicRegistry).active.map(\.title).prefix(4))
+        Array(TopicListPresentation.workspaceBuckets(model.matterFiles, registry: model.state.topicRegistry).active.map(\.title).prefix(4))
     }
 
     var body: some View {
@@ -123,6 +114,11 @@ struct MatterWorkspaceView: View {
             switch tab {
             case .timeline:
                 RecordTimelineView()
+            case .references:
+                MemoryReferenceBrowser(embedded: true) {
+                    tab = .topics
+                }
+                .environmentObject(model)
             case .thinking:
                 ThinkingView()
                     .environmentObject(model)
@@ -178,19 +174,17 @@ struct MatterWorkspaceView: View {
         }
         .alert(t("新建项目", "New project"),
                isPresented: Binding(
-                get: { pendingProjectFor != nil || creatingStandaloneProject },
-                set: { if !$0 { pendingProjectFor = nil; creatingStandaloneProject = false } }
+                get: { pendingProjectFor != nil },
+                set: { if !$0 { pendingProjectFor = nil } }
                )) {
             TextField(t("例如：Recall 优化", "e.g. Recall polish"), text: $newProjectName)
             Button(t("取消", "Cancel"), role: .cancel) {
                 pendingProjectFor = nil
-                creatingStandaloneProject = false
             }
             Button(t("创建", "Create")) {
                 let file = pendingProjectFor
                 let name = newProjectName
                 pendingProjectFor = nil
-                creatingStandaloneProject = false
                 Task { await model.createProject(named: name, moving: file) }
             }
         }
@@ -236,8 +230,6 @@ struct MatterWorkspaceView: View {
         .sheet(isPresented: $merging, onDismiss: { mergeInitialMemberID = nil }) {
             TopicMergeSheet(initialMemberID: mergeInitialMemberID).environmentObject(model)
         }
-        .sheet(isPresented: $references) { MemoryReferenceBrowser().environmentObject(model) }
-        .sheet(isPresented: $corrections) { MatterCorrectionHistorySheet().environmentObject(model) }
     }
 
     // MARK: - Compact Top Header
@@ -250,6 +242,7 @@ struct MatterWorkspaceView: View {
 
             HStack(spacing: 22) {
                 tabButton("主题", english: "Topics", value: .topics)
+                tabButton("资料", english: "References", value: .references)
                 tabButton("思考", english: "Thinking", value: .thinking)
                 tabButton("时间线", english: "Timeline", value: .timeline)
                 tabButton("关于我", english: "About me", value: .knowledge)
@@ -258,61 +251,14 @@ struct MatterWorkspaceView: View {
             Spacer(minLength: 12)
 
             if tab == .topics {
-                HStack(spacing: 8) {
-                    Button {
-                        quickProgressDraft = QuickProgressDraft(topicTitle: "", lockedTopic: false)
-                    } label: {
-                        Label(t("新建主题", "New topic"), systemImage: "plus")
-                            .font(.system(size: 13, weight: .medium))
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.regular)
-
-                    Menu {
-                        Button(t("新建项目…", "New project…")) {
-                            newProjectName = ""
-                            creatingStandaloneProject = true
-                        }
-                        Button(RecallLocalization.text("合并主题")) {
-                            mergeInitialMemberID = computeTopicsProjection().effectiveSelectedID
-                            merging = true
-                        }
-                        Button(t("补记历史时间的记录…", "Backdate a record…")) { addingHistorical = true }
-                        if model.state.topicRegistry.hasDismissals {
-                            Button(t("重新显示项目归组建议", "Show project grouping suggestions")) {
-                                Task { await model.editTopics(.resetSuggestions) }
-                            }
-                        }
-                        Divider()
-                        Button(RecallLocalization.text("资料与线索")) { references = true }
-                        Button(RecallLocalization.text("更正记录")) { corrections = true }
-                        Button(RecallLocalization.text("更新记忆")) { model.organizeMemoryNow() }
-                            .disabled(model.isBuildingMatters || model.isOrganizingMemory)
-                        Divider()
-                        Toggle(RecallLocalization.text("显示历史经验提示"), isOn: Binding(
-                            get: { model.state.experienceHintsEnabled },
-                            set: { model.setExperienceHints($0) }
-                        ))
-                    } label: {
-                        HStack(spacing: 5) {
-                            Text(t("整理", "Manage"))
-                                .font(.system(size: 13, weight: .medium))
-                            Image(systemName: "chevron.down")
-                                .font(.system(size: 10, weight: .semibold))
-                        }
-                        .foregroundStyle(RecallPalette.text)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
-                        .background(RecallPalette.surface, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                .stroke(RecallPalette.border, lineWidth: 1)
-                        )
-                    }
-                    .menuStyle(.borderlessButton)
-                    .menuIndicator(.hidden)
-                    .fixedSize()
+                Button {
+                    quickProgressDraft = QuickProgressDraft(topicTitle: "", lockedTopic: false)
+                } label: {
+                    Label(t("新建主题", "New topic"), systemImage: "plus")
+                        .font(.system(size: 13, weight: .medium))
                 }
+                .buttonStyle(.bordered)
+                .controlSize(.regular)
             }
         }
         .padding(.horizontal, 24)
@@ -382,7 +328,7 @@ struct MatterWorkspaceView: View {
     private func topicsMasterPane(splitMode: Bool, projection: TopicsProjection) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             VStack(alignment: .leading, spacing: 10) {
-                topicSearchField(placeholder: t("搜索主题、进展或旧名称", "Search topics, progress or old names"))
+                topicSearchField(placeholder: t("筛选主题…", "Filter topics…"))
                 filterChipsRow(split: projection.split, totalCount: projection.totalCount)
                 if !model.matterFiles.isEmpty { topicListControls }
             }
@@ -457,11 +403,11 @@ struct MatterWorkspaceView: View {
     private func filterChipsRow(split: (active: [MatterFile], dormant: [MatterFile], done: [MatterFile]), totalCount: Int) -> some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 6) {
-                filterChip(t("进行中 \(split.active.count)", "Active \(split.active.count)"), value: .active)
+                filterChip(t("跟进中 \(split.active.count)", "Active \(split.active.count)"), value: .active)
                 if !split.dormant.isEmpty || filter == .dormant {
-                    filterChip(t("已搁置 \(split.dormant.count)", "Shelved \(split.dormant.count)"), value: .dormant)
+                    filterChip(t("先放下 \(split.dormant.count)", "Shelved \(split.dormant.count)"), value: .dormant)
                 }
-                filterChip(t("已做完 \(split.done.count)", "Done \(split.done.count)"), value: .completed)
+                filterChip(t("已完成 \(split.done.count)", "Done \(split.done.count)"), value: .completed)
                 filterChip(t("全部 \(totalCount)", "All \(totalCount)"), value: .all)
             }
         }
@@ -519,7 +465,7 @@ struct MatterWorkspaceView: View {
                 HStack(spacing: 10) {
                     filterChipsRow(split: split, totalCount: projection.totalCount)
                     Spacer(minLength: 8)
-                    topicSearchField(placeholder: t("搜索主题、进展或旧名称", "Search topics, progress or old names"))
+                    topicSearchField(placeholder: t("筛选主题…", "Filter topics…"))
                         .frame(maxWidth: 250)
                 }
                 .padding(.bottom, 8)
@@ -533,12 +479,14 @@ struct MatterWorkspaceView: View {
 
             if filteredFiles.isEmpty {
                 VStack(alignment: .leading, spacing: 10) {
-                    Text(t(model.matterFiles.isEmpty ? "从一件事开始" : (filter == .active && search.isEmpty ? "当前没有进行中的主题" : "没有匹配的主题"),
-                           model.matterFiles.isEmpty ? "Start with a topic" : (filter == .active && search.isEmpty ? "No active topics right now" : "No matching topics")))
+                    Text(t(model.matterFiles.isEmpty ? "从一件事开始" : (filter == .active && search.isEmpty ? "最近 7 天没有跟进中的主题" : "没有匹配的主题"),
+                           model.matterFiles.isEmpty ? "Start with a topic" : (filter == .active && search.isEmpty ? "No recently active topics" : "No matching topics")))
                         .font(.headline)
                     Text(t(model.matterFiles.isEmpty
                            ? "找回一件事的经过，让 Recall 更了解你。保存的相关记录会串联在这里，点开即可十秒看清现状与下一步。"
-                           : "可以切换筛选状态或清空搜索词查看其他主题。",
+                           : (filter == .active && search.isEmpty && !split.dormant.isEmpty
+                              ? "超过 7 天未更新的主题已自动归入「先放下」，随时可以切过去继续跟进。"
+                              : "可以切换筛选状态或清空搜索词查看其他主题。"),
                            model.matterFiles.isEmpty
                            ? "Trace how things unfolded and help Recall understand you. Related records appear together here."
                            : "Try switching status filters or clearing your search query."))
@@ -549,6 +497,13 @@ struct MatterWorkspaceView: View {
                             quickProgressDraft = QuickProgressDraft(topicTitle: "", lockedTopic: false)
                         }
                         .buttonStyle(.borderedProminent)
+                    } else if filter == .active && search.isEmpty && !split.dormant.isEmpty {
+                        Button(t("查看先放下（\(split.dormant.count)）", "View shelved (\(split.dormant.count))")) {
+                            filter = .dormant
+                        }
+                        .buttonStyle(.plain)
+                        .font(.callout.weight(.medium))
+                        .foregroundStyle(RecallPalette.accent)
                     } else if projection.totalCount > 0 {
                         Button(t("查看全部（\(projection.totalCount)）", "Show all (\(projection.totalCount))")) {
                             search = ""
@@ -567,9 +522,8 @@ struct MatterWorkspaceView: View {
                 .padding(.top, 4)
             } else {
                 let knownLifecycle: Topic.Lifecycle? = switch filter {
-                case .all: nil
+                case .all, .dormant: nil
                 case .active: .active
-                case .dormant: .dormant
                 case .completed: .done
                 }
                 groupedTopicList(
@@ -578,7 +532,7 @@ struct MatterWorkspaceView: View {
                     activeID: selectedIDForList,
                     lifecycleOverride: knownLifecycle,
                     showLifecycleBadges: filter == .all,
-                    quietActiveIDs: filter == .active && search.isEmpty ? Set(projection.activeQuiet.map(\.id)) : []
+                    cooledShelvedIDs: filter == .dormant && search.isEmpty ? projection.cooledIDs : []
                 )
             }
 
@@ -601,7 +555,7 @@ struct MatterWorkspaceView: View {
         activeID: String?,
         lifecycleOverride: Topic.Lifecycle? = nil,
         showLifecycleBadges: Bool = false,
-        quietActiveIDs: Set<String> = []
+        cooledShelvedIDs: Set<String> = []
     ) -> some View {
         let hasProjects = order == .project && model.state.topicRegistry.topics.contains(where: \.isProject)
         let groups = TopicListPresentation.groupedByProject(items, registry: model.state.topicRegistry)
@@ -615,13 +569,13 @@ struct MatterWorkspaceView: View {
                 projectSuggestionStrip(suggestion)
                     .padding(.bottom, 6)
             }
-            activeSplitOrFlatRows(
+            shelvedSplitOrFlatRows(
                 items,
                 splitMode: splitMode,
                 activeID: activeID,
                 lifecycleOverride: lifecycleOverride,
                 showLifecycleBadges: showLifecycleBadges,
-                quietActiveIDs: quietActiveIDs
+                cooledShelvedIDs: cooledShelvedIDs
             )
         } else {
             ForEach(Array(groups.enumerated()), id: \.offset) { groupIndex, group in
@@ -692,13 +646,13 @@ struct MatterWorkspaceView: View {
                         projectSuggestionStrip(suggestion)
                             .padding(.bottom, 6)
                     }
-                    activeSplitOrFlatRows(
+                    shelvedSplitOrFlatRows(
                         group.files,
                         splitMode: splitMode,
                         activeID: activeID,
                         lifecycleOverride: lifecycleOverride,
                         showLifecycleBadges: showLifecycleBadges,
-                        quietActiveIDs: quietActiveIDs
+                        cooledShelvedIDs: cooledShelvedIDs
                     )
                 }
             }
@@ -742,23 +696,29 @@ struct MatterWorkspaceView: View {
     }
 
     @ViewBuilder
-    private func activeSplitOrFlatRows(
+    private func shelvedSplitOrFlatRows(
         _ items: [MatterFile],
         splitMode: Bool,
         activeID: String?,
         lifecycleOverride: Topic.Lifecycle?,
         showLifecycleBadges: Bool,
-        quietActiveIDs: Set<String>
+        cooledShelvedIDs: Set<String>
     ) -> some View {
-        let focused = quietActiveIDs.isEmpty ? items : items.filter { !quietActiveIDs.contains($0.id) }
-        let quiet = quietActiveIDs.isEmpty ? [] : items.filter { quietActiveIDs.contains($0.id) }
-        if !focused.isEmpty {
-            compactTopicRows(focused, splitMode: splitMode, activeID: activeID, lifecycleOverride: lifecycleOverride, showLifecycleBadges: showLifecycleBadges)
+        let manual = cooledShelvedIDs.isEmpty ? items : items.filter { !cooledShelvedIDs.contains($0.id) }
+        let cooled = cooledShelvedIDs.isEmpty ? [] : items.filter { cooledShelvedIDs.contains($0.id) }
+        if !manual.isEmpty {
+            compactTopicRows(manual, splitMode: splitMode, activeID: activeID, lifecycleOverride: lifecycleOverride, showLifecycleBadges: showLifecycleBadges)
         }
-        if !quiet.isEmpty {
-            DisclosureGroup("7 天以上未更新（\(quiet.count)）") {
-                compactTopicRows(quiet, splitMode: splitMode, activeID: activeID, lifecycleOverride: lifecycleOverride, showLifecycleBadges: showLifecycleBadges)
-            }.font(.caption).padding(.top, 8)
+        if !cooled.isEmpty {
+            if !manual.isEmpty {
+                Text(t("7 天以上未更新（自动降温 · \(cooled.count)）", "Quiet 7+ days (\(cooled.count))"))
+                    .font(RecallTypography.annotation.weight(.medium))
+                    .foregroundStyle(RecallPalette.secondary)
+                    .padding(.horizontal, 10)
+                    .padding(.top, 12)
+                    .padding(.bottom, 4)
+            }
+            compactTopicRows(cooled, splitMode: splitMode, activeID: activeID, lifecycleOverride: lifecycleOverride, showLifecycleBadges: showLifecycleBadges)
         }
     }
 
@@ -852,12 +812,12 @@ struct MatterWorkspaceView: View {
             quickProgressDraft = QuickProgressDraft(topicTitle: file.title, lockedTopic: true)
         }
         if lifecycle == .active {
-            Button(t("标记已完成", "Mark as done")) {
+            Button(t("已完成", "Mark as done")) {
                 Task { await model.completeMatter(file) }
             }
             .disabled(model.completingMatterIDs.contains(file.id))
 
-            Button(t("先放下（搁置）", "Shelve for now")) {
+            Button(t("先放下", "Shelve for now")) {
                 Task { await model.setTopicLifecycle(id: file.id, fallbackTitle: file.title, lifecycle: .dormant) }
             }
         } else {
@@ -865,7 +825,7 @@ struct MatterWorkspaceView: View {
                 Task { await model.reopenTopic(file) }
             }
             if lifecycle == .dormant {
-                Button(t("标记已完成", "Mark as done")) {
+                Button(t("已完成", "Mark as done")) {
                     Task { await model.completeMatter(file) }
                 }
             }
@@ -918,9 +878,9 @@ struct MatterWorkspaceView: View {
     }
 
     private func syncSelectionAndDestination() {
-        let split = TopicListPresentation.sections(model.matterFiles, registry: model.state.topicRegistry)
-        if filter == .active && split.active.isEmpty && !model.matterFiles.isEmpty {
-            filter = .all
+        let buckets = TopicListPresentation.workspaceBuckets(model.matterFiles, registry: model.state.topicRegistry)
+        if filter == .active && buckets.active.isEmpty && !model.matterFiles.isEmpty {
+            filter = buckets.shelved.isEmpty ? .all : .dormant
         }
         if let requestedID = model.selectedWorkspaceTopicID {
             tab = .topics
@@ -971,9 +931,9 @@ private struct TopicListRowView: View {
         guard showLifecycleBadge else { return nil }
         switch lifecycle {
         case .dormant:
-            return (t("已搁置", "Shelved"), .neutral)
+            return (t("先放下", "Shelved"), .neutral)
         case .done, .archived:
-            return (t("已做完", "Done"), .accent)
+            return (t("已完成", "Done"), .accent)
         case .active:
             return nil
         }
@@ -1010,7 +970,7 @@ private struct TopicListRowView: View {
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
-                        .help(t("完成整个主题", "Complete topic"))
+                        .help(t("已完成", "Mark as done"))
                         if lifecycle == .active {
                             Button(action: onShelve) {
                                 Image(systemName: "pause.circle")
@@ -1020,7 +980,7 @@ private struct TopicListRowView: View {
                                     .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
-                            .help(t("先放下（已搁置）", "Shelve for now"))
+                            .help(t("先放下", "Shelve for now"))
                         }
                     }
                     .fixedSize()
@@ -1184,9 +1144,8 @@ private struct TopicDetailContentView: View {
     @State private var composerMarksNextStep = false
     @State private var showsOlderEntries = false
     @State private var agreement = false
-    @State private var aliases = false
     @State private var sourcesSheet: TopicSourcesSheetRequest?
-    @State private var movingRecords = false
+    @State private var movingEvent: MatterEvent?
     @State private var milestonesOnly = false
     @State private var mergePreview: MatterFile?
     @State private var correcting: MatterEvent?
@@ -1326,11 +1285,6 @@ private struct TopicDetailContentView: View {
                 }
             }
         }
-        .sheet(isPresented: $aliases) {
-            if let file, let entity = model.state.memoryKnowledge.entities.first(where: { $0.id == file.id }) {
-                MemoryAliasEditor(entity: entity) { await model.saveMemoryAliases(entity: entity, text: $0) }
-            }
-        }
         .sheet(item: $sourcesSheet) { request in
             RecallSourcesView(
                 title: request.title,
@@ -1339,8 +1293,8 @@ private struct TopicDetailContentView: View {
                 context: request.context
             ).environmentObject(model)
         }
-        .sheet(isPresented: $movingRecords) {
-            if let file { TopicMoveSheet(file: file).environmentObject(model) }
+        .sheet(item: $movingEvent) { event in
+            if let file { TopicMoveSheet(file: file, event: event).environmentObject(model) }
         }
         .sheet(item: $mergePreview) { partner in
             TopicMergeSheet(initialMemberID: topicID, partnerID: partner.id).environmentObject(model)
@@ -1407,7 +1361,7 @@ private struct TopicDetailContentView: View {
                     .help(t("在「记忆」完整时间线中打开这个主题", "Open full timeline in Memory"))
                 }
 
-                headerOverflowMenu(file: file, hasAliases: !allAliases.isEmpty)
+                headerOverflowMenu(file: file)
 
                 if !embedded, let onDismiss {
                     Button(action: onDismiss) {
@@ -1424,30 +1378,9 @@ private struct TopicDetailContentView: View {
             }
 
             TopicFlowLayout(spacing: 10, lineSpacing: 6) {
-                lifecyclePillMenu(file: file, lifecycle: lifecycle)
-                Menu {
-                    Button("自动识别") { Task { await model.editTopics(.kind(file.id, nil)) } }
-                    ForEach(TopicKind.allCases, id: \.self) { kind in
-                        Button(kind.rawValue) { Task { await model.editTopics(.kind(file.id, kind)) } }
-                    }
-                } label: {
-                    HStack(spacing: 4) {
-                        Text(model.state.topicRegistry.kind(for: file).rawValue)
-                        Image(systemName: "chevron.down")
-                            .font(.system(size: 9, weight: .semibold))
-                    }
-                    .font(RecallTypography.annotation)
-                    .foregroundStyle(RecallPalette.secondary)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(RecallPalette.surface, in: Capsule())
-                    .overlay(Capsule().stroke(RecallPalette.border, lineWidth: 1))
-                    .contentShape(Capsule())
+                if let badge = headerStaticStatus(file: file, lifecycle: lifecycle) {
+                    RecallStatusBadge(title: badge.title, tone: badge.tone, compact: true)
                 }
-                .menuStyle(.button)
-                .buttonStyle(.plain)
-                .menuIndicator(.hidden)
-                .fixedSize()
                 projectAssignmentMenu(file: file, parentProject: parentProject)
                 Text(headerUpdatedMeta(reading.lastConfirmedDate))
                     .font(RecallTypography.annotation)
@@ -1515,11 +1448,7 @@ private struct TopicDetailContentView: View {
         .help(t("点击归入或更换所属项目", "Assign or change project"))
     }
 
-    private func headerOverflowMenu(
-        file: MatterFile,
-        hasAliases: Bool
-    ) -> some View {
-        let canEditEntityAliases = hasAliases && model.state.memoryKnowledge.entities.contains(where: { $0.id == file.id })
+    private func headerOverflowMenu(file: MatterFile) -> some View {
         return Menu {
             let pinned = model.state.topicRegistry.pinned(file.id)
             Button(pinned ? t("取消置顶", "Unpin topic") : t("置顶主题", "Pin topic")) {
@@ -1529,7 +1458,6 @@ private struct TopicDetailContentView: View {
                 renameDraft = file.title
                 isRenaming = true
             }
-            Button(t("拆分或移动记录…", "Split or move records…")) { movingRecords = true }
             Button(t("合并到其他主题…", "Merge with another topic…")) {
                 requestMergeTopic(file)
             }
@@ -1537,23 +1465,6 @@ private struct TopicDetailContentView: View {
                 Button(t("拆分合并主题", "Undo merge")) {
                     model.undoTopicMerge(file.id)
                 }
-            }
-            if canEditEntityAliases {
-                Button(t("合并曾用名…", "Manage former names…")) { aliases = true }
-            }
-            Divider()
-            Button(t("重新整理小结", "Refresh summary")) {
-                model.generateTopicReview(file)
-            }
-            .disabled(model.generatingTopicID != nil)
-
-            Button(t("小结整理偏好…", "Summary preferences…")) {
-                agreement = true
-            }
-            Button(t("整理成报告…", "Create report…")) {
-                model.reviewTopicToOpen = WeeklyReviewEngine.topicID(for: file)
-                model.reviewsRequested = true
-                onDismiss?()
             }
             Divider()
             Button(t("删除主题（保留原始记录）…", "Delete topic (keep records)…"), role: .destructive) {
@@ -1602,10 +1513,10 @@ private struct TopicDetailContentView: View {
     private func headerUpdatedMeta(_ date: Date) -> String {
         let calendar = Calendar.current
         let days = calendar.dateComponents([.day], from: calendar.startOfDay(for: date), to: calendar.startOfDay(for: .now)).day ?? 0
-        if days <= 0 { return t("状态更新于今天", "Updated today") }
-        if days == 1 { return t("状态更新于昨天", "Updated yesterday") }
+        if days <= 0 { return t("更新于今天", "Updated today") }
+        if days == 1 { return t("更新于昨天", "Updated yesterday") }
         let monthDay = date.formatted(.dateTime.month().day())
-        return t("状态更新于 \(monthDay)", "Updated \(monthDay)")
+        return t("更新于 \(monthDay)", "Updated \(monthDay)")
     }
 
     private func commitRename(_ file: MatterFile) {
@@ -1617,69 +1528,17 @@ private struct TopicDetailContentView: View {
         }
     }
 
-    private func lifecyclePillMenu(file: MatterFile, lifecycle: Topic.Lifecycle) -> some View {
-        let tone: RecallStatusTone
-        let labelText: String
+    private func headerStaticStatus(file: MatterFile, lifecycle: Topic.Lifecycle) -> (title: String, tone: RecallStatusTone)? {
         switch lifecycle {
         case .done, .archived:
-            tone = .accent
-            labelText = t("已完成", "Done")
+            return (t("已完成", "Done"), .accent)
         case .dormant:
-            tone = .neutral
-            labelText = t("已搁置", "Shelved")
+            return (t("先放下", "Shelved"), .neutral)
         case .active:
             if file.latest.status == .blocked {
-                tone = .warning
-                labelText = t("卡住了", "Blocked")
-            } else {
-                tone = .accent
-                labelText = t("推进中", "In progress")
+                return (t("卡住了", "Blocked"), .warning)
             }
-        }
-
-        return Menu {
-            if lifecycle != .active {
-                Button(t("恢复跟进（推进中）", "Resume (In progress)")) {
-                    Task { await model.reopenTopic(file) }
-                }
-            }
-            if lifecycle == .active {
-                Button(t("先放下（已搁置）", "Shelve for now")) {
-                    shelve(file)
-                }
-            }
-            if lifecycle != .done {
-                Button(t("标记已完成", "Mark as done")) {
-                    Task { await model.completeMatter(file) }
-                }
-            }
-        } label: {
-            HStack(spacing: 5) {
-                Text(labelText)
-                Image(systemName: "chevron.down")
-                    .font(.system(size: 9, weight: .bold))
-            }
-            .font(.system(size: 12, weight: .semibold))
-            .foregroundStyle(tone.foreground)
-            .padding(.horizontal, 9)
-            .padding(.vertical, 4)
-            .background(tone.background, in: Capsule())
-            .overlay(Capsule().stroke(tone.foreground.opacity(0.35), lineWidth: 1))
-            .contentShape(Capsule())
-        }
-        .menuStyle(.button)
-        .buttonStyle(.plain)
-        .menuIndicator(.hidden)
-        .fixedSize()
-        .disabled(isShelving)
-        .help(t("点击切换主题状态", "Change topic status"))
-    }
-
-    private func openComposer(status: WorkEpisodeStatus, markNextStep: Bool) {
-        withAnimation(.easeInOut(duration: 0.16)) {
-            progressStatus = status
-            composerMarksNextStep = markNextStep
-            showsInlineComposer = true
+            return nil
         }
     }
 
@@ -1755,23 +1614,27 @@ private struct TopicDetailContentView: View {
             VStack(alignment: .leading, spacing: 4) {
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
                     Text(dossier.kind.exploratory ? "最近思考" : (dossier.kind == .writing ? "写作进展" : "现状"))
-                    Text("· " + (lifecycle == .active && file.latest.topicStage == "已完成" ? "最近事项已完成" : file.latest.topicStage))
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(isBlocked ? RecallPalette.warning : RecallPalette.secondary)
+                    let stageText = lifecycle == .active && file.latest.topicStage == "已完成" ? "最近事项已完成" : file.latest.topicStage
+                    if isBlocked || (stageText != "推进中" && stageText != "进行中" && !stageText.isEmpty) {
+                        Text("· " + stageText)
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(isBlocked ? RecallPalette.warning : RecallPalette.secondary)
+                    }
                     Text("· " + anchorLabel)
                         .font(RecallTypography.annotation)
                         .foregroundStyle(RecallPalette.secondary)
                     Spacer(minLength: 8)
-                    if canOfferCrossDaySummary {
-                        Button {
-                            model.generateTopicReview(file)
-                        } label: {
-                            Label(t("更新跨日小结", "Summarize timeline"), systemImage: "sparkles")
-                                .font(.system(size: 12, weight: .medium))
-                                .foregroundStyle(RecallPalette.accent)
-                        }
-                        .buttonStyle(.plain)
+                    Button {
+                        model.generateTopicReview(file)
+                    } label: {
+                        Label(t("重新总结", "Refresh"), systemImage: "arrow.clockwise")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(canOfferCrossDaySummary ? RecallPalette.accent : RecallPalette.secondary)
                     }
+                    .buttonStyle(.plain)
+                    .disabled(model.generatingTopicID != nil)
+                    .help(t("重新生成现状总结", "Refresh topic summary"))
+
                     if !file.evidenceIDs.isEmpty {
                         Button {
                             openAllTopicSources(file: file, reading: reading)
@@ -1821,7 +1684,7 @@ private struct TopicDetailContentView: View {
             }
 
             let suggestion = (reading.openNextAction == nil && !dossier.kind.exploratory) ? dossier.suggestion : nil
-            if lifecycle == .active, (reading.openNextAction != nil || suggestion != nil || !showsInlineComposer) {
+            if lifecycle == .active, (reading.openNextAction != nil || suggestion != nil) {
                 Divider().opacity(0.5)
                 if let next = reading.openNextAction {
                     let provenance = reading.nextActionOrigin == .userNote
@@ -1843,23 +1706,10 @@ private struct TopicDetailContentView: View {
                             .fixedSize(horizontal: false, vertical: true)
                             .textSelection(.enabled)
                     }
-                } else {
-                    HStack(spacing: 8) {
-                        if let suggestion {
-                            Text("建议 · " + suggestion).font(.callout).foregroundStyle(RecallPalette.secondary)
-                        }
-                        Spacer(minLength: 8)
-                        if !showsInlineComposer {
-                            Button {
-                                openComposer(status: file.latest.status == .blocked ? .blocked : .progressed, markNextStep: true)
-                            } label: {
-                                Label(t("留一句下次从哪开始", "Add next step"), systemImage: "plus")
-                                    .font(.system(size: 12, weight: .medium))
-                                    .foregroundStyle(RecallPalette.accent)
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
+                } else if let suggestion {
+                    Text("建议 · " + suggestion)
+                        .font(.callout)
+                        .foregroundStyle(RecallPalette.secondary)
                 }
             }
 
@@ -1962,11 +1812,6 @@ private struct TopicDetailContentView: View {
                     }.labelsHidden().pickerStyle(.segmented).fixedSize()
                 }
                 Spacer()
-                if embedded {
-                    Button("拆分或移动…") { movingRecords = true }.buttonStyle(.plain)
-                        .font(RecallTypography.annotation.monospacedDigit())
-                        .foregroundStyle(RecallPalette.secondary)
-                }
             }
 
             LazyVStack(alignment: .leading, spacing: 0) {
@@ -1984,6 +1829,7 @@ private struct TopicDetailContentView: View {
                                 expandedTimelineIDs.insert(entry.id)
                             }
                         },
+                        onMove: { movingEvent = entry.event },
                         onCorrect: { correcting = entry.event },
                         onInspectSources: { title, context in
                             sourcesSheet = TopicSourcesSheetRequest(
@@ -2085,6 +1931,7 @@ private struct TopicTimelineRowView: View {
     let isExpanded: Bool
     let sources: [CaptureRecord]
     let onToggleExpand: () -> Void
+    let onMove: () -> Void
     let onCorrect: () -> Void
     let onInspectSources: (String, String) -> Void
 
@@ -2147,18 +1994,31 @@ private struct TopicTimelineRowView: View {
                     } else {
                         Spacer(minLength: 0)
                     }
-                    Button(action: onCorrect) {
-                        Label(t("有误？", "Correct"), systemImage: "pencil")
-                            .font(RecallTypography.annotation)
-                            .foregroundStyle(RecallPalette.secondary)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 3)
-                            .background(RecallPalette.border.opacity(0.28), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    HStack(spacing: 6) {
+                        Button(action: onMove) {
+                            Label(t("移至…", "Move…"), systemImage: "arrow.right.square")
+                                .font(RecallTypography.annotation)
+                                .foregroundStyle(RecallPalette.secondary)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(RecallPalette.border.opacity(0.28), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                        .help(t("将这条记录移动到其他主题或拆分为新主题", "Move this record to another topic or split into a new topic"))
+
+                        Button(action: onCorrect) {
+                            Label(t("有误？", "Correct"), systemImage: "pencil")
+                                .font(RecallTypography.annotation)
+                                .foregroundStyle(RecallPalette.secondary)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(RecallPalette.border.opacity(0.28), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                        .help(t("更正这条记录的内容、状态或时间", "Correct what this record says, its status, or when it happened"))
                     }
-                    .buttonStyle(.plain)
                     .opacity(isHovered ? 1 : 0)
                     .animation(.easeOut(duration: 0.14), value: isHovered)
-                    .help(t("更正这条记录的内容、状态或时间", "Correct what this record says, its status, or when it happened"))
                 }
 
                 if !visiblePoints.isEmpty {
@@ -2530,7 +2390,7 @@ private struct TopicDetailActionFooter: View {
         Button {
             Task { await model.completeMatter(file) }
         } label: {
-            Label(model.state.topicRegistry.kind(for: file).exploratory ? t("结束跟进", "Finish") : t("标记已完成", "Mark done"), systemImage: "checkmark")
+            Label(model.state.topicRegistry.kind(for: file).exploratory ? t("结束跟进", "Finish") : t("已完成", "Done"), systemImage: "checkmark")
         }
         .buttonStyle(.bordered)
         .controlSize(.regular)
@@ -2554,7 +2414,7 @@ private struct TopicDetailActionFooter: View {
     }
 }
 
-private struct MatterCorrectionHistorySheet: View {
+struct MatterCorrectionHistorySheet: View {
     @EnvironmentObject private var model: RecallAppModel
     @Environment(\.dismiss) private var dismiss
     @State private var visibleCount = 20
@@ -2618,7 +2478,7 @@ private struct MatterCorrectionHistorySheet: View {
     }
 }
 
-private struct ManualMatterSheet: View {
+struct ManualMatterSheet: View {
     @Environment(\.dismiss) private var dismiss
     let save: (ManualMatterNote) async -> Bool
     @State private var title = ""

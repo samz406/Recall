@@ -312,6 +312,27 @@ enum TopicListVerification {
         try expect(ordered.quiet.map(\.id) == ["topic:quiet"],
                    "7–13 天无新记录且无卡点/下一步的活跃主题应分入 quiet 段")
 
+        // 2b. Workspace auto-cooling: 7+ day quiet unpinned/unblocked topics cool into shelved bucket,
+        // while pinned or blocked topics remain in active bucket without mutating underlying lifecycle.
+        var pinnedRegistry = TopicRegistry()
+        pinnedRegistry.setPinned(quietItem.id, true)
+        let quietUnpinned = makeFile("topic:quiet-2", title: "旧方案调研", daysAgo: 12, status: .progressed,
+            headline: "记录了两套调研思路", detail: "方案对比记录")
+        let doneItem = makeFile("topic:done", title: "日志清理上线", daysAgo: 1, status: .completed,
+            headline: "日志清理已上线", detail: "已完成验证")
+        let cooledBuckets = TopicListPresentation.workspaceBuckets(
+            [submittedPR, quietItem, quietUnpinned, handsOn, blockedOld, doneItem],
+            registry: pinnedRegistry,
+            now: now,
+            calendar: calendar
+        )
+        try expect(cooledBuckets.active.map(\.id).contains(quietItem.id), "置顶的 7 天以上未更新主题应保留在跟进中")
+        try expect(cooledBuckets.active.map(\.id).contains(blockedOld.id), "卡住的 7 天以上主题应保留在跟进中")
+        try expect(!cooledBuckets.active.map(\.id).contains(quietUnpinned.id), "未置顶且未受阻的 7 天以上主题应自动降温移出跟进中")
+        try expect(cooledBuckets.shelved.map(\.id) == [quietUnpinned.id] && cooledBuckets.cooledIDs == [quietUnpinned.id],
+                   "自动降温主题应进入先放下分组并标记 cooledIDs")
+        try expect(cooledBuckets.done.map(\.id) == [doneItem.id], "已完成主题应留在已完成分组")
+
         // 3. Local similar-topic merge suggestions (shared terms suggest merge; project-prefix-only or work/personal mismatch does not).
         let simA = makeFile("topic:sim-a", title: "半马比赛配速方案", daysAgo: 2, status: .progressed, headline: "整理半马配速", detail: "半马比赛配速计划")
         let simB = makeFile("topic:sim-b", title: "半马比赛配速与赛前训练", daysAgo: 4, status: .progressed, headline: "补充训练", detail: "赛前训练安排")

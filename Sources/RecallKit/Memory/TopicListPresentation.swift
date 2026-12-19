@@ -190,6 +190,35 @@ public enum TopicListPresentation {
         return (focused, quiet)
     }
 
+    /// Workspace filter buckets that automatically cool 7+ day quiet, unblocked, unpinned active
+    /// topics into the "先放下" bucket without mutating or mislabeling their underlying lifecycle.
+    public static func workspaceBuckets(
+        _ files: [MatterFile],
+        registry: TopicRegistry = TopicRegistry(),
+        now: Date = .now,
+        calendar: Calendar = .current
+    ) -> (active: [MatterFile], shelved: [MatterFile], cooledIDs: Set<String>, done: [MatterFile]) {
+        let split = sections(files, now: now, calendar: calendar, registry: registry)
+        let ordered = orderedActive(split.active, now: now, calendar: calendar)
+        var pinnedQuiet: [MatterFile] = []
+        var cooledQuiet: [MatterFile] = []
+        for file in ordered.quiet {
+            if registry.pinned(file.id) {
+                pinnedQuiet.append(file)
+            } else {
+                cooledQuiet.append(file)
+            }
+        }
+        let activeBucket = pinnedQuiet + ordered.focused
+        let shelvedBucket = split.dormant + cooledQuiet
+        return (
+            active: activeBucket,
+            shelved: shelvedBucket,
+            cooledIDs: Set(cooledQuiet.map(\.id)),
+            done: split.done
+        )
+    }
+
     public struct TopicMergeSuggestion: Identifiable, Equatable, Sendable {
         public let id: String
         public let partner: MatterFile

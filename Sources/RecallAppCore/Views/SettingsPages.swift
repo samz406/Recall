@@ -304,6 +304,7 @@ struct PrivacyAndModelView: View {
     @State private var activeConfiguration = LLMConfiguration()
     @State private var isEditingModelConnection = false
     @State private var isShowingDiagnostics = false
+    @State private var isShowingMatterCorrections = false
     @State private var itemPendingPermanentDeletion: RecentlyDeletedMemory?
     @State private var isConfirmingPermanentDeletion = false
     @State private var isConfirmingClearAll = false
@@ -345,6 +346,10 @@ struct PrivacyAndModelView: View {
         .onAppear(perform: load)
         .sheet(isPresented: $isShowingDiagnostics) {
             RecallDiagnosticsLogSheet()
+                .environmentObject(model)
+        }
+        .sheet(isPresented: $isShowingMatterCorrections) {
+            MatterCorrectionHistorySheet()
                 .environmentObject(model)
         }
         .sheet(isPresented: $isEditingModelConnection) {
@@ -455,6 +460,14 @@ struct PrivacyAndModelView: View {
             SettingsCard(title: RecallLocalization.text("回顾纠正"), subtitle: RecallLocalization.text("查看纠正记录，撤销更改或停用写作偏好。")) {
                 SettingsRow(title: RecallLocalization.text("纠正记录")) {
                     Button(RecallLocalization.text("管理纠正记录")) { model.showsSummaryFeedbackHistory = true }
+                        .settingsSecondaryButton()
+                }
+                SettingsDivider()
+                SettingsRow(
+                    title: RecallLocalization.text("更正记录"),
+                    detail: RecallLocalization.both("回看或撤销你对主题归属、状态和发生时间的调整。", "Review or undo adjustments to topic records, status, and dates.")
+                ) {
+                    Button(RecallLocalization.both("查看更正记录", "View corrections")) { isShowingMatterCorrections = true }
                         .settingsSecondaryButton()
                 }
             }
