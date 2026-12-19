@@ -98,6 +98,24 @@ enum RecordCoverageVerification {
             "全库记录数被当成所选日期内记录数，或未提供最近的真实记录日期")
         try expect(MemoryReferenceEngine().files(in: RecallState(captures: [noise, empty])).isEmpty,
             "只有菜单、时间或空文字的截图制造了资料主题")
+        let truncatedShards = CaptureRecord(
+            eventTemplate: .manualMoment,
+            createdAt: old,
+            sourceAppName: "合成测试编辑器",
+            sourceBundleIdentifier: "test.coverage",
+            windowTitle: "fix: 侧栏通知铃..",
+            contentHash: UUID().uuidString,
+            ocrText: [
+                "个能力是否在 kernel 的计划里，需要和 gf-kernel 那边确",
+                "我研究下，最近有点忙在搞游戏版本 3分钟",
+                "nt能读到分组和便签。代价是它会进项目 git，要决定是",
+                "happens with safe, normal conversations. Model cannot respond to this message.",
+                "API Error: safeguards flagged this message. This sometimes"
+            ].joined(separator: "\n"),
+            textOrigin: .screenOCR
+        )
+        try expect(MemoryReferenceEngine().files(in: RecallState(captures: [truncatedShards])).isEmpty,
+            "截断 OCR 碎句、聊天气泡与 API 报错横幅不应制造资料线索")
         let period = ReviewPeriod(start: old.addingTimeInterval(-86_400), end: old.addingTimeInterval(86_400))
         let report = try await WeeklyReviewEngine().generate(in: state, period: period, template: ReviewTemplate(kind: .personal), now: now)
         try expect(report.sourceIDs == Set([saved.id]), "调整到有记录日期后仍空白，或菜单噪声进入了回顾")

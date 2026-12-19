@@ -4,7 +4,7 @@ import RecallKit
 
 private func t(_ chinese: String, _ english: String) -> String { RecallLocalization.both(chinese, english) }
 
-private enum MatterWorkspaceTab: String { case topics = "记忆主题", references = "资料", thinking = "思考", knowledge = "长期记忆", timeline = "时间线" }
+private enum MatterWorkspaceTab: String { case topics = "记忆主题", thinking = "思考", knowledge = "长期记忆", timeline = "时间线" }
 
 private enum TopicListFilter: Int, CaseIterable {
     case active = 0, dormant = 1, completed = 2, all = 3
@@ -114,11 +114,6 @@ struct MatterWorkspaceView: View {
             switch tab {
             case .timeline:
                 RecordTimelineView()
-            case .references:
-                MemoryReferenceBrowser(embedded: true) {
-                    tab = .topics
-                }
-                .environmentObject(model)
             case .thinking:
                 ThinkingView()
                     .environmentObject(model)
@@ -242,7 +237,6 @@ struct MatterWorkspaceView: View {
 
             HStack(spacing: 22) {
                 tabButton("主题", english: "Topics", value: .topics)
-                tabButton("资料", english: "References", value: .references)
                 tabButton("思考", english: "Thinking", value: .thinking)
                 tabButton("时间线", english: "Timeline", value: .timeline)
                 tabButton("关于我", english: "About me", value: .knowledge)

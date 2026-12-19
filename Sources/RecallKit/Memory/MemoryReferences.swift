@@ -75,15 +75,22 @@ public struct MemoryReferenceEngine: Sendable {
     private static func paragraphs(_ raw: String) -> [(text: String, ordinal: Int)] {
         var result: [(text: String, ordinal: Int)] = [], budget = 0
         let chrome = ["通讯录", "工作台", "微盘", "智能助理", "新标签页", "所有书签", "消息 邮件 文档", "网络异常，请检查网络后再试"]
+        let systemBanners = [
+            "api error:", "safeguards flagged", "can't respond to this message",
+            "overloaded_error", "rate limit exceeded", "service unavailable"
+        ]
         for (index, line) in raw.components(separatedBy: .newlines).enumerated() {
             var text = line.trimmingCharacters(in: .whitespacesAndNewlines)
             text = text.replacingOccurrences(of: #"^\[(?:聊天·(?:自己|对方|角色未知)|内容·(?:资料|附件)|频道·[^\]]*|发言者·[^\]]*)\]\s*"#,
                 with: "", options: .regularExpression)
+            let lower = text.lowercased()
             guard !text.hasPrefix("[内容·系统]"), !text.hasPrefix("[内容·片段]"),
                   (16...2200).contains(text.count), text.filter(\.isLetter).count >= 10,
-                  !text.hasSuffix("…"), !text.hasSuffix("..."),
+                  !text.hasSuffix("…"), !text.hasSuffix("..."), !text.hasSuffix(".."),
                   (text.filter { $0.unicodeScalars.contains { (0x3400...0x9fff).contains($0.value) } }.count >= 10 || text.filter(\.isLetter).count >= 40),
                   !chrome.contains(where: text.contains),
+                  !systemBanners.contains(where: lower.contains),
+                  !isLikelyTruncatedFragment(text),
                   text.range(of: #"^(?:https?://|www\.|import |public |private |func |class |const |let )|[{}]|[�]|(?:\s[×x]\s.*){2}"#, options: .regularExpression) == nil,
                   (text.count >= 24 || text.contains(where: { "，。；：,.;:!?！？".contains($0) })) else { continue }
             guard budget + text.count <= 6500 else { continue }
@@ -92,12 +99,28 @@ public struct MemoryReferenceEngine: Sendable {
         }
         return result
     }
+    private static func isLikelyTruncatedFragment(_ text: String) -> Bool {
+        guard let last = text.last else { return true }
+        // Trailing chat relative timestamp noise (e.g. "... 3分钟").
+        if text.range(of: #"\s\d+\s*(?:分钟|小时|秒)(?:前)?$"#, options: .regularExpression) != nil {
+            return true
+        }
+        // Mid-word lowercase ASCII glued onto CJK (e.g. "nt能读到分组...") or lowercase English continuation ("happens with...").
+        if text.range(of: #"^(?:[a-z]{1,4}[\u{4e00}-\u{9fff}]|[a-z]+\s|个[\u{4e00}-\u{9fff}])"#, options: .regularExpression) != nil {
+            return true
+        }
+        // Require sentence-ending punctuation (or a trailing index/number after completed sentences) so mid-word OCR slices are dropped.
+        let completeEnding = "。！？.!?”」』》）)".contains(last)
+            || (last.isNumber && text.contains(where: { "。！？.!?".contains($0) }))
+        if !completeEnding { return true }
+        return false
+    }
     private static func title(_ source: CaptureRecord, paragraphs: [String]) -> String {
         let generic: Set<String> = ["google", "googlechrome", "chrome", "safari", "微信", "企业微信", "chatgpt", "claude", "flomo", "notion", "新标签页", "搜索"]
         let window = (source.windowTitle ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         if (4...96).contains(window.count), window != source.sourceAppName,
-           !generic.contains(MatterEvidence.key(window)), !window.contains("…"), !window.contains("|"), !window.contains("×") { return window }
-        if let heading = paragraphs.first(where: { (12...70).contains($0.count) && !$0.contains("…") }) { return heading }
+           !generic.contains(MatterEvidence.key(window)), !window.contains("…"), !window.contains(".."), !window.contains("|"), !window.contains("×") { return window }
+        if let heading = paragraphs.first(where: { (12...70).contains($0.count) && !$0.contains("…") && !$0.contains("..") }) { return heading }
         // A neutral source label deliberately makes no claim about the user's actions.
         return "保存的内容 · " + (source.sourceAppName ?? "本地记录")
     }
