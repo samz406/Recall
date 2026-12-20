@@ -675,6 +675,8 @@ public struct PrivacySettings: Codable, Hashable, Sendable {
     public static let defaultExcludedTitleKeywords = ["Private Browsing", "InPrivate", "Incognito", "无痕", "隐私浏览", "隐身"]
     public var excludedBundleIdentifiers: Set<String>
     public var cloudUseEnabled: Bool
+    /// Governs on-device loopback endpoints (Ollama / LM Studio) separately from cloud outbound permission.
+    public var localModelEnabled: Bool
     public var retainScreenshots: Bool
     public var screenCapturePaused: Bool
     /// Skip a record while macOS reports secure text entry (a focused password field in any app).
@@ -689,6 +691,7 @@ public struct PrivacySettings: Codable, Hashable, Sendable {
     public init(
         excludedBundleIdentifiers: Set<String> = ["com.apple.keychainaccess", "com.apple.Passwords", "com.apple.MobileSMS"],
         cloudUseEnabled: Bool = false,
+        localModelEnabled: Bool = true,
         retainScreenshots: Bool = true,
         screenCapturePaused: Bool = false,
         skipDuringSecureInput: Bool = true,
@@ -698,6 +701,7 @@ public struct PrivacySettings: Codable, Hashable, Sendable {
     ) {
         self.excludedBundleIdentifiers = excludedBundleIdentifiers
         self.cloudUseEnabled = cloudUseEnabled
+        self.localModelEnabled = localModelEnabled
         self.retainScreenshots = retainScreenshots
         self.screenCapturePaused = screenCapturePaused
         self.skipDuringSecureInput = skipDuringSecureInput
@@ -707,7 +711,7 @@ public struct PrivacySettings: Codable, Hashable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case excludedBundleIdentifiers, cloudUseEnabled, retainScreenshots, screenCapturePaused
+        case excludedBundleIdentifiers, cloudUseEnabled, localModelEnabled, retainScreenshots, screenCapturePaused
         case skipDuringSecureInput, excludedTitleKeywords, excludedDomains, recordPageAddress
     }
 
@@ -715,6 +719,7 @@ public struct PrivacySettings: Codable, Hashable, Sendable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         excludedBundleIdentifiers = try c.decode(Set<String>.self, forKey: .excludedBundleIdentifiers)
         cloudUseEnabled = try c.decode(Bool.self, forKey: .cloudUseEnabled)
+        localModelEnabled = try c.decodeIfPresent(Bool.self, forKey: .localModelEnabled) ?? true
         retainScreenshots = try c.decode(Bool.self, forKey: .retainScreenshots)
         screenCapturePaused = try c.decode(Bool.self, forKey: .screenCapturePaused)
         // Archives written before these settings existed get the protective defaults.

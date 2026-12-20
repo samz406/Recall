@@ -216,8 +216,7 @@ public final class MemoryAssistant: Sendable {
         var retrieval = retrievalOutcome.plan
         let annotated = retrievalOutcome.annotated
         let textMatchIDs = retrievalOutcome.textMatchIDs
-        if retrieval.needsSemanticLookup, state.privacy.cloudUseEnabled,
-           state.llmConfiguration.provider != .localOnly, state.llmConfiguration.hasCredential {
+        if retrieval.needsSemanticLookup, state.isModelReady {
             do {
                 let responder = (try await store.modelResponder())
                 let ids = try await MemorySemanticLookup().topics(for: retrievalText, in: state, responder: responder, knowledge: state.memoryKnowledge, alreadyCorrected: true)
@@ -255,7 +254,7 @@ public final class MemoryAssistant: Sendable {
                 question: retrievalText,
                 topicIDs: Set([scope.topicID].compactMap { $0 }),
                 conversationID: sessionID,
-                includesObservations: state.privacy.cloudUseEnabled && state.llmConfiguration.provider != .localOnly,
+                includesObservations: state.allowsModelTextProcessing,
                 includeChatFeedback: true
             )
         let basePreferences: String? = if skipPersonalContext {
@@ -281,7 +280,7 @@ public final class MemoryAssistant: Sendable {
         let response: LLMAnswer
         var localMissingReviewDays: [Date] = []
 
-        switch state.privacy.cloudUseEnabled ? state.llmConfiguration.provider : .localOnly {
+        switch state.allowsModelTextProcessing ? state.llmConfiguration.provider : .localOnly {
         case .localOnly:
             let recordIDs = plan.evidence.flatMap { retrieval.sourceIDs[$0.id] ?? [$0.id] }.memoryUnique()
             let extracted = InterpretedEvidence(state: state).entries(forRecords: recordIDs, reviews: state.dailySummaries)
@@ -406,8 +405,8 @@ public final class MemoryAssistant: Sendable {
             let base = if let model { model } else { try await store.modelResponder() }
             if entries.isEmpty { response = LLMAnswer(content: AnswerGrounding.noEvidence, citedCaptureIDs: []); break }
             let beforeCloud = await store.snapshot()
-            guard state.privacy.cloudUseEnabled, beforeCloud.privacy.cloudUseEnabled else {
-                throw LLMError.serviceError("请先在隐私设置中明确开启云端模型使用。")
+            guard state.allowsModelTextProcessing, beforeCloud.allowsModelTextProcessing else {
+                throw LLMError.serviceError("请先在设置中启用本机模型或允许云端模型使用。")
             }
             guard beforeCloud.privacy.excludedBundleIdentifiers == state.privacy.excludedBundleIdentifiers,
                   beforeCloud.memoryKnowledgeSettings == state.memoryKnowledgeSettings,
@@ -441,7 +440,7 @@ public final class MemoryAssistant: Sendable {
         }
 
         let latestState = await store.snapshot()
-        guard latestState.privacy.cloudUseEnabled == state.privacy.cloudUseEnabled,
+        guard latestState.allowsModelTextProcessing == state.allowsModelTextProcessing,
               latestState.privacy.excludedBundleIdentifiers == state.privacy.excludedBundleIdentifiers,
               latestState.llmConfiguration == state.llmConfiguration,
               latestState.matterCorrections.map(\.id) == originalState.matterCorrections.map(\.id),
@@ -509,7 +508,7 @@ public final class MemoryAssistant: Sendable {
         onEvidenceReady: (@MainActor @Sendable (Int) -> Void)?
     ) async throws -> ConversationMessage? {
         let live = await store.snapshot()
-        guard live.privacy.cloudUseEnabled, live.llmConfiguration.provider != .localOnly,
+        guard live.allowsModelTextProcessing,
               model != nil || live.llmConfiguration.hasCredential else { return nil }
         guard live.privacy.excludedBundleIdentifiers == originalState.privacy.excludedBundleIdentifiers,
               live.memoryKnowledgeSettings == originalState.memoryKnowledgeSettings,
@@ -560,7 +559,7 @@ public final class MemoryAssistant: Sendable {
         }
         await onEvidenceReady?(outcome.citations.count)
         let latestState = await store.snapshot()
-        guard latestState.privacy.cloudUseEnabled == originalState.privacy.cloudUseEnabled,
+        guard latestState.allowsModelTextProcessing == originalState.allowsModelTextProcessing,
               latestState.privacy.excludedBundleIdentifiers == originalState.privacy.excludedBundleIdentifiers,
               latestState.llmConfiguration == originalState.llmConfiguration,
               latestState.matterCorrections.map(\.id) == originalState.matterCorrections.map(\.id),
@@ -673,8 +672,7 @@ public final class MemoryAssistant: Sendable {
         )
 
         var chosenSummary = fallbackSummary
-        if state.privacy.cloudUseEnabled,
-           state.llmConfiguration.provider != .localOnly,
+        if state.allowsModelTextProcessing,
            (model != nil || state.llmConfiguration.hasCredential) {
             await onStatus?(RecallLocalization.both("正在压缩当前对话上下文…", "Compacting conversation context…"))
             do {
@@ -858,8 +856,7 @@ public final class MemoryAssistant: Sendable {
         if let questionRange, questionRange.endDate <= todayStart { return }
 
         let live = await store.snapshot()
-        guard live.privacy.cloudUseEnabled,
-              live.llmConfiguration.provider != .localOnly,
+        guard live.allowsModelTextProcessing,
               model != nil || live.llmConfiguration.hasCredential,
               live.privacy.excludedBundleIdentifiers == originalState.privacy.excludedBundleIdentifiers,
               live.llmConfiguration == originalState.llmConfiguration,

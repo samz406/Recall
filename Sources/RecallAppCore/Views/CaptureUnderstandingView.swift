@@ -9,9 +9,12 @@ struct CaptureUnderstandingSettingsView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             RecallSwitchRow(title: "采集后自动理解新记录", detail: "逐条调用模型，默认关闭。", isOn: Binding(get: { model.state.understandingSettings.enabled && model.state.understandingSettings.automatic == true }, set: { value in model.setCaptureUnderstandingEnabled(value) }))
-            if model.state.understandingSettings.enabled && (!model.state.privacy.cloudUseEnabled || !model.state.llmConfiguration.hasCredential) {
+            if model.state.understandingSettings.enabled && !model.state.isModelReady {
                 SettingsDivider()
-                SettingsStatusRow(symbol: "pause.circle", title: RecallLocalization.text("连接模型并允许使用脱敏文本后开始整理"), tone: .inactive)
+                SettingsStatusRow(symbol: "pause.circle", title: RecallLocalization.text("连接本机模型或允许云端模型后开始整理"), tone: .inactive) {
+                    Button(RecallLocalization.both("连接模型…", "Connect model…")) { model.showsModelConnectionSheet = true }
+                        .settingsLinkButton()
+                }
             }
             SettingsDivider()
             SettingsRow(

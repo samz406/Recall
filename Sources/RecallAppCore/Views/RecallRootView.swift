@@ -50,11 +50,10 @@ package struct RecallRootView: View {
                             if let target = model.lastExternalTarget, let rule = model.state.rules.first(where: { $0.template == .manualMoment && $0.isEnabled }) {
                                 Button(RecallLocalization.both("记录：", "Record: ") + target.appName) { model.record(rule: rule, targetOverride: target) }.disabled(model.isRecording || model.state.privacy.screenCapturePaused)
                             }
-                            Button(RecallLocalization.both("写一条记录", "Write a record")) { model.showsTextEntry = true }
-                            Button(RecallLocalization.both("补记历史时间的记录…", "Backdate a record…")) { model.showsHistoricalRecordSheet = true }
-                            Button(RecallLocalization.both("记下一个想法 / 问题…", "Record a thought or question…")) { model.showsThoughtComposer = true }
+                            Button(RecallLocalization.both("快速记一句…", "Quick capture…")) { model.showsTextEntry = true }
                             Button(RecallLocalization.both("保存剪贴板文字", "Save clipboard text")) { model.saveClipboard() }
                             Button(RecallLocalization.both("导入文件…", "Import files…")) { importFilesPanel() }
+                            Divider()
                             Button(RecallLocalization.both("会议记录", "Meeting moments")) { model.showsMeetingPanel = true }
                         } label: { Label(RecallLocalization.text("记录此刻"), systemImage: "plus.square") }
                     }
@@ -102,6 +101,7 @@ package struct RecallRootView: View {
             if !loading && model.state.captures.isEmpty && !model.state.workflow.onboardingCompleted { model.showsOnboarding = true }
         }
         .sheet(isPresented: $model.showsOnboarding) { FirstMomentView().environmentObject(model) }
+        .sheet(isPresented: $model.showsModelConnectionSheet) { QuickModelSetupSheet().environmentObject(model) }
         .sheet(isPresented: $model.showsMeetingPanel) { MeetingMomentsSheet().environmentObject(model) }
         .sheet(isPresented: $model.showsTextEntry) { TextEvidenceEntrySheet().environmentObject(model) }
         .sheet(isPresented: $model.showsHistoricalRecordSheet) {

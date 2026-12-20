@@ -140,12 +140,16 @@ package final class RecallAppModel: ObservableObject {
     @Published package var openAskRequested = false
     @Published var pendingChatDraft: String?
     @Published var reviewsRequested = false
+    @Published var openWeeklyComposerRequested = false
     @Published var pendingEvidenceURL: URL?
     @Published var showsOnboarding = false
+    @Published var isShowingOnboardingSample = false
+    @Published var showsModelConnectionSheet = false
     @Published package var showsTextEntry = false
     @Published var showsHistoricalRecordSheet = false
     @Published var showsThoughtComposer = false
     @Published var openThinkingTabRequested = false
+    @Published var openAboutMeTabRequested = false
     @Published var isRunningCognition = false
     @Published var reentryBriefByTopicID: [String: ReentryBrief] = [:]
     @Published var activeCognitionEcho: CognitionEcho?
@@ -156,7 +160,7 @@ package final class RecallAppModel: ObservableObject {
     @Published var todayUndo: TodayUndoNotice?
     @Published var selectedWorkspaceTopicID: String?
     @Published var openMattersSectionRequested = false
-    @Published var lastExternalTarget: CaptureTarget?
+    @Published package var lastExternalTarget: CaptureTarget?
     @Published var lastTimeQuery: LastTimeQuery?
     @Published var meetingBriefToShow: MeetingBrief?
     let serviceProvider = RecallServiceProvider()

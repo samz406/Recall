@@ -149,6 +149,14 @@ enum KanoImprovementsVerification {
         try expect(LLMConfiguration.isLoopback("http://127.0.0.1:1234/v1") && !LLMConfiguration.isLoopback("http://192.168.1.2/v1"), "回环地址判断错误")
         let list = #"{"data":[{"id":"nomic-embed-text"},{"id":"qwen3:8b"}]}"#
         try expect(LocalModelDiscovery.modelNames(from: Data(list.utf8)) == ["qwen3:8b", "nomic-embed-text"], "嵌入模型没有排在最后")
+        var localState = RecallState(privacy: PrivacySettings(cloudUseEnabled: false, localModelEnabled: true), llmConfiguration: local)
+        try expect(localState.allowsModelTextProcessing && localState.isModelReady, "本机模型不应受云端开关阻断")
+        localState.privacy.localModelEnabled = false
+        try expect(!localState.allowsModelTextProcessing && !localState.isModelReady, "暂停本机模型后仍允许调用")
+        var remoteState = RecallState(privacy: PrivacySettings(cloudUseEnabled: false, localModelEnabled: true), llmConfiguration: remote)
+        try expect(!remoteState.allowsModelTextProcessing && !remoteState.isModelReady, "未开启云端开关时远程模型不应放行")
+        remoteState.privacy.cloudUseEnabled = true
+        try expect(remoteState.allowsModelTextProcessing && !remoteState.isModelReady, "无凭据的远程模型不应就绪")
     }
 
     // MARK: Local briefs

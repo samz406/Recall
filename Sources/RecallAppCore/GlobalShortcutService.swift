@@ -19,6 +19,13 @@ package struct GlobalShortcutBinding: Codable, Equatable {
     package static let search = GlobalShortcutBinding(keyCode: 3, modifiers: UInt32(controlKey | optionKey | cmdKey))
     /// ⌃⌥⌘L shows past records related to the front window.
     package static let lastTime = GlobalShortcutBinding(keyCode: 37, modifiers: UInt32(controlKey | optionKey | cmdKey))
+
+    /// Ergonomic 2-modifier presets (⌃⌥ + key) that stay conflict-free with standard ⌘ shortcuts.
+    package static let ergonomicRecord = GlobalShortcutBinding(keyCode: 15, modifiers: UInt32(controlKey | optionKey))
+    package static let ergonomicAsk = GlobalShortcutBinding(keyCode: 0, modifiers: UInt32(controlKey | optionKey))
+    package static let ergonomicSaveSelection = GlobalShortcutBinding(keyCode: 1, modifiers: UInt32(controlKey | optionKey))
+    package static let ergonomicSearch = GlobalShortcutBinding(keyCode: 3, modifiers: UInt32(controlKey | optionKey))
+    package static let ergonomicLastTime = GlobalShortcutBinding(keyCode: 37, modifiers: UInt32(controlKey | optionKey))
     package var label: String {
         let keys: [UInt32: String] = [15: "R", 0: "A", 1: "S", 3: "F", 37: "L", 36: "↩", 49: "Space"]
         return (modifiers & UInt32(controlKey) != 0 ? "⌃" : "") + (modifiers & UInt32(optionKey) != 0 ? "⌥" : "") + (modifiers & UInt32(shiftKey) != 0 ? "⇧" : "") + (modifiers & UInt32(cmdKey) != 0 ? "⌘" : "") + (keys[keyCode] ?? "Key \(keyCode)")

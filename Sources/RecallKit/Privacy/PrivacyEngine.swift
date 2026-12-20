@@ -43,7 +43,17 @@ public struct PrivacyEngine: Sendable {
 
     public func cloudContext(from records: [CaptureRecord], settings: PrivacySettings) -> [CaptureRecord] {
         guard settings.cloudUseEnabled else { return [] }
-        return records.map { record in
+        return redactedModelContext(from: records)
+    }
+
+    /// Redacted, screenshot-free text context for either an authorized cloud model or an enabled loopback model.
+    public func modelContext(from records: [CaptureRecord], state: RecallState) -> [CaptureRecord] {
+        guard state.allowsModelTextProcessing else { return [] }
+        return redactedModelContext(from: records)
+    }
+
+    private func redactedModelContext(from records: [CaptureRecord]) -> [CaptureRecord] {
+        records.map { record in
             var copy = record
             copy.ocrText = redact(record.ocrText)
             copy.imageRelativePath = nil

@@ -170,6 +170,22 @@ public struct RecallState: Codable, Sendable {
     public static let currentAboutMeCleanResetVersion = 1
     public var aboutMeCleanResetVersion: Int? = RecallState.currentAboutMeCleanResetVersion
 
+    /// Whether the configured model endpoint is permitted to receive redacted text.
+    /// Loopback endpoints (Ollama / LM Studio) never leave this Mac and use `privacy.localModelEnabled`
+    /// rather than `privacy.cloudUseEnabled`; remote cloud endpoints always require `privacy.cloudUseEnabled`.
+    public var allowsModelTextProcessing: Bool {
+        guard llmConfiguration.provider != .localOnly else { return false }
+        if llmConfiguration.isLocalEndpoint {
+            return privacy.localModelEnabled
+        }
+        return privacy.cloudUseEnabled
+    }
+
+    /// True when a model endpoint is both permitted and has credentials (or is a loopback server).
+    public var isModelReady: Bool {
+        allowsModelTextProcessing && llmConfiguration.hasCredential
+    }
+
     public init(
         rules: [EventRule] = EventRule.defaults(),
         captures: [CaptureRecord] = [],

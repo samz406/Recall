@@ -5,7 +5,7 @@ import RecallKit
 extension RecallAppModel {
     func scheduleAutomaticTopicReviews() {
         guard automaticTopicSummaryBudget > 0, (!isPreview || topicReviewResponderOverride != nil), state.memoryKnowledgeSettings.automaticTopicSummaries == true,
-              state.memoryKnowledgeSettings.automaticOrganization, state.privacy.cloudUseEnabled,
+              state.memoryKnowledgeSettings.automaticOrganization, state.allowsModelTextProcessing,
               topicReviewTask == nil, !isGeneratingDailySummary, !isGeneratingWeeklyReview,
               (topicReviewResponderOverride != nil || dailySummaryResponder() != nil) else { return }
         // Existing history/task entries make cancellation and failure sticky for unchanged inputs.

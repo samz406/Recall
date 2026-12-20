@@ -13,7 +13,10 @@ struct ReminderDiscoveryStatusView: View {
                     VStack(alignment: .leading, spacing: 3) {
                         Text(model.reminderDiscoveryProgress.phase)
                         if model.reminderDiscoveryProgress.totalRecords > 0 {
-                            Text("已保存 \(model.reminderDiscoveryProgress.completedRecords)/\(model.reminderDiscoveryProgress.totalRecords) 条记录的分析").font(.caption)
+                            Text(RecallLocalization.both(
+                                "已检查 \(model.reminderDiscoveryProgress.completedRecords)/\(model.reminderDiscoveryProgress.totalRecords) 条记录",
+                                "Checked \(model.reminderDiscoveryProgress.completedRecords)/\(model.reminderDiscoveryProgress.totalRecords) records"
+                            )).font(.caption)
                         }
                     }
                     Spacer(minLength: 8)
@@ -47,7 +50,7 @@ struct ReminderDiscoveryStatusView: View {
                     .buttonStyle(.plain).foregroundStyle(RecallPalette.accent)
             }
             if let count = checkpoint.unconfirmedRecordCount, count > 0 {
-                Text("\(count) 条记录尚未核对完整")
+                Text(RecallLocalization.both("还有 \(count) 条记录待检查", "\(count) records left to check"))
                 Button(RecallLocalization.text("继续发现")) { model.retryReminderDiscovery() }
             }
         }

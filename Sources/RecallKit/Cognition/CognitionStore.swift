@@ -919,6 +919,23 @@ extension FileMemoryStore {
         do { try persistReviewState(invalidateAnalysis: false) } catch { state = before; throw error }
     }
 
+    /// 恢复此前在「关于我 → 待你确认」中忽略的长期做法提议。
+    public func restoreDismissedPrincipleSignals() throws {
+        let dismissedIndices = state.cognition.signals.indices.filter {
+            state.cognition.signals[$0].kind == .principleCandidate
+                && state.cognition.signals[$0].state == .dismissed
+        }
+        guard !dismissedIndices.isEmpty else { return }
+        let before = state
+        for idx in dismissedIndices {
+            let key = state.cognition.signals[idx].subjectKey
+            state.cognition.signals[idx].state = .new
+            state.cognition.unsuppress(subjectKey: key)
+        }
+        state.cognition.revision = UUID()
+        do { try persistReviewState(invalidateAnalysis: false) } catch { state = before; throw error }
+    }
+
     /// 构造内存中的「认知信号转提醒」草稿，不提前写入磁盘；仅在用户确认提醒时间后由 `updateReminder` 落盘并计入行动指标。
     public static func makeReminderDraft(
         from signal: CognitiveSignal,

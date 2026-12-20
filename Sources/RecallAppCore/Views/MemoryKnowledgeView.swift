@@ -21,7 +21,9 @@ struct MemoryKnowledgeView: View {
     @FocusState private var isInputFocused: Bool
     @State private var editing: MemoryClaim?
     @State private var refiningCandidate: AboutMeCandidate?
+    @State private var principleEditor: ThinkingSheetContext?
     @State private var expandedEvidenceKeys: Set<String> = []
+    @State private var showsPreferencesEditor = false
     @State private var aliases: MemoryEntity?
     @State private var source: CaptureRecord?
     @State private var forgetting: MemoryClaim?
@@ -70,8 +72,11 @@ struct MemoryKnowledgeView: View {
                 }
             }
             .onAppear { if model.knowledgeToOpen != nil { includeHistory = true } }
-            .sheet(isPresented: $adding) { editor(nil) }
-            .sheet(item: $editing) { editor($0) }
+            .sheet(isPresented: $adding) { editor(nil, expandAdvanced: true) }
+            .sheet(item: $editing) { editor($0, expandAdvanced: false) }
+            .sheet(item: $principleEditor) { context in
+                ThoughtComposerSheet(context: context).environmentObject(model)
+            }
             .sheet(item: $refiningCandidate) { candidate in
                 CandidateRefineSheet(candidate: candidate) { customText in
                     await model.updatePersonaProfile(.confirmCandidate(candidate, customText))
@@ -114,11 +119,12 @@ struct MemoryKnowledgeView: View {
 
     private var content: some View {
         let pendingCandidates = candidates
+        let principleSignals = ThinkingDigest.selection(in: model.state, principles: true)
         return LazyVStack(alignment: .leading, spacing: 16) {
-            HStack(alignment: .top, spacing: 12) {
+            HStack(alignment: .center, spacing: 12) {
                 Text(RecallLocalization.both(
-                    "设置回答与整理的默认偏好，并补充你的角色方向、人物关系与专属术语，提问时无需反复交代背景。",
-                    "Configure default response preferences and record your role, people, and terminology so you never have to repeat context."
+                    "写下你的角色方向、人物与术语含义或做事原则，提问与回顾时无需反复交代背景。",
+                    "Record your role, people, terminology, and rules so you never have to repeat context."
                 ))
                 .font(.subheadline)
                 .foregroundStyle(RecallPalette.secondary)
@@ -132,17 +138,229 @@ struct MemoryKnowledgeView: View {
                 pausedBanner
             }
 
-            responsePreferencesCard
-            PrincipleSuggestions()
+            responsePreferencesCompactCard
 
-            if !pendingCandidates.isEmpty {
-                discoveryInbox(pendingCandidates)
+            if !pendingCandidates.isEmpty || !principleSignals.isEmpty {
+                unifiedInboxCard(candidates: pendingCandidates, principles: principleSignals)
             }
 
             personalBackgroundCard
         }
         .frame(maxWidth: 960)
         .frame(maxWidth: .infinity)
+    }
+
+    private func responsePreferencesSummary(_ prefs: ResponseStylePreferences) -> String {
+        var parts: [String] = []
+        parts.append(RecallLocalization.both("篇幅：\(prefs.length.title)", "Length: \(prefs.length.title)"))
+        if prefs.conclusionFirst {
+            parts.append(RecallLocalization.both("先给结论", "Conclusion first"))
+        }
+        if prefs.includeVerifiableSources {
+            parts.append(RecallLocalization.both("附可核对依据", "Cite sources"))
+        }
+        if prefs.tone != ResponseStylePreferences().tone {
+            parts.append(RecallLocalization.both("语气：\(prefs.tone.title)", "Tone: \(prefs.tone.title)"))
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    private var responsePreferencesCompactCard: some View {
+        let prefs = model.state.memoryKnowledgeSettings.effectiveResponsePreferences
+        return VStack(alignment: .leading, spacing: 0) {
+            HStack(alignment: .center, spacing: 12) {
+                HStack(spacing: 8) {
+                    Image(systemName: "slider.horizontal.3")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(RecallPalette.accent)
+                    Text(RecallLocalization.both("回答与整理偏好", "Response style"))
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundStyle(RecallPalette.text)
+                    Text(responsePreferencesSummary(prefs))
+                        .font(.caption)
+                        .foregroundStyle(RecallPalette.secondary)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 8)
+                if showsPreferencesEditor && !prefs.isEmpty {
+                    Button(RecallLocalization.both("恢复默认", "Reset")) {
+                        model.updateResponsePreferences(ResponseStylePreferences())
+                    }
+                    .buttonStyle(.plain)
+                    .font(.caption)
+                    .foregroundStyle(RecallPalette.secondary)
+                }
+                Button {
+                    withAnimation(.easeInOut(duration: 0.16)) {
+                        showsPreferencesEditor.toggle()
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Text(showsPreferencesEditor
+                             ? RecallLocalization.both("收起", "Done")
+                             : RecallLocalization.both("调整", "Adjust"))
+                        Image(systemName: showsPreferencesEditor ? "chevron.up" : "chevron.down")
+                            .font(.system(size: 9.5, weight: .semibold))
+                    }
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(RecallPalette.accent)
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+            .contentShape(Rectangle())
+            .onTapGesture {
+                withAnimation(.easeInOut(duration: 0.16)) {
+                    showsPreferencesEditor.toggle()
+                }
+            }
+
+            if showsPreferencesEditor {
+                Divider().padding(.horizontal, 16)
+                responsePreferencesRows(prefs: prefs)
+            }
+        }
+        .recallSurface(padding: 0)
+    }
+
+    private func unifiedInboxCard(candidates: [AboutMeCandidate], principles: [CognitiveSignal]) -> some View {
+        let total = candidates.count + principles.count
+        return VStack(alignment: .leading, spacing: 0) {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 8) {
+                    Text(RecallLocalization.both("待你确认", "Suggested to remember"))
+                        .font(.system(size: 15, weight: .semibold))
+                    Text(RecallLocalization.both("\(total) 条", "\(total)"))
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(RecallPalette.accent)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(RecallPalette.selected, in: Capsule())
+                    Spacer()
+                }
+                Text(RecallLocalization.both(
+                    "从近期回顾与思考记录中提炼出的候选背景或做法，逐条确认后才会记入「关于我」。",
+                    "Candidate context and practices extracted from your reviews and notes. Saved only after confirmation."
+                ))
+                .font(RecallTypography.annotation)
+                .foregroundStyle(RecallPalette.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(16)
+
+            Divider().padding(.horizontal, 16)
+
+            VStack(alignment: .leading, spacing: 0) {
+                ForEach(Array(candidates.enumerated()), id: \.element.id) { index, candidate in
+                    if index > 0 {
+                        Divider().padding(.horizontal, 16)
+                    }
+                    candidateRow(candidate)
+                }
+                ForEach(Array(principles.enumerated()), id: \.element.id) { index, signal in
+                    if !candidates.isEmpty || index > 0 {
+                        Divider().padding(.horizontal, 16)
+                    }
+                    principleSignalRow(signal)
+                }
+            }
+        }
+        .recallSurface(padding: 0)
+    }
+
+    private func principleSignalRow(_ signal: CognitiveSignal) -> some View {
+        let key = "principle:" + signal.id.uuidString
+        let expanded = expandedEvidenceKeys.contains(key)
+        let statement = signal.suggestedPrinciple ?? signal.evidence.first?.quote ?? ""
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .top, spacing: 14) {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(statement)
+                        .font(.system(size: 14.5, weight: .medium))
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    HStack(spacing: 8) {
+                        Text(RecallLocalization.both("长期做法", "Practice"))
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(RecallPalette.accent)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(RecallPalette.selected, in: RoundedRectangle(cornerRadius: 4))
+
+                        Text(RecallLocalization.both("来自思考脉络提炼", "From thinking history"))
+                            .font(.caption)
+                            .foregroundStyle(RecallPalette.secondary)
+
+                        if !signal.evidence.isEmpty {
+                            Button {
+                                if expanded { expandedEvidenceKeys.remove(key) }
+                                else { expandedEvidenceKeys.insert(key) }
+                            } label: {
+                                Text(expanded
+                                     ? RecallLocalization.both("收起依据", "Hide quote")
+                                     : RecallLocalization.both("查看依据", "View quote"))
+                                    .font(.caption)
+                                    .foregroundStyle(RecallPalette.accent)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+                HStack(spacing: 10) {
+                    Button(RecallLocalization.both("记住", "Remember")) {
+                        Task { _ = await model.promotePrincipleFromSignal(signal, statement: statement) }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+
+                    Button(RecallLocalization.both("微调", "Edit")) {
+                        principleEditor = ThinkingSheetContext(action: .promotePrinciple(signal), initialText: statement)
+                    }
+                    .buttonStyle(.plain)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(RecallPalette.accent)
+
+                    Button(RecallLocalization.both("忽略", "Dismiss")) {
+                        expandedEvidenceKeys.remove(key)
+                        model.markCognitiveSignalMovedOn(signal)
+                    }
+                    .buttonStyle(.plain)
+                    .font(.caption)
+                    .foregroundStyle(RecallPalette.secondary)
+                }
+                .fixedSize()
+            }
+
+            if expanded {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(Array(signal.evidence.prefix(3).enumerated()), id: \.offset) { _, ev in
+                        Button {
+                            model.openEvidenceRecord(id: ev.captureID)
+                        } label: {
+                            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                                Text((ev.eventAt ?? ev.recordedAt).formatted(date: .abbreviated, time: .omitted))
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundStyle(RecallPalette.secondary)
+                                Text("“\(ThinkingEvidence.display(ev.quote))”")
+                                    .font(.caption)
+                                    .foregroundStyle(RecallPalette.secondary)
+                                    .multilineTextAlignment(.leading)
+                                    .lineLimit(2)
+                            }
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(RecallPalette.background, in: RoundedRectangle(cornerRadius: 8))
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
     }
 
     private var pausedBanner: some View {
@@ -173,36 +391,8 @@ struct MemoryKnowledgeView: View {
         )
     }
 
-    private var responsePreferencesCard: some View {
-        let prefs = model.state.memoryKnowledgeSettings.effectiveResponsePreferences
-        return VStack(alignment: .leading, spacing: 0) {
-            HStack(alignment: .firstTextBaseline, spacing: 12) {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(RecallLocalization.both("回答与整理偏好", "Response & review preferences"))
-                        .font(.system(size: 15, weight: .semibold))
-                    Text(RecallLocalization.both(
-                        "在「问一问」和周期回顾中默认生效；你在当次对话里提出的临时要求始终优先。",
-                        "Applied by default in Ask and period reviews; one-time instructions in a chat always take priority."
-                    ))
-                    .font(RecallTypography.annotation)
-                    .foregroundStyle(RecallPalette.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                }
-                Spacer()
-                if !prefs.isEmpty {
-                    Button(RecallLocalization.both("恢复默认", "Reset")) {
-                        model.updateResponsePreferences(ResponseStylePreferences())
-                    }
-                    .buttonStyle(.plain)
-                    .font(.caption)
-                    .foregroundStyle(RecallPalette.secondary)
-                }
-            }
-            .padding(16)
-
-            Divider().padding(.horizontal, 16)
-
-            VStack(alignment: .leading, spacing: 0) {
+    private func responsePreferencesRows(prefs: ResponseStylePreferences) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
                 HStack(spacing: 12) {
                     VStack(alignment: .leading, spacing: 3) {
                         Text(RecallLocalization.both("回答篇幅", "Response length"))
@@ -324,47 +514,7 @@ struct MemoryKnowledgeView: View {
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 12)
-            }
         }
-        .recallSurface(padding: 0)
-    }
-
-    private func discoveryInbox(_ list: [AboutMeCandidate]) -> some View {
-        VStack(alignment: .leading, spacing: 0) {
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(spacing: 8) {
-                    Text(RecallLocalization.both("待确认背景", "Suggested context"))
-                        .font(.system(size: 15, weight: .semibold))
-                    Text(RecallLocalization.both("\(list.count) 条", "\(list.count)"))
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(RecallPalette.accent)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 2)
-                        .background(RecallPalette.selected, in: Capsule())
-                    Spacer()
-                }
-                Text(RecallLocalization.both(
-                    "来自你的每日回顾或回顾纠偏反馈，需逐条确认后才会记入「关于我」。",
-                    "Extracted from your daily reviews or feedback corrections. Confirm individually to save."
-                ))
-                .font(RecallTypography.annotation)
-                .foregroundStyle(RecallPalette.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-            }
-            .padding(16)
-
-            Divider().padding(.horizontal, 16)
-
-            VStack(alignment: .leading, spacing: 0) {
-                ForEach(Array(list.enumerated()), id: \.element.id) { index, candidate in
-                    if index > 0 {
-                        Divider().padding(.horizontal, 16)
-                    }
-                    candidateRow(candidate)
-                }
-            }
-        }
-        .recallSurface(padding: 0)
     }
 
     private func candidateRow(_ candidate: AboutMeCandidate) -> some View {
@@ -510,12 +660,35 @@ struct MemoryKnowledgeView: View {
                     }
 
                     if personal.count > 5 || !query.isEmpty {
-                        TextField(
-                            RecallLocalization.both("搜索已保存的角色、人物、术语或原则", "Search saved background & terms"),
-                            text: $query
+                        HStack(spacing: 7) {
+                            Image(systemName: "magnifyingglass")
+                                .font(.system(size: 12.5, weight: .medium))
+                                .foregroundStyle(RecallPalette.secondary)
+                            TextField(
+                                RecallLocalization.both("搜索已保存的角色、人物、术语或原则", "Search saved background & terms"),
+                                text: $query
+                            )
+                            .textFieldStyle(.plain)
+                            .font(.system(size: 13))
+                            if !query.isEmpty {
+                                Button {
+                                    query = ""
+                                } label: {
+                                    Image(systemName: "xmark.circle.fill")
+                                        .font(.system(size: 12))
+                                        .foregroundStyle(RecallPalette.secondary)
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel(RecallLocalization.both("清空搜索", "Clear search"))
+                            }
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 7)
+                        .background(RecallPalette.background, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .stroke(RecallPalette.border, lineWidth: 1)
                         )
-                        .textFieldStyle(.roundedBorder)
-                        .frame(maxWidth: .infinity)
                     }
                 }
                 .padding(.horizontal, 16)
@@ -526,13 +699,23 @@ struct MemoryKnowledgeView: View {
             if rows.isEmpty {
                 Divider().padding(.horizontal, 16)
                 VStack(alignment: .leading, spacing: 6) {
+                    let hasHiddenInactive = query.isEmpty && filter == .all && active.isEmpty && !personal.isEmpty && !includeHistory
                     Text(RecallLocalization.both(
-                        query.isEmpty && filter == .all ? "还没有保存个人背景" : "当前筛选下没有匹配的条目",
-                        query.isEmpty && filter == .all ? "No personal context saved yet" : "No matching items in this filter"
+                        hasHiddenInactive ? "当前没有生效中的个人背景（另有 \(personal.count) 条已停用）"
+                            : (query.isEmpty && filter == .all ? "还没有保存个人背景" : "当前筛选下没有匹配的条目"),
+                        hasHiddenInactive ? "No active context (\(personal.count) inactive)"
+                            : (query.isEmpty && filter == .all ? "No personal context saved yet" : "No matching items in this filter")
                     ))
                     .font(.subheadline.weight(.medium))
 
-                    if !query.isEmpty || filter != .all {
+                    if hasHiddenInactive {
+                        Button(RecallLocalization.both("显示已停用记录", "Show inactive memories")) {
+                            includeHistory = true
+                        }
+                        .buttonStyle(.plain)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(RecallPalette.accent)
+                    } else if !query.isEmpty || filter != .all {
                         Button(RecallLocalization.both("清除筛选", "Clear filters")) {
                             query = ""
                             filter = .all
@@ -776,10 +959,13 @@ struct MemoryKnowledgeView: View {
                        let entity = model.state.memoryKnowledge.entities.first(where: { $0.id == claim.subjectID && $0.kind == "person" && $0.name.count <= 16 }) {
                         Button(RecallLocalization.text("管理人物别名")) { aliases = entity }
                     }
-                    Menu(RecallLocalization.both("查看来源", "View sources")) {
-                        ForEach(claim.sourceIDs.compactMap { id in model.memoryWorkspace?.sources[id] ?? model.state.captures.first { $0.id == id } }) { record in
-                            Button((record.sourceAppName ?? RecallLocalization.both("记录", "Record")) + " · " + record.createdAt.formatted()) {
-                                source = record
+                    let claimRecords = claim.sourceIDs.compactMap { id in model.memoryWorkspace?.sources[id] ?? model.state.captures.first { $0.id == id } }
+                    if !claimRecords.isEmpty {
+                        Menu(RecallLocalization.both("查看来源", "View sources")) {
+                            ForEach(claimRecords) { record in
+                                Button((record.sourceAppName ?? RecallLocalization.both("记录", "Record")) + " · " + record.createdAt.formatted()) {
+                                    source = record
+                                }
                             }
                         }
                     }
@@ -799,18 +985,37 @@ struct MemoryKnowledgeView: View {
     }
 
     private var options: some View {
-        Menu {
-            Toggle(RecallLocalization.both("显示已停止使用的内容", "Show inactive memories"), isOn: $includeHistory)
-            Button(RecallLocalization.both("补充带适用范围或有效期的约定…", "Add scoped or expiring rule…")) { adding = true }
-            Button(RecallLocalization.both("查看整理详情", "Organization details")) { showsDiagnostics = true }
-            if !model.state.personaProfileSettings.dismissedDiscoveryKeys.isEmpty {
+        let isReferencing = model.state.memoryKnowledgeSettings.referencesEnabled
+        return Menu {
+            Button(RecallLocalization.both("补充带适用范围或有效期的背景…", "Add scoped or expiring context…")) { adding = true }
+            Toggle(RecallLocalization.both("显示已停用的记录", "Show inactive memories"), isOn: $includeHistory)
+            Divider()
+            Button(RecallLocalization.both(
+                isReferencing ? "暂停在问答和回顾中参考" : "恢复在问答和回顾中参考",
+                isReferencing ? "Pause use in Ask & reviews" : "Resume use in Ask & reviews"
+            )) {
+                var settings = model.state.memoryKnowledgeSettings
+                settings.referenceInChat = !isReferencing
+                model.updateMemorySettings(settings)
+            }
+            let hasDismissedPrinciples = model.state.cognition.signals.contains {
+                $0.kind == .principleCandidate && $0.state == .dismissed
+            }
+            if !model.state.personaProfileSettings.dismissedDiscoveryKeys.isEmpty || hasDismissedPrinciples {
                 Button(RecallLocalization.both("恢复已忽略的待确认提议", "Restore dismissed suggestions")) {
-                    Task { await model.updatePersonaProfile(.restoreCandidates) }
+                    Task {
+                        if !model.state.personaProfileSettings.dismissedDiscoveryKeys.isEmpty {
+                            await model.updatePersonaProfile(.restoreCandidates)
+                        }
+                        if hasDismissedPrinciples {
+                            await model.restoreDismissedPrincipleSignals()
+                        }
+                    }
                 }
             }
             if !model.state.personaTraitObservations.isEmpty {
                 Divider()
-                Button(RecallLocalization.both("清空旧版行为观察数据…", "Clear legacy observations…"), role: .destructive) {
+                Button(RecallLocalization.both("清除历史观察缓存…", "Clear legacy observations…"), role: .destructive) {
                     confirmsPersonaClear = true
                 }
             }
@@ -823,8 +1028,12 @@ struct MemoryKnowledgeView: View {
         .accessibilityLabel(RecallLocalization.both("关于我的更多操作", "More personal memory actions"))
     }
 
-    private func editor(_ claim: MemoryClaim?) -> some View {
-        MemoryAgreementEditor(claim: claim, topics: model.state.memoryKnowledge.entities.filter { $0.kind == "topic" }) { content, scope, scopeID, until in
+    private func editor(_ claim: MemoryClaim?, expandAdvanced: Bool = false) -> some View {
+        MemoryAgreementEditor(
+            claim: claim,
+            topics: model.state.memoryKnowledge.entities.filter { $0.kind == "topic" },
+            expandAdvancedInitially: expandAdvanced
+        ) { content, scope, scopeID, until in
             await model.saveMemoryAgreement(content: content, scope: scope, scopeID: scopeID, validUntil: until, replacing: claim)
         }
     }
@@ -1006,6 +1215,7 @@ struct MemoryAgreementEditor: View {
     let claim: MemoryClaim?
     let topics: [MemoryEntity]
     var initialTopic: MemoryEntity? = nil
+    var expandAdvancedInitially: Bool = false
     let save: (String, MemoryScope, String?, Date?) async -> Bool
     @State private var content = ""
     @State private var scope: MemoryScope = .global
@@ -1068,6 +1278,7 @@ struct MemoryAgreementEditor: View {
                 content = claim?.content ?? ""; scope = claim?.scope ?? (initialTopic == nil ? .global : .project); subjectID = claim?.scopeID ?? initialTopic?.id ?? ""
                 scopeChanged = initialTopic != nil
                 expires = claim?.validUntil != nil; until = max(Date.now, claim?.validUntil ?? Date.now.addingTimeInterval(86_400 * 7))
+                advanced = expandAdvancedInitially || scope != .global || expires
             }
             .onChange(of: content) { _, _ in
                 saveError = nil
@@ -1091,7 +1302,12 @@ struct MemoryAliasEditor: View {
         VStack(alignment: .leading, spacing: 18) {
             Text(RecallLocalization.text("编辑别名")).font(.title2.bold())
             Text(entity.name).font(.headline)
-            TextField(RecallLocalization.text("用逗号分隔，例如：账单导出、报表下载"), text: $text).textFieldStyle(.roundedBorder)
+            TextField(
+                entity.kind == "person"
+                    ? RecallLocalization.both("用逗号分隔，例如：王明、Ming、老王", "Comma-separated, e.g. Alex, Al")
+                    : RecallLocalization.both("用逗号分隔，例如：账单导出、报表下载", "Comma-separated aliases"),
+                text: $text
+            ).textFieldStyle(.roundedBorder)
             Text(RecallLocalization.text("最多 12 个别名，每个 2–60 字。别名只帮助定位内容，不会合并不同人的身份或修改原始事实。"))
                 .font(.caption).foregroundStyle(RecallPalette.secondary)
             HStack {

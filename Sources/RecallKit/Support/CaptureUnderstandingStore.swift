@@ -88,8 +88,7 @@ extension FileMemoryStore {
     }
 
     public func claimCaptureUnderstanding(captureID: UUID? = nil, forReview: Bool = false, now: Date = .now) throws -> CaptureUnderstandingJob? {
-        guard (forReview || state.understandingSettings.enabled), state.privacy.cloudUseEnabled,
-              state.llmConfiguration.provider != .localOnly, state.llmConfiguration.hasCredential else { return nil }
+        guard (forReview || state.understandingSettings.enabled), state.isModelReady else { return nil }
         let before = state
         for i in state.understandingJobs.indices where state.understandingJobs[i].state == .processing && now.timeIntervalSince(state.understandingJobs[i].updatedAt) > 600 {
             state.understandingJobs[i].state = .queued; state.understandingJobs[i].lease = nil
@@ -195,7 +194,7 @@ extension FileMemoryStore {
 
     public func validateCaptureUnderstandingJob(_ job: CaptureUnderstandingJob, configuration: LLMConfiguration, privacy: PrivacySettings, forReview: Bool = false) throws {
         try Task.checkCancellation()
-        guard (forReview || state.understandingSettings.enabled), state.privacy.cloudUseEnabled, state.privacy == privacy,
+        guard (forReview || state.understandingSettings.enabled), state.allowsModelTextProcessing, state.privacy == privacy,
               state.llmConfiguration == configuration,
               let current = state.understandingJobs.first(where: { $0.id == job.id }),
               current.state == .processing, current.lease == job.lease, current.nextPage == job.nextPage,

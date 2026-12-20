@@ -99,7 +99,7 @@ extension RecallAppModel {
     }
 
     package func updateWeeklyReviews(_ ids: [UUID]) {
-        guard state.privacy.cloudUseEnabled, state.llmConfiguration.provider != .localOnly else { return }
+        guard state.allowsModelTextProcessing else { return }
         let groups = weeklyReviewsListSnapshot().groupByReportID
         for id in ids {
             guard let report = groups[id]?.latest, report.id == id, !report.isReadable else { continue }
@@ -169,7 +169,7 @@ extension RecallAppModel {
                 let responder: any LLMResponding
                 if let injected = dailyReviewResponderOverride { responder = injected }
                 else {
-                    guard state.privacy.cloudUseEnabled, state.llmConfiguration.provider != .localOnly else { throw ModelReviewError.unavailable }
+                    guard state.allowsModelTextProcessing else { throw ModelReviewError.unavailable }
                     updateReviewTask(taskID, progress: ReviewGenerationProgress(.preparing, detail: "正在读取模型连接。"))
                     responder = try await LocalOperation.run(stage: "读取模型连接") {
                         try ModelResponderFactory.make(configuration: configuration, credentials: KeychainCredentialStore(interactionAllowed: false))
@@ -207,7 +207,7 @@ extension RecallAppModel {
                 }
                 report.scheduledFor = scheduledTrigger
                 let current = try await LocalOperation.run(stage: "确认回顾来源") { await modelStore.snapshot() }
-                guard current.privacy.cloudUseEnabled == snapshot.privacy.cloudUseEnabled,
+                guard current.allowsModelTextProcessing == snapshot.allowsModelTextProcessing,
                       current.privacy.excludedBundleIdentifiers == snapshot.privacy.excludedBundleIdentifiers,
                       SummaryFeedbackLearning.revision(in: current) == SummaryFeedbackLearning.revision(in: snapshot) else { throw WeeklyReviewError.changedSources }
                 updateReviewTask(taskID, progress: ReviewGenerationProgress(.saving, detail: "核对完成，正在保存回顾。"))
@@ -449,7 +449,7 @@ extension RecallAppModel {
             }
             let period = schedule.period(at: trigger)
             let gaps = PeriodReviewFromDaily.gaps(in: state, period: period, now: max(trigger, .now))
-            let canRunCloudBackfill = schedule.useModel && state.privacy.cloudUseEnabled
+            let canRunCloudBackfill = schedule.useModel && state.allowsModelTextProcessing
                 && (dailyReviewResponderOverride != nil || dailySummaryResponder() != nil)
                 && !isDailyReviewBackfillPaused
             if !gaps.allMissingDays.isEmpty, canRunCloudBackfill, attemptedScheduleBackfillTriggers[schedule.id] != trigger {
@@ -601,8 +601,8 @@ extension RecallAppModel {
                 schedule: schedule, requiredReportID: requiredReportID)
             return
         }
-        guard state.privacy.cloudUseEnabled else {
-            if announcesNotice { noticeMessage = "请先允许发送脱敏文本，再补生成这些天的每日回顾。" }
+        guard state.allowsModelTextProcessing else {
+            if announcesNotice { noticeMessage = "请先连接本机模型或允许云端模型使用，再补生成这些天的每日回顾。" }
             return
         }
         if schedule == nil, isGeneratingDailySummary || isGeneratingWeeklyReview || generatingTopicID != nil || pendingPeriodReview != nil {
@@ -652,7 +652,7 @@ extension RecallAppModel {
         let calendar = Calendar.current
         let missing = Set(days.map { calendar.startOfDay(for: $0) }).filter { $0 <= Date.now && state.dailyReview(on: $0) == nil }
         guard !missing.isEmpty else { return }
-        guard state.privacy.cloudUseEnabled else { noticeMessage = "请先允许发送脱敏文本，再补生成这些天的每日回顾。"; return }
+        guard state.allowsModelTextProcessing else { noticeMessage = "请先连接本机模型或允许云端模型使用，再补生成这些天的每日回顾。"; return }
         pauseAutomaticDailyReviews()
         noticeMessage = "将依次补生成 \(missing.count) 天的每日回顾。"
         enqueueDailyReviews(Array(missing), reason: .generate)
@@ -678,7 +678,7 @@ extension RecallAppModel {
         }.map { calendar.startOfDay(for: $0.day) }.sorted(by: >)
     }
     func upgradeDailyReviewsForMemory(limit: Int = 14) {
-        guard state.privacy.cloudUseEnabled else { noticeMessage = "请先允许发送脱敏文本，再用每日回顾整理记忆。"; return }
+        guard state.allowsModelTextProcessing else { noticeMessage = "请先连接本机模型或允许云端模型使用，再用每日回顾整理记忆。"; return }
         let days = Array(daysNeedingStructuredReview.prefix(limit))
         guard !days.isEmpty else { noticeMessage = "最近的每日回顾都已包含主题信息。"; return }
         pauseAutomaticDailyReviews()
@@ -846,7 +846,7 @@ extension RecallAppModel {
     func processNextWeeklyReviewIfReady() {
         guard !isGeneratingWeeklyReview, !isGeneratingDailySummary, generatingTopicID == nil,
               pendingPeriodReview == nil, !queuedWeeklyReviews.isEmpty else { return }
-        guard state.privacy.cloudUseEnabled || dailyReviewResponderOverride != nil else {
+        guard state.allowsModelTextProcessing || dailyReviewResponderOverride != nil else {
             clearQueuedWeeklyReviews()
             return
         }
@@ -870,7 +870,7 @@ extension RecallAppModel {
 
 
     func dailySummaryResponder() -> (any LLMResponding)? {
-        guard state.privacy.cloudUseEnabled, state.llmConfiguration.provider != .localOnly, state.llmConfiguration.hasCredential else { return nil }
+        guard state.isModelReady else { return nil }
         return try? ModelResponderFactory.make(configuration: state.llmConfiguration)
     }
 

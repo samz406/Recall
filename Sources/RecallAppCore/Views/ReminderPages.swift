@@ -18,7 +18,9 @@ struct RemindersView: View {
     @State private var lists: ReminderPageLists?
     @State private var isConfirmingAddAll = false
     @State private var remindingAgain: ReminderCandidate?
-    private let pageSize = 6
+    @State private var scheduledLimit = 20
+    @State private var proposedLimit = 20
+    private let pageSize = 20
 
     // Filtered and sorted once per reminder change instead of on every property access;
     // falls back synchronously on the very first frame before onAppear caches it so switching tabs never flashes empty.
@@ -42,7 +44,7 @@ struct RemindersView: View {
         VStack(spacing: 0) {
             reminderTabBar
             Divider()
-            if model.reminderNotificationsAllowed == false && !scheduled.isEmpty {
+            if reminderTab == 0 && model.reminderNotificationsAllowed == false && !scheduled.isEmpty {
                 HStack(spacing: 10) {
                     Image(systemName: "bell.slash")
                     Text(RecallLocalization.both("通知未打开，或提醒样式是「无」，到点不会弹出。", "Notifications are off, or the alert style is None, so reminders won't pop up."))
@@ -156,13 +158,7 @@ struct RemindersView: View {
         }
     }
 
-    private var showsPageActions: Bool {
-        switch reminderTab {
-        case 0: !scheduled.isEmpty
-        case 1: !proposed.isEmpty
-        default: true
-        }
-    }
+    private var showsPageActions: Bool { true }
 
     private var completedCount: Int {
         model.state.reminders.reduce(0) { $0 + ($1.status == .completed ? 1 : 0) }
@@ -177,31 +173,35 @@ struct RemindersView: View {
 
     private func reminderTabButton(_ title: String, count: Int, tab: Int, badge: Bool = false) -> some View {
         let selected = reminderTab == tab
-        return Button { reminderTab = tab } label: {
-            HStack(spacing: 6) {
-                ZStack {
-                    Text(RecallLocalization.text(title))
-                        .font(.system(size: 14, weight: .semibold))
-                        .hidden()
-                    Text(RecallLocalization.text(title))
-                        .font(.system(size: 14, weight: selected ? .semibold : .regular))
-                        .foregroundStyle(selected ? RecallPalette.accent : RecallPalette.secondary)
-                }
+        return Button {
+            withAnimation(.easeInOut(duration: 0.14)) {
+                reminderTab = tab
+            }
+        } label: {
+            HStack(spacing: 5) {
+                Text(RecallLocalization.text(title))
+                    .font(.system(size: 13, weight: selected ? .semibold : .regular))
+                    .foregroundStyle(selected ? RecallPalette.text : RecallPalette.secondary)
                 if badge && count > 0 {
                     Text("\(count)")
-                        .font(.system(size: 11, weight: .bold))
+                        .font(.system(size: 11, weight: .bold).monospacedDigit())
                         .foregroundStyle(RecallPalette.onAccent)
                         .padding(.horizontal, 6)
                         .padding(.vertical, 1)
                         .background(RecallPalette.accent, in: Capsule())
-                } else {
+                } else if count > 0 {
                     Text("\(count)")
-                        .font(.system(size: 13, weight: selected ? .semibold : .regular).monospacedDigit())
-                        .foregroundStyle(count == 0 ? RecallPalette.secondary.opacity(0.45) : (selected ? RecallPalette.accent : RecallPalette.secondary))
+                        .font(.system(size: 12, weight: selected ? .semibold : .regular).monospacedDigit())
+                        .foregroundStyle(selected ? RecallPalette.accent : RecallPalette.secondary)
                 }
             }
-            .padding(.vertical, 10)
-            .overlay(alignment: .bottom) { if selected { Rectangle().fill(RecallPalette.accent).frame(height: 2) } }
+            .padding(.horizontal, 11)
+            .padding(.vertical, 5.5)
+            .background(
+                selected ? RecallPalette.surface : Color.clear,
+                in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+            )
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityAddTraits(selected ? .isSelected : [])
@@ -212,31 +212,41 @@ struct RemindersView: View {
            let location = ReminderListLocation(id: id, reminders: model.state.reminders, pageSize: pageSize) {
             highlightedReminderID = id
             reminderTab = location.tab
-            if location.tab == 1 { proposedPage = location.page }
-            if location.tab == 0 { scheduledPage = location.page }
+            if location.tab == 1 {
+                proposedPage = location.page
+                proposedLimit = max(proposedLimit, location.page * pageSize)
+            }
+            if location.tab == 0 {
+                scheduledPage = location.page
+                scheduledLimit = max(scheduledLimit, location.page * pageSize)
+            }
         }
     }
     private var reminderTabBar: some View {
-        HStack(spacing: 22) {
-            reminderTabButton("待处理", count: scheduled.count, tab: 0)
-            reminderTabButton("待确认", count: proposed.count, tab: 1, badge: true)
-            reminderTabButton("历史", count: currentLists.historyRows, tab: 2)
+        HStack(spacing: 12) {
+            HStack(spacing: 3) {
+                reminderTabButton("待处理", count: scheduled.count, tab: 0)
+                reminderTabButton("待确认", count: proposed.count, tab: 1, badge: true)
+                reminderTabButton("历史", count: currentLists.historyRows, tab: 2)
+            }
+            .padding(3)
+            .background(RecallPalette.surface.opacity(0.6), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).stroke(RecallPalette.border.opacity(0.8), lineWidth: 1))
             Spacer(minLength: 12)
             headerActions
         }
-        .frame(minHeight: 40)
+        .frame(minHeight: 44)
         .padding(.horizontal, 24)
+        .padding(.vertical, 4)
     }
 
     private var headerActions: some View {
         HStack(spacing: 10) {
-            if showsPageActions {
-                discoverButton(prominent: false)
-                newReminderButton(prominent: true)
-            }
+            discoverButton(prominent: false)
+            newReminderButton(prominent: true)
             Menu {
-                Toggle(RecallLocalization.text("从每日回顾更新提醒"), isOn: Binding(get: { model.state.reminderLearningProfile.reviewDiscoveryEnabled != false }, set: { value in model.setReviewReminderDiscovery(value) }))
-                Text(RecallLocalization.text("复用已生成的回顾，不增加模型调用；安排时间后才通知。"))
+                Toggle(RecallLocalization.text("从每日回顾自动识别待办"), isOn: Binding(get: { model.state.reminderLearningProfile.reviewDiscoveryEnabled != false }, set: { value in model.setReviewReminderDiscovery(value) }))
+                Text(RecallLocalization.text("只复用已有回顾，确认并安排时间后才会通知。"))
             } label: { Image(systemName: "slider.horizontal.3").accessibilityLabel("待办发现设置") }
             .menuStyle(.borderlessButton).fixedSize()
         }
@@ -284,13 +294,7 @@ struct RemindersView: View {
                     newReminderButton(prominent: false)
                 }
             }
-            if isDiscovering {
-                Text(RecallLocalization.both("正在扫描最近的记录", "Scanning recent records"))
-                    .font(.caption).foregroundStyle(RecallPalette.secondary)
-            } else if let lastScanText {
-                Text(lastScanText).font(.caption).foregroundStyle(RecallPalette.secondary)
-            }
-        }.frame(maxWidth: .infinity, minHeight: 400)
+        }.frame(maxWidth: .infinity, minHeight: 360)
     }
 
     @ViewBuilder private func newReminderButton(prominent: Bool) -> some View {
@@ -357,22 +361,28 @@ struct RemindersView: View {
                             .background((overdue.isEmpty ? RecallPalette.accent : RecallPalette.danger).opacity(0.12), in: Capsule())
                         Spacer()
                         if !overdue.isEmpty {
-                            Label("\(overdue.count) 项已过期", systemImage: "exclamationmark.circle.fill")
+                            Label("\(overdue.count) 项已逾期", systemImage: "exclamationmark.circle.fill")
                                 .font(.caption.weight(.medium))
                                 .foregroundStyle(RecallPalette.danger)
                         }
                     }
-                    let rows = paged(scheduled, page: scheduledPage)
-                    // With one time group the section title already says it; a second
-                    // "以后" header underneath would just be another layer of labels.
+                    let rows = Array(scheduled.prefix(scheduledLimit))
                     let showsGroupHeaders = Set(rows.map { timeGroup($0, now: now) }).count > 1
                     ForEach(Array(rows.enumerated()), id: \.element.id) { index, reminder in
                         if showsGroupHeaders, index == 0 || timeGroup(rows[index - 1], now: now) != timeGroup(reminder, now: now) {
-                            Text(RecallLocalization.text(timeGroup(reminder, now: now))).font(.headline).foregroundStyle(RecallPalette.secondary).padding(.top, 8)
+                            Text(RecallLocalization.text(timeGroup(reminder, now: now))).font(.subheadline.weight(.semibold)).foregroundStyle(RecallPalette.secondary).padding(.top, 6)
                         }
                         reminderCard(reminder, deliveryState: model.reminderDeliveryStates[reminder.id], now: now)
                     }
-                    ReminderPagination(page: $scheduledPage, itemCount: scheduled.count, pageSize: pageSize)
+                    if scheduled.count > scheduledLimit {
+                        Button(RecallLocalization.both("展开其余 \(scheduled.count - scheduledLimit) 条", "Show \(scheduled.count - scheduledLimit) more")) {
+                            scheduledLimit += 20
+                        }
+                        .buttonStyle(.plain)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(RecallPalette.accent)
+                        .padding(.top, 4)
+                    }
                     if scheduled.count < 3 {
                         shortListHint
                     }
@@ -398,10 +408,18 @@ struct RemindersView: View {
                         }
                         .buttonStyle(.bordered)
                     }
-                    ForEach(paged(proposed, page: proposedPage)) { reminder in
+                    ForEach(Array(proposed.prefix(proposedLimit))) { reminder in
                         reminderCard(reminder, deliveryState: nil, now: .now)
                     }
-                    ReminderPagination(page: $proposedPage, itemCount: proposed.count, pageSize: pageSize)
+                    if proposed.count > proposedLimit {
+                        Button(RecallLocalization.both("展开其余 \(proposed.count - proposedLimit) 条", "Show \(proposed.count - proposedLimit) more")) {
+                            proposedLimit += 20
+                        }
+                        .buttonStyle(.plain)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(RecallPalette.accent)
+                        .padding(.top, 4)
+                    }
                 }
             }
 
@@ -413,9 +431,10 @@ struct RemindersView: View {
     private var shortListHint: some View {
         HStack(spacing: 8) {
             Image(systemName: "sparkle.magnifyingglass")
-            Text(RecallLocalization.both("每日回顾里的明确行动会自动出现在这里。", "Clear actions from daily reviews show up here automatically."))
+            Text(RecallLocalization.both("每日回顾识别出的明确待办会先进入「待确认」，确认后出现在这里。", "Actions found in daily reviews appear in To confirm first, then move here once confirmed."))
             Button(RecallLocalization.text("发现待办")) { model.proposeReminders() }
-                .buttonStyle(.link)
+                .buttonStyle(.plain)
+                .foregroundStyle(RecallPalette.accent)
                 .disabled(isDiscovering)
         }
         .font(.caption)
@@ -965,11 +984,6 @@ private struct ReminderCandidateCard: View {
                         .lineLimit(2)
                 }
                 metaRow
-                if reminder.status == .planned {
-                    Text(RecallLocalization.both("未设提醒时间，不会弹出系统通知。", "No reminder time, so this won't pop up."))
-                        .font(.caption)
-                        .foregroundStyle(RecallPalette.secondary)
-                }
                 if isActive, deliveryState == .notFound, model.reminderNotificationsAllowed != false {
                     ReminderDeliveryBadge(state: deliveryState)
                 } else if reminder.status == .completed {
@@ -981,18 +995,18 @@ private struct ReminderCandidateCard: View {
             Spacer(minLength: 12)
             actionArea.disabled(model.completingReminderIDs.contains(reminder.id))
         }
-        .padding(18)
-        .background(RecallPalette.surface, in: RoundedRectangle(cornerRadius: 16))
-        .overlay(RoundedRectangle(cornerRadius: 16).stroke(RecallPalette.border, lineWidth: 1))
+        .padding(16)
+        .background(RecallPalette.surface, in: RoundedRectangle(cornerRadius: 14))
+        .overlay(RoundedRectangle(cornerRadius: 14).stroke(RecallPalette.border, lineWidth: 1))
     }
 
     /// Status is card metadata, not an action, so it sits with the other labels
     /// instead of occupying the right-hand button column.
     private var statusText: (title: String, warning: Bool)? {
         switch reminder.status {
-        case .planned: return (RecallLocalization.text("今天要办"), false)
-        case .scheduled: return (isOverdue ? "已过期" : "已安排", isOverdue)
-        case .snoozed: return ("已稍后", false)
+        case .planned: return (RecallLocalization.both("今天要办 · 未设时间", "Today · No alert"), false)
+        case .scheduled: return (isOverdue ? RecallLocalization.both("已逾期", "Overdue") : RecallLocalization.both("已安排", "Scheduled"), isOverdue)
+        case .snoozed: return (RecallLocalization.both("已稍后", "Snoozed"), false)
         case .proposed, .completed, .dismissed, .cancelled: return nil
         }
     }
@@ -1087,8 +1101,11 @@ private struct ReminderCandidateCard: View {
     }
 
     private func overflowMenu(removeTitle: String) -> some View {
-        Menu {
-            Button(RecallLocalization.text("修改时间"), action: schedule)
+        let timeLabel = reminder.status == .planned || reminder.status == .proposed
+            ? RecallLocalization.both("设置时间", "Set time")
+            : RecallLocalization.both("修改时间", "Change time")
+        return Menu {
+            Button(timeLabel, action: schedule)
             Divider()
             Button(removeTitle, role: .destructive, action: dismiss)
         } label: { Image(systemName: "ellipsis").frame(width: 16) }
@@ -1103,13 +1120,13 @@ private struct ReminderDeliveryBadge: View {
     private var presentation: (text: String, symbol: String, color: Color) {
         switch state {
         case .pending:
-            return ("已写入系统通知队列，等待投递", "clock.badge.checkmark", RecallPalette.accent)
+            return (RecallLocalization.both("已安排系统提醒", "Notification scheduled"), "clock.badge.checkmark", RecallPalette.accent)
         case .delivered:
-            return ("已推送到 macOS 通知中心", "checkmark.bubble", RecallPalette.accent)
+            return (RecallLocalization.both("已发出提醒", "Notification delivered"), "checkmark.bubble", RecallPalette.accent)
         case .notFound:
-            return ("未在 macOS 通知队列中找到", "exclamationmark.triangle", RecallPalette.warning)
+            return (RecallLocalization.both("未安排系统通知，可点击「修改时间」重设", "Alert not scheduled — choose Change time to reschedule"), "exclamationmark.triangle", RecallPalette.warning)
         case .none:
-            return ("正在核验 macOS 通知状态", "arrow.triangle.2.circlepath", RecallPalette.secondary)
+            return (RecallLocalization.both("正在检查提醒状态…", "Checking notification status…"), "arrow.triangle.2.circlepath", RecallPalette.secondary)
         }
     }
 

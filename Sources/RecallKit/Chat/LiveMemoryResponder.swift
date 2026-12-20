@@ -11,7 +11,7 @@ struct LiveMemoryResponder: LLMResponding {
     private func validate() async throws {
         try Task.checkCancellation()
         let live = await store.snapshot()
-        guard live.privacy.cloudUseEnabled,
+        guard live.allowsModelTextProcessing,
               live.privacy.excludedBundleIdentifiers == original.privacy.excludedBundleIdentifiers,
               live.llmConfiguration == original.llmConfiguration,
               live.matterCorrections == original.matterCorrections,

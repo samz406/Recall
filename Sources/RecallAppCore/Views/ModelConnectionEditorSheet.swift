@@ -259,3 +259,106 @@ private struct EditorButtonStyle: ButtonStyle {
             .opacity(!enabled ? 0.45 : (configuration.isPressed ? 0.8 : 1))
     }
 }
+
+/// Unified quick model setup sheet presented in place from Reviews / Today / Settings.
+/// Lets users connect an on-device Ollama / LM Studio server in 1 click (never touching cloudUseEnabled)
+/// or configure a cloud API endpoint, and optionally enable automatic daily reviews right away.
+struct QuickModelSetupSheet: View {
+    @EnvironmentObject private var model: RecallAppModel
+    @Environment(\.dismiss) private var dismiss
+    @State private var showsCloudEditor = false
+    @State private var enableAutoDailyReview = true
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            HStack(spacing: 14) {
+                Image(systemName: "cpu")
+                    .font(.system(size: 20, weight: .medium))
+                    .foregroundStyle(RecallPalette.accent)
+                    .frame(width: 44, height: 44)
+                    .background(RecallPalette.selected, in: RoundedRectangle(cornerRadius: 12))
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(RecallLocalization.both("连接 AI 模型", "Connect an AI model"))
+                        .font(.title2.weight(.semibold))
+                    Text(RecallLocalization.both("优先推荐本机模型（文字完全不出本机），也可自备云端 API Key。", "Use an on-device model (text stays on this Mac) or your own cloud API key."))
+                        .font(.callout)
+                        .foregroundStyle(RecallPalette.secondary)
+                }
+                Spacer()
+                Button(RecallLocalization.text("关闭")) { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+            }
+
+            Divider()
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    SettingsCard(
+                        title: RecallLocalization.both("方式一：本机模型（零外发 · 推荐）", "Option 1: On-device model (private · recommended)"),
+                        subtitle: RecallLocalization.both("连接运行在这台 Mac 上的 Ollama 或 LM Studio，无需 API Key，文字不离开本机。", "Connect Ollama or LM Studio on this Mac. No API key needed; text never leaves your device.")
+                    ) {
+                        LocalModelPicker { server, name in
+                            var next = LLMConfiguration(provider: .openAICompatible, baseURLString: server.baseURL, model: name)
+                            next.maxOutputTokens = model.state.llmConfiguration.maxOutputTokens
+                            model.saveModelConnection(
+                                configuration: next,
+                                apiKey: "",
+                                excludedBundleIdentifiers: model.state.privacy.excludedBundleIdentifiers,
+                                enableDailyAutoReview: enableAutoDailyReview
+                            )
+                            dismiss()
+                        }
+                    }
+
+                    SettingsCard(
+                        title: RecallLocalization.both("方式二：云端模型（自备 API Key）", "Option 2: Cloud model (bring your own key)"),
+                        subtitle: RecallLocalization.both("兼容 OpenAI / Anthropic 协议。仅发送当前任务所需的脱敏文本片段，截图始终留在本机。", "OpenAI or Anthropic compatible. Sends only minimal redacted text for the active task; screenshots never leave this Mac.")
+                    ) {
+                        SettingsRow(
+                            title: model.state.llmConfiguration.isLocalEndpoint
+                                ? RecallLocalization.both("配置云端接口", "Configure cloud endpoint")
+                                : (model.state.llmConfiguration.provider.title + " · " + model.state.llmConfiguration.model),
+                            detail: model.state.llmConfiguration.isLocalEndpoint ? "" : model.state.llmConfiguration.baseURLString
+                        ) {
+                            Button(RecallLocalization.both("配置 API Key…", "Configure API Key…")) {
+                                showsCloudEditor = true
+                            }
+                            .settingsSecondaryButton()
+                        }
+                    }
+
+                    if !model.state.dailySummarySettings.isEnabled {
+                        Toggle(isOn: $enableAutoDailyReview) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(RecallLocalization.both("连接后同时开启每日自动回顾", "Also enable automatic daily reviews"))
+                                    .font(.subheadline.weight(.medium))
+                                Text(RecallLocalization.both("每天自动整理已保存的记录，隔天打开「今天」即可十秒接上；可随时在设置中暂停或关闭。", "Automatically summarizes saved records so Today is ready next morning. Pause or disable anytime in Settings."))
+                                    .font(.caption)
+                                    .foregroundStyle(RecallPalette.secondary)
+                            }
+                        }
+                        .toggleStyle(.checkbox)
+                        .padding(.horizontal, 4)
+                    }
+                }
+            }
+        }
+        .padding(24)
+        .frame(width: 640, height: 500)
+        .background(RecallPalette.background)
+        .sheet(isPresented: $showsCloudEditor) {
+            ModelConnectionEditorSheet(
+                configuration: model.state.llmConfiguration,
+                savedKeyExists: model.state.llmConfiguration.hasCredential && !model.state.llmConfiguration.isLocalEndpoint
+            ) { configuration, key in
+                model.saveModelConnection(
+                    configuration: configuration,
+                    apiKey: key,
+                    excludedBundleIdentifiers: model.state.privacy.excludedBundleIdentifiers,
+                    enableDailyAutoReview: enableAutoDailyReview
+                )
+                dismiss()
+            }
+        }
+    }
+}

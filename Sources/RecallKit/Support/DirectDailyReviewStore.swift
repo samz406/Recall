@@ -127,7 +127,7 @@ extension FileMemoryStore {
                 isScheduledRefresh = false
                 scheduledRefreshTrigger = nil
             }
-            guard state.privacy.cloudUseEnabled, state.llmConfiguration.provider != .localOnly, state.llmConfiguration.hasCredential,
+            guard state.isModelReady,
                   expectedConfiguration == nil || state.llmConfiguration == expectedConfiguration,
                   expectedPrivacy == nil || state.privacy == expectedPrivacy else { throw ModelReviewError.unavailable }
             guard activeDailyReviewDays.insert(reviewDay).inserted else { throw DailyReviewSkipped.inProgress }
@@ -300,7 +300,7 @@ extension FileMemoryStore {
 
     private func validateDirectDailyReview(_ input: DailyReviewInput, baseline: RecallState) throws {
         try Task.checkCancellation()
-        guard state.privacy.cloudUseEnabled, state.privacy == baseline.privacy, state.llmConfiguration == baseline.llmConfiguration,
+        guard state.allowsModelTextProcessing, state.privacy == baseline.privacy, state.llmConfiguration == baseline.llmConfiguration,
               state.matterCorrections == baseline.matterCorrections,
               SummaryFeedbackLearning.revision(in: state) == input.feedbackRevision,
               Set(ModelReviewEvidence.records(in: state, period: input.period).map(\.id)) == input.recordIDs else { throw ModelReviewError.changed }

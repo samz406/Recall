@@ -58,7 +58,7 @@ public struct SummaryFeedbackEngine: Sendable {
 
     public func resolve(_ feedback: SummaryFeedback, in state: RecallState, responder: any LLMResponding,
                         beforeCall: @Sendable ([UUID: String]) async throws -> Void = { _ in }) async throws -> SummaryFeedbackPlan {
-        guard state.privacy.cloudUseEnabled, state.summaryFeedbackSettings.processingEnabled else { throw SummaryFeedbackError.changed }
+        guard state.allowsModelTextProcessing, state.summaryFeedbackSettings.processingEnabled else { throw SummaryFeedbackError.changed }
         guard SummaryFeedbackLearning.targetIsCurrent(feedback.target, in: state) else { throw SummaryFeedbackError.changed }
         let privacy = PrivacyEngine()
         let safeFeedback = privacy.redact(feedback.text)

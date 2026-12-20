@@ -33,14 +33,32 @@ extension RecallAppModel {
         guard shortcutConfigurationID != identity else { return }; shortcutConfigurationID = identity
         shortcutsReady = globalShortcuts.configure([
             (.record, record, { [weak self] in
-                guard let self, !self.isRecording, let rule = self.state.rules.first(where: { $0.template == .manualMoment && $0.isEnabled }) else { return }
+                guard let self else { return }
+                // Second press while the floating toast is up focuses the note box directly — zero mouse needed.
+                if self.captureFeedback.focusNoteEditor() { return }
+                guard !self.isRecording, let rule = self.state.rules.first(where: { $0.template == .manualMoment && $0.isEnabled }) else { return }
                 self.record(rule: rule, backgroundFeedback: true)
             }),
             (.ask, ask, { [weak self] in self?.openAskRequested = true; self?.openMainWindow?() }),
-            (.saveSelection, selection, { [weak self] in self?.saveFrontSelection() }),
+            (.saveSelection, selection, { [weak self] in self?.saveFrontSelection(backgroundFeedback: true) }),
             (.search, search, { [weak self] in self?.showsGlobalSearch = true; self?.openMainWindow?() }),
             (.lastTime, lastTime, { [weak self] in self?.showLastTime() })
         ])
+    }
+    func applyShortcutPreset(ergonomic: Bool) {
+        let pairs: [(String, GlobalShortcutBinding)] = ergonomic
+            ? [("record", .ergonomicRecord), ("ask", .ergonomicAsk), ("saveSelection", .ergonomicSaveSelection), ("search", .ergonomicSearch), ("lastTime", .ergonomicLastTime)]
+            : [("record", .record), ("ask", .ask), ("saveSelection", .saveSelection), ("search", .search), ("lastTime", .lastTime)]
+        for (action, binding) in pairs {
+            if let data = try? JSONEncoder().encode(binding) {
+                UserDefaults.standard.set(data, forKey: "recall.shortcut." + action)
+            }
+        }
+        shortcutConfigurationID = nil
+        configureShortcuts()
+        noticeMessage = ergonomic
+            ? RecallLocalization.both("已切换为顺手快捷键（如 \(GlobalShortcutBinding.ergonomicRecord.label) 记录此刻）。", "Switched to ergonomic shortcuts (e.g. \(GlobalShortcutBinding.ergonomicRecord.label) to record).")
+            : RecallLocalization.both("已恢复默认四键快捷键（如 \(GlobalShortcutBinding.record.label)）。", "Restored classic shortcuts (e.g. \(GlobalShortcutBinding.record.label)).")
     }
     func setShortcutRecording(_ recording: Bool) {
         isRecordingShortcut = recording

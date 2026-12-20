@@ -572,7 +572,7 @@ extension RecallAppModel {
         let calendar = Calendar.current
         let missing = Set(days.map { calendar.startOfDay(for: $0) }).filter { $0 <= Date.now && state.dailyReview(on: $0) == nil }
         guard !missing.isEmpty else { return }
-        guard state.privacy.cloudUseEnabled else { noticeMessage = "请先允许发送脱敏文本，再补生成这些天的每日回顾。"; return }
+        guard state.allowsModelTextProcessing else { noticeMessage = "请先连接本机模型或允许云端模型使用，再补生成这些天的每日回顾。"; return }
         let immediateSessionID = chatSessions.first(where: { $0.isActive })?.id
         let placeholderID = immediateSessionID ?? UUID()
         pendingChatContinuation = PendingChatContinuation(

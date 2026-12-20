@@ -131,7 +131,7 @@ struct DailyReviewInput: Sendable {
 
     static func make(in state: RecallState, period: ReviewPeriod, previous: DailySummary? = nil) throws -> Self {
         try Task.checkCancellation()
-        guard state.privacy.cloudUseEnabled, period.isValid else { throw ModelReviewError.unavailable }
+        guard state.allowsModelTextProcessing, period.isValid else { throw ModelReviewError.unavailable }
         let records = ModelReviewEvidence.records(in: state, period: period)
         guard !records.isEmpty else { throw WeeklyReviewError.noEvidence }
         let originals = Dictionary(uniqueKeysWithValues: state.captures.map { ($0.id, $0) })

@@ -224,6 +224,34 @@ private struct TodayOverview: View {
     @State private var showsAllResume = false
     @State private var showsAllCommitments = false
     @State private var showsEveningChecks = false
+    @State private var showsOverflowContext = false
+    @AppStorage("recall.today.dismissedWeeklyPromptWeek") private var dismissedWeeklyPromptWeek = ""
+    @State private var inlineNoteCaptureID: UUID?
+    @State private var inlineNoteDraft = ""
+
+    private enum ContextSlot: String, Identifiable {
+        case dueReminders
+        case latestReview
+        case checks
+        case commitments
+        case cognitiveSignal
+        case hints
+        case offlineDay
+
+        var id: String { rawValue }
+
+        var label: String {
+            switch self {
+            case .dueReminders: return t("到期提醒", "Due reminders")
+            case .latestReview: return t("最近回顾", "Last review")
+            case .checks: return t("待核对", "Worth checking")
+            case .commitments: return t("我答应的事", "Promises")
+            case .cognitiveSignal: return t("思考线索", "Thinking")
+            case .hints: return t("历史提示", "Hints")
+            case .offlineDay: return t("本地回顾", "Local review")
+            }
+        }
+    }
 
     var body: some View {
         TimelineView(.everyMinute) { context in
@@ -252,12 +280,30 @@ private struct TodayOverview: View {
         let iOweCommitments = snapshot.overviewData.iOweCommitments
         let latestSummary = snapshot.latestSummary
         let topCognitiveSignal = model.topTodayCognitiveSignal()
-        let offlineMode = !model.state.privacy.cloudUseEnabled || !model.state.llmConfiguration.hasCredential
+        let offlineMode = !model.state.isModelReady
+        let sparseBeginner = model.state.captures.count < 15 && model.matterFiles.isEmpty
         let due = fullBrief.actionItems.filter { $0.kind == .dueReminder && $0.id != fullBrief.actionItems.first?.id }
-        let hasRightColumnContent = !due.isEmpty || !fullBrief.checks.isEmpty || !data.hints.isEmpty || latestSummary != nil || !iOweCommitments.isEmpty || offlineMode || topCognitiveSignal != nil
+        let activeSlots: [ContextSlot] = {
+            var slots: [ContextSlot] = []
+            if !due.isEmpty { slots.append(.dueReminders) }
+            if data.moment == .evening, latestSummary != nil { slots.append(.latestReview) }
+            if !fullBrief.checks.isEmpty { slots.append(.checks) }
+            if !iOweCommitments.isEmpty { slots.append(.commitments) }
+            if data.moment == .morning, latestSummary != nil { slots.append(.latestReview) }
+            if !sparseBeginner, topCognitiveSignal != nil { slots.append(.cognitiveSignal) }
+            if !sparseBeginner, !data.hints.isEmpty { slots.append(.hints) }
+            if data.moment == .working, latestSummary != nil { slots.append(.latestReview) }
+            if offlineMode { slots.append(.offlineDay) }
+            return slots
+        }()
+        let hasRightColumnContent = !activeSlots.isEmpty
+        let primarySlots = Array(activeSlots.prefix(3))
+        let overflowSlots = Array(activeSlots.dropFirst(3))
 
-        let contextColumn = VStack(alignment: .leading, spacing: 16) {
-            if !due.isEmpty {
+        @ViewBuilder
+        func renderSlot(_ slot: ContextSlot) -> some View {
+            switch slot {
+            case .dueReminders:
                 section(t("到期提醒", "Due reminders"), detail: t("按提醒时间排列", "In due time order")) {
                     ForEach(due.prefix(4)) { item in
                         Button { openItem(item) } label: {
@@ -270,32 +316,84 @@ private struct TodayOverview: View {
                     }
                     Button(t("查看全部提醒", "All reminders")) { switchToRemindersTab() }.buttonStyle(.plain)
                 }
-            }
-            if data.moment == .evening, let latestSummary { recentReview(latestSummary, changes: data.changes) }
-            if !fullBrief.checks.isEmpty { checkSection(fullBrief.checks, moment: data.moment) }
-            if !iOweCommitments.isEmpty { commitmentsSection(iOweCommitments) }
-            if data.moment == .morning, let latestSummary { recentReview(latestSummary, changes: data.changes) }
-            ForEach(data.hints) { hint in
-                VStack(alignment: .leading, spacing: 8) {
-                    Text(hint.title).font(.headline)
-                    Text(hint.text).font(.callout).fixedSize(horizontal: false, vertical: true)
-                    HStack {
-                        Button(t("查看依据", "View evidence")) { model.openSources(hint.sources) }
-                            .buttonStyle(.plain).foregroundStyle(RecallPalette.accent)
-                        Spacer()
-                        Button(t("不相关", "Not relevant")) {
-                            Task { await model.dismissTodayHint(hint, focus: fullBrief.actionItems.first) }
+            case .latestReview:
+                if let latestSummary {
+                    recentReview(latestSummary, changes: data.changes)
+                }
+            case .checks:
+                checkSection(fullBrief.checks, moment: data.moment)
+            case .commitments:
+                commitmentsSection(iOweCommitments)
+            case .cognitiveSignal:
+                if let topCognitiveSignal {
+                    TodayCognitiveSignalCard(signal: topCognitiveSignal)
+                }
+            case .hints:
+                ForEach(data.hints) { hint in
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(hint.title).font(.headline)
+                        Text(hint.text).font(.callout).fixedSize(horizontal: false, vertical: true)
+                        HStack {
+                            Button(t("查看依据", "View evidence")) { model.openSources(hint.sources) }
+                                .buttonStyle(.plain).foregroundStyle(RecallPalette.accent)
+                            Spacer()
+                            Button(t("不相关", "Not relevant")) {
+                                Task { await model.dismissTodayHint(hint, focus: fullBrief.actionItems.first) }
+                            }
+                            .buttonStyle(.plain).foregroundStyle(RecallPalette.secondary)
                         }
-                        .buttonStyle(.plain).foregroundStyle(RecallPalette.secondary)
-                    }
-                    .font(.caption.weight(.medium))
-                }.recallSurface()
+                        .font(.caption.weight(.medium))
+                    }.recallSurface()
+                }
+            case .offlineDay:
+                OfflineDayCard()
             }
-            if let topCognitiveSignal { TodayCognitiveSignalCard(signal: topCognitiveSignal) }
-            if data.moment == .working, let latestSummary { recentReview(latestSummary, changes: data.changes) }
-            if offlineMode { OfflineDayCard() }
+        }
+
+        let contextColumn = VStack(alignment: .leading, spacing: 16) {
+            ForEach(primarySlots) { slot in
+                renderSlot(slot)
+            }
+            if !overflowSlots.isEmpty {
+                if showsOverflowContext {
+                    ForEach(overflowSlots) { slot in
+                        renderSlot(slot)
+                    }
+                }
+                Button {
+                    withAnimation(.easeInOut(duration: 0.16)) {
+                        showsOverflowContext.toggle()
+                    }
+                } label: {
+                    HStack(spacing: 8) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(showsOverflowContext
+                                 ? t("收起其余参考信息", "Hide additional context")
+                                 : t("其余 \(overflowSlots.count) 项参考信息", "\(overflowSlots.count) more context cards"))
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(RecallPalette.text)
+                            if !showsOverflowContext {
+                                Text(overflowSlots.map(\.label).joined(separator: " · "))
+                                    .font(.caption2)
+                                    .foregroundStyle(RecallPalette.secondary)
+                                    .lineLimit(1)
+                            }
+                        }
+                        Spacer(minLength: 8)
+                        Image(systemName: showsOverflowContext ? "chevron.up" : "chevron.down")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(RecallPalette.secondary)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .recallSurface(padding: 12)
+            }
         }
         let actions = VStack(alignment: .leading, spacing: 16) {
+            if let wrapUp = fridayWeeklyWrapUpPrompt() {
+                weeklyWrapUpBanner(count: wrapUp.count, weekKey: wrapUp.weekKey)
+            }
             resumeSection(brief, moment: data.moment, sameTopicExtra: data.sameTopicExtraCount)
             if !proposed.isEmpty { proposedRemindersCard(proposed) }
         }
@@ -494,22 +592,132 @@ private struct TodayOverview: View {
         return t("另有 \(rest) 件可接续", "Start with the top focus item; \(rest) more below ordered by urgency")
     }
 
-    private func emptyActionState(hasWaiting: Bool) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 8) {
-                Image(systemName: "checkmark.circle")
-                    .font(.title3)
-                    .foregroundStyle(RecallPalette.accent)
-                Text(hasWaiting
-                     ? t("当前没有明确的下一步", "No confirmed next step")
-                     : t("当前没有明确的下一步", "No confirmed next step"))
-                    .font(.subheadline.weight(.semibold))
+    private func recentRawCapturesForToday() -> [CaptureRecord] {
+        let cutoff = Calendar.current.date(byAdding: .hour, value: -48, to: .now) ?? .distantPast
+        let excluded = model.state.privacy.excludedBundleIdentifiers
+        return model.state.captures
+            .filter {
+                $0.createdAt >= cutoff
+                    && $0.eventTemplate != .dailyReview
+                    && $0.memoryDirective == nil
+                    && $0.isMemoryEvidenceArchive != true
+                    && !excluded.contains($0.sourceBundleIdentifier ?? "")
             }
-            if !hasWaiting {
-                Text(t("工作告一段落时点「记下进展」留一句下次从哪开始，隔天打开就能十秒接上。", "Log progress or leave a note for your future self before switching context."))
-                    .font(.callout)
+            .sorted { $0.createdAt > $1.createdAt }
+            .prefix(5)
+            .map { $0 }
+    }
+
+    private func fridayWeeklyWrapUpPrompt(now: Date = .now) -> (count: Int, weekKey: String)? {
+        let calendar = Calendar.current
+        let weekday = calendar.component(.weekday, from: now) // 1 = Sun, 6 = Fri, 7 = Sat
+        let hour = calendar.component(.hour, from: now)
+        let isWrapUpWindow = (weekday == 6 && hour >= 14) || weekday == 7 || weekday == 1
+        guard isWrapUpWindow else { return nil }
+        let weekOfYear = calendar.component(.weekOfYear, from: now)
+        let yearForWeek = calendar.component(.yearForWeekOfYear, from: now)
+        let weekKey = "\(yearForWeek)-W\(weekOfYear)"
+        guard dismissedWeeklyPromptWeek != weekKey else { return nil }
+        guard let weekInterval = calendar.dateInterval(of: .weekOfYear, for: now) else { return nil }
+        let alreadyReviewedThisWeek = model.state.weeklyReports.contains { report in
+            report.isReadable && report.period.end >= weekInterval.start && report.createdAt >= weekInterval.start
+        }
+        guard !alreadyReviewedThisWeek else { return nil }
+        let weekCount = model.state.captures.filter {
+            $0.createdAt >= weekInterval.start && $0.createdAt <= now && $0.eventTemplate != .dailyReview && $0.memoryDirective == nil
+        }.count
+        guard weekCount >= 3 else { return nil }
+        return (weekCount, weekKey)
+    }
+
+    private func weeklyWrapUpBanner(count: Int, weekKey: String) -> some View {
+        HStack(alignment: .center, spacing: 14) {
+            Image(systemName: "doc.text.magnifyingglass")
+                .font(.title3)
+                .foregroundStyle(RecallPalette.accent)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(t("本周已积累 \(count) 条工作记录，30 秒生成工作周报", "\(count) records saved this week — draft your weekly wrap-up in 30s"))
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(RecallPalette.text)
+                Text(t("每条进展附带原始截图与文字出处，不瞎编、可直接复制 Markdown。", "Every bullet cites saved local records and exports cleanly to Markdown."))
+                    .font(.caption)
                     .foregroundStyle(RecallPalette.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 8)
+            if model.state.isModelReady {
+                Button(t("去生成周报", "Create weekly review")) {
+                    model.weeklyReportToOpen = nil
+                    model.openWeeklyComposerRequested = true
+                    switchToReviewsTab()
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+            } else {
+                Button(t("连接模型生成…", "Connect model…")) {
+                    model.showsModelConnectionSheet = true
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+            }
+            Button {
+                dismissedWeeklyPromptWeek = weekKey
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.caption)
+                    .foregroundStyle(RecallPalette.secondary)
+            }
+            .buttonStyle(.plain)
+            .help(t("本周先不提示", "Dismiss for this week"))
+        }
+        .padding(14)
+        .background(RecallPalette.accent.opacity(0.07), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(RecallPalette.accent.opacity(0.28), lineWidth: 1))
+    }
+
+    private func emptyActionState(hasWaiting: Bool) -> some View {
+        let recent = recentRawCapturesForToday()
+        return VStack(alignment: .leading, spacing: 12) {
+            if recent.isEmpty {
+                HStack(spacing: 8) {
+                    Image(systemName: "checkmark.circle")
+                        .font(.title3)
+                        .foregroundStyle(RecallPalette.accent)
+                    Text(t("当前没有明确的下一步", "No confirmed next step"))
+                        .font(.subheadline.weight(.semibold))
+                }
+                if !hasWaiting {
+                    Text(t("在工作应用中按快捷键截一屏，或点「记下进展」留一句下次从哪开始，隔天打开就能十秒接上。", "Press the shortcut in any app or log progress before switching context so you can resume in ten seconds."))
+                        .font(.callout)
+                        .foregroundStyle(RecallPalette.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            } else {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(alignment: .firstTextBaseline) {
+                        Text(t("刚刚留下的记录", "Recently captured"))
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(RecallPalette.text)
+                        RecallStatusBadge(title: "\(recent.count)")
+                        Spacer()
+                        if !model.state.isModelReady {
+                            Button(t("连接模型自动整理 →", "Connect model to organize →")) {
+                                model.showsModelConnectionSheet = true
+                            }
+                            .buttonStyle(.plain)
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(RecallPalette.accent)
+                        }
+                    }
+                    Text(t("你最近保存的片段都在这里。补一句备注或设为提醒，下次打开直接排在第一位。", "Your latest saved moments are right here. Add a quick note or reminder to pin your next step."))
+                        .font(.caption)
+                        .foregroundStyle(RecallPalette.secondary)
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(recent) { record in
+                            recentCaptureHomeRow(record)
+                        }
+                    }
+                }
             }
             HStack(spacing: 12) {
                 Button(t("记下进展", "Log progress")) {
@@ -517,6 +725,12 @@ private struct TodayOverview: View {
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
+                Button(t("快速记一句", "Quick note")) {
+                    model.showsTextEntry = true
+                }
+                .buttonStyle(.plain)
+                .font(.caption.weight(.medium))
+                .foregroundStyle(RecallPalette.accent)
                 if !model.matterFiles.isEmpty {
                     Button(t("浏览全部主题", "Browse topics")) {
                         model.openMattersSectionRequested = true
@@ -528,6 +742,76 @@ private struct TodayOverview: View {
             }
         }
         .padding(.vertical, 4)
+    }
+
+    private func recentCaptureHomeRow(_ record: CaptureRecord) -> some View {
+        let title = CapturePresentation(capture: record).title
+        let appName = record.sourceAppName ?? t("本机记录", "Local record")
+        let isEditingNote = inlineNoteCaptureID == record.id
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .center, spacing: 10) {
+                Button {
+                    model.sourceToOpen = record
+                } label: {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(record.userNote?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? (record.userNote ?? title) : title)
+                            .font(.callout.weight(.medium))
+                            .foregroundStyle(RecallPalette.text)
+                            .lineLimit(1)
+                        Text("\(appName) · \(TopicListPresentation.relativeTime(record.createdAt))")
+                            .font(.caption)
+                            .foregroundStyle(RecallPalette.secondary)
+                            .lineLimit(1)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+
+                HStack(spacing: 6) {
+                    Button(record.userNote == nil ? t("补备注", "Note") : t("改备注", "Edit note")) {
+                        inlineNoteDraft = record.userNote ?? ""
+                        inlineNoteCaptureID = isEditingNote ? nil : record.id
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                    Button(t("设提醒", "Remind")) {
+                        model.prepareReminder(
+                            title: record.userNote ?? title,
+                            detail: appName,
+                            sourceIDs: [record.id]
+                        )
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                }
+                .fixedSize()
+            }
+            if isEditingNote {
+                HStack(spacing: 6) {
+                    TextField(t("一句话说明为什么存这条 / 下一步做什么…", "One line on why this matters or your next step…"), text: $inlineNoteDraft)
+                        .textFieldStyle(.roundedBorder)
+                        .onSubmit {
+                            model.setNote(record.id, note: inlineNoteDraft)
+                            inlineNoteCaptureID = nil
+                        }
+                    Button(t("保存", "Save")) {
+                        model.setNote(record.id, note: inlineNoteDraft)
+                        inlineNoteCaptureID = nil
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    Button(t("取消", "Cancel")) { inlineNoteCaptureID = nil }
+                        .buttonStyle(.plain)
+                        .font(.caption)
+                        .foregroundStyle(RecallPalette.secondary)
+                }
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+        .background(RecallPalette.background.opacity(0.65), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(RecallPalette.border.opacity(0.7), lineWidth: 1))
     }
 
     // MARK: - Top Expanded Focus Card
@@ -794,11 +1078,19 @@ private struct TodayOverview: View {
                         .font(.callout)
                         .foregroundStyle(RecallPalette.secondary)
                     Spacer()
-                    Button(t("生成回顾", "Generate review")) {
-                        model.generateDailyReview(on: missing.day)
+                    if model.state.isModelReady {
+                        Button(t("生成回顾", "Generate review")) {
+                            model.generateDailyReview(on: missing.day)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    } else {
+                        Button(t("连接模型生成…", "Connect model…")) {
+                            model.showsModelConnectionSheet = true
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
                 }
             }
             .padding(.horizontal, 6)
@@ -1648,14 +1940,32 @@ private struct EditorCaretActivity: NSViewRepresentable {
 /// The review that works without any model: grouped by app, with rule-based leads and the user's notes.
 struct OfflineDayCard: View {
     @EnvironmentObject private var model: RecallAppModel
-    @State private var day = Calendar.current.date(byAdding: .day, value: -1, to: .now) ?? .now
+    @State private var day = Date.now
+    @State private var hasInitializedDay = false
+
+    private func preferredInitialDay() -> Date {
+        let calendar = Calendar.current
+        let today = calendar.startOfDay(for: .now)
+        let yesterday = calendar.date(byAdding: .day, value: -1, to: today) ?? today
+        if model.state.captures.contains(where: { calendar.isDate($0.createdAt, inSameDayAs: today) && $0.eventTemplate != .dailyReview }) {
+            return today
+        }
+        if model.state.captures.contains(where: { calendar.isDate($0.createdAt, inSameDayAs: yesterday) && $0.eventTemplate != .dailyReview }) {
+            return yesterday
+        }
+        if let latest = model.state.captures.filter({ $0.eventTemplate != .dailyReview }).map(\.createdAt).max() {
+            return latest
+        }
+        return today
+    }
+
     var body: some View {
         let result = LocalBriefing.offlineDay(day, in: model.state)
         VStack(alignment: .leading, spacing: 14) {
-            HStack {
+            HStack(alignment: .top) {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(t("本地回顾", "Local review")).font(.headline)
-                    Text(t("未连接模型时按应用整理，不发送任何内容。连接模型后可生成完整回顾。", "Without a model, records are grouped by app and nothing is sent. Connect a model for a full review."))
+                    Text(t("本地记录足迹", "Local activity")).font(.headline)
+                    Text(t("未连接模型时按应用在本地整理，不发送任何内容。", "Grouped locally by app with zero outbound requests."))
                         .font(.caption).foregroundStyle(RecallPalette.secondary)
                 }
                 Spacer()
@@ -1698,6 +2008,29 @@ struct OfflineDayCard: View {
                     }
                 }
             }
-        }.recallSurface()
+            Divider()
+            HStack {
+                Text(t("支持本机 Ollama（不出本机）或云端模型", "Works with local Ollama or cloud models"))
+                    .font(.caption)
+                    .foregroundStyle(RecallPalette.secondary)
+                Spacer()
+                Button(t("连接模型…", "Connect model…")) {
+                    model.showsModelConnectionSheet = true
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+        }
+        .recallSurface()
+        .onAppear {
+            guard !hasInitializedDay else { return }
+            day = preferredInitialDay()
+            hasInitializedDay = true
+        }
+        .onChange(of: model.state.captures.count) { _, _ in
+            if LocalBriefing.offlineDay(day, in: model.state).recordCount == 0 {
+                day = preferredInitialDay()
+            }
+        }
     }
 }

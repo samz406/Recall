@@ -155,8 +155,8 @@ struct AttentionSettingsCard: View {
                 ) { t("最多 \($0) 条", "Up to \($0)") }
             }
             SettingsDivider()
-            RecallSwitchRow(title: t("会前简报", "Meeting briefs"),
-                            detail: t("默认关闭。开启后只读取日历中的会议标题、时间和参会人，会前汇总相关的本地记录。不修改日历，不发送内容。", "Off by default. Reads only meeting titles, times and attendees, and gathers related local records beforehand. The calendar is not changed and nothing is sent."),
+            RecallSwitchRow(title: t("会前简报（开会前 5 分钟救场）", "Pre-meeting briefs"),
+                            detail: t("默认关闭。开启后仅只读本机日历中的会议标题、时间和参会人；若本机有相关历史记录、未决问题或待办，将在会前轻提示汇总卡片。不修改日历，不联网发送。", "Off by default. Reads calendar titles/times/attendees locally and surfaces related records, open questions, and commitments before meetings. Read-only and offline."),
                             isOn: Binding(get: { model.state.meetingBriefSettings.enabled }, set: { model.setMeetingBrief(enabled: $0, minutesBefore: model.state.meetingBriefSettings.minutesBefore) }))
             if model.state.meetingBriefSettings.enabled {
                 SettingsDivider()
@@ -242,6 +242,7 @@ struct ReviewReliabilityCard: View {
 
 /// Offers model servers found on this Mac. Probing reads only the model list from loopback addresses.
 struct LocalModelPicker: View {
+    var autoScanOnAppear = true
     let apply: (LocalModelServer, String) -> Void
     @State private var servers: [LocalModelServer] = []
     @State private var searching = false
@@ -250,7 +251,7 @@ struct LocalModelPicker: View {
         VStack(alignment: .leading, spacing: 0) {
             SettingsRow(
                 title: t("本机模型（不出本机）", "On-device model (stays on this Mac)"),
-                detail: t("连接本机的 Ollama 或 LM Studio，无需 API Key，文字不会离开这台 Mac。", "Connect Ollama or LM Studio on this Mac. No API key, and text never leaves the machine.")
+                detail: t("连接本机的 Ollama 或 LM Studio，无需 API Key，也无需开启云端开关，文字不会离开这台 Mac。", "Connect Ollama or LM Studio on this Mac. No API key or cloud toggle needed; text stays on this Mac.")
             ) {
                 Button(searching ? t("查找中…", "Searching…") : t("查找 Ollama / LM Studio", "Find Ollama / LM Studio")) { Task { await search() } }
                     .settingsSecondaryButton()
@@ -265,7 +266,7 @@ struct LocalModelPicker: View {
                     Menu {
                         ForEach(server.models, id: \.self) { name in Button(name) { apply(server, name) } }
                     } label: {
-                        SettingsCapsuleChrome(title: t("使用此服务", "Use this server"))
+                        SettingsCapsuleChrome(title: t("选择模型", "Choose model"))
                     }
                     .menuStyle(.borderlessButton)
                     .menuIndicator(.hidden)
@@ -274,6 +275,10 @@ struct LocalModelPicker: View {
                     .opacity(server.models.isEmpty ? 0.4 : 1)
                 }
             }
+        }
+        .task {
+            guard autoScanOnAppear, !searched, !searching else { return }
+            await search()
         }
     }
     @MainActor private func search() async {

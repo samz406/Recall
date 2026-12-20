@@ -186,9 +186,9 @@ struct WeeklyReviewView: View {
 
     private func workspace(snapshot: ReviewPresentationCache.WeeklyListSnapshot, sections: [WeeklyListSection],
                            report: WeeklyReport?, draft: RecallAppModel.WeeklyReviewDraft?) -> some View {
-        HStack(alignment: .top, spacing: 12) {
+        HStack(alignment: .top, spacing: 14) {
             historyList(snapshot: snapshot, sections: sections, selected: report, draft: draft)
-                .frame(width: 210)
+                .frame(width: 214)
             Divider()
             reader(snapshot: snapshot, report: report, draft: draft)
         }
@@ -201,9 +201,9 @@ struct WeeklyReviewView: View {
         ScrollView {
             readerContent(snapshot: snapshot, report: report, draft: draft)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(20)
+                .padding(24)
                 .recallReviewCardSurface()
-                .frame(maxWidth: 820, alignment: .leading)
+                .frame(maxWidth: 900, alignment: .leading)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.bottom, 24)
                 .background(RecallThinScrollerConfigurator())
@@ -285,7 +285,7 @@ struct WeeklyReviewView: View {
                     .font(.caption.weight(.medium))
                     .buttonStyle(.borderless)
                     .help(RecallLocalization.both("批量更新当前列表中过期的最新版", "Update outdated latest versions in this list"))
-                    .disabled(!model.state.privacy.cloudUseEnabled || model.state.llmConfiguration.provider == .localOnly)
+                    .disabled(!model.state.allowsModelTextProcessing)
                 }
                 Menu {
                     Button(RecallLocalization.text("调整输出格式")) { showsTemplates = true }
@@ -605,7 +605,7 @@ struct WeeklyReviewView: View {
         }
             .buttonStyle(.borderedProminent).controlSize(.large).frame(minHeight: 44).fixedSize()
             .disabled(model.isBuildingMatters || !range.isValid || (missing.isEmpty && eligibleTopicCount == 0)
-                      || (!missing.isEmpty && !model.state.privacy.cloudUseEnabled))
+                      || (!missing.isEmpty && !model.state.allowsModelTextProcessing))
     }
     private func submitDraft(_ period: ReviewPeriod, missing: [Date]) {
         let draft = RecallAppModel.WeeklyReviewDraft(period: period, template: template, scope: scope)
@@ -753,8 +753,15 @@ struct WeeklyReviewView: View {
         VStack(alignment: .leading, spacing: 14) {
             Image(systemName: "book.closed").font(.system(size: 30, weight: .light)).foregroundStyle(RecallPalette.accent)
             Text(RecallLocalization.text("你的第一份回顾，从这里开始")).font(.title3.weight(.semibold))
-            Text(RecallLocalization.text("选一个用途和时间范围，Recall 会回看本人事项与保存的内容。记录线索会单独标明，不会被写成你完成的工作、形成的偏好或已经学会的技能。"))
+            Text(RecallLocalization.text("选一个用途和时间范围，Recall 会回看本人事项与保存的内容。记录线索会单独标明，不会被写成你完成的工作或偏好。"))
                 .foregroundStyle(RecallPalette.secondary).fixedSize(horizontal: false, vertical: true)
+            Button {
+                showsComposer = true
+            } label: {
+                Label(RecallLocalization.both("新建周期回顾", "New period review"), systemImage: "plus")
+            }
+            .buttonStyle(.borderedProminent)
+            .padding(.top, 4)
         }
     }
 
@@ -816,24 +823,24 @@ struct WeeklyReviewView: View {
     }
 
     private func staleNotice(_ report: WeeklyReport, gaps: PeriodReviewFromDaily.DayGaps, showUpdate: Bool) -> some View {
-        let cloudUnavailable = !model.state.privacy.cloudUseEnabled || model.state.llmConfiguration.provider == .localOnly
+        let cloudUnavailable = !model.state.allowsModelTextProcessing
         let noSources = gaps.reviewedDayCount == 0 && gaps.allMissingDays.isEmpty
         let message = VStack(alignment: .leading, spacing: 5) {
-            Label(RecallLocalization.both("来源已变化，旧正文已隐藏", "Sources changed. Previous text hidden."),
-                  systemImage: "exclamationmark.circle")
+            Label(RecallLocalization.both("原始记录有变动，需要重新整理这份回顾", "Source records changed — refresh needed"),
+                  systemImage: "arrow.triangle.2.circlepath.circle")
                 .font(.callout.weight(.semibold))
                 .foregroundStyle(RecallPalette.warning)
             if showUpdate {
                 if noSources {
                     Text(RecallLocalization.both("这段时间暂无可用于更新的记录。", "No records are available for this period."))
                 } else if cloudUnavailable {
-                    Text(RecallLocalization.both("更新需要在设置中允许云端处理并选择云端模型。", "Allow cloud processing and select a cloud model in Settings to update."))
+                    Text(RecallLocalization.both("为避免已删除或已排除的旧内容残留，旧正文已收起。请在「设置 → 模型连接」启用模型后更新。", "Previous text was cleared to protect deleted or excluded sources. Enable a model in Settings to refresh."))
                 } else if gaps.hasActionableGaps {
-                    Text(RecallLocalization.both("将先补齐或更新 \(gaps.allMissingDays.count) 天的每日回顾，再生成新版。",
-                                                  "Refresh \(gaps.allMissingDays.count) daily reviews before generating a new version."))
+                    Text(RecallLocalization.both("为避免旧内容残留，这份回顾已清空旧正文。点击更新将先补齐 \(gaps.allMissingDays.count) 天的每日回顾，再生成新版。",
+                                                  "Previous text was cleared so changes take effect. Updating will refresh \(gaps.allMissingDays.count) daily reviews first."))
                 } else {
-                    Text(RecallLocalization.both("可根据 \(gaps.reviewedDayCount) 天的每日回顾生成新版。",
-                                                  "Generate a new version from \(gaps.reviewedDayCount) days of daily reviews."))
+                    Text(RecallLocalization.both("为避免旧内容残留，这份回顾已清空旧正文。可直接根据 \(gaps.reviewedDayCount) 天的最新回顾重新生成。",
+                                                  "Previous text was cleared so changes take effect. Generate an updated version from \(gaps.reviewedDayCount) daily reviews."))
                 }
             }
         }
@@ -970,7 +977,7 @@ struct WeeklyReviewView: View {
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
-                    .disabled(model.isGeneratingDailySummary || model.isGeneratingWeeklyReview || model.pendingPeriodReview != nil || !model.state.privacy.cloudUseEnabled)
+                    .disabled(model.isGeneratingDailySummary || model.isGeneratingWeeklyReview || model.pendingPeriodReview != nil || !model.state.allowsModelTextProcessing)
                 }
                 .padding(.top, 2)
             }
@@ -1006,7 +1013,7 @@ struct WeeklyReviewView: View {
             Menu {
                 if report.isReadable {
                     Button(RecallLocalization.text("重新生成（保留原版本）")) { regenerate(report) }
-                        .disabled(activity(for: report.versionKey)?.isPending == true || !model.state.privacy.cloudUseEnabled)
+                        .disabled(activity(for: report.versionKey)?.isPending == true || !model.state.allowsModelTextProcessing)
                     Divider()
                 }
                 Button(RecallLocalization.text(group.map { $0.versions.count > 1 } == true ? "删除这个版本" : "删除回顾"), role: .destructive) { deleting = report }
@@ -1085,7 +1092,7 @@ struct WeeklyReviewView: View {
     private func regenerate(_ report: WeeklyReport) {
         let targetPeriod = refreshedPeriod(for: report)
         let gaps = PeriodReviewFromDaily.gaps(in: model.state, period: targetPeriod)
-        if !gaps.allMissingDays.isEmpty, model.state.privacy.cloudUseEnabled {
+        if !gaps.allMissingDays.isEmpty, model.state.allowsModelTextProcessing {
             model.backfillThenGenerateWeeklyReview(days: gaps.allMissingDays, period: targetPeriod, template: report.template,
                                                    scope: report.scope, requiredReportID: report.id)
         } else {
@@ -1124,8 +1131,8 @@ struct WeeklyReviewView: View {
                 ArchivedFragmentsDisclosureView(fragments: archived)
             } else if let archivedCount = report.modelCoverage?.archivedFragmentCount, archivedCount > 0 {
                 Text(RecallLocalization.both(
-                    "已折叠 \(archivedCount) 条瞬时操作碎片，原始每日回顾均保留。",
-                    "\(archivedCount) ephemeral operational fragments folded; original daily reviews are preserved."
+                    "已收起 \(archivedCount) 条零散操作记录，原始每日回顾均保留。",
+                    "\(archivedCount) minor operational entries folded; original daily reviews are preserved."
                 ))
                 .font(.caption)
                 .foregroundStyle(RecallPalette.secondary)
@@ -1134,23 +1141,16 @@ struct WeeklyReviewView: View {
                 Button {
                     materials = report
                 } label: {
-                    HStack(spacing: 8) {
-                        Image(systemName: "doc.text.magnifyingglass")
-                            .foregroundStyle(RecallPalette.secondary)
+                    HStack(spacing: 6) {
                         Text(RecallLocalization.both(
-                            "另有 \(detail.supplementaryCount) 条补充资料未写入正文，点击查看来源与完整材料",
-                            "\(detail.supplementaryCount) supplementary source notes kept out of the body — view sources"
+                            "查看本期全部补充材料（\(detail.supplementaryCount) 条）",
+                            "View all \(detail.supplementaryCount) supplementary notes"
                         ))
-                        .font(.callout)
-                        .foregroundStyle(RecallPalette.secondary)
-                        Spacer(minLength: 0)
                         Image(systemName: "chevron.right")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(RecallPalette.secondary)
+                            .font(.system(size: 9.5, weight: .semibold))
                     }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 11)
-                    .background(RecallPalette.selected.opacity(0.45), in: RoundedRectangle(cornerRadius: 10))
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(RecallPalette.secondary)
                 }
                 .buttonStyle(.plain)
             }
@@ -1262,7 +1262,7 @@ struct WeeklyReviewView: View {
                 Button {
                     model.summaryFeedbackTarget = .period(report, item: row.item)
                 } label: {
-                    Text(RecallLocalization.both("纠偏反馈", "Feedback"))
+                    Text(RecallLocalization.both("纠正", "Correct"))
                         .foregroundStyle(RecallPalette.secondary)
                 }
                 .buttonStyle(.plain)
@@ -1279,11 +1279,12 @@ struct WeeklyReviewView: View {
                 Spacer(minLength: 0)
             }
             .font(RecallTypography.annotation)
+            .textSelection(.disabled)
         }
         .textSelection(.enabled)
         .padding(.leading, 2)
         .contextMenu {
-            Button(RecallLocalization.text("反馈这条内容")) { model.summaryFeedbackTarget = .period(report, item: row.item) }
+            Button(RecallLocalization.both("纠正这条内容…", "Correct this item…")) { model.summaryFeedbackTarget = .period(report, item: row.item) }
             Button(RecallLocalization.text("查看这条内容的来源")) { sourceItem = row.item }
         }
     }
@@ -1902,17 +1903,18 @@ private struct CollapsedReferenceRecordsView: View {
                 Button {
                     onFeedback(row.item)
                 } label: {
-                    Text(RecallLocalization.both("纠偏反馈", "Feedback"))
+                    Text(RecallLocalization.both("纠正", "Correct"))
                         .foregroundStyle(RecallPalette.secondary)
                 }
                 .buttonStyle(.plain)
                 Spacer(minLength: 0)
             }
             .font(RecallTypography.annotation)
+            .textSelection(.disabled)
         }
         .textSelection(.enabled)
         .contextMenu {
-            Button(RecallLocalization.text("反馈这条内容")) { onFeedback(row.item) }
+            Button(RecallLocalization.both("纠正这条内容…", "Correct this item…")) { onFeedback(row.item) }
             Button(RecallLocalization.text("查看这条内容的来源")) { onOpenSources(row.item) }
         }
     }
@@ -1933,13 +1935,13 @@ private struct ArchivedFragmentsDisclosureView: View {
                         .foregroundStyle(RecallPalette.secondary)
                     VStack(alignment: .leading, spacing: 2) {
                         Text(RecallLocalization.both(
-                            "已折叠 \(fragments.count) 条瞬时操作碎片",
-                            "\(fragments.count) ephemeral fragments folded"
+                            "已收起 \(fragments.count) 条零散操作记录",
+                            "\(fragments.count) minor operational entries folded"
                         ))
                         .font(.system(size: 14, weight: .medium))
                         .foregroundStyle(RecallPalette.text)
                         Text(RecallLocalization.both(
-                            "无效请求、不明报错等操作碎屑不占正文，原始每日回顾完整保留",
+                            "临时报错或未完成的零碎操作不占正文，原始每日回顾完整保留",
                             "Transient errors or incomplete ops kept out of the body; original daily reviews stay intact"
                         ))
                         .font(.caption)

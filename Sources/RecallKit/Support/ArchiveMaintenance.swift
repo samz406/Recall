@@ -100,7 +100,7 @@ extension RecallState {
         let liveSummaries = Set(self.dailySummaries.map(\.id))
         self.pendingDailyReviewMaintenance.removeAll { !liveSummaries.contains($0) }
         self.pendingPersonaRefresh.removeAll { !liveSummaries.contains($0) }
-        guard self.privacy.cloudUseEnabled else { self.dailyReviewCheckpoints = []; return }
+        guard self.allowsModelTextProcessing else { self.dailyReviewCheckpoints = []; return }
         guard !self.dailyReviewCheckpoints.isEmpty else { return }
         let configuration = DailyReviewInput.configurationVersion(self.llmConfiguration)
         let revision = SummaryFeedbackLearning.revision(in: self)

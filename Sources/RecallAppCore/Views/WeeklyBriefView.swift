@@ -124,23 +124,44 @@ struct WeeklyBriefView<Detail: View>: View {
                 }.font(.callout).foregroundStyle(RecallPalette.secondary)
             }
             if let insight = line.insight {
-                DisclosureGroup(RecallLocalization.both("查看依据", "Evidence")) {
-                    ForEach(Array(insight.evidence.enumerated()), id: \.offset) { _, ev in
-                        Button {
-                            model.openEvidenceRecord(id: ev.captureID)
-                        } label: {
-                            Text((ev.eventAt ?? ev.recordedAt).formatted(date: .abbreviated, time: .omitted)
-                                + " · " + ThinkingEvidence.display(ev.quote))
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                        }.buttonStyle(.plain).padding(.vertical, 3)
-                    }
-                    HStack {
-                        ForEach(ReviewInsightVote.allCases, id: \.rawValue) { vote in
-                            Button((insight.vote == vote ? "✓ " : "") + vote.title) {
-                                model.rateReviewInsight(insight, vote: insight.vote == vote ? nil : vote)
-                            }
+                DisclosureGroup(RecallLocalization.both("查看依据与反馈", "Evidence & feedback")) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(Array(insight.evidence.enumerated()), id: \.offset) { _, ev in
+                            Button {
+                                model.openEvidenceRecord(id: ev.captureID)
+                            } label: {
+                                Text((ev.eventAt ?? ev.recordedAt).formatted(date: .abbreviated, time: .omitted)
+                                    + " · " + ThinkingEvidence.display(ev.quote))
+                                    .font(.caption)
+                                    .foregroundStyle(RecallPalette.secondary)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }.buttonStyle(.plain).padding(.vertical, 2)
                         }
-                    }.controlSize(.small)
+                        HStack(spacing: 8) {
+                            insightVoteChip(insight, vote: .accurate)
+                            insightVoteChip(insight, vote: .inaccurate)
+                            Menu {
+                                Button((insight.vote == .plausible ? "✓ " : "") + ReviewInsightVote.plausible.title) {
+                                    model.rateReviewInsight(insight, vote: insight.vote == .plausible ? nil : .plausible)
+                                }
+                                Button((insight.vote == .observe ? "✓ " : "") + ReviewInsightVote.observe.title) {
+                                    model.rateReviewInsight(insight, vote: insight.vote == .observe ? nil : .observe)
+                                }
+                            } label: {
+                                Text(insight.vote == .plausible || insight.vote == .observe
+                                     ? "✓ \(insight.vote?.title ?? "")"
+                                     : RecallLocalization.both("更多", "More"))
+                                    .font(.caption)
+                                    .foregroundStyle(insight.vote == .plausible || insight.vote == .observe ? RecallPalette.accent : RecallPalette.secondary)
+                            }
+                            .menuStyle(.borderlessButton)
+                            .fixedSize()
+                            Spacer()
+                        }
+                        .padding(.top, 2)
+                    }
+                    .padding(.top, 4)
+                    .padding(.leading, 8)
                 }.font(.callout)
             }
             if line.kind == .question {
@@ -161,16 +182,48 @@ struct WeeklyBriefView<Detail: View>: View {
         .background(emphasized ? RecallPalette.selected : Color.clear, in: RoundedRectangle(cornerRadius: 10))
     }
 
+    private func insightVoteChip(_ insight: ReviewInsight, vote: ReviewInsightVote) -> some View {
+        let selected = insight.vote == vote
+        return Button {
+            model.rateReviewInsight(insight, vote: selected ? nil : vote)
+        } label: {
+            Text((selected ? "✓ " : "") + vote.title)
+                .font(.caption.weight(selected ? .semibold : .regular))
+                .foregroundStyle(selected ? RecallPalette.accent : RecallPalette.secondary)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(selected ? RecallPalette.selected : RecallPalette.background, in: Capsule())
+                .overlay(Capsule().stroke(selected ? RecallPalette.accent.opacity(0.45) : RecallPalette.border.opacity(0.75), lineWidth: 1))
+        }
+        .buttonStyle(.plain)
+    }
+
     private func detailWithRating(_ row: ReviewDigestRow) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
+        let current = report.weeklyRatings?[row.id]
+        return VStack(alignment: .leading, spacing: 6) {
             detail(row).foregroundStyle(RecallPalette.text)
-            HStack {
+            HStack(spacing: 8) {
+                Text(RecallLocalization.both("摘要评价：", "Highlight:"))
+                    .font(.caption2)
+                    .foregroundStyle(RecallPalette.secondary.opacity(0.85))
                 ForEach(WeeklyRating.allCases, id: \.rawValue) { vote in
-                    let selected = report.weeklyRatings?[row.id] == vote
-                    Button((selected ? "✓ " : "") + vote.title) { rate(row.item, selected ? nil : vote) }
+                    let selected = current == vote
+                    Button {
+                        rate(row.item, selected ? nil : vote)
+                    } label: {
+                        Text((selected ? "✓ " : "") + vote.title)
+                            .font(.caption2.weight(selected ? .semibold : .regular))
+                            .foregroundStyle(selected ? RecallPalette.accent : RecallPalette.secondary)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(selected ? RecallPalette.selected : Color.clear, in: Capsule())
+                            .overlay(Capsule().stroke(selected ? RecallPalette.accent.opacity(0.45) : RecallPalette.border.opacity(0.55), lineWidth: 1))
+                    }
+                    .buttonStyle(.plain)
                 }
+                Spacer()
             }
-            .controlSize(.small).disabled(saving)
+            .disabled(saving)
             .help(RecallLocalization.both("重要性会影响以后同主题的排序。判断错误仅移出摘要，原始记录保留。",
                                           "Importance affects future ranking. Incorrect hides this item from highlights only."))
         }

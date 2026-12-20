@@ -34,7 +34,6 @@ struct WorkflowSettingsView: View {
             }
             languageSection
             shortcutSection
-            MeetingMomentsSection()
             DisclosureGroup(isExpanded: $showsAdvanced) {
                 identitySection.padding(.top, 8)
             } label: {
@@ -66,14 +65,35 @@ struct WorkflowSettingsView: View {
             SettingsDivider()
             SettingsRow(title: w("快速开始", "Start here")) {
                 HStack(spacing: 8) {
-                    Button(w("写一条记录", "Write a record")) { model.showsTextEntry = true }.settingsSecondaryButton()
-                    Button(w("查看首次体验", "Try the sample")) { model.showsOnboarding = true }.settingsLinkButton()
+                    Button(w("快速记一句", "Quick capture")) { model.showsTextEntry = true }.settingsSecondaryButton()
+                    Button(w("重新打开上手向导", "Open setup wizard")) { model.showsOnboarding = true }.settingsLinkButton()
                 }
             }
         }
     }
     private var shortcutSection: some View {
-        SettingsCard(title: w("全局快捷键", "Global shortcuts"), subtitle: w("点击组合后按新组合，至少包含 ⌘ 或 ⌃。这是明确触发，不开启 Enter 监听。应用退出后快捷键停止。", "Click a shortcut and press a new combination including ⌘ or ⌃. This does not enable Enter monitoring. Shortcuts stop when Recall quits.")) {
+        let isErgonomic = recordShortcut == .ergonomicRecord
+        return SettingsCard(title: w("全局快捷键", "Global shortcuts"), subtitle: w("点击组合后按新组合，至少包含 ⌘ 或 ⌃。记录截图后 6 秒内再按一次「记录此刻」，可直接打字补备注。应用退出后快捷键停止。", "Click a shortcut and press a new combination including ⌘ or ⌃. Press Record again within 6s to type a quick note without touching the mouse.")) {
+            SettingsRow(
+                title: w("快捷键预设", "Shortcut preset"),
+                detail: w("四键组合不易冲突；若觉得单手难按，可一键切换为更顺手的双修饰键（⌃⌥R 等）。", "Switch between classic 3-modifier combos and ergonomic 2-modifier combos (⌃⌥R, etc.).")
+            ) {
+                HStack(spacing: 8) {
+                    Button(w("顺手双键（⌃⌥R）", "Ergonomic (⌃⌥R)")) {
+                        model.applyShortcutPreset(ergonomic: true)
+                        reloadShortcuts()
+                    }
+                    .settingsSecondaryButton()
+                    .disabled(isErgonomic)
+                    Button(w("默认四键（⌃⌥⌘R）", "Classic (⌃⌥⌘R)")) {
+                        model.applyShortcutPreset(ergonomic: false)
+                        reloadShortcuts()
+                    }
+                    .settingsLinkButton()
+                    .disabled(!isErgonomic)
+                }
+            }
+            SettingsDivider()
             shortcutRow(w("记录此刻", "Record a moment"), binding: $recordShortcut, action: "record")
             SettingsDivider()
             shortcutRow(w("打开问一问", "Open Ask Recall"), binding: $askShortcut, action: "ask")
@@ -90,6 +110,13 @@ struct WorkflowSettingsView: View {
                 tone: model.shortcutsReady ? .normal : .warning
             )
         }
+    }
+    private func reloadShortcuts() {
+        recordShortcut = GlobalShortcutBinding.load("record", fallback: .record)
+        askShortcut = GlobalShortcutBinding.load("ask", fallback: .ask)
+        selectionShortcut = GlobalShortcutBinding.load("saveSelection", fallback: .saveSelection)
+        searchShortcut = GlobalShortcutBinding.load("search", fallback: .search)
+        lastTimeShortcut = GlobalShortcutBinding.load("lastTime", fallback: .lastTime)
     }
     private func shortcutRow(_ title: String, binding: Binding<GlobalShortcutBinding>, action: String) -> some View {
         SettingsRow(title: title) {

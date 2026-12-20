@@ -43,26 +43,18 @@ public enum CognitionRefiner {
 
     public static func canUseModel(in state: RecallState) -> Bool {
         guard state.cognition.settings.isRunningAllowed,
-              state.cognition.settings.modelRefinement,
-              state.llmConfiguration.provider != .localOnly else {
+              state.cognition.settings.modelRefinement else {
             return false
         }
-        if state.llmConfiguration.isLocalEndpoint {
-            return true
-        }
-        return state.privacy.cloudUseEnabled && state.llmConfiguration.hasCredential
+        return state.isModelReady
     }
 
     /// 供「主动思考台」用户明确点击「对照历史挑刺 / 推演」时判断是否可调用本地或已授权云端模型。
     public static func canUseModelForExplicitReflection(in state: RecallState) -> Bool {
-        guard state.cognition.settings.enabled,
-              state.llmConfiguration.provider != .localOnly else {
+        guard state.cognition.settings.enabled else {
             return false
         }
-        if state.llmConfiguration.isLocalEndpoint {
-            return true
-        }
-        return state.privacy.cloudUseEnabled && state.llmConfiguration.hasCredential
+        return state.isModelReady
     }
 
     public struct BatchCandidate: Sendable {

@@ -21,7 +21,7 @@ public extension FileMemoryStore {
                                     responder: any LLMResponding, now: Date = .now,
                                     progress: @escaping @Sendable (ReminderDiscoveryProgress) async -> Void = { _ in }) async throws -> ReminderDiscoveryRun {
         let config = state.llmConfiguration
-        guard state.privacy.cloudUseEnabled, config.provider != .localOnly, config.hasCredential,
+        guard state.isModelReady,
               !automatic || state.reminderLearningProfile.automaticDiscovery == true else { throw ReminderDiscoveryError.unavailable }
         let privacy = state.privacy, engine = ModelReminderDiscovery()
         let prepared = engine.prepare(state)
@@ -129,7 +129,7 @@ public extension FileMemoryStore {
 
     private func validateReminderModelInput(_ ids: Set<UUID>, prepared: ModelReminderDiscovery.Prepared, configuration: LLMConfiguration,
                                             privacy: PrivacySettings, automatic: Bool) throws {
-        guard state.privacy == privacy, state.privacy.cloudUseEnabled, state.llmConfiguration == configuration,
+        guard state.privacy == privacy, state.allowsModelTextProcessing, state.llmConfiguration == configuration,
               state.matterCorrections == prepared.corrections,
               !automatic || state.reminderLearningProfile.automaticDiscovery == true else { throw ReminderDiscoveryError.changed }
         let current = state.captures.filter { ids.contains($0.id) }

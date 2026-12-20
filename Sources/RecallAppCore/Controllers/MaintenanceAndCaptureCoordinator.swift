@@ -241,7 +241,7 @@ extension RecallAppModel {
         }
     }
 
-    func requestScreenRecordingAccess() {
+    package func requestScreenRecordingAccess() {
         let granted = ScreenCaptureService().requestScreenRecordingAccess()
         recordDiagnostic(granted ? .info : .warning, source: "ScreenCapture", message: granted ? "屏幕权限检查通过" : "屏幕权限检查未通过")
         noticeMessage = granted ? "屏幕记录权限已可用。" : "请在“系统设置 → 隐私与安全性 → 屏幕与系统音频录制”中允许 Recall。"
@@ -249,7 +249,7 @@ extension RecallAppModel {
 
     package func record(rule: EventRule, userText: String? = nil, diagnosticSource: String = "Capture", targetOverride: CaptureTarget? = nil, backgroundFeedback: Bool = false) {
         guard !isRecording else { return }
-        guard !showsOnboarding else { noticeMessage = RecallLocalization.both("请先退出样例，再保存真实记录。", "Leave the sample before saving a real record."); return }
+        guard !isShowingOnboardingSample else { noticeMessage = RecallLocalization.both("请先退出样例，再保存真实记录。", "Leave the sample before saving a real record."); return }
         if rule.template == .dailyReview {
             guard rule.isEnabled else { noticeMessage = "请先启用这条记录规则。"; return }
             generateDailyReview(on: .now)
@@ -426,7 +426,7 @@ extension RecallAppModel {
             try? await Task.sleep(for: .seconds(10))
             let current = await store.snapshot()
             guard current.recentlyDeletedMemories.contains(where: { $0.id == transaction.id }) else { return }
-            guard current.privacy.cloudUseEnabled, dailyReviewResponderOverride != nil || dailySummaryResponder() != nil else { return }
+            guard current.allowsModelTextProcessing, dailyReviewResponderOverride != nil || dailySummaryResponder() != nil else { return }
             let calendar = Calendar.current
             let liveDays = eligibleDailyReviewRecordDays(in: current, calendar: calendar)
             let rebuildable = transaction.affectedDays.map { calendar.startOfDay(for: $0) }.filter { liveDays.contains($0) }
@@ -437,7 +437,9 @@ extension RecallAppModel {
 
 
     package func updatePrivacy(_ privacy: PrivacySettings) {
-        if !privacy.cloudUseEnabled {
+        var previewState = state
+        previewState.privacy = privacy
+        if !previewState.allowsModelTextProcessing {
             clearQueuedWeeklyReviews()
             personaProfileTask?.cancel()
             Task { await PeriodReviewFromDaily.discardRetryCheckpoints() }
@@ -464,15 +466,24 @@ extension RecallAppModel {
                 }
                 try await store.updateLLMConfiguration(updatedConfiguration)
                 await refresh()
-                noticeMessage = configuration.provider == .localOnly ? "已切换为本地检索模式；正式回顾需要连接模型。" : "模型配置已保存；允许云端文本使用后，只发送当前任务需要的脱敏文本。"
+                noticeMessage = configuration.provider == .localOnly
+                    ? "已切换为仅本地离线模式；正式回顾需要启用本机或云端模型。"
+                    : (configuration.isLocalEndpoint
+                        ? "已保存本机模型配置（文字不离开这台 Mac）。"
+                        : "模型配置已保存；允许云端文本使用后，只发送当前任务需要的脱敏文本。")
             } catch {
                 recordError(error, source: "Model", message: "保存模型配置失败")
             }
         }
     }
 
-    /// 模型连接表单的提交入口。用户主动点击后，下一次“问一问”会直接使用此配置。
-    func saveModelConnection(configuration: LLMConfiguration, apiKey: String, excludedBundleIdentifiers: Set<String>) {
+    /// 模型连接表单的提交入口。本机模型（localhost/127.0.0.1）只启用 localModelEnabled，不污染 cloudUseEnabled。
+    func saveModelConnection(
+        configuration: LLMConfiguration,
+        apiKey: String,
+        excludedBundleIdentifiers: Set<String>,
+        enableDailyAutoReview: Bool? = nil
+    ) {
         Task {
             do {
                 let cleanedKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -482,11 +493,22 @@ extension RecallAppModel {
                 }
                 var privacy = state.privacy
                 privacy.excludedBundleIdentifiers = excludedBundleIdentifiers
-                privacy.cloudUseEnabled = true
+                if updatedConfiguration.isLocalEndpoint {
+                    privacy.localModelEnabled = true
+                } else if updatedConfiguration.provider != .localOnly {
+                    privacy.cloudUseEnabled = true
+                }
                 try await store.updatePrivacy(privacy)
                 try await store.updateLLMConfiguration(updatedConfiguration)
+                if let enableDailyAutoReview, enableDailyAutoReview, !state.dailySummarySettings.isEnabled {
+                    var daily = state.dailySummarySettings
+                    daily.isEnabled = true
+                    try await store.updateDailySummarySettings(daily)
+                }
                 await refresh()
-                noticeMessage = "模型连接已保存；下一次“问一问”将使用 \(updatedConfiguration.model)。"
+                noticeMessage = updatedConfiguration.isLocalEndpoint
+                    ? RecallLocalization.both("已连接本机模型 \(updatedConfiguration.model)（文字不离开这台 Mac）。", "Connected local model \(updatedConfiguration.model) (stays on this Mac).")
+                    : RecallLocalization.both("模型连接已保存；下一次回顾与“问一问”将使用 \(updatedConfiguration.model)。", "Model connection saved; reviews and Ask will now use \(updatedConfiguration.model).")
             } catch {
                 recordError(error, source: "Model", message: "保存模型连接失败")
             }

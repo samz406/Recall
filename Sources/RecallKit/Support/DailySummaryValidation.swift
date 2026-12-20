@@ -4,7 +4,7 @@ extension FileMemoryStore {
     /// Called again before a repair/retry: an initial permission check cannot authorize a
     /// later network call after records were removed or cloud use was switched off.
     public func validateDailySummaryModelCall(sourceIDs: Set<UUID>, expected: RecallState) throws {
-        guard state.privacy.cloudUseEnabled, state.privacy == expected.privacy,
+        guard state.allowsModelTextProcessing, state.privacy == expected.privacy,
               state.llmConfiguration == expected.llmConfiguration,
               state.matterCorrections == expected.matterCorrections,
               SummaryFeedbackLearning.revision(in: state) == SummaryFeedbackLearning.revision(in: expected) else {

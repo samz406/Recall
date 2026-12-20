@@ -7,7 +7,7 @@ public struct MemorySemanticLookup: Sendable {
     private struct Selection: Decodable { var topicIDs: [String] }
     public init() {}
     public func topics(for question: String, in state: RecallState, responder: any LLMResponding, knowledge: MemoryKnowledge? = nil, alreadyCorrected: Bool = false) async throws -> Set<String> {
-        guard state.privacy.cloudUseEnabled else { return [] }
+        guard state.allowsModelTextProcessing else { return [] }
         let safe = alreadyCorrected ? state : state.correctedForAnalysis()
         let allowed = Set(safe.captures.filter { record in
             let participates = state.rules.first(where: { $0.template == record.eventTemplate })?.participatesInChat ?? true

@@ -6,258 +6,524 @@ private func t(_ chinese: String, _ english: String) -> String {
 }
 
 struct ThinkingJournal: View {
+    private enum LedgerTab: String, CaseIterable {
+        case judgments
+        case questions
+        case reviewed
+    }
+
     @EnvironmentObject private var model: RecallAppModel
     let history: ThinkingHistory
     let compose: (ThinkingSheetContext.ActionType) -> Void
+
+    @State private var selectedTab: LedgerTab = .judgments
     @State private var expandedQuestions: Set<UUID> = []
     @State private var expandedJudgments: Set<UUID> = []
-    @State private var showAllQuestions = false
-    @State private var showAllJudgments = false
-    @State private var reviewedOnly = false
+    @State private var showAllInTab = false
+
+    private var reviewedJudgments: [StanceSnapshot] {
+        history.judgments.filter { history.review(for: $0) != nil }
+    }
+
+    private var orderedJudgments: [StanceSnapshot] {
+        let readyIDs = Set(history.ready.map(\.id))
+        return history.ready + history.judgments.filter { !readyIDs.contains($0.id) }
+    }
+
+    private var hasFocusCard: Bool {
+        CognitionDetectors.snapshotDiff(in: model.state) != nil || history.latestChange != nil
+    }
 
     var body: some View {
-        RollingFocusShiftCard(history: history)
-        PersonalReviewView(review: { compose(.review($0)) })
-        questions(history)
-        decisions(history)
-    }
+        PersonalReviewView(review: { compose(.review($0)) }, includeArchive: false)
 
-    private func questions(_ history: ThinkingHistory) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Label(t("我一直在思考的问题", "Questions I keep coming back to"), systemImage: "bubble.left.and.bubble.right")
-                .font(.headline)
-            if history.questions.isEmpty {
-                Text(t("记下一件还没想明白的事。以后再提到它时，可以接着上次的思路往下想。", "Save an open question and pick it up as new evidence appears."))
-                    .font(.callout).foregroundStyle(RecallPalette.secondary)
-            }
-            ForEach(history.questions.prefix(showAllQuestions ? history.questions.count : 3)) { thread in
-                Divider()
-                DisclosureGroup(isExpanded: expansion(thread.id, in: $expandedQuestions)) {
-                    if expandedQuestions.contains(thread.id) {
-                        questionDetail(thread, history: history)
-                    }
-                } label: {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(ThinkingEvidence.display(thread.question)).font(.body.weight(.medium))
-                        if thread.resolution == nil, let last = history.timeline(thread).last, last.text != thread.question,
-                           !expandedQuestions.contains(thread.id) {
-                            Text(last.label + " · " + last.text).font(.callout).lineLimit(1).foregroundStyle(RecallPalette.secondary)
-                        }
-                        let count = thread.mentionDays.count
-                        let date = (thread.lastMentionDate ?? thread.updatedAt).formatted(date: .abbreviated, time: .omitted)
-                        Text(thread.resolution.map(ThinkingEvidence.display) ?? t("最近提及 \(date) · 共 \(count) 天 · \(thread.state.title)",
-                                                   "Last mentioned \(date) · \(count) days · \(thread.state.title)"))
-                            .lineLimit(2).font(.caption).foregroundStyle(RecallPalette.secondary)
-                    }
+        if hasFocusCard {
+            ViewThatFits(in: .horizontal) {
+                HStack(alignment: .top, spacing: 16) {
+                    ledgerCard
+                        .frame(minWidth: 440, maxWidth: .infinity, alignment: .topLeading)
+                    RollingFocusShiftCard(history: history)
+                        .frame(width: 340, alignment: .topLeading)
+                }
+                VStack(alignment: .leading, spacing: 16) {
+                    ledgerCard
+                    RollingFocusShiftCard(history: history)
                 }
             }
-            if history.questions.count > 3 {
-                Button(showAllQuestions ? t("收起", "Show less") : t("查看全部问题", "All questions")) {
-                    showAllQuestions.toggle()
-                }.buttonStyle(.borderless)
-            }
-        }.recallSurface(padding: 18)
+        } else {
+            ledgerCard
+        }
     }
 
-    private func questionDetail(_ thread: CognitiveThread, history: ThinkingHistory) -> some View {
+    private var ledgerCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .center, spacing: 10) {
+                Label(t("我的思考账本", "My thinking journal"), systemImage: "book.pages")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(RecallPalette.text)
+                Spacer(minLength: 8)
+                ledgerTabs
+            }
+
+            switch selectedTab {
+            case .judgments:
+                judgmentsList(items: orderedJudgments, isReviewedFilter: false)
+            case .questions:
+                questionsList
+            case .reviewed:
+                judgmentsList(items: reviewedJudgments, isReviewedFilter: true)
+            }
+
+            Divider()
+                .opacity(0.6)
+
+            HStack(spacing: 8) {
+                Text(t("长期原则与价值取向已归入「关于我」", "Long-term principles & values live in About Me"))
+                    .font(.caption2)
+                    .foregroundStyle(RecallPalette.secondary)
+                Spacer(minLength: 4)
+                Button {
+                    model.openAboutMeWorkspace()
+                } label: {
+                    HStack(spacing: 3) {
+                        Text(t("前往查看", "Open"))
+                        Image(systemName: "arrow.right")
+                            .font(.system(size: 9, weight: .semibold))
+                    }
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(RecallPalette.accent)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .recallSurface(padding: 16)
+    }
+
+    private var ledgerTabs: some View {
+        HStack(spacing: 3) {
+            tabPill(.judgments, title: t("历史判断", "Judgments"), count: orderedJudgments.count)
+            tabPill(.questions, title: t("未决问题", "Questions"), count: history.questions.count)
+            tabPill(.reviewed, title: t("已复盘", "Reviewed"), count: reviewedJudgments.count)
+        }
+        .padding(3)
+        .background(RecallPalette.background, in: RoundedRectangle(cornerRadius: 8))
+        .overlay(RoundedRectangle(cornerRadius: 8).stroke(RecallPalette.border.opacity(0.8), lineWidth: 1))
+    }
+
+    private func tabPill(_ tab: LedgerTab, title: String, count: Int) -> some View {
+        let isSelected = selectedTab == tab
+        return Button {
+            withAnimation(.easeInOut(duration: 0.14)) {
+                selectedTab = tab
+                showAllInTab = false
+            }
+        } label: {
+            HStack(spacing: 4) {
+                Text(title)
+                if count > 0 {
+                    Text("\(count)")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(isSelected ? RecallPalette.accent : RecallPalette.secondary)
+                }
+            }
+            .font(.caption.weight(isSelected ? .semibold : .regular))
+            .foregroundStyle(isSelected ? RecallPalette.text : RecallPalette.secondary)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(
+                isSelected ? RecallPalette.surface : Color.clear,
+                in: RoundedRectangle(cornerRadius: 6)
+            )
+        }
+        .buttonStyle(.plain)
+    }
+
+    @ViewBuilder
+    private var questionsList: some View {
+        if history.questions.isEmpty {
+            HStack(spacing: 12) {
+                Text(t("还没有持续跟进的问题。记下一件还没想明白的事，之后有新记录时会自动接上思路。", "No open questions yet. Save something you are still working through to pick it up later."))
+                    .font(.callout)
+                    .foregroundStyle(RecallPalette.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 8)
+                Button(t("记个问题", "Add question")) {
+                    compose(.newThought)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+            .padding(.vertical, 6)
+        } else {
+            let visible = showAllInTab ? history.questions : Array(history.questions.prefix(4))
+            VStack(alignment: .leading, spacing: 0) {
+                ForEach(Array(visible.enumerated()), id: \.element.id) { index, thread in
+                    if index > 0 {
+                        Divider().opacity(0.55)
+                    }
+                    questionRow(thread)
+                }
+            }
+            if history.questions.count > 4 {
+                expandToggleButton(totalCount: history.questions.count)
+            }
+        }
+    }
+
+    private func questionRow(_ thread: CognitiveThread) -> some View {
+        let isExpanded = expandedQuestions.contains(thread.id)
+        let count = thread.mentionDays.count
+        let date = (thread.lastMentionDate ?? thread.updatedAt).formatted(date: .abbreviated, time: .omitted)
+        return VStack(alignment: .leading, spacing: 8) {
+            Button {
+                withAnimation(.easeInOut(duration: 0.16)) {
+                    toggle(thread.id, in: &expandedQuestions)
+                }
+            } label: {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(RecallPalette.secondary)
+                        .frame(width: 12)
+                        .padding(.top, 4)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(ThinkingEvidence.display(thread.question))
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(RecallPalette.text)
+                            .multilineTextAlignment(.leading)
+                            .lineLimit(isExpanded ? nil : 2)
+                        Text(thread.resolution.map(ThinkingEvidence.display) ?? t("\(date) · 提及 \(count) 天", "\(date) · \(count)d"))
+                            .font(.caption)
+                            .foregroundStyle(RecallPalette.secondary)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 8)
+                    statusBadge(thread.state.title, highlighted: thread.isActiveOpen())
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if isExpanded {
+                questionDetail(thread)
+                    .padding(.leading, 20)
+            }
+        }
+        .padding(.vertical, 9)
+    }
+
+    private func questionDetail(_ thread: CognitiveThread) -> some View {
         let steps = history.timeline(thread)
         let style = ThinkingQuestionStyle(thread.question)
-        return VStack(alignment: .leading, spacing: 10) {
+        return VStack(alignment: .leading, spacing: 9) {
             ForEach(steps) { step in
-                Text(step.label).font(.caption.weight(.medium)).foregroundStyle(RecallPalette.accent)
-                source(step.evidence, text: step.text)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(step.label)
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(RecallPalette.accent)
+                    source(step.evidence, text: step.text)
+                }
             }
             if let conclusion = thread.resolution {
                 if let id = thread.resolutionSourceID {
                     Button(t("结论 · ", "Conclusion · ") + ThinkingEvidence.display(conclusion)) {
                         model.openEvidenceRecord(id: id)
-                    }.buttonStyle(.plain).foregroundStyle(RecallPalette.accent)
+                    }
+                    .buttonStyle(.plain)
+                    .font(.callout)
+                    .foregroundStyle(RecallPalette.accent)
                 } else {
-                    Text(ThinkingEvidence.display(conclusion)).foregroundStyle(RecallPalette.accent)
+                    Text(ThinkingEvidence.display(conclusion))
+                        .font(.callout)
+                        .foregroundStyle(RecallPalette.accent)
                 }
             } else {
                 Text(style.prompt)
-                    .font(.callout)
+                    .font(.caption)
+                    .foregroundStyle(RecallPalette.secondary)
             }
-            HStack {
+            HStack(spacing: 8) {
                 Button(t("接着聊", "Continue in Ask")) {
                     model.continueThinking(thread, steps: steps)
                 }
+                .buttonStyle(.borderedProminent)
                 if thread.isActiveOpen() {
                     Button(style.action) { compose(.threadNote(thread)) }
+                        .buttonStyle(.bordered)
                     if style == .decision {
-                        Button(t("记下决定", "Record a decision")) { compose(.answerThread(thread)) }
+                        Button(t("记下决定", "Record decision")) { compose(.answerThread(thread)) }
+                            .buttonStyle(.bordered)
                     } else {
                         RecallActionMenu(t("更多", "More"), size: .small) {
                             Button(t("记下结论并结束", "Record conclusion and close")) { compose(.answerThread(thread)) }
                         }
                     }
                     Button(t("放一放", "Park")) { model.parkCognitiveThread(thread.id) }
+                        .buttonStyle(.borderless)
+                        .foregroundStyle(RecallPalette.secondary)
                 } else if thread.state == .parked {
                     Button(t("恢复关注", "Resume")) { model.reopenCognitiveThread(thread.id) }
+                        .buttonStyle(.bordered)
                 }
-            }.controlSize(.small)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 8)
-    }
-
-    private func reviewItems(_ history: ThinkingHistory) -> [StanceSnapshot] {
-        if reviewedOnly { return history.judgments.filter { history.review(for: $0) != nil } }
-        guard showAllJudgments else { return history.ready }
-        let ids = Set(history.ready.map(\.id))
-        return history.ready + history.judgments.filter { !ids.contains($0.id) }
-    }
-
-    private func decisions(_ history: ThinkingHistory) -> some View {
-        let items = reviewItems(history)
-        return VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Label(t("过去的判断，后来怎么样了", "How past judgments turned out"), systemImage: "clock.arrow.circlepath")
-                    .font(.headline)
                 Spacer()
-                Toggle(t("只看已复盘", "Reviewed only"), isOn: $reviewedOnly).controlSize(.small)
             }
-            if items.isEmpty {
-                Text(reviewedOnly ? t("还没有记下复盘。", "No reviews recorded yet.") :
-                    t("还没有可对照的新证据。有相关进展时，过去的判断会出现在这里。", "Past judgments will appear here when relevant evidence arrives."))
-                    .font(.callout).foregroundStyle(RecallPalette.secondary)
-            }
-            ForEach(items.prefix(showAllJudgments ? items.count : 4)) { stance in
-                Divider()
-                DisclosureGroup(isExpanded: expansion(stance.id, in: $expandedJudgments)) {
-                    if expandedJudgments.contains(stance.id) {
-                        decisionDetail(stance, history: history)
-                            .onAppear {
-                                if let id = stance.evidence.first?.captureID { model.trackThinking(.viewShown, id: id) }
-                            }
+            .controlSize(.small)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.top, 2)
+    }
+
+    @ViewBuilder
+    private func judgmentsList(items: [StanceSnapshot], isReviewedFilter: Bool) -> some View {
+        if items.isEmpty {
+            Text(isReviewedFilter
+                 ? t("还没有复盘记录。在「历史判断」中展开任意一条，即可记下当时的结果与经验。", "No reviews yet. Expand any judgment to record how it turned out.")
+                 : t("写下明确的个人判断或方案取舍后，会沉淀在这里供日后对照复盘。", "Your explicit judgments and tradeoffs will be collected here for later review."))
+                .font(.callout)
+                .foregroundStyle(RecallPalette.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.vertical, 6)
+        } else {
+            let visible = showAllInTab ? items : Array(items.prefix(4))
+            VStack(alignment: .leading, spacing: 0) {
+                ForEach(Array(visible.enumerated()), id: \.element.id) { index, stance in
+                    if index > 0 {
+                        Divider().opacity(0.55)
                     }
-                } label: {
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack {
-                            Text(stance.day.date.formatted(date: .abbreviated, time: .omitted))
-                            Text(stance.kind.title)
-                            if history.review(for: stance) != nil {
-                                Text(t("已复盘", "Reviewed")).foregroundStyle(RecallPalette.accent)
-                            } else if stance.supersededBy != nil {
-                                Text(t("后来有变化", "Changed later")).foregroundStyle(RecallPalette.accent)
-                            }
-                        }.font(.caption).foregroundStyle(RecallPalette.secondary)
-                        Text(ThinkingEvidence.display(stance.statement)).lineLimit(2).font(.body.weight(.medium))
-                        if history.review(for: stance) == nil, let last = history.followUps(for: stance).last {
-                            Text(t("新线索 · ", "New evidence · ") + ThinkingEvidence.display(last.quote))
-                                .font(.callout).foregroundStyle(RecallPalette.secondary).lineLimit(1)
+                    judgmentRow(stance)
+                }
+            }
+            if items.count > 4 {
+                expandToggleButton(totalCount: items.count)
+            }
+        }
+    }
+
+    private func judgmentRow(_ stance: StanceSnapshot) -> some View {
+        let isExpanded = expandedJudgments.contains(stance.id)
+        let hasReview = history.review(for: stance) != nil
+        let followUps = history.followUps(for: stance)
+        let subject = stance.subjectLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+        let dateText = stance.day.date.formatted(date: .abbreviated, time: .omitted)
+
+        let badgeText: String
+        let badgeHighlighted: Bool
+        if hasReview {
+            badgeText = t("已复盘", "Reviewed")
+            badgeHighlighted = true
+        } else if !followUps.isEmpty {
+            badgeText = t("有新线索", "New clues")
+            badgeHighlighted = true
+        } else if stance.supersededBy != nil {
+            badgeText = t("已有变化", "Changed")
+            badgeHighlighted = true
+        } else {
+            badgeText = t("待复盘", "Unreviewed")
+            badgeHighlighted = false
+        }
+
+        return VStack(alignment: .leading, spacing: 8) {
+            Button {
+                withAnimation(.easeInOut(duration: 0.16)) {
+                    toggle(stance.id, in: &expandedJudgments)
+                }
+            } label: {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(RecallPalette.secondary)
+                        .frame(width: 12)
+                        .padding(.top, 4)
+
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(subject.isEmpty ? ThinkingEvidence.display(stance.statement) : subject)
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(RecallPalette.text)
+                            .lineLimit(1)
+                        if !subject.isEmpty {
+                            Text(ThinkingEvidence.display(stance.statement))
+                                .font(.caption)
+                                .foregroundStyle(RecallPalette.secondary)
+                                .multilineTextAlignment(.leading)
+                                .lineLimit(isExpanded ? nil : 2)
+                        }
+                        Text(dateText + " · " + stance.kind.title)
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(RecallPalette.secondary.opacity(0.85))
+                    }
+
+                    Spacer(minLength: 8)
+                    statusBadge(badgeText, highlighted: badgeHighlighted)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if isExpanded {
+                decisionDetail(stance)
+                    .padding(.leading, 20)
+                    .onAppear {
+                        if let id = stance.evidence.first?.captureID {
+                            model.trackThinking(.viewShown, id: id)
                         }
                     }
-                }
             }
-            if items.count > 4 || (!reviewedOnly && (showAllJudgments || history.judgments.count > items.count)) {
-                Button(showAllJudgments ? t("收起", "Show less") : t("查看全部判断", "All judgments")) {
-                    showAllJudgments.toggle()
-                }.buttonStyle(.borderless)
-            }
-        }.recallSurface(padding: 18)
+        }
+        .padding(.vertical, 9)
     }
 
-    private func decisionDetail(_ stance: StanceSnapshot, history: ThinkingHistory) -> some View {
+    private func decisionDetail(_ stance: StanceSnapshot) -> some View {
         let later = history.followUps(for: stance)
         let review = history.review(for: stance)
-        return VStack(alignment: .leading, spacing: 10) {
-            Text(t("当时的依据", "Original evidence")).font(.caption.weight(.medium))
-            ForEach(Array(stance.evidence.enumerated()), id: \.offset) { _, ev in source(ev) }
+        let statementKey = DailyKnowledgeEngine.topicKey(ThinkingEvidence.display(stance.statement))
+        let distinctEvidence = stance.evidence.filter {
+            DailyKnowledgeEngine.topicKey(ThinkingEvidence.display($0.quote)) != statementKey
+        }
+
+        return VStack(alignment: .leading, spacing: 9) {
+            if !distinctEvidence.isEmpty {
+                Text(t("当时的补充依据", "Supporting context"))
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(RecallPalette.secondary)
+                ForEach(Array(distinctEvidence.enumerated()), id: \.offset) { _, ev in
+                    source(ev)
+                }
+            } else if let original = stance.evidence.first {
+                Button {
+                    model.openEvidenceRecord(id: original.captureID)
+                } label: {
+                    HStack(spacing: 4) {
+                        Text(t("查看原文记录", "View original note"))
+                        Text("·")
+                        Text((original.eventAt ?? original.recordedAt).formatted(date: .abbreviated, time: .omitted))
+                            .monospacedDigit()
+                        Image(systemName: "arrow.up.right")
+                            .font(.system(size: 9, weight: .semibold))
+                    }
+                    .font(.caption)
+                    .foregroundStyle(RecallPalette.accent)
+                }
+                .buttonStyle(.plain)
+            }
+
             if let reason = stance.changeReason, let id = stance.changeReasonSourceID {
                 Button { model.openEvidenceRecord(id: id) } label: {
-                    Text(t("改变原因 · ", "Why it changed · ") + reason).foregroundStyle(RecallPalette.accent)
-                }.buttonStyle(.plain)
+                    Text(t("改变原因 · ", "Why it changed · ") + reason)
+                        .font(.caption)
+                        .foregroundStyle(RecallPalette.accent)
+                        .multilineTextAlignment(.leading)
+                }
+                .buttonStyle(.plain)
             }
-            if later.isEmpty {
-                Text(t("还没有找到可以对照的后续记录。", "No later records to compare yet."))
-                    .font(.callout).foregroundStyle(RecallPalette.secondary)
-            } else {
-                Text(t("后续相关线索 · 结果待你判断", "Related later records · assess the outcome"))
-                    .font(.caption.weight(.medium))
-                ForEach(later.suffix(4), id: \.captureID) { ev in source(ev) }
+
+            if !later.isEmpty {
+                Text(t("后续相关线索", "Related later notes"))
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(RecallPalette.secondary)
+                ForEach(later.suffix(3), id: \.captureID) { ev in
+                    source(ev)
+                }
             }
+
             if let review {
                 Button { model.openEvidenceRecord(id: review.id) } label: {
                     Text(t("我的复盘 · ", "My review · ") + (review.manualMatter?.detail ?? review.ocrText))
-                        .multilineTextAlignment(.leading).foregroundStyle(RecallPalette.accent)
-                }.buttonStyle(.plain)
-            } else {
-                Text(t("实际结果和预期差在哪里？下次遇到类似的事，你会保留哪条经验？", "What differed from expectations, and what would you carry forward?"))
-                    .font(.callout)
+                        .font(.callout)
+                        .multilineTextAlignment(.leading)
+                        .foregroundStyle(RecallPalette.accent)
+                }
+                .buttonStyle(.plain)
             }
-            HStack {
+
+            HStack(spacing: 8) {
                 if review == nil {
                     Button(t("记下复盘", "Record review")) { compose(.review(stance)) }
                         .buttonStyle(.borderedProminent)
                 }
-                if let original = stance.evidence.first {
-                    Button(t("这不是我的观点", "Not my words")) { model.rejectThinkingAttribution(original) }
-                }
                 Button(t("找找反例", "Look for counterexamples")) {
                     let context = ([stance.statement] + later.suffix(3).map(\.quote)).joined(separator: "\n")
-                    model.openAskWithPrompt(t("对照当初判断和后续记录，找出支持证据、反例和缺失信息。证据不足时保留判断。", "Compare the judgment and later notes. Identify support, counterexamples and gaps without assuming a verdict.")
-                        + "\n" + context, topicID: stance.topicID.map { "topic:\($0.uuidString)" })
+                    model.openAskWithPrompt(
+                        t("对照当初判断和后续记录，找出支持证据、反例和缺失信息。证据不足时保留判断。",
+                          "Compare the judgment and later notes. Identify support, counterexamples and gaps without assuming a verdict.")
+                            + "\n" + context,
+                        topicID: stance.topicID.map { "topic:\($0.uuidString)" }
+                    )
                 }
-            }.controlSize(.small)
-        }.frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 8)
+                .buttonStyle(.bordered)
+                if let original = stance.evidence.first {
+                    Button(t("非本人观点", "Not my words")) {
+                        model.rejectThinkingAttribution(original)
+                    }
+                    .buttonStyle(.borderless)
+                    .foregroundStyle(RecallPalette.secondary)
+                }
+                Spacer()
+            }
+            .controlSize(.small)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.top, 2)
+    }
+
+    private func expandToggleButton(totalCount: Int) -> some View {
+        HStack {
+            Button {
+                withAnimation(.easeInOut(duration: 0.16)) {
+                    showAllInTab.toggle()
+                }
+            } label: {
+                HStack(spacing: 4) {
+                    Text(showAllInTab ? t("收起", "Show less") : t("展开全部 \(totalCount) 条", "Show all \(totalCount)"))
+                    Image(systemName: showAllInTab ? "chevron.up" : "chevron.down")
+                        .font(.system(size: 9, weight: .semibold))
+                }
+                .font(.caption.weight(.medium))
+                .foregroundStyle(RecallPalette.secondary)
+            }
+            .buttonStyle(.plain)
+            Spacer()
+        }
+        .padding(.top, 4)
+    }
+
+    private func statusBadge(_ label: String, highlighted: Bool) -> some View {
+        Text(label)
+            .font(.caption2.weight(.medium))
+            .foregroundStyle(highlighted ? RecallPalette.accent : RecallPalette.secondary)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 2)
+            .background(
+                highlighted ? RecallPalette.selected : RecallPalette.background,
+                in: Capsule()
+            )
     }
 
     private func source(_ evidence: MemoryEvidence, text: String? = nil) -> some View {
         Button { model.openEvidenceRecord(id: evidence.captureID) } label: {
-            HStack(alignment: .firstTextBaseline) {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
                 Text((evidence.eventAt ?? evidence.recordedAt).formatted(date: .abbreviated, time: .omitted))
-                    .font(.caption.monospacedDigit()).foregroundStyle(RecallPalette.secondary)
-                Text(ThinkingEvidence.display(text ?? evidence.quote)).font(.callout).multilineTextAlignment(.leading)
-                Image(systemName: "arrow.up.right").font(.caption2).foregroundStyle(RecallPalette.accent)
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(RecallPalette.secondary)
+                Text(ThinkingEvidence.display(text ?? evidence.quote))
+                    .font(.caption)
+                    .foregroundStyle(RecallPalette.text)
+                    .multilineTextAlignment(.leading)
+                Image(systemName: "arrow.up.right")
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(RecallPalette.accent)
             }
-        }.buttonStyle(.plain)
+        }
+        .buttonStyle(.plain)
         .contextMenu {
             Button(t("这不是我的观点", "Not my words")) { model.rejectThinkingAttribution(evidence) }
         }
     }
 
-    private func expansion(_ id: UUID, in ids: Binding<Set<UUID>>) -> Binding<Bool> {
-        Binding(get: { ids.wrappedValue.contains(id) }, set: { expanded in
-            if expanded { _ = ids.wrappedValue.insert(id) } else { _ = ids.wrappedValue.remove(id) }
-        })
-    }
-}
-
-struct PrincipleSuggestions: View {
-    @EnvironmentObject private var model: RecallAppModel
-    @State private var editor: ThinkingSheetContext?
-
-    var body: some View {
-        let items = ThinkingDigest.selection(in: model.state, principles: true)
-        if !items.isEmpty {
-            DisclosureGroup(t("可能适合长期保留的做法", "Practices you may want to keep")) {
-                VStack(alignment: .leading, spacing: 12) {
-                    Text(t("只在确认后保存。单次任务的要求可以直接忽略。", "Saved only after confirmation. Skip one-off requests."))
-                        .font(.caption).foregroundStyle(RecallPalette.secondary)
-                    ForEach(items) { signal in
-                        let statement = signal.suggestedPrinciple ?? signal.evidence.first?.quote ?? ""
-                        Divider()
-                        Text(statement).fixedSize(horizontal: false, vertical: true)
-                        HStack {
-                            Button(t("核对并保存", "Review and save")) {
-                                editor = ThinkingSheetContext(action: .promotePrinciple(signal), initialText: statement)
-                            }
-                            Button(t("忽略", "Skip")) { model.markCognitiveSignalMovedOn(signal) }
-                            Spacer()
-                            RecallActionMenu(t("查看依据", "Sources"), size: .small) {
-                                ForEach(Array(signal.evidence.enumerated()), id: \.offset) { _, ev in
-                                    Button(String(ev.quote.prefix(45))) { model.openEvidenceRecord(id: ev.captureID) }
-                                }
-                            }
-                        }.controlSize(.small)
-                    }
-                }.padding(.top, 8)
-            }
-            .recallSurface(padding: 16)
-            .sheet(item: $editor) { context in
-                ThoughtComposerSheet(context: context).environmentObject(model)
-            }
+    private func toggle(_ id: UUID, in set: inout Set<UUID>) {
+        if set.contains(id) {
+            set.remove(id)
+        } else {
+            set.insert(id)
         }
     }
 }

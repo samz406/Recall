@@ -191,7 +191,7 @@ public struct ModelReviewEngine: Sendable {
                          onPhase: (@Sendable (String) async -> Void)? = nil,
                          onProgress: (@Sendable (ReviewGenerationProgress) async -> Void)? = nil,
                          responder: any LLMResponding) async throws -> ModelReviewResult {
-        guard state.privacy.cloudUseEnabled, (topic == nil ? period.isValid : (period.start < period.end && TimeZone(identifier: period.timeZoneIdentifier) != nil)) else { throw ModelReviewError.unavailable }
+        guard state.allowsModelTextProcessing, (topic == nil ? period.isValid : (period.start < period.end && TimeZone(identifier: period.timeZoneIdentifier) != nil)) else { throw ModelReviewError.unavailable }
         let records = ModelReviewEvidence.records(in: state, period: period, sourceIDs: sourceIDs)
         guard !records.isEmpty else { throw WeeklyReviewError.noEvidence }
         let facts = try ModelReviewEvidence.facts(in: state, records: records).filter { fact in

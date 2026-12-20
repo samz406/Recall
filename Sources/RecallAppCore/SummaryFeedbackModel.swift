@@ -30,7 +30,7 @@ extension RecallAppModel {
                 do {
                     let snapshot = await self.store.snapshot()
                     let config = snapshot.llmConfiguration
-                    let available = snapshot.privacy.cloudUseEnabled && config.provider != .localOnly && config.hasCredential
+                    let available = snapshot.isModelReady
                     guard let job = try await self.store.claimSummaryFeedback(modelAvailable: available) else {
                         let latest = await self.store.snapshot()
                         if latest.summaryFeedback != self.state.summaryFeedback {

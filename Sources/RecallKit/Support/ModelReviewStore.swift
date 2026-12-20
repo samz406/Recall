@@ -16,8 +16,7 @@ extension FileMemoryStore {
                                    onPhase: (@Sendable (String) async -> Void)? = nil,
                                    onProgress: (@Sendable (ReviewGenerationProgress) async -> Void)? = nil) async throws -> RecallState {
         try Task.checkCancellation()
-        guard state.privacy.cloudUseEnabled, state.llmConfiguration.provider != .localOnly,
-              state.llmConfiguration.hasCredential else { throw ModelReviewError.unavailable }
+        guard state.isModelReady else { throw ModelReviewError.unavailable }
         guard expectedConfiguration == nil || state.llmConfiguration == expectedConfiguration,
               expectedPrivacy == nil || state.privacy == expectedPrivacy else { throw ModelReviewError.changed }
         let baseline = state
@@ -92,7 +91,7 @@ extension FileMemoryStore {
 
     func validateReviewPreparation(_ versions: [UUID: String], baseline: RecallState) throws {
         try Task.checkCancellation()
-        guard state.privacy.cloudUseEnabled, state.privacy == baseline.privacy,
+        guard state.allowsModelTextProcessing, state.privacy == baseline.privacy,
               state.llmConfiguration == baseline.llmConfiguration,
               state.matterCorrections == baseline.matterCorrections,
               SummaryFeedbackLearning.revision(in: state) == SummaryFeedbackLearning.revision(in: baseline) else { throw ModelReviewError.changed }
@@ -117,7 +116,7 @@ extension FileMemoryStore {
     /// its sources are checked again when the report is committed.
     public func validateDailyDerivedReview(_ expected: RecallState) throws {
         try Task.checkCancellation()
-        guard state.privacy.cloudUseEnabled, state.privacy == expected.privacy,
+        guard state.allowsModelTextProcessing, state.privacy == expected.privacy,
               state.llmConfiguration == expected.llmConfiguration,
               state.matterCorrections == expected.matterCorrections,
               state.memoryKnowledgeSettings == expected.memoryKnowledgeSettings,

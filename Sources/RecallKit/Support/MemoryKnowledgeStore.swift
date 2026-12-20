@@ -148,9 +148,7 @@ extension FileMemoryStore {
         var matchedExistingID: UUID? = nil
 
         if let responder,
-           state.privacy.cloudUseEnabled,
-           state.llmConfiguration.provider != .localOnly,
-           state.llmConfiguration.hasCredential,
+           state.isModelReady,
            PrivacyEngine().redact(cleaned) == cleaned {
             let activeSameScope = state.memoryKnowledge.claims.filter {
                 $0.explicit && $0.kind.isPersonal && $0.usable(at: now) && $0.scope == scope && $0.scopeID == scopeID

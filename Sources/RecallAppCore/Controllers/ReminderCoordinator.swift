@@ -144,7 +144,7 @@ extension RecallAppModel {
         if !announce { return }
         guard reminderDiscoveryTask == nil else { return }
         let config = state.llmConfiguration
-        guard state.privacy.cloudUseEnabled, config.provider != .localOnly, config.hasCredential else {
+        guard state.isModelReady else {
             if announce {
                 let message = ReminderDiscoveryError.unavailable.localizedDescription
                 reminderDiscoveryStatus = .unavailable(message); noticeMessage = message

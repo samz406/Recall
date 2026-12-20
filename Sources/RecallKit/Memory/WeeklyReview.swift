@@ -525,7 +525,7 @@ public struct ReviewSchedule: Codable, Identifiable, Equatable, Sendable {
     /// An invalidated scheduled report can be rebuilt before the next occurrence. Never move
     /// the schedule backwards, revive deleted reports, or update a superseded version.
     package func recoveryTarget(in state: RecallState, at now: Date) -> WeeklyReport? {
-        guard isEnabled, useModel, isValid, state.privacy.cloudUseEnabled,
+        guard isEnabled, useModel, isValid, state.allowsModelTextProcessing,
               let nextRunAt, now < nextRunAt, (retryAfter ?? .distantPast) <= now,
               let lastReportID, let last = state.weeklyReports.first(where: { $0.id == lastReportID }),
               !last.isReadable, last.automaticRecoveryClosed != true, last.editedMarkdown == nil,
@@ -558,7 +558,7 @@ public enum WeeklyReviewWork: Sendable {
         if let plan = state.reviewSchedules.filter({ $0.isDue(at: now) })
             .sorted(by: { ($0.nextRunAt ?? .distantFuture) < ($1.nextRunAt ?? .distantFuture) }).first,
            let trigger = plan.effectiveTrigger(at: now) { return .generate(plan, trigger) }
-        guard modelAvailable, state.privacy.cloudUseEnabled else { return nil }
+        guard modelAvailable, state.allowsModelTextProcessing else { return nil }
         for plan in state.reviewSchedules {
             guard let last = plan.recoveryTarget(in: state, at: now) else { continue }
             // A recovery only consumes saved daily reviews. Do not silently re-create removed days.
@@ -705,7 +705,7 @@ public struct WeeklyReviewEngine: Sendable {
         var selectedIDs = ReviewDigest.candidates(items, period: period, limit: items.count)
             .filter { ReviewDigest.row($0, length: template.length) != nil }
             .prefix(template.length.itemLimit).map(\.id)
-        if let responder, state.privacy.cloudUseEnabled {
+        if let responder, state.allowsModelTextProcessing {
             await onPhase?("撰写并核对回顾")
             let composed = try await WeeklyReviewComposition().compose(items: items, state: state, period: period,
                 template: template, responder: responder)
@@ -714,7 +714,7 @@ public struct WeeklyReviewEngine: Sendable {
         }
         await onPhase?("核验来源")
         var ids = Set(items.flatMap(\.sourceIDs))
-        if state.privacy.cloudUseEnabled && responder != nil {
+        if state.allowsModelTextProcessing && responder != nil {
             let questionScope = template.kind.requiresWorkScope ? "工作周报" : (template.kind == .learning ? "学习回顾" : "个人回顾")
             let resolved = PersonalMemoryContext.resolve(in: state, question: questionScope, topicIDs: Set(items.map(\.id)))
             ids.formUnion(resolved.sourceIDs)
@@ -730,7 +730,7 @@ public struct WeeklyReviewEngine: Sendable {
 
     public func refine(_ original: WeeklyReport, in state: RecallState, responder: any LLMResponding,
                        now: Date = .now) async throws -> WeeklyReport {
-        guard original.isReadable, original.editedMarkdown == nil, state.privacy.cloudUseEnabled,
+        guard original.isReadable, original.editedMarkdown == nil, state.allowsModelTextProcessing,
               Self.sourcesUnchanged(original, in: state) else { throw WeeklyReviewError.changedSources }
         let result = try await WeeklyReviewComposition().compose(items: original.items, state: state,
             period: original.period, template: original.template, responder: responder, selectedIDs: original.modelAssisted ? original.digestTopicIDs : nil)

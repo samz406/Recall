@@ -29,6 +29,7 @@ struct ThinkingView: View {
     @EnvironmentObject private var model: RecallAppModel
     @State private var sheetContext: ThinkingSheetContext?
     @State private var showsBench = false
+    @State private var deferredJudgmentIDs: Set<UUID> = []
 
     private var settings: CognitionSettings {
         model.state.cognition.settings
@@ -128,33 +129,40 @@ struct ThinkingView: View {
     private var activeWorkspace: some View {
         let signals = ThinkingDigest.selection(in: model.state)
         let history = ThinkingHistory(in: model.state)
-        HStack {
+        HStack(alignment: .firstTextBaseline, spacing: 12) {
             Text(t("最近值得你思考的事", "Worth thinking about"))
                 .font(.title3.weight(.semibold))
-            Spacer()
-            Button {
-                showsBench.toggle()
-            } label: {
-                Label(showsBench ? t("收起", "Collapse") : t("我有个想法", "Explore a thought"),
-                      systemImage: showsBench ? "chevron.up" : "square.and.pencil")
-            }
-            .buttonStyle(.borderless)
+                .foregroundStyle(RecallPalette.text)
+            Spacer(minLength: 12)
+            ThinkingQuietStatusBar()
         }
-        ThinkingAnalysisPanel()
+
         if showsBench {
-            ActiveThinkingBenchCard { draft in
-                sheetContext = ThinkingSheetContext(action: .newThought, initialText: draft)
-            }
+            ActiveThinkingBenchCard(
+                onCollapse: { showsBench = false },
+                onOpenFullSheet: { draft in
+                    sheetContext = ThinkingSheetContext(action: .newThought, initialText: draft)
+                }
+            )
+        } else {
+            composerEntryBar
         }
+
         if signals.isEmpty {
             if let old = ThinkingDigest.selection(in: model.state, history: true).first {
-                Text(t("回看之前的发现", "Revisit an earlier finding")).font(.subheadline.weight(.medium))
-                CognitiveSignalCard(signal: old, compact: false, onExpandToSheet: { action, draft in
-                    sheetContext = ThinkingSheetContext(action: action, initialText: draft)
-                })
-            } else if !model.isRunningCognition, let thread = history.questions.first(where: { $0.isActiveOpen() }) {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(t("回看之前的发现", "Revisit an earlier finding"))
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(RecallPalette.secondary)
+                    CognitiveSignalCard(signal: old, compact: false, onExpandToSheet: { action, draft in
+                        sheetContext = ThinkingSheetContext(action: action, initialText: draft)
+                    })
+                }
+            } else if let thread = history.questions.first(where: { $0.isActiveOpen() }) {
                 revisit(thread, history: history)
-            } else if !model.isRunningCognition {
+            } else if let stance = heroJudgment(in: history) {
+                revisitJudgment(stance, history: history)
+            } else {
                 emptySignalsCard(readiness: CognitionDetectors.sparseDataReadiness(in: model.state))
             }
         } else {
@@ -167,40 +175,232 @@ struct ThinkingView: View {
         ThinkingJournal(history: history) { action in sheetContext = ThinkingSheetContext(action: action) }
     }
 
+    private var composerEntryBar: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "square.and.pencil")
+                .font(.subheadline)
+                .foregroundStyle(RecallPalette.accent)
+            Text(t("写下正在纠结的问题、判断或此刻想法（实时对照本地过往原话）…", "Jot down an open question, judgment, or thought (mirrors your local notes)…"))
+                .font(.callout)
+                .foregroundStyle(RecallPalette.secondary)
+                .lineLimit(1)
+            Spacer(minLength: 8)
+            Text(t("记一笔", "Write"))
+                .font(.caption.weight(.medium))
+                .foregroundStyle(RecallPalette.text)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 4)
+                .background(RecallPalette.background, in: RoundedRectangle(cornerRadius: 6))
+                .overlay(RoundedRectangle(cornerRadius: 6).stroke(RecallPalette.border, lineWidth: 1))
+        }
+        .contentShape(Rectangle())
+        .onTapGesture {
+            withAnimation(.easeInOut(duration: 0.18)) {
+                showsBench = true
+            }
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(.isButton)
+        .accessibilityLabel(t("写下想法或问题", "Write a thought or question"))
+        .recallSurface(padding: 13)
+    }
+
+    private func heroJudgment(in history: ThinkingHistory) -> StanceSnapshot? {
+        if let ready = history.ready.first(where: { !deferredJudgmentIDs.contains($0.id) }) {
+            return ready
+        }
+        let unreviewed = history.judgments.filter {
+            history.review(for: $0) == nil
+                && !deferredJudgmentIDs.contains($0.id)
+                && !ThinkingEvidence.display($0.statement).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+        let today = Calendar.current.startOfDay(for: .now)
+        if let matured = unreviewed.first(where: { stance in
+            let days = Calendar.current.dateComponents([.day], from: stance.day.date, to: today).day ?? 0
+            return days >= 7
+        }) {
+            return matured
+        }
+        return unreviewed.first
+    }
+
+    private func revisitJudgment(_ stance: StanceSnapshot, history: ThinkingHistory) -> some View {
+        let later = history.followUps(for: stance)
+        let today = Calendar.current.startOfDay(for: .now)
+        let daysAgo = max(1, Calendar.current.dateComponents([.day], from: stance.day.date, to: today).day ?? 1)
+        let subject = stance.subjectLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+        let eyebrowPrefix = later.isEmpty
+            ? t("回看 \(daysAgo) 天前的判断", "Revisit a judgment from \(daysAgo)d ago")
+            : t("近期有新线索", "New follow-up evidence")
+        let eyebrow = subject.isEmpty ? eyebrowPrefix : "\(eyebrowPrefix) · \(subject)"
+
+        return VStack(alignment: .leading, spacing: 11) {
+            HStack(spacing: 6) {
+                Image(systemName: "clock.arrow.circlepath")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(RecallPalette.accent)
+                Text(eyebrow)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(RecallPalette.accent)
+                Spacer(minLength: 8)
+                if let original = stance.evidence.first {
+                    Button {
+                        model.openEvidenceRecord(id: original.captureID)
+                    } label: {
+                        HStack(spacing: 4) {
+                            Text(stance.day.date.formatted(date: .abbreviated, time: .omitted) + t(" 原文", " source"))
+                            Image(systemName: "arrow.up.right")
+                                .font(.system(size: 9, weight: .semibold))
+                        }
+                        .font(.caption)
+                        .foregroundStyle(RecallPalette.secondary)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            Text("“\(ThinkingEvidence.display(stance.statement))”")
+                .font(.system(size: 15.5, weight: .semibold))
+                .foregroundStyle(RecallPalette.text)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: 740, alignment: .leading)
+
+            VStack(alignment: .leading, spacing: 4) {
+                if let latest = later.last {
+                    Text(t("后续线索 · ", "Later clue · ") + ThinkingEvidence.display(latest.quote))
+                        .font(.callout)
+                        .foregroundStyle(RecallPalette.secondary)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else {
+                    Text(t("距离当时已经过去 \(daysAgo) 天，这件事实际推进得怎么样？当初的判断还成立吗？",
+                           "\(daysAgo) days have passed. How did this play out, and does your original judgment still hold?"))
+                        .font(.callout)
+                        .foregroundStyle(RecallPalette.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .padding(.leading, 10)
+            .overlay(alignment: .leading) {
+                Rectangle()
+                    .fill(RecallPalette.accent.opacity(0.45))
+                    .frame(width: 2)
+            }
+
+            HStack(spacing: 8) {
+                Button(t("记下复盘", "Record review")) {
+                    sheetContext = ThinkingSheetContext(action: .review(stance))
+                }
+                .buttonStyle(.borderedProminent)
+
+                Button(t("去问一问接着聊", "Explore in Ask")) {
+                    let contextLines = ([stance.statement] + later.suffix(3).map(\.quote)).joined(separator: "\n")
+                    model.openAskWithPrompt(
+                        t("对照我当时写下的判断和后续记录，帮我梳理支持证据、反例以及还缺哪些关键信息：",
+                          "Compare my original judgment with later notes and highlight support, counterexamples, and missing facts:")
+                            + "\n" + contextLines,
+                        topicID: stance.topicID.map { "topic:\($0.uuidString)" }
+                    )
+                }
+                .buttonStyle(.bordered)
+
+                Button(t("暂不回看", "Skip for now")) {
+                    withAnimation(.easeInOut(duration: 0.16)) {
+                        _ = deferredJudgmentIDs.insert(stance.id)
+                    }
+                }
+                .buttonStyle(.borderless)
+                .foregroundStyle(RecallPalette.secondary)
+
+                Spacer()
+            }
+            .controlSize(.small)
+            .padding(.top, 2)
+        }
+        .padding(18)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RecallPalette.surface, in: RoundedRectangle(cornerRadius: 12))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12)
+                .stroke(RecallPalette.accent.opacity(0.32), lineWidth: 1)
+        )
+        .onAppear {
+            if let id = stance.evidence.first?.captureID {
+                model.trackThinking(.viewShown, id: id)
+            }
+        }
+    }
+
     private func revisit(_ thread: CognitiveThread, history: ThinkingHistory) -> some View {
         let style = ThinkingQuestionStyle(thread.question)
         let steps = history.timeline(thread)
-        return VStack(alignment: .leading, spacing: 8) {
+        return VStack(alignment: .leading, spacing: 10) {
             Label(t("回看旧问题", "Revisit a question"), systemImage: "clock.arrow.circlepath")
-                .font(.caption.weight(.medium)).foregroundStyle(RecallPalette.accent)
-            Text(ThinkingEvidence.display(thread.question)).font(.headline)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(RecallPalette.accent)
+            Text(ThinkingEvidence.display(thread.question))
+                .font(.system(size: 15.5, weight: .semibold))
+                .foregroundStyle(RecallPalette.text)
+                .fixedSize(horizontal: false, vertical: true)
             if let last = steps.last {
                 Button { model.openEvidenceRecord(id: last.evidence.captureID) } label: {
-                    Text(last.label + " · " + last.text).lineLimit(2)
-                }.buttonStyle(.plain).foregroundStyle(RecallPalette.secondary)
+                    Text(last.label + " · " + last.text).lineLimit(2).multilineTextAlignment(.leading)
+                }.buttonStyle(.plain).font(.callout).foregroundStyle(RecallPalette.secondary)
             }
-            Text(style.prompt).font(.callout)
-            HStack {
+            Text(style.prompt)
+                .font(.callout)
+                .foregroundStyle(RecallPalette.secondary)
+                .padding(.leading, 10)
+                .overlay(alignment: .leading) {
+                    Rectangle().fill(RecallPalette.accent.opacity(0.45)).frame(width: 2)
+                }
+            HStack(spacing: 8) {
                 Button(t("接着聊", "Continue in Ask")) {
                     model.continueThinking(thread, steps: steps)
                 }.buttonStyle(.borderedProminent)
                 Button(style.action) { sheetContext = ThinkingSheetContext(action: .threadNote(thread)) }
+                    .buttonStyle(.bordered)
                 Button(t("放一放", "Park")) { model.parkCognitiveThread(thread.id) }
+                    .buttonStyle(.borderless)
+                    .foregroundStyle(RecallPalette.secondary)
+                Spacer()
             }.controlSize(.small)
-        }.frame(maxWidth: .infinity, alignment: .leading).recallSurface(padding: 16)
+        }
+        .padding(18)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RecallPalette.surface, in: RoundedRectangle(cornerRadius: 12))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12)
+                .stroke(RecallPalette.accent.opacity(0.32), lineWidth: 1)
+        )
     }
 
     private func emptySignalsCard(readiness: (isReady: Bool, recordedDays: Int, estimatedDaysRemaining: Int)) -> some View {
-        HStack {
-            Text(readiness.isReady
-                 ? t("今天暂时没有新的发现。可以回看一个旧问题，或记下此刻的想法。", "No new insights today. Revisit an old question or capture a thought.")
-                 : t("已有 \(readiness.recordedDays) 天回顾。等到不同日期的记录能相互印证，这里就会出现新的发现。", "Reviews on \(readiness.recordedDays) days. Insights appear when the records support a comparison."))
-                .font(.callout).foregroundStyle(RecallPalette.secondary)
-            Spacer()
-            Button(t("记一笔", "Add a note")) { sheetContext = ThinkingSheetContext(action: .newThought) }
-                .controlSize(.small)
+        let targetDays = max(3, readiness.recordedDays + readiness.estimatedDaysRemaining)
+        let progress = min(1.0, Double(readiness.recordedDays) / Double(max(1, targetDays)))
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 10) {
+                Image(systemName: "sparkles")
+                    .font(.caption)
+                    .foregroundStyle(RecallPalette.accent)
+                Text(readiness.isReady
+                     ? t("今天暂时没有新的发现。可以从上方写下此刻的想法，或在下方翻看历史记录。", "No new insights today. Capture a thought above or browse your journal below.")
+                     : t("正在积累跨日记录（已记录 \(readiness.recordedDays) / \(targetDays) 天）", "Building cross-day context (\(readiness.recordedDays) / \(targetDays) days)"))
+                    .font(.callout.weight(readiness.isReady ? .regular : .medium))
+                    .foregroundStyle(readiness.isReady ? RecallPalette.secondary : RecallPalette.text)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer()
+            }
+            if !readiness.isReady {
+                ProgressView(value: progress)
+                    .tint(RecallPalette.accent)
+                Text(t("不同日期的记录能相互印证后，这里会自动浮现值得再想一次的问题与前后判断变化。现在也可以随时在上方记下你的想法。", "Once records span multiple days, Recall will surface recurring questions and shifts in judgment. You can jot down a thought above anytime."))
+                    .font(.caption)
+                    .foregroundStyle(RecallPalette.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
-        .recallSurface(padding: 16)
+        .recallSurface(padding: 14)
     }
 }
 
@@ -208,6 +408,7 @@ struct ThinkingView: View {
 
 private struct ActiveThinkingBenchCard: View {
     @EnvironmentObject private var model: RecallAppModel
+    let onCollapse: () -> Void
     let onOpenFullSheet: (String) -> Void
 
     @State private var draft = ""
@@ -222,33 +423,29 @@ private struct ActiveThinkingBenchCard: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 8) {
+            HStack(spacing: 10) {
                 Image(systemName: "lightbulb.max")
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(RecallPalette.accent)
-                Text(t("正在想一件事…", "Thinking through something…"))
+                Text(t("记下正在想的事", "Thinking through something"))
                     .font(.system(size: 14, weight: .semibold))
                     .foregroundStyle(RecallPalette.text)
                 Spacer()
                 Button {
-                    model.rebuildCognitionNow()
+                    onOpenFullSheet(draft)
                 } label: {
-                    if model.isRunningCognition {
-                        ProgressView().controlSize(.mini)
-                    } else {
-                        Label(t("重新分析", "Refresh"), systemImage: "arrow.clockwise")
-                            .font(.caption)
-                    }
+                    Label(t("大窗口编辑", "Full editor"), systemImage: "arrow.up.left.and.arrow.down.right")
+                        .font(.caption)
                 }
                 .buttonStyle(.plain)
                 .foregroundStyle(RecallPalette.secondary)
-                .disabled(model.isRunningCognition || !model.state.cognition.settings.isRunningAllowed)
-                .help(t("按最新规则从每日账本重新整理思考脉络", "Rebuild thinking signals from daily ledgers"))
 
                 Button {
-                    onOpenFullSheet(draft)
+                    withAnimation(.easeInOut(duration: 0.18)) {
+                        onCollapse()
+                    }
                 } label: {
-                    Label(t("大窗口记下", "Full editor"), systemImage: "square.and.pencil")
+                    Label(t("收起", "Collapse"), systemImage: "chevron.up")
                         .font(.caption)
                 }
                 .buttonStyle(.plain)
@@ -1184,66 +1381,101 @@ struct TopicStanceTimelineCard: View {
 struct RollingFocusShiftCard: View {
     @EnvironmentObject private var model: RecallAppModel
     let history: ThinkingHistory
-    @State private var showDistribution = false
+    @State private var showAll = false
 
     var body: some View {
         let comparison = history.latestChange
-        if let diff = CognitionDetectors.snapshotDiff(in: model.state),
-           let summary = ThinkingDigest.focusSummary(diff) {
-            let maxShare = max(diff.shareDeltas.map(\.currentShare).max() ?? 0.01, 0.01)
-            VStack(alignment: .leading, spacing: 14) {
-                HStack(alignment: .firstTextBaseline, spacing: 10) {
+        if let diff = CognitionDetectors.snapshotDiff(in: model.state) {
+            let items = diff.shareDeltas
+            let maxShare = max(items.map(\.currentShare).max() ?? 0.01, 0.01)
+            let visibleItems = showAll ? items : Array(items.prefix(3))
+            let hasMore = items.count > 3 || !diff.current.droppedFocuses.isEmpty
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
                     Label(
-                        t("我最近发生了什么变化", "What has changed lately"),
+                        t("近 30 天记录重心", "30-day record focus"),
                         systemImage: "chart.bar.xaxis"
                     )
-                    .font(.system(size: 15, weight: .semibold))
+                    .font(.system(size: 14, weight: .semibold))
                     .foregroundStyle(RecallPalette.text)
 
-                    Spacer()
+                    Spacer(minLength: 6)
 
-                    Text(sampleSummary(for: diff))
+                    Text(compactSampleSummary(for: diff))
                         .font(.caption2.monospacedDigit())
                         .foregroundStyle(RecallPalette.secondary)
                 }
 
-                Text(summary).font(.callout).fixedSize(horizontal: false, vertical: true)
                 if let practice = history.recentPractice {
-                    VStack(alignment: .leading, spacing: 5) {
+                    VStack(alignment: .leading, spacing: 4) {
                         Text(t("你又回到了这个问题", "You returned to this question"))
-                            .font(.subheadline.weight(.semibold)).foregroundStyle(RecallPalette.accent)
-                        Text(ThinkingEvidence.display(practice.thread.question)).font(.callout)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(RecallPalette.accent)
+                        Text(ThinkingEvidence.display(practice.thread.question))
+                            .font(.callout)
+                            .foregroundStyle(RecallPalette.text)
                         Button { model.openEvidenceRecord(id: practice.evidence.captureID) } label: {
                             Label(ThinkingEvidence.display(practice.evidence.quote), systemImage: "arrow.up.right")
-                                .font(.callout).multilineTextAlignment(.leading)
+                                .font(.caption)
+                                .foregroundStyle(RecallPalette.secondary)
+                                .multilineTextAlignment(.leading)
+                                .lineLimit(2)
                         }.buttonStyle(.plain)
                     }
+                    .padding(10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(RecallPalette.background, in: RoundedRectangle(cornerRadius: 8))
                 }
+
                 if let comparison {
                     change(before: comparison.before, after: comparison.after)
                 }
-                DisclosureGroup(t("查看近 30 天记录分布", "Explore the last 30 days"), isExpanded: $showDistribution) {
-                    VStack(alignment: .leading, spacing: 10) {
-                        ForEach(diff.shareDeltas) { item in
-                            focusRow(item, hasPrevious: diff.previous != nil, maxShare: maxShare)
-                        }
+
+                VStack(alignment: .leading, spacing: 10) {
+                    ForEach(visibleItems) { item in
+                        focusRow(item, hasPrevious: diff.previous != nil, maxShare: maxShare, showsSubtopics: showAll)
                     }
                 }
 
-                if !diff.current.droppedFocuses.isEmpty {
+                if showAll, !diff.current.droppedFocuses.isEmpty {
                     HStack(alignment: .firstTextBaseline, spacing: 6) {
-                        Text(t("较前 30 天明显降温：", "Cooled down vs. prior 30d: "))
-                            .font(.caption.weight(.medium))
+                        Text(t("较前 30 天减少：", "Less active vs. prior 30d: "))
+                            .font(.caption2.weight(.medium))
                             .foregroundStyle(RecallPalette.secondary)
                         Text(diff.current.droppedFocuses.joined(separator: "、"))
-                            .font(.caption)
+                            .font(.caption2)
                             .foregroundStyle(RecallPalette.secondary)
                             .fixedSize(horizontal: false, vertical: true)
                     }
+                    .padding(.top, 2)
                 }
 
-                Text(t("记录占比受记录习惯影响，不能用来估算工时或判断目标是否完成。", "Record share depends on note-taking habits. It cannot measure hours or goal completion."))
-                    .font(.caption).foregroundStyle(RecallPalette.secondary)
+                Divider()
+                    .opacity(0.6)
+
+                HStack(alignment: .center, spacing: 8) {
+                    Text(t("按记录条数统计，不代表工时", "By note count, not hours"))
+                        .font(.caption2)
+                        .foregroundStyle(RecallPalette.secondary)
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    if hasMore {
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.16)) {
+                                showAll.toggle()
+                            }
+                        } label: {
+                            HStack(spacing: 3) {
+                                Text(showAll ? t("收起", "Less") : t("全部 \(items.count) 项", "All \(items.count)"))
+                                Image(systemName: showAll ? "chevron.up" : "chevron.down")
+                                    .font(.system(size: 9, weight: .semibold))
+                            }
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(RecallPalette.secondary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
             }
             .recallSurface(padding: 16)
         } else if let comparison {
@@ -1254,67 +1486,72 @@ struct RollingFocusShiftCard: View {
     private func change(before: StanceSnapshot, after: StanceSnapshot) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             Text(t("你确认过的观点变化", "A change you confirmed"))
-                .font(.subheadline.weight(.semibold)).foregroundStyle(RecallPalette.accent)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(RecallPalette.accent)
             ForEach([before, after]) { view in
                 if let evidence = view.evidence.first {
                     Button { model.openEvidenceRecord(id: evidence.captureID) } label: {
-                        HStack(alignment: .firstTextBaseline) {
+                        HStack(alignment: .firstTextBaseline, spacing: 6) {
                             Text(view.day.date.formatted(date: .abbreviated, time: .omitted))
-                                .font(.caption).foregroundStyle(RecallPalette.secondary)
-                            Text(view.statement).font(.callout).multilineTextAlignment(.leading)
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(RecallPalette.secondary)
+                            Text(view.statement)
+                                .font(.caption)
+                                .foregroundStyle(RecallPalette.text)
+                                .multilineTextAlignment(.leading)
                         }
                     }.buttonStyle(.plain)
                 }
             }
             if let reason = before.changeReason, let id = before.changeReasonSourceID {
                 Button { model.openEvidenceRecord(id: id) } label: {
-                    Text(t("当时的原因 · ", "Reason · ") + reason).font(.callout).multilineTextAlignment(.leading)
-                }.buttonStyle(.borderless)
+                    Text(t("当时的原因 · ", "Reason · ") + reason)
+                        .font(.caption)
+                        .foregroundStyle(RecallPalette.accent)
+                        .multilineTextAlignment(.leading)
+                }.buttonStyle(.plain)
             }
         }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RecallPalette.background, in: RoundedRectangle(cornerRadius: 8))
     }
 
-    private func sampleSummary(for diff: CognitiveSnapshotDiff) -> String {
+    private func compactSampleSummary(for diff: CognitiveSnapshotDiff) -> String {
         let days = diff.current.recordedDays
         let entries = diff.current.totalEntryCount
-        if diff.previous != nil {
-            if days > 0 && entries > 0 {
-                return t("对比前 30 天 · 已记录 \(days) 天 / \(entries) 条", "vs. prior 30d · \(days)d / \(entries) records")
-            }
-            return t("对比前 30 天 · 仅基于本人记录分布", "vs. prior 30d · personal records only")
-        }
         if days > 0 && entries > 0 {
-            return t("已记录 \(days) 天 / \(entries) 条 · 仅基于本人记录分布", "\(days)d / \(entries) records · personal records only")
+            return t("\(days) 天 · \(entries) 条", "\(days)d · \(entries)")
         }
-        return t("仅基于本人记录分布统计", "Based on personal record distribution")
+        return t("仅本人记录", "Personal only")
     }
 
     @ViewBuilder
-    private func focusRow(_ item: CognitiveSnapshotDiff.ShareDelta, hasPrevious: Bool, maxShare: Double) -> some View {
+    private func focusRow(_ item: CognitiveSnapshotDiff.ShareDelta, hasPrevious: Bool, maxShare: Double, showsSubtopics: Bool) -> some View {
         let content = VStack(alignment: .leading, spacing: 5) {
-            HStack(alignment: .firstTextBaseline, spacing: 10) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
                 VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 6) {
+                    HStack(spacing: 4) {
                         Text(item.title)
                             .font(.subheadline.weight(.medium))
                             .foregroundStyle(RecallPalette.text)
                             .lineLimit(1)
                         if item.targetTopicID != nil {
                             Image(systemName: "chevron.right")
-                                .font(.system(size: 9, weight: .semibold))
+                                .font(.system(size: 8.5, weight: .semibold))
                                 .foregroundStyle(RecallPalette.secondary.opacity(0.6))
                         }
                     }
-                    if !item.subtopics.isEmpty {
+                    if showsSubtopics, !item.subtopics.isEmpty {
                         Text(t("含 ", "Includes ") + item.subtopics.joined(separator: "、"))
                             .font(.caption2)
                             .foregroundStyle(RecallPalette.secondary)
                             .lineLimit(1)
                     }
                 }
-                Spacer(minLength: 8)
-                HStack(spacing: 8) {
-                    Text(metricsLabel(for: item))
+                Spacer(minLength: 6)
+                HStack(spacing: 6) {
+                    Text(compactMetricsLabel(for: item, detailed: showsSubtopics))
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(RecallPalette.secondary)
                     if hasPrevious {
@@ -1324,12 +1561,12 @@ struct RollingFocusShiftCard: View {
             }
 
             GeometryReader { geo in
-                let ratio = min(1, max(0.04, item.currentShare / maxShare))
+                let ratio = min(1, max(0.05, item.currentShare / maxShare))
                 ZStack(alignment: .leading) {
                     Capsule()
-                        .fill(RecallPalette.border.opacity(0.4))
+                        .fill(RecallPalette.border.opacity(0.45))
                     Capsule()
-                        .fill(RecallPalette.accent.opacity(item.isNew ? 0.82 : 0.62))
+                        .fill(RecallPalette.accent.opacity(item.isNew ? 0.82 : 0.65))
                         .frame(width: geo.size.width * ratio)
                 }
             }
@@ -1350,10 +1587,10 @@ struct RollingFocusShiftCard: View {
         }
     }
 
-    private func metricsLabel(for item: CognitiveSnapshotDiff.ShareDelta) -> String {
+    private func compactMetricsLabel(for item: CognitiveSnapshotDiff.ShareDelta, detailed: Bool) -> String {
         let pct = Int((item.currentShare * 100).rounded())
-        if item.activeDays > 0 && item.entryCount > 0 {
-            return t("活跃 \(item.activeDays) 天 · \(item.entryCount) 条（\(pct)%）", "\(item.activeDays)d · \(item.entryCount) (\(pct)%)")
+        if detailed && item.activeDays > 0 && item.entryCount > 0 {
+            return t("\(item.activeDays)天·\(item.entryCount)条 (\(pct)%)", "\(item.activeDays)d·\(item.entryCount) (\(pct)%)")
         }
         return "\(pct)%"
     }
@@ -1365,25 +1602,22 @@ struct RollingFocusShiftCard: View {
                 .font(.caption2.weight(.medium))
                 .foregroundStyle(RecallPalette.accent)
                 .padding(.horizontal, 6)
-                .padding(.vertical, 1.5)
+                .padding(.vertical, 1)
                 .background(RecallPalette.selected, in: Capsule())
         } else {
             let deltaPP = Int((item.currentShare * 100).rounded()) - Int((item.previousShare * 100).rounded())
             if deltaPP > 0 {
-                Text(t("↑ \(deltaPP) 百分点", "+\(deltaPP)pp"))
+                Text("↑\(deltaPP)pp")
                     .font(.caption2.monospacedDigit().weight(.medium))
                     .foregroundStyle(RecallPalette.accent)
-                    .frame(minWidth: 56, alignment: .trailing)
             } else if deltaPP < 0 {
-                Text(t("↓ \(abs(deltaPP)) 百分点", "-\(abs(deltaPP))pp"))
+                Text("↓\(abs(deltaPP))pp")
                     .font(.caption2.monospacedDigit().weight(.medium))
                     .foregroundStyle(RecallPalette.warning)
-                    .frame(minWidth: 56, alignment: .trailing)
             } else {
                 Text(t("持平", "Flat"))
                     .font(.caption2)
                     .foregroundStyle(RecallPalette.secondary)
-                    .frame(minWidth: 56, alignment: .trailing)
             }
         }
     }
@@ -1561,50 +1795,81 @@ struct CognitionSettingsCard: View {
 
                 SettingsDivider()
 
-                VStack(alignment: .leading, spacing: 8) {
-                    Text(t("信号类别开关", "Signal types"))
+                DisclosureGroup {
+                    VStack(alignment: .leading, spacing: 10) {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text(t("信号类别开关", "Signal types"))
+                                .font(.system(size: 13.5, weight: .medium))
+                                .foregroundStyle(RecallPalette.text)
+                            ForEach(CognitiveSignal.Kind.allCases.filter { $0 != .reentryBrief && $0 != .discovery }) { kind in
+                                Toggle(kind.title, isOn: Binding(
+                                    get: { !settings.disabledKinds.contains(kind) },
+                                    set: { isOn in
+                                        var next = settings
+                                        if isOn {
+                                            next.disabledKinds.removeAll { $0 == kind }
+                                        } else if !next.disabledKinds.contains(kind) {
+                                            next.disabledKinds.append(kind)
+                                        }
+                                        model.updateCognitionSettings(next)
+                                    }
+                                ))
+                                .font(.subheadline)
+                            }
+                            ForEach(diag.throttledKinds, id: \.kind) { item in
+                                Text("• \(item.kind.title)：\(item.reason)")
+                                    .font(.caption)
+                                    .foregroundStyle(RecallPalette.warning)
+                            }
+                        }
+
+                        Divider()
+
+                        // 本地北极星指标与诊断（不上报）
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(t("本地认知服务指标（仅保存在本机）", "Local diagnostics (on-device only)"))
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(RecallPalette.secondary)
+                            let helpfulText = diag.helpfulRate.map { "\(Int(($0 * 100).rounded()))%" } ?? "—"
+                            let answerText = diag.answerRate.map { "\(Int(($0 * 100).rounded()))%" } ?? "—"
+                            Text(t(
+                                "近 7 天回答或采取行动：\(diag.weeklyActedOrAnsweredCount) 次 · 有启发率：\(helpfulText) · 回答率：\(answerText) · 未决问题线：\(diag.openThreadCount) 条 · 观点快照：\(diag.stanceCount) 条 · 概念节点：\(diag.conceptCount) 个",
+                                "7d acted/answered: \(diag.weeklyActedOrAnsweredCount) · Helpful: \(helpfulText) · Answer rate: \(answerText) · Open threads: \(diag.openThreadCount)"
+                            ))
+                            .font(.caption)
+                            .foregroundStyle(RecallPalette.secondary)
+
+                            let report = model.state.cognition.analysis
+                            if report.lastRun != nil {
+                                Text(t(
+                                    "最近分析：可用来源 \(report.records) · 抽样 \(report.sampled) · 候选 \(report.candidates) · 未通过 \(report.rejected) · 重复 \(report.duplicates) · 新收录 \(report.selected)",
+                                    "Last run: sources \(report.records) · sampled \(report.sampled) · candidates \(report.candidates) · rejected \(report.rejected) · duplicates \(report.duplicates) · added \(report.selected)"
+                                ))
+                                .font(.caption)
+                                .foregroundStyle(RecallPalette.secondary)
+                                if report.quotaLimited {
+                                    Text(t("已达到本周收录上限。重新分析会保留配额和反馈。", "Weekly limit reached. Reanalysis respects limits and feedback."))
+                                        .font(.caption)
+                                        .foregroundStyle(RecallPalette.secondary)
+                                }
+                            }
+                            Text(t(
+                                "近 30 天使用：访问 \(report.count(.visit)) 天 · 标为有用 \(report.count(.helpful)) 条 · 发起讨论 \(report.rate(.discussed, among: .shown)) · 重谈问题 \(report.count(.revisited)) 个 · 记下复盘 \(report.count(.reviewed)) 次 · 归属纠正率 \(report.rate(.corrected, among: .viewShown))",
+                                "30d usage: visited \(report.count(.visit))d · helpful \(report.count(.helpful)) · discussed \(report.rate(.discussed, among: .shown)) · revisited \(report.count(.revisited)) · reviews \(report.count(.reviewed)) · attribution correction \(report.rate(.corrected, among: .viewShown))"
+                            ))
+                            .font(.caption)
+                            .foregroundStyle(RecallPalette.secondary)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.top, 8)
+                    .padding(.leading, 8)
+                } label: {
+                    Text(t("高级信号类别与本地诊断", "Signal types & local diagnostics"))
                         .font(.system(size: 14, weight: .medium))
                         .foregroundStyle(RecallPalette.text)
-                    ForEach(CognitiveSignal.Kind.allCases.filter { $0 != .reentryBrief && $0 != .discovery }) { kind in
-                        Toggle(kind.title, isOn: Binding(
-                            get: { !settings.disabledKinds.contains(kind) },
-                            set: { isOn in
-                                var next = settings
-                                if isOn {
-                                    next.disabledKinds.removeAll { $0 == kind }
-                                } else if !next.disabledKinds.contains(kind) {
-                                    next.disabledKinds.append(kind)
-                                }
-                                model.updateCognitionSettings(next)
-                            }
-                        ))
-                        .font(.subheadline)
-                    }
-                    ForEach(diag.throttledKinds, id: \.kind) { item in
-                        Text("• \(item.kind.title)：\(item.reason)")
-                            .font(.caption)
-                            .foregroundStyle(RecallPalette.warning)
-                    }
                 }
                 .padding(.vertical, 12)
-
-                SettingsDivider()
-
-                // 本地北极星指标与诊断（不上报）
-                VStack(alignment: .leading, spacing: 6) {
-                    Text(t("本地认知服务指标（仅保存在本机）", "Local diagnostics (on-device only)"))
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(RecallPalette.secondary)
-                    let helpfulText = diag.helpfulRate.map { "\(Int(($0 * 100).rounded()))%" } ?? "—"
-                    let answerText = diag.answerRate.map { "\(Int(($0 * 100).rounded()))%" } ?? "—"
-                    Text(t(
-                        "近 7 天回答或采取行动：\(diag.weeklyActedOrAnsweredCount) 次 · 有启发率：\(helpfulText) · 回答率：\(answerText) · 未决问题线：\(diag.openThreadCount) 条 · 观点快照：\(diag.stanceCount) 条 · 概念节点：\(diag.conceptCount) 个",
-                        "7d acted/answered: \(diag.weeklyActedOrAnsweredCount) · Helpful: \(helpfulText) · Answer rate: \(answerText) · Open threads: \(diag.openThreadCount)"
-                    ))
-                    .font(.caption)
-                    .foregroundStyle(RecallPalette.secondary)
-                }
-                .padding(.vertical, 10)
 
                 SettingsDivider()
 
@@ -1640,7 +1905,7 @@ private struct ThinkingDiscoveryToggle: View {
     @EnvironmentObject private var model: RecallAppModel
     var body: some View {
         let settings = model.state.cognition.settings
-        Toggle(t("主动发现", "Proactive discovery"), isOn: Binding(
+        Toggle("", isOn: Binding(
             get: { settings.activeDiscovery && !settings.disabledKinds.contains(.discovery) },
             set: { value in
                 var next = settings
@@ -1648,74 +1913,57 @@ private struct ThinkingDiscoveryToggle: View {
                 if value { next.disabledKinds.removeAll { $0 == .discovery } }
                 model.updateCognitionSettings(next)
             }
-        )).disabled(!settings.modelRefinement || settings.paused)
+        ))
+        .labelsHidden()
+        .disabled(!settings.modelRefinement || settings.paused)
     }
 }
 
-private struct ThinkingAnalysisPanel: View {
+private struct ThinkingQuietStatusBar: View {
     @EnvironmentObject private var model: RecallAppModel
-    @State private var expanded = false
 
-    private func status(_ report: ThinkingAnalysis, _ settings: CognitionSettings) -> String {
-        if settings.paused { return t("分析已暂停", "Analysis paused") }
-        if model.isRunningCognition { return t("正在分析记录…", "Analyzing records…") }
-        if !settings.modelRefinement { return t("本地分析 · 模型已关闭", "Local analysis · model off") }
-        if !settings.activeDiscovery || settings.disabledKinds.contains(.discovery) {
-            return t("主动发现已关闭", "Proactive discovery off")
+    private func label(_ report: ThinkingAnalysis, _ settings: CognitionSettings) -> String {
+        if settings.paused { return t("分析已暂停", "Paused") }
+        if model.isRunningCognition { return t("正在整理思考脉络…", "Updating…") }
+        let modeText: String
+        if !settings.modelRefinement || !settings.activeDiscovery || settings.disabledKinds.contains(.discovery) {
+            modeText = t("纯本地整理", "Local only")
+        } else if !CognitionRefiner.canUseModel(in: model.state) || report.status == .failed || report.status == .unavailable {
+            modeText = t("本地线索", "Local fallback")
+        } else {
+            modeText = t("模型辅助整理", "Model-assisted")
         }
-        if !CognitionRefiner.canUseModel(in: model.state) { return t("模型不可用 · 使用本地线索", "Model unavailable · local results") }
-        switch report.status {
-        case .local: return t("等待首次分析", "Awaiting analysis")
-        case .failed: return t("模型分析失败 · 保留本地结果", "Model analysis failed · local results retained")
-        case .unavailable: return t("模型不可用 · 使用本地线索", "Model unavailable · local results")
-        case .insufficient: return t("暂时没有可核实的引文", "No verified excerpts yet")
-        case .analyzed:
-            switch report.depth {
-            case .daily: return t("每日增量分析", "Daily update")
-            case .weekly: return t("每周跨主题分析", "Weekly cross-topic analysis")
-            case .monthly: return t("每月长期回看", "Monthly retrospective")
-            }
+        if let date = report.lastRun {
+            return modeText + " · " + date.formatted(date: .omitted, time: .shortened)
         }
+        return modeText
     }
 
     var body: some View {
         let settings = model.state.cognition.settings
         let report = model.state.cognition.analysis
-        DisclosureGroup(isExpanded: $expanded) {
-            VStack(alignment: .leading, spacing: 8) {
-                if report.lastRun != nil {
-                    Text(t("可用来源 \(report.records) · 主动分析抽样 \(report.sampled) · 候选 \(report.candidates) · 核验未通过 \(report.rejected) · 重复 \(report.duplicates) · 新收录 \(report.selected)",
-                           "Sources \(report.records) · Sampled \(report.sampled) · Candidates \(report.candidates) · Rejected \(report.rejected) · Duplicates \(report.duplicates) · Added \(report.selected)"))
-                    if report.quotaLimited {
-                        Text(t("已达到本周收录上限。重新分析会保留配额和反馈。", "Weekly limit reached. Reanalysis respects limits and feedback."))
-                    }
-                }
-                if settings.modelRefinement {
-                    ThinkingDiscoveryToggle()
-                    Text(t("使用当前本机或已授权云端模型，按日、周、月最多分析 16、28、40 条脱敏引文，含手记和目标，每条最多 200 字。", "The configured local or authorized cloud model receives up to 16, 28 or 40 redacted excerpts daily, weekly or monthly, including notes and goals. Up to 200 characters each."))
-                } else {
-                    Text(t("可在认知设置中启用模型分析和主动发现。", "Enable model analysis and proactive discovery in cognition settings."))
-                }
-                Divider()
-                Text(t("近 30 天 · 仅在本机统计", "Last 30 days · local only")).fontWeight(.medium)
-                Text(t("访问 \(report.count(.visit)) 天 · 标为有用 \(report.count(.helpful)) 条 · 发起讨论 \(report.rate(.discussed, among: .shown)) · 重谈问题 \(report.count(.revisited)) 个",
-                       "Days visited \(report.count(.visit)) · Helpful \(report.count(.helpful)) · Discussion rate \(report.rate(.discussed, among: .shown)) · Questions revisited \(report.count(.revisited))"))
-                Text(t("记下复盘 \(report.count(.reviewed)) 次 · 修正观点 \(report.count(.revised)) 次 · 来源归属纠正率 \(report.rate(.corrected, among: .viewShown))",
-                       "Reviews \(report.count(.reviewed)) · Revisions \(report.count(.revised)) · Attribution correction rate \(report.rate(.corrected, among: .viewShown))"))
-            }.frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 8)
-        } label: {
-            HStack {
-                if model.isRunningCognition { ProgressView().controlSize(.small) }
-                Text(status(report, settings))
-                if let date = report.lastRun {
-                    Text(date.formatted(date: .abbreviated, time: .shortened))
-                }
-                Spacer()
-                Button(t("重新分析", "Analyze again")) {
-                    model.runCognitionIfNeeded(forceDetectors: true, forceDiscovery: true)
-                }.controlSize(.small).disabled(!settings.isRunningAllowed || model.isRunningCognition)
+        HStack(spacing: 8) {
+            if model.isRunningCognition {
+                ProgressView()
+                    .controlSize(.mini)
             }
+            Text(label(report, settings))
+                .font(.caption)
+                .foregroundStyle(RecallPalette.secondary)
+                .monospacedDigit()
+
+            Button {
+                model.runCognitionIfNeeded(forceDetectors: true, forceDiscovery: true)
+            } label: {
+                Image(systemName: "arrow.clockwise")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(RecallPalette.secondary)
+                    .padding(5)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(!settings.isRunningAllowed || model.isRunningCognition)
+            .help(t("重新整理思考脉络（详细诊断可在「设置 → 记忆整理」查看）", "Refresh thinking signals (detailed diagnostics are in Settings)"))
         }
-        .font(.caption).foregroundStyle(RecallPalette.secondary)
     }
 }

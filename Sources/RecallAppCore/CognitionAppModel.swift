@@ -261,6 +261,15 @@ extension RecallAppModel {
         }
     }
 
+    func restoreDismissedPrincipleSignals() async {
+        do {
+            try await store.restoreDismissedPrincipleSignals()
+            state = await store.snapshot()
+        } catch {
+            recordError(error, source: "Cognition", message: "恢复已忽略的做法提议失败")
+        }
+    }
+
     func continueThinking(_ thread: CognitiveThread, steps: [ThinkingHistory.Step]) {
         trackThinking(.revisited, id: thread.id)
         let context = steps.suffix(5).map(\.text).joined(separator: "\n")
@@ -357,6 +366,11 @@ extension RecallAppModel {
 
     func openThinkingWorkspace() {
         openThinkingTabRequested = true
+        openMattersSectionRequested = true
+    }
+
+    func openAboutMeWorkspace() {
+        openAboutMeTabRequested = true
         openMattersSectionRequested = true
     }
 

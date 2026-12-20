@@ -3,45 +3,83 @@ import ApplicationServices
 import Foundation
 import RecallKit
 
+package struct MenuBarRelatedContext: Equatable {
+    package let appName: String
+    package let windowTitle: String
+    package let records: [CaptureRecord]
+}
+
 /// Ways to save something other than a screenshot. Each one is an explicit user action, goes
 /// through the same privacy and suppression rules, and can be undone from the feedback panel.
 extension RecallAppModel {
-    /// Reads the selected text in the front app through Accessibility. Never simulates ⌘C and never
-    /// reads the clipboard; without Accessibility trust it explains how to enable it instead.
-    package func saveFrontSelection() {
+    /// Reads the selected text in the front app (or the last external working app when invoked from
+    /// Recall's menu bar panel) through Accessibility. Never simulates ⌘C and never reads the clipboard.
+    package func saveFrontSelection(targetOverride: CaptureTarget? = nil, backgroundFeedback: Bool = false) {
         guard !isRecording else { return }
-        let target = CaptureTargetResolver.current()
-        guard let target, target.bundleIdentifier != Bundle.main.bundleIdentifier else {
-            noticeMessage = RecallLocalization.both("请先切换到要保存文字的应用。", "Switch to the app with the selected text first."); return
+        let current = targetOverride ?? CaptureTargetResolver.current()
+        let resolved: CaptureTarget? = if let current, current.bundleIdentifier != Bundle.main.bundleIdentifier {
+            current
+        } else {
+            lastExternalTarget
+        }
+        guard let target = resolved, target.bundleIdentifier != Bundle.main.bundleIdentifier else {
+            let msg = RecallLocalization.both("请先切换到要保存文字的应用。", "Switch to the app with the selected text first.")
+            if backgroundFeedback { captureFeedback.show(msg, target: nil) }
+            else { noticeMessage = msg }
+            return
         }
         guard AXIsProcessTrusted() else {
-            captureFeedback.show(RecallLocalization.both("保存选中文字需要辅助功能权限：系统设置 → 隐私与安全性 → 辅助功能。也可以用“服务”菜单或剪贴板保存。",
-                "Saving a selection needs Accessibility access (System Settings → Privacy & Security → Accessibility). The Services menu or clipboard also works."), target: target)
+            captureFeedback.show(
+                RecallLocalization.both(
+                    "保存选中文字需要辅助功能权限：系统设置 → 隐私与安全性 → 辅助功能。也可以用“服务”菜单或剪贴板保存。",
+                    "Saving a selection needs Accessibility access (System Settings → Privacy & Security → Accessibility). The Services menu or clipboard also works."
+                ),
+                target: target
+            )
             return
         }
         guard let text = Self.selectedText(processID: target.processID), !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            captureFeedback.show(RecallLocalization.both("没有读到选中的文字。部分应用不提供选中内容，可改用“服务”菜单或复制后从菜单栏保存剪贴板。",
-                "No selected text was found. Some apps do not expose it; use the Services menu or save the clipboard instead."), target: target)
+            captureFeedback.show(
+                RecallLocalization.both(
+                    "没有读到选中的文字。部分应用不提供选中内容，可改用“服务”菜单或复制后从菜单栏保存剪贴板。",
+                    "No selected text was found. Some apps do not expose it; use the Services menu or save the clipboard instead."
+                ),
+                target: target
+            )
             return
         }
         saveText(text, origin: .selectedText, appName: target.appName, bundleIdentifier: target.bundleIdentifier, target: target)
     }
 
     /// Saves the current clipboard text. Only on an explicit click; Recall never watches the clipboard.
-    package func saveClipboard() {
+    package func saveClipboard(backgroundFeedback: Bool = false) {
         guard let text = NSPasteboard.general.string(forType: .string), !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            noticeMessage = RecallLocalization.both("剪贴板里没有文字。", "The clipboard has no text."); return
+            let msg = RecallLocalization.both("剪贴板里没有文字。", "The clipboard has no text.")
+            if backgroundFeedback { captureFeedback.show(msg, target: lastExternalTarget) }
+            else { noticeMessage = msg }
+            return
         }
         let target = lastExternalTarget
-        saveText(text, origin: .selectedText, appName: RecallLocalization.both("剪贴板", "Clipboard"), bundleIdentifier: "im.recall.clipboard",
-                 windowTitle: target.map { RecallLocalization.both("复制自 ", "Copied from ") + $0.appName })
+        saveText(
+            text,
+            origin: .selectedText,
+            appName: RecallLocalization.both("剪贴板", "Clipboard"),
+            bundleIdentifier: "im.recall.clipboard",
+            windowTitle: target.map { RecallLocalization.both("复制自 ", "Copied from ") + $0.appName },
+            target: target
+        )
     }
 
     /// Text handed over by the macOS Services menu ("Save to Recall").
     func saveServiceText(_ text: String) {
         let target = lastExternalTarget
-        saveText(text, origin: .selectedText, appName: target?.appName ?? RecallLocalization.both("服务菜单", "Services"),
-                 bundleIdentifier: target?.bundleIdentifier ?? "im.recall.service", target: target)
+        saveText(
+            text,
+            origin: .selectedText,
+            appName: target?.appName ?? RecallLocalization.both("服务菜单", "Services"),
+            bundleIdentifier: target?.bundleIdentifier ?? "im.recall.service",
+            target: target
+        )
     }
 
     /// Files dropped on the window. Text is extracted on this Mac; the file itself is not copied.
@@ -54,14 +92,23 @@ extension RecallAppModel {
             for url in urls.prefix(20) {
                 do {
                     let text = try await FileTextImporter().text(from: url)
-                    _ = try await pipeline.recordText(text, origin: .importedText, sourceAppName: RecallLocalization.both("导入文件", "Imported file"),
-                        sourceBundleIdentifier: "im.recall.file", windowTitle: url.lastPathComponent)
+                    _ = try await pipeline.recordText(
+                        text,
+                        origin: .importedText,
+                        sourceAppName: RecallLocalization.both("导入文件", "Imported file"),
+                        sourceBundleIdentifier: "im.recall.file",
+                        windowTitle: url.lastPathComponent
+                    )
                     saved += 1
                 } catch { failures.append(url.lastPathComponent + "：" + error.localizedDescription) }
             }
             await refresh()
-            recordDiagnostic(failures.isEmpty ? .info : .warning, source: "Import", message: "导入文件完成",
-                             metadata: ["saved": "\(saved)", "failed": "\(failures.count)"])
+            recordDiagnostic(
+                failures.isEmpty ? .info : .warning,
+                source: "Import",
+                message: "导入文件完成",
+                metadata: ["saved": "\(saved)", "failed": "\(failures.count)"]
+            )
             noticeMessage = failures.isEmpty
                 ? RecallLocalization.both("已导入 \(saved) 个文件的文字。", "Imported text from \(saved) file(s).")
                 : RecallLocalization.both("已导入 \(saved) 个；未导入：", "Imported \(saved); skipped: ") + failures.prefix(3).joined(separator: "；")
@@ -70,13 +117,24 @@ extension RecallAppModel {
 
     private func saveText(_ text: String, origin: CaptureTextOrigin, appName: String?, bundleIdentifier: String?, windowTitle: String? = nil, target: CaptureTarget? = nil) {
         guard !isRecording else { return }
-        guard !showsOnboarding else { noticeMessage = RecallLocalization.both("请先退出样例，再保存真实记录。", "Leave the sample before saving a real record."); return }
+        guard !showsOnboarding else {
+            let msg = RecallLocalization.both("请先退出引导或样例，再保存真实记录。", "Finish onboarding before saving a real record.")
+            captureFeedback.show(msg, target: target)
+            noticeMessage = msg
+            return
+        }
         isRecording = true
         Task {
             defer { isRecording = false }
             do {
-                let record = try await pipeline.recordText(text, origin: origin, sourceAppName: appName, sourceBundleIdentifier: bundleIdentifier,
-                                                           windowTitle: windowTitle, target: target)
+                let record = try await pipeline.recordText(
+                    text,
+                    origin: origin,
+                    sourceAppName: appName,
+                    sourceBundleIdentifier: bundleIdentifier,
+                    windowTitle: windowTitle,
+                    target: target
+                )
                 await refresh()
                 recordDiagnostic(.info, source: "TextCapture", message: "文字已保存", metadata: ["characters": "\(record.ocrText.count)"])
                 showSavedFeedback(record, target: target)
@@ -88,11 +146,26 @@ extension RecallAppModel {
         }
     }
 
-    /// Feedback after any save: what was kept, how much text, plus Undo and Add note.
+    /// Feedback after any save: what was kept, how much text, plus Undo and pure-keyboard Add note.
     func showSavedFeedback(_ record: CaptureRecord, target: CaptureTarget?) {
-        captureFeedback.show(Self.savedMessage(for: record), target: target,
+        let binding = GlobalShortcutBinding.load("record", fallback: .record)
+        let shortcutHint = binding.enabled ? binding.label : nil
+        let appLabel = record.sourceAppName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let preview = CapturePresentation(capture: record).title
+        let subtitle: String? = {
+            if !appLabel.isEmpty && !preview.isEmpty && preview != appLabel {
+                return "\(appLabel) · \(preview)"
+            }
+            return !preview.isEmpty ? preview : (appLabel.isEmpty ? nil : appLabel)
+        }()
+        captureFeedback.show(
+            Self.savedMessage(for: record),
+            subtitle: subtitle,
+            shortcutHint: shortcutHint,
+            target: target,
             undo: { [weak self] in self?.deleteCapture(record) },
-            addNote: { [weak self] note in self?.setNote(record.id, note: note) })
+            addNote: { [weak self] note in self?.setNote(record.id, note: note) }
+        )
     }
 
     static func savedMessage(for record: CaptureRecord) -> String {
@@ -108,9 +181,36 @@ extension RecallAppModel {
 
     func setNote(_ id: UUID, note: String?) {
         Task {
-            do { try await store.setCaptureNote(id, note: note); await refresh() }
-            catch { recordError(error, source: "Note", message: "保存备注失败") }
+            do {
+                try await store.setCaptureNote(id, note: note)
+                await refresh()
+                if let note, !note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    noticeMessage = RecallLocalization.both("备注已保存，将参与搜索和今天接续。", "Note saved for search and Today context.")
+                }
+            } catch {
+                recordError(error, source: "Note", message: "保存备注失败")
+            }
         }
+    }
+
+    /// Pure local read-only lookup for the menu bar flashback banner: finds past records
+    /// matching the user's current/last external window without capturing or sending anything.
+    package func relatedMemoryContextForLastWindow() -> MenuBarRelatedContext? {
+        guard !state.captures.isEmpty else { return nil }
+        let current = CaptureTargetResolver.current()
+        let external = (current?.bundleIdentifier == Bundle.main.bundleIdentifier ? nil : current) ?? lastExternalTarget
+        guard let external else { return nil }
+        let title = LiveCaptureContextReader.windowTitle(windowID: external.windowID)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !title.isEmpty else { return nil }
+        let matches = LocalBriefing.related(title: title, bundleIdentifier: external.bundleIdentifier, in: state)
+        guard !matches.isEmpty else { return nil }
+        return MenuBarRelatedContext(appName: external.appName, windowTitle: title, records: matches)
+    }
+
+    package func openRelatedContext(_ context: MenuBarRelatedContext) {
+        lastTimeQuery = LastTimeQuery(title: context.windowTitle, appName: context.appName, records: context.records)
+        openMainWindow?()
     }
 
     /// "How did I do this last time": past records related to the front window's title. Read-only.
@@ -122,8 +222,11 @@ extension RecallAppModel {
             noticeMessage = RecallLocalization.both("没有读到当前窗口标题，请切换到要查的窗口后再按快捷键。", "No window title found. Switch to the window you want to look up and try again.")
             openMainWindow?(); return
         }
-        lastTimeQuery = LastTimeQuery(title: title, appName: external.appName,
-            records: LocalBriefing.related(title: title, bundleIdentifier: external.bundleIdentifier, in: state))
+        lastTimeQuery = LastTimeQuery(
+            title: title,
+            appName: external.appName,
+            records: LocalBriefing.related(title: title, bundleIdentifier: external.bundleIdentifier, in: state)
+        )
         openMainWindow?()
     }
 

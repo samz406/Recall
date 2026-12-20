@@ -6,8 +6,7 @@ extension FileMemoryStore {
     public func refreshPersonaProfile(responder: any LLMResponding, now: Date = .now) async throws -> Bool {
         guard !personaRefreshInFlight else { return false }
         state.reconcilePersonaProfile(now: now)
-        guard state.personaProfileSettings.enabled, state.privacy.cloudUseEnabled,
-              state.llmConfiguration.provider != .localOnly, state.llmConfiguration.hasCredential,
+        guard state.personaProfileSettings.enabled, state.isModelReady,
               let index = state.personaRefreshJobs.firstIndex(where: {
                   $0.status == .queued || ($0.status == .failed && $0.attempts < 3 && ($0.retryAt ?? .distantFuture) <= now)
               }) else { return false }
@@ -67,7 +66,7 @@ extension FileMemoryStore {
     private func validatePersonaJob(_ job: PersonaRefreshJob, baseline: RecallState) throws {
         try Task.checkCancellation()
         guard state.personaProfileRevision == baseline.personaProfileRevision,
-              state.personaProfileSettings.enabled, state.privacy.cloudUseEnabled, state.privacy == baseline.privacy,
+              state.personaProfileSettings.enabled, state.allowsModelTextProcessing, state.privacy == baseline.privacy,
               state.llmConfiguration == baseline.llmConfiguration,
               state.workflow.identityBindings == baseline.workflow.identityBindings,
               state.matterCorrections == baseline.matterCorrections,

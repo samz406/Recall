@@ -23,8 +23,6 @@ struct DailySummariesActionBar: View {
         }
         let selected = resolvedID.flatMap { snapshot.byID[$0] }
         let displayDate = (!hasInitializedSelection ? selected?.day : nil) ?? selectedDate
-        let dayKey = Calendar.current.startOfDay(for: displayDate)
-        let dayRecordCount = snapshot.recordCountsByDay[dayKey] ?? 0
         let modelReady = model.isDailyReviewModelAvailable
 
         HStack(spacing: 10) {
@@ -47,18 +45,7 @@ struct DailySummariesActionBar: View {
                     showsCalendar = false
                 }
             }
-            // Regenerating replaces what the page currently shows, so it is a
-            // secondary action that asks first. Generating from scratch is not.
-            if selected == nil {
-                Button(RecallLocalization.text("生成回顾")) { model.generateDailyReview(on: displayDate) }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(model.isLoadingSavedState || model.isGeneratingDailySummary || dayRecordCount == 0 || !modelReady)
-                    .help(dayRecordCount == 0
-                          ? RecallLocalization.both("这一天暂无可整理的记录", "No records available for this day")
-                          : (!modelReady
-                             ? RecallLocalization.both("请先连接模型并允许发送脱敏文本", "Connect a model and allow redacted text first")
-                             : RecallLocalization.both("整理这一天值得记住的事", "Generate a review for this day")))
-            } else {
+            if selected != nil {
                 Button(RecallLocalization.text("重新生成")) { isConfirmingRegeneration = true }
                     .buttonStyle(.bordered)
                     .disabled(model.isLoadingSavedState || model.isGeneratingDailySummary || !modelReady)
@@ -144,8 +131,9 @@ struct DailySummariesView: View {
             if model.isLoadingSavedState {
                 ProgressView("正在读取已保存的回顾…").frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                HStack(alignment: .top, spacing: 18) {
+                HStack(alignment: .top, spacing: 14) {
                     dateList(snapshot: snapshot, selectedID: resolved.id).frame(width: 214)
+                    Divider()
                     ScrollView {
                         VStack(alignment: .leading, spacing: 16) {
                             if let task = model.dailyReviewTask(on: activeDate), task.isRunning || task.state == .failed {
@@ -176,23 +164,30 @@ struct DailySummariesView: View {
                                     Text(dayRecordCount == 0
                                          ? RecallLocalization.both("当天暂无可整理的本地记录，可从右上角日历切换带标记的日期。", "No local records were saved on this day. Pick a marked day from the calendar.")
                                          : (!modelReady
-                                            ? RecallLocalization.both("生成每日回顾需先在「设置 → 模型连接」配置模型并允许发送脱敏文本。", "Connect a model and allow redacted text in Settings to generate a daily review.")
+                                            ? RecallLocalization.both("连接本机模型（Ollama / LM Studio，数据不出本机）或云端模型后，即可一键生成结构化每日回顾。", "Connect an on-device model (Ollama / LM Studio) or a cloud model to generate structured daily reviews.")
                                             : RecallLocalization.both("整理这一天值得记住的进展、待办和线索。", "Summarize the key progress, actions, and notes from this day.")))
                                         .foregroundStyle(RecallPalette.secondary)
                                         .multilineTextAlignment(.center)
-                                        .frame(maxWidth: 420)
+                                        .frame(maxWidth: 440)
                                     if dayRecordCount > 0 {
-                                        Button(RecallLocalization.text("生成回顾")) { model.generateDailyReview(on: activeDate) }
+                                        if modelReady {
+                                            Button(RecallLocalization.text("生成回顾")) { model.generateDailyReview(on: activeDate) }
+                                                .buttonStyle(.borderedProminent)
+                                                .disabled(model.isGeneratingDailySummary)
+                                        } else {
+                                            Button(RecallLocalization.both("连接本机或云端模型…", "Connect local or cloud model…")) {
+                                                model.showsModelConnectionSheet = true
+                                            }
                                             .buttonStyle(.borderedProminent)
-                                            .disabled(model.isGeneratingDailySummary || !modelReady)
+                                        }
                                     }
                                 }.frame(maxWidth: .infinity, minHeight: 360).recallSurface()
                             }
-                        }.frame(maxWidth: Self.readingMaxWidth, alignment: .leading)
+                        }.frame(maxWidth: 900, alignment: .leading)
                             .frame(maxWidth: .infinity, alignment: .leading).padding(.bottom, 24)
+                            .background(RecallThinScrollerConfigurator())
                     }
                     .clipped()
-                    .background(RecallThinScrollerConfigurator())
                     .id(resolved.id)
                 }.padding(.horizontal, 24).padding(.bottom, 16)
             }
@@ -347,9 +342,6 @@ private struct DailySummaryCard: View {
                     Label(RecallLocalization.text("纠正回顾"), systemImage: "square.and.pencil")
                 }.help(RecallLocalization.text("说明遗漏或不准确的地方，对这整篇回顾进行纠正"))
                 Menu {
-                    // Regeneration lives in the page action row only; two entry
-                    // points for the same replaceable action invited mis-clicks.
-                    Button(RecallLocalization.both("复制 Markdown 全文", "Copy as Markdown")) { copyMarkdown(detail: detail) }
                     Button(RecallLocalization.text("管理这份回顾"), action: onManage)
                 } label: { Image(systemName: "ellipsis") }.menuStyle(.borderlessButton).fixedSize().accessibilityLabel("更多回顾操作")
             }

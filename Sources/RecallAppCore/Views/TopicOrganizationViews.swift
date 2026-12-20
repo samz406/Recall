@@ -268,59 +268,251 @@ struct TopicArchiveView: View {
     @EnvironmentObject private var model: RecallAppModel
     let file: MatterFile
     let dossier: TopicDossier
+    var topicUUID: UUID? = nil
     let inspect: (MatterEvent) -> Void
     @State private var draft: String?
     @State private var saving = false
+    @State private var showsDetailsDrawer = false
 
     private var registry: TopicRegistry { model.state.topicRegistry }
 
+    private var stanceCount: Int {
+        guard model.state.cognition.settings.enabled, !model.state.cognition.stances.isEmpty else { return 0 }
+        let normTitle = DailyKnowledgeEngine.topicKey(file.title)
+        return model.state.cognition.stances.filter { stance in
+            if let topicUUID, stance.topicID == topicUUID { return true }
+            return DailyKnowledgeEngine.topicKey(stance.subjectLabel) == normTitle
+        }.count
+    }
+
     var body: some View {
+        let links = model.dossierContext(for: file).links
+        let hint = TopicMatch.recommended(for: file, links: links, state: model.state, excluding: model.dismissingExperienceIDs)
+        let otherLinks = links.filter { $0.file.latest.id != hint?.past.id }
+        let linkedMaterials = dossier.materials.filter { $0.url != nil }
+        let hasDrawerContent = dossier.items.count > 1
+            || !dossier.decisions.isEmpty
+            || !linkedMaterials.isEmpty
+            || !otherLinks.isEmpty
+            || stanceCount > 0
+
         VStack(alignment: .leading, spacing: 12) {
-            if dossier.items.count > 1 {
-                DisclosureGroup("事项 · \(dossier.items.count)") {
-                    ForEach(dossier.items) { item in
-                        DisclosureGroup(item.title + " · " + (item.events.last?.topicStage ?? "")) {
-                            ForEach(item.events.reversed()) { event in
-                                sourceRow(event, text: event.detail)
-                            }
-                        }.padding(.vertical, 4)
-                    }
+            if let retrospective = dossier.retrospective {
+                retrospectiveView(retrospective)
+            }
+
+            if let hint, let source = links.first(where: { $0.file.latest.id == hint.past.id }) {
+                recommendedExperienceCard(hint: hint, source: source)
+            }
+
+            if hasDrawerContent {
+                moreContextDrawer(linkedMaterials: linkedMaterials, otherLinks: otherLinks)
+            }
+        }
+        .font(.callout)
+        .tint(RecallPalette.accent)
+    }
+
+    private func moreContextDrawer(linkedMaterials: [TopicDossier.Material], otherLinks: [TopicMatch.Link]) -> some View {
+        DisclosureGroup(isExpanded: $showsDetailsDrawer) {
+            VStack(alignment: .leading, spacing: 10) {
+                if !dossier.decisions.isEmpty {
+                    decisionsDisclosure
+                }
+                if stanceCount > 0 {
+                    TopicStanceTimelineCard(topicUUID: topicUUID, topicTitle: file.title)
+                }
+                if !linkedMaterials.isEmpty {
+                    materialsDisclosure(linkedMaterials)
+                }
+                if dossier.items.count > 1 {
+                    subthreadsDisclosure
+                }
+                if !otherLinks.isEmpty {
+                    relatedTopicsDisclosure(otherLinks)
                 }
             }
-            if !dossier.decisions.isEmpty {
-                DisclosureGroup("关键决策与原因 · \(dossier.decisions.count)") {
-                    ForEach(dossier.decisions) { event in
-                        sourceRow(event, text: event.decisionSentence ?? event.detail)
-                    }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.top, 8)
+            .padding(.leading, 8)
+        } label: {
+            HStack(spacing: 6) {
+                Text(RecallLocalization.both("更多脉络与关联", "More context & links"))
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(RecallPalette.text)
+                Text(drawerSummary(decisions: dossier.decisions.count, stances: stanceCount, materials: linkedMaterials.count, related: otherLinks.count))
+                    .font(.caption)
+                    .foregroundStyle(RecallPalette.secondary)
+                    .lineLimit(1)
+            }
+        }
+        .recallSurface(padding: 14)
+    }
+
+    private var decisionsDisclosure: some View {
+        DisclosureGroup {
+            VStack(alignment: .leading, spacing: 4) {
+                ForEach(dossier.decisions) { event in
+                    sourceRow(event, text: event.decisionSentence ?? event.detail)
                 }
             }
-            if !dossier.materials.isEmpty {
-                DisclosureGroup("成果与资料 · \(dossier.materials.count)") {
-                    ForEach(dossier.materials) { item in
-                        HStack {
-                            sourceRow(item.event, text: item.title)
-                            if let url = item.url {
-                                Link("打开网页", destination: url).help(url.absoluteString)
-                            }
+            .padding(.leading, 12)
+        } label: {
+            Text(RecallLocalization.both("关键决策与原因 · \(dossier.decisions.count)", "Key decisions · \(dossier.decisions.count)"))
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(RecallPalette.text)
+        }
+    }
+
+    private func materialsDisclosure(_ linkedMaterials: [TopicDossier.Material]) -> some View {
+        DisclosureGroup {
+            VStack(alignment: .leading, spacing: 4) {
+                ForEach(linkedMaterials) { item in
+                    HStack {
+                        sourceRow(item.event, text: item.title)
+                        if let url = item.url {
+                            Link(RecallLocalization.both("打开网页", "Open"), destination: url)
+                                .font(.caption)
+                                .help(url.absoluteString)
                         }
                     }
                 }
             }
-            if let retrospective = dossier.retrospective {
-                retrospectiveView(retrospective)
+            .padding(.leading, 12)
+        } label: {
+            Text(RecallLocalization.both("关联资料与链接 · \(linkedMaterials.count)", "Linked materials · \(linkedMaterials.count)"))
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(RecallPalette.text)
+        }
+    }
+
+    private var subthreadsDisclosure: some View {
+        DisclosureGroup {
+            VStack(alignment: .leading, spacing: 6) {
+                ForEach(dossier.items) { item in
+                    DisclosureGroup {
+                        VStack(alignment: .leading, spacing: 4) {
+                            ForEach(item.events.reversed()) { event in
+                                sourceRow(event, text: event.detail)
+                            }
+                        }
+                        .padding(.leading, 12)
+                    } label: {
+                        Text(item.title + (item.events.last?.topicStage.isEmpty == false ? " · " + (item.events.last?.topicStage ?? "") : ""))
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(RecallPalette.text)
+                    }
+                }
             }
-            TopicConnectionsView(file: file)
-        }.font(.callout).tint(RecallPalette.accent)
+            .padding(.leading, 12)
+        } label: {
+            Text(RecallLocalization.both("子事项脉络 · \(dossier.items.count)", "Sub-threads · \(dossier.items.count)"))
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(RecallPalette.text)
+        }
+    }
+
+    private func relatedTopicsDisclosure(_ otherLinks: [TopicMatch.Link]) -> some View {
+        DisclosureGroup {
+            VStack(alignment: .leading, spacing: 4) {
+                ForEach(otherLinks) { link in
+                    HStack(spacing: 8) {
+                        Button(link.file.title) { model.openTopicInWorkspace(link.id) }
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(RecallPalette.text)
+                        Text(link.reason)
+                            .font(.caption)
+                            .foregroundStyle(RecallPalette.secondary)
+                            .lineLimit(1)
+                        Spacer()
+                        Button(RecallLocalization.both("不相关", "Unrelated")) { reject(link.id) }
+                            .font(.caption2)
+                            .foregroundStyle(RecallPalette.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.vertical, 3)
+                }
+            }
+            .padding(.leading, 12)
+        } label: {
+            Text(RecallLocalization.both("相关主题 · \(otherLinks.count)", "Related topics · \(otherLinks.count)"))
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(RecallPalette.text)
+        }
+    }
+
+    private func drawerSummary(decisions: Int, stances: Int, materials: Int, related: Int) -> String {
+        var parts: [String] = []
+        if decisions > 0 { parts.append(RecallLocalization.both("\(decisions) 条决策", "\(decisions) decisions")) }
+        if stances > 0 { parts.append(RecallLocalization.both("\(stances) 条观点", "\(stances) stances")) }
+        if materials > 0 { parts.append(RecallLocalization.both("\(materials) 条资料", "\(materials) links")) }
+        if related > 0 { parts.append(RecallLocalization.both("\(related) 个相关主题", "\(related) related")) }
+        return parts.joined(separator: " · ")
+    }
+
+    private func recommendedExperienceCard(hint: ExperienceHint, source: TopicMatch.Link) -> some View {
+        let helpful = registry.helpful(hint.id)
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Image(systemName: "lightbulb")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(RecallPalette.accent)
+                Text(RecallLocalization.both("可参考「\(source.file.title)」", "Related experience: \(source.file.title)"))
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(RecallPalette.text)
+                Spacer()
+                Button(RecallLocalization.both("查看原主题", "Open")) {
+                    model.openTopicInWorkspace(source.id)
+                }
+                .buttonStyle(.plain)
+                .font(.caption.weight(.medium))
+                .foregroundStyle(RecallPalette.accent)
+            }
+            Text(TopicText.excerpt(hint.past.detail, limit: 180))
+                .font(.callout)
+                .foregroundStyle(RecallPalette.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: 8) {
+                Button(helpful ? RecallLocalization.both("已标有用", "Marked helpful") : RecallLocalization.both("有用", "Helpful")) {
+                    Task { await model.editTopics(.helpful(hint.id, !helpful)) }
+                }
+                .buttonStyle(.bordered)
+                Button(RecallLocalization.both("不相关", "Unrelated")) { reject(source.id) }
+                    .buttonStyle(.borderless)
+                    .foregroundStyle(RecallPalette.secondary)
+                Button(RecallLocalization.both("不再提示", "Don't show again")) { model.dismissExperience(hint) }
+                    .buttonStyle(.borderless)
+                    .foregroundStyle(RecallPalette.secondary)
+                Spacer()
+            }
+            .controlSize(.small)
+        }
+        .recallSurface(padding: 14)
+    }
+
+    private func reject(_ other: String) {
+        let key = [file.id, other].sorted().joined(separator: "|")
+        Task { await model.editTopics(.dismiss(key)) }
     }
 
     private func sourceRow(_ event: MatterEvent, text: String) -> some View {
         Button { inspect(event) } label: {
-            HStack(alignment: .firstTextBaseline) {
-                Text(event.date.formatted(date: .numeric, time: .omitted)).font(.caption).foregroundStyle(.secondary)
-                Text(text).multilineTextAlignment(.leading).frame(maxWidth: .infinity, alignment: .leading)
-                Image(systemName: "doc.text.magnifyingglass")
-            }.padding(.vertical, 4)
-        }.buttonStyle(.plain)
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Text(event.date.formatted(date: .numeric, time: .omitted))
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(RecallPalette.secondary)
+                Text(text)
+                    .font(.caption)
+                    .foregroundStyle(RecallPalette.text)
+                    .multilineTextAlignment(.leading)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                Image(systemName: "arrow.up.right")
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(RecallPalette.accent)
+            }
+            .padding(.vertical, 3)
+        }
+        .buttonStyle(.plain)
     }
 
     private func save(_ edit: TopicEdit) {
@@ -335,81 +527,68 @@ struct TopicArchiveView: View {
     private func retrospectiveView(_ candidate: String) -> some View {
         let saved = registry.lesson(for: file)
         if registry.ignoredLesson(file) {
-            Button("恢复复盘建议") { save(.removeLesson(file.id)) }
+            HStack {
+                Text(RecallLocalization.both("已忽略完成复盘建议", "Completion retrospective dismissed"))
+                    .font(.caption)
+                    .foregroundStyle(RecallPalette.secondary)
+                Spacer()
+                Button(RecallLocalization.both("恢复复盘建议", "Restore")) { save(.removeLesson(file.id)) }
+                    .buttonStyle(.plain)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(RecallPalette.accent)
+            }
+            .recallSurface(padding: 12)
         } else {
             VStack(alignment: .leading, spacing: 8) {
-                Text(saved == nil ? "完成复盘 · 待确认" : "已保存的经验").font(.headline)
+                Text(saved == nil ? RecallLocalization.both("完成复盘 · 待确认", "Retrospective · For review") : RecallLocalization.both("已保存的经验", "Saved lesson"))
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(RecallPalette.text)
                 if draft != nil {
                     TextEditor(text: Binding(get: { draft ?? "" }, set: { draft = $0 }))
-                        .frame(minHeight: 110).border(RecallPalette.border)
+                        .frame(minHeight: 110)
+                        .border(RecallPalette.border)
                 } else {
-                    Text(saved ?? candidate).textSelection(.enabled)
+                    Text(saved ?? candidate)
+                        .font(.callout)
+                        .foregroundStyle(RecallPalette.secondary)
+                        .textSelection(.enabled)
                 }
-                HStack {
+                HStack(spacing: 8) {
                     if let draft {
-                        Button("确认保存") { save(.lesson(file, draft)) }
+                        Button(RecallLocalization.both("确认保存", "Save")) { save(.lesson(file, draft)) }
+                            .buttonStyle(.borderedProminent)
                             .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || draft.count > 2000)
-                        Button("取消") { self.draft = nil }
+                        Button(RecallLocalization.both("取消", "Cancel")) { self.draft = nil }
+                            .buttonStyle(.bordered)
                     } else {
-                        Button(saved == nil ? "编辑并确认经验" : "编辑") { draft = saved ?? candidate }
-                        if saved == nil {
-                            Button("忽略") { save(.lesson(file, nil)) }
-                        } else {
-                            Button("删除经验", role: .destructive) { save(.removeLesson(file.id)) }
+                        Button(saved == nil ? RecallLocalization.both("编辑并确认经验", "Review & save") : RecallLocalization.both("编辑", "Edit")) {
+                            draft = saved ?? candidate
                         }
-                        Button("查看依据") {
+                        .buttonStyle(.bordered)
+                        if saved == nil {
+                            Button(RecallLocalization.both("忽略", "Skip")) { save(.lesson(file, nil)) }
+                                .buttonStyle(.borderless)
+                                .foregroundStyle(RecallPalette.secondary)
+                        } else {
+                            Button(RecallLocalization.both("删除经验", "Delete"), role: .destructive) { save(.removeLesson(file.id)) }
+                                .buttonStyle(.borderless)
+                        }
+                        Spacer()
+                        Button(RecallLocalization.both("查看依据", "Sources")) {
                             var source = file.latest
                             source.evidenceIDs = file.evidenceIDs
                             source.quotes = file.events.flatMap(\.quotes)
                             inspect(source)
                         }
+                        .buttonStyle(.plain)
+                        .font(.caption)
+                        .foregroundStyle(RecallPalette.secondary)
                     }
-                }.controlSize(.small)
-            }.recallSurface(padding: 12).disabled(saving)
-        }
-    }
-}
-
-private struct TopicConnectionsView: View {
-    @EnvironmentObject private var model: RecallAppModel
-    let file: MatterFile
-
-    var body: some View {
-        let registry = model.state.topicRegistry
-        let links = model.dossierContext(for: file).links
-        let hint = TopicMatch.recommended(for: file, links: links, state: model.state, excluding: model.dismissingExperienceIDs)
-        if let hint, let source = links.first(where: { $0.file.latest.id == hint.past.id }) {
-            VStack(alignment: .leading, spacing: 6) {
-                Label("可参考「\(source.file.title)」", systemImage: "lightbulb")
-                    .font(.headline).foregroundStyle(RecallPalette.accent)
-                Text(source.reason).foregroundStyle(.secondary)
-                Text(TopicText.excerpt(hint.past.detail, limit: 180))
-                HStack {
-                    Button("查看原主题") { model.openTopicInWorkspace(source.id) }
-                    let helpful = registry.helpful(hint.id)
-                    Button(helpful ? "撤销有用" : "有用") { Task { await model.editTopics(.helpful(hint.id, !helpful)) } }
-                    Button("不相关") { reject(source.id) }
-                    Button("不再提示这条经验") { model.dismissExperience(hint) }
-                }.controlSize(.small)
-            }.recallSurface(padding: 12)
-        }
-        let others = links.filter { $0.file.latest.id != hint?.past.id }
-        if !others.isEmpty {
-            DisclosureGroup("相关主题 · \(others.count)") {
-                ForEach(others) { link in
-                    HStack {
-                        Button(link.file.title) { model.openTopicInWorkspace(link.id) }
-                        Text(link.reason).foregroundStyle(.secondary)
-                        Spacer()
-                        Button("不相关") { reject(link.id) }
-                    }.buttonStyle(.plain).padding(.vertical, 5)
                 }
+                .controlSize(.small)
             }
+            .recallSurface(padding: 14)
+            .disabled(saving)
         }
-    }
-
-    private func reject(_ other: String) {
-        let key = [file.id, other].sorted().joined(separator: "|")
-        Task { await model.editTopics(.dismiss(key)) }
     }
 }

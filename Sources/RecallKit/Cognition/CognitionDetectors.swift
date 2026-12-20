@@ -2035,6 +2035,27 @@ public enum CognitionDetectors {
             self.prefixDisplayName = displayNames
         }
 
+        private static let genericProjectSuffixes: [String] = [
+            "优化", "迭代", "重构", "改版", "升级", "开发", "修复", "维护", "体验", "梳理", "推进"
+        ]
+
+        private static func canonicalProject(for topic: Topic, among projects: [Topic]) -> Topic {
+            let trimmed = topic.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            let folded = trimmed.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
+            let candidates = projects.filter { candidate in
+                guard candidate.id != topic.id else { return false }
+                let base = candidate.title.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard base.count >= 2, base.count < trimmed.count else { return false }
+                let foldedBase = base.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
+                guard folded.hasPrefix(foldedBase) else { return false }
+                let remainder = String(folded.dropFirst(foldedBase.count))
+                    .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "·-_/:：")))
+                guard !remainder.isEmpty else { return true }
+                return genericProjectSuffixes.contains(where: { remainder == $0 || remainder.hasSuffix($0) })
+            }
+            return candidates.min(by: { $0.title.count < $1.title.count }) ?? topic
+        }
+
         private static func resolveTopic(for row: UserEntryRow, in state: RecallState) -> Topic? {
             if let tid = row.topicID, let found = state.topicRegistry.topic(id: tid) {
                 return found
@@ -2066,23 +2087,25 @@ public enum CognitionDetectors {
 
             if let parentID = resolvedTopic?.parentID,
                let parent = state.topicRegistry.topic(id: parentID) {
+                let canonical = Self.canonicalProject(for: parent, among: registeredProjects)
                 return ResolvedFocusBucket(
-                    key: "project:\(parent.id.uuidString)",
-                    title: parent.title,
+                    key: "project:\(canonical.id.uuidString)",
+                    title: canonical.title,
                     isProjectGroup: true,
                     leafTopicID: leafTopicID,
                     leafTitle: leafTitle,
-                    isLeafClosed: leafClosed || CognitionDetectors.isTopicClosed(parent)
+                    isLeafClosed: leafClosed || CognitionDetectors.isTopicClosed(canonical)
                 )
             }
             if let resolvedTopic, resolvedTopic.isProject {
+                let canonical = Self.canonicalProject(for: resolvedTopic, among: registeredProjects)
                 return ResolvedFocusBucket(
-                    key: "project:\(resolvedTopic.id.uuidString)",
-                    title: resolvedTopic.title,
+                    key: "project:\(canonical.id.uuidString)",
+                    title: canonical.title,
                     isProjectGroup: true,
                     leafTopicID: leafTopicID,
                     leafTitle: leafTitle,
-                    isLeafClosed: CognitionDetectors.isTopicClosed(resolvedTopic)
+                    isLeafClosed: CognitionDetectors.isTopicClosed(canonical)
                 )
             }
 
@@ -2093,7 +2116,14 @@ public enum CognitionDetectors {
                 let foldedName = name.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
                 return folded.hasPrefix(foldedName)
             }
-            if matchedProjects.count == 1, let project = matchedProjects.first {
+            let canonicalMatched = Array(Dictionary(
+                matchedProjects.map { p -> (UUID, Topic) in
+                    let c = Self.canonicalProject(for: p, among: registeredProjects)
+                    return (c.id, c)
+                },
+                uniquingKeysWith: { first, _ in first }
+            ).values)
+            if canonicalMatched.count == 1, let project = canonicalMatched.first {
                 return ResolvedFocusBucket(
                     key: "project:\(project.id.uuidString)",
                     title: project.title,
@@ -2106,6 +2136,20 @@ public enum CognitionDetectors {
 
             if let prefix = PeriodReviewFromDaily.leadingProjectPrefix(in: leafTitle)?.lowercased(),
                inferredProjectPrefixes.contains(prefix) {
+                if let matched = registeredProjects.first(where: {
+                    $0.title.trimmingCharacters(in: .whitespacesAndNewlines)
+                        .folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current) == prefix
+                }) {
+                    let canonical = Self.canonicalProject(for: matched, among: registeredProjects)
+                    return ResolvedFocusBucket(
+                        key: "project:\(canonical.id.uuidString)",
+                        title: canonical.title,
+                        isProjectGroup: true,
+                        leafTopicID: leafTopicID,
+                        leafTitle: leafTitle,
+                        isLeafClosed: leafClosed || CognitionDetectors.isTopicClosed(canonical)
+                    )
+                }
                 return ResolvedFocusBucket(
                     key: "project-prefix:\(prefix)",
                     title: prefixDisplayName[prefix] ?? prefix,
@@ -2147,6 +2191,15 @@ public enum CognitionDetectors {
                 isLeafClosed: leafClosed
             )
         }
+    }
+
+    private static func isTransientOneOffTaskTitle(_ title: String, isProjectGroup: Bool) -> Bool {
+        guard !isProjectGroup else { return false }
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return true }
+        let lowered = trimmed.lowercased()
+        let transientSuffixes = ["修复", "排查", "改版", "迁移", "清理", "补丁", "热修", "调试", "bugfix", "hotfix", "fix"]
+        return transientSuffixes.contains(where: { lowered.hasSuffix($0) })
     }
 
     private static func stripRedundantProjectPrefix(_ leafTitle: String, projectTitle: String) -> String {
@@ -2336,7 +2389,8 @@ public enum CognitionDetectors {
             return previous.topDistributions.filter { prevItem in
                 guard !prevItem.isCompleted,
                       !completedGroupKeys.contains(prevItem.key),
-                      !currentTopKeys.contains(prevItem.key) else {
+                      !currentTopKeys.contains(prevItem.key),
+                      !isTransientOneOffTaskTitle(prevItem.title, isProjectGroup: prevItem.isProjectGroup) else {
                     return false
                 }
                 let currCount = allEntryCounts[prevItem.key] ?? 0

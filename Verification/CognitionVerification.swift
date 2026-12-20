@@ -1466,6 +1466,50 @@ enum CognitionVerification {
         decoder.dateDecodingStrategy = .iso8601
         let decodedLegacy = try decoder.decode(CognitiveSnapshot.self, from: Data(legacyJSON.utf8))
         try expect(decodedLegacy.monthKey == "2026-11" && decodedLegacy.topDistributions.count == 1, "旧版月度快照 JSON 必须保持向后兼容解码")
+
+        // 8. Variant project rollup ("AlphaHub" + "alphahub 优化") and transient fix filtering from droppedFocuses
+        var mergeState = RecallState()
+        mergeState.cognition.settings.enabled = true
+        let projBase = Topic(title: "AlphaHub", isProject: true, createdAt: makeDay(55, from: now, calendar: cal))
+        let projVariant = Topic(title: "alphahub 优化", isProject: true, createdAt: makeDay(25, from: now, calendar: cal))
+        let topicVariantChild = Topic(title: "AlphaHub 主题维护交互", parentID: projVariant.id, createdAt: makeDay(10, from: now, calendar: cal))
+        let topicTransientFix = Topic(title: "桌面客户端切回刷新修复", createdAt: makeDay(45, from: now, calendar: cal))
+        mergeState.topicRegistry = TopicRegistry(topics: [projBase, projVariant, topicVariantChild, topicTransientFix])
+        var mergeDays: [Date: [(DailyMatterLedgerEntry, CaptureRecord)]] = [:]
+        func addMergeEntry(daysAgo: Int, topic: Topic, text: String) {
+            let day = makeDay(daysAgo, from: now, calendar: cal)
+            let cap = makeCapture(createdAt: day, text: text)
+            mergeState.captures.append(cap)
+            let entry = DailyMatterLedgerEntry(
+                topic: topic.title,
+                topicID: topic.id,
+                kind: .matter,
+                status: "progressed",
+                section: "progress",
+                title: text,
+                detail: text,
+                ownedByUser: true,
+                quotes: [DailyLedgerQuote(text: text, sourceIDs: [cap.id], speaker: "user")],
+                evidenceIDs: [cap.id],
+                occurredAt: day,
+                category: "work"
+            )
+            mergeDays[day, default: []].append((entry, cap))
+        }
+        for d in [45, 40, 35] { addMergeEntry(daysAgo: d, topic: topicTransientFix, text: "处理桌面客户端切回刷新修复 \(d)") }
+        for d in [15, 12] { addMergeEntry(daysAgo: d, topic: projBase, text: "推进 AlphaHub 主线 \(d)") }
+        for d in [9, 4] { addMergeEntry(daysAgo: d, topic: topicVariantChild, text: "优化 AlphaHub 主题维护交互 \(d)") }
+        for (day, pairs) in mergeDays.sorted(by: { $0.key < $1.key }) {
+            mergeState.dailySummaries.append(makeSummary(day: day, entries: pairs.map(\.0), captures: pairs.map(\.1)))
+        }
+        CognitionDetectors.updateMonthlySnapshots(in: &mergeState, now: now, calendar: cal)
+        guard let mergeDiff = CognitionDetectors.snapshotDiff(in: mergeState, now: now, calendar: cal) else {
+            throw Failure(errorDescription: "合并验证快照不应为 nil")
+        }
+        try expect(mergeDiff.shareDeltas.count == 1 && mergeDiff.shareDeltas[0].title == "AlphaHub" && mergeDiff.shareDeltas[0].entryCount == 4,
+                   "同前缀优化子项目应归并到主项目 AlphaHub，实际 \(mergeDiff.shareDeltas.map { "\($0.title):\($0.entryCount)" })")
+        try expect(!mergeDiff.current.droppedFocuses.contains("桌面客户端切回刷新修复"),
+                   "一次性修复类短词不应误报为较前 30 天降温")
     }
 
     private static func thinkingDigestAndDecisionReview() async throws {

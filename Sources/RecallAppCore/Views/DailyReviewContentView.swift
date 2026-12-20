@@ -361,7 +361,7 @@ private struct DailySummaryItemRow: View {
         VStack(alignment: .leading, spacing: 8) {
             // The status chip is pinned to the trailing edge so a long title wraps
             // underneath it instead of pushing it onto its own broken line.
-            HStack(alignment: .firstTextBaseline, spacing: 10) {
+            HStack(alignment: .center, spacing: 10) {
                 DailyItemTitleText(title: item.title, kind: item.knowledge?.kind, detail: item.detail)
                 Spacer(minLength: 8)
                 DailyItemMetadataBadge(status: item.knowledge?.status, kind: item.knowledge?.kind)
@@ -390,45 +390,49 @@ private struct DailySummaryItemRow: View {
                 }.buttonStyle(.bordered).controlSize(.small).font(.caption).padding(.top, 2)
                     .textSelection(.disabled).disabled(isCompletingAction)
             }
-            HStack(spacing: 10) {
-                if let topicName, !topicName.isEmpty {
-                    DailyTopicPillButton(name: topicName, fileID: topicFileID, onOpenTopic: onOpenTopic) {
-                        onInspectEvidence(DailyEvidenceInspection(
-                            title: item.title,
-                            quotes: item.knowledge?.quotes ?? [],
-                            sourceIDs: item.evidenceIDs,
-                            topic: DailyEvidenceTopic(name: topicName, detail: item.detail)
-                        ))
+            let hasFooterMeta = (topicName?.isEmpty == false) || liveSourceCount > 0
+            if hasFooterMeta || isHovered {
+                HStack(spacing: 10) {
+                    if let topicName, !topicName.isEmpty {
+                        DailyTopicPillButton(name: topicName, fileID: topicFileID, onOpenTopic: onOpenTopic) {
+                            onInspectEvidence(DailyEvidenceInspection(
+                                title: item.title,
+                                quotes: item.knowledge?.quotes ?? [],
+                                sourceIDs: item.evidenceIDs,
+                                topic: DailyEvidenceTopic(name: topicName, detail: item.detail)
+                            ))
+                        }
                     }
-                }
-                if liveSourceCount > 0 {
-                    Button {
-                        onInspectEvidence(DailyEvidenceInspection(
-                            title: item.title,
-                            quotes: item.knowledge?.quotes ?? [],
-                            sourceIDs: item.evidenceIDs
-                        ))
-                    } label: {
-                        Label(
-                            RecallLocalization.both("\(liveSourceCount) 条来源", "\(liveSourceCount) source\(liveSourceCount == 1 ? "" : "s")"),
-                            systemImage: "doc.text"
-                        )
-                        .foregroundStyle(RecallPalette.secondary)
+                    if liveSourceCount > 0 {
+                        Button {
+                            onInspectEvidence(DailyEvidenceInspection(
+                                title: item.title,
+                                quotes: item.knowledge?.quotes ?? [],
+                                sourceIDs: item.evidenceIDs
+                            ))
+                        } label: {
+                            Label(
+                                RecallLocalization.both("\(liveSourceCount) 条来源", "\(liveSourceCount) source\(liveSourceCount == 1 ? "" : "s")"),
+                                systemImage: "doc.text"
+                            )
+                            .foregroundStyle(RecallPalette.secondary)
+                        }
+                        .buttonStyle(.plain)
                     }
-                    .buttonStyle(.plain)
+                    if isHovered {
+                        Button(action: onFeedback) {
+                            Text(RecallLocalization.both("纠正", "Correct"))
+                                .foregroundStyle(RecallPalette.secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .transition(.opacity)
+                    }
+                    Spacer(minLength: 0)
                 }
-                Button(action: onFeedback) {
-                    Text(RecallLocalization.both("纠偏反馈", "Feedback"))
-                        .foregroundStyle(RecallPalette.secondary)
-                }
-                .buttonStyle(.plain)
-                .opacity(isHovered ? 1 : 0)
-                .allowsHitTesting(isHovered)
+                .font(RecallTypography.annotation)
+                .textSelection(.disabled)
                 .animation(.easeInOut(duration: 0.14), value: isHovered)
-                Spacer(minLength: 0)
             }
-            .font(RecallTypography.annotation)
-            .textSelection(.disabled)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .contentShape(Rectangle())

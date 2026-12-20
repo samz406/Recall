@@ -1232,6 +1232,11 @@ public struct CognitionState: Codable, Sendable {
         }
     }
 
+    public mutating func unsuppress(subjectKey: String) {
+        let hash = CognitionHash.sha256(subjectKey)
+        suppressedKeys.removeAll { $0 == hash }
+    }
+
     /// 删除源记录或应用被排除时，级联撤回依赖它的认知对象，不残留任何原文片段。
     public mutating func invalidateSources(_ sourceIDs: Set<UUID>) {
         guard !sourceIDs.isEmpty else { return }

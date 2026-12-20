@@ -56,7 +56,7 @@ struct ReviewWorkspaceView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .onAppear {
-            let shouldOpenWeekly = initialPeriod || model.weeklyReportToOpen != nil || model.reviewTopicToOpen != nil
+            let shouldOpenWeekly = initialPeriod || model.weeklyReportToOpen != nil || model.reviewTopicToOpen != nil || model.openWeeklyComposerRequested
             if period != shouldOpenWeekly {
                 period = shouldOpenWeekly
             }
@@ -65,6 +65,19 @@ struct ReviewWorkspaceView: View {
             } else if !shouldOpenWeekly && !hasMountedDaily {
                 hasMountedDaily = true
             }
+            if model.openWeeklyComposerRequested {
+                bridge.composing = true
+                bridge.weeklyActivationRevision &+= 1
+                model.openWeeklyComposerRequested = false
+            }
+        }
+        .onChange(of: model.openWeeklyComposerRequested) { _, requested in
+            guard requested else { return }
+            if !hasMountedWeekly { hasMountedWeekly = true }
+            if !period { period = true }
+            bridge.composing = true
+            bridge.weeklyActivationRevision &+= 1
+            model.openWeeklyComposerRequested = false
         }
         .task {
             // Pre-warm the sibling review pane on an idle main-runloop turn so even the very first

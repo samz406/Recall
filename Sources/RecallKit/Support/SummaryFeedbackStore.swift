@@ -54,10 +54,10 @@ extension FileMemoryStore {
         guard let i = state.summaryFeedback.firstIndex(where: {
             [.queued, .waiting, .retrying].contains($0.state) && ($0.retryAfter == nil || $0.retryAfter! <= now)
         }) else { return nil }
-        guard modelAvailable, state.privacy.cloudUseEnabled else {
+        guard modelAvailable, state.allowsModelTextProcessing else {
             if state.summaryFeedback[i].state != .waiting {
                 state.summaryFeedback[i].state = .waiting
-                state.summaryFeedback[i].message = "反馈已保存在本机；连接模型并允许文本使用后继续核对。"
+                state.summaryFeedback[i].message = "反馈已保存在本机；连接模型并启用后继续核对。"
                 do { try persist() } catch { state = before; throw error }
             }
             return nil
@@ -77,7 +77,7 @@ extension FileMemoryStore {
         return state.summaryFeedback[i]
     }
     public func validateSummaryFeedbackJob(_ job: SummaryFeedback, configuration: LLMConfiguration, privacy: PrivacySettings, extraSources: [UUID: String] = [:]) throws {
-        guard state.summaryFeedbackSettings.processingEnabled, state.privacy == privacy, state.privacy.cloudUseEnabled,
+        guard state.summaryFeedbackSettings.processingEnabled, state.privacy == privacy, state.allowsModelTextProcessing,
               state.llmConfiguration == configuration,
               let current = state.summaryFeedback.first(where: { $0.id == job.id }), current.state == .processing, current.lease == job.lease,
               current.processingRevision == SummaryFeedbackLearning.revision(in: state),
@@ -256,8 +256,8 @@ extension FileMemoryStore {
         guard let i = state.summaryFeedback.firstIndex(where: { $0.id == job.id && $0.lease == job.lease && $0.state == .processing }) else { return }
         let before = state
         state.summaryFeedback[i].lease = nil; state.summaryFeedback[i].updatedAt = now
-        if !state.summaryFeedbackSettings.processingEnabled || !state.privacy.cloudUseEnabled {
-            state.summaryFeedback[i].state = state.privacy.cloudUseEnabled ? .queued : .waiting
+        if !state.summaryFeedbackSettings.processingEnabled || !state.allowsModelTextProcessing {
+            state.summaryFeedback[i].state = state.allowsModelTextProcessing ? .queued : .waiting
             state.summaryFeedback[i].message = "处理已暂停；保留反馈，恢复设置后继续。"
         } else if changed {
             state.summaryFeedback[i].state = .needsDetail; state.summaryFeedback[i].message = SummaryFeedbackError.changed.localizedDescription

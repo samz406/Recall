@@ -175,11 +175,14 @@ func runSummarize(_ store: FileMemoryStore?, _ storage: RecallStorage, preview: 
         say("日期：" + ordered.map { f.string(from: $0) + ($0 == today ? "(今天,未结束)" : "") + "·\(counts[$0] ?? 0)条" }.joined(separator: "  "))
     }
     let provider = state.llmConfiguration.provider
-    say("模型：\(provider == .localOnly ? "未配置（仅本地）" : state.llmConfiguration.model)；允许发送脱敏文本：\(state.privacy.cloudUseEnabled ? "是" : "否")；密钥：\(!state.llmConfiguration.hasCredential ? "未配置" : "已配置（不显示）")。")
+    let modeStatus = state.llmConfiguration.isLocalEndpoint
+        ? "本机模型：\(state.privacy.localModelEnabled ? "已启用（不出本机）" : "已暂停")"
+        : "允许发送脱敏文本：\(state.privacy.cloudUseEnabled ? "是" : "否")"
+    say("模型：\(provider == .localOnly ? "未配置（仅本地）" : state.llmConfiguration.model)；\(modeStatus)；密钥：\(!state.llmConfiguration.hasCredential ? "未配置" : "已配置（不显示）")。")
     guard options.apply else { say("预览结束：未调用模型、未改动数据。加 --apply 执行（每天一次模型调用）。"); return }
     guard let store else { throw WorkflowError.invalid }
-    guard state.privacy.cloudUseEnabled, provider != .localOnly, state.llmConfiguration.hasCredential else {
-        say("无法执行：这个数据目录里没有可用的模型配置，或未允许发送脱敏文本。请先在那台电脑的应用里配置模型并开启云端使用。"); exit(1)
+    guard state.isModelReady else {
+        say("无法执行：这个数据目录里没有可用的模型配置，或模型权限未启用。请先在应用中连接本机模型或配置云端模型。"); exit(1)
     }
     guard !ordered.isEmpty else { say("没有需要处理的日期。"); return }
     guard confirm("将向 \(state.llmConfiguration.baseURLString) 发送 \(ordered.count) 天的脱敏文本。继续？") else { say("已取消。"); return }

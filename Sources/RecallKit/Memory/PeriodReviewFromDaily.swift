@@ -193,7 +193,7 @@ public struct PeriodReviewFromDaily: Sendable {
     /// Items of structured daily reviews inside the period, optionally limited to some topics.
     public func prepare(in state: RecallState, period: ReviewPeriod, topicKeys: Set<String>? = nil,
                         includeReferences: Bool = true, template: ReviewTemplate? = nil, scope: ReviewScope = ReviewScope()) throws -> Prepared {
-        guard state.privacy.cloudUseEnabled, period.isValid || topicKeys != nil else { throw ModelReviewError.unavailable }
+        guard state.allowsModelTextProcessing, period.isValid || topicKeys != nil else { throw ModelReviewError.unavailable }
         // Date/topic selection is explicit user scope. Business categories are model decisions:
         // historical labels, cross-day votes and keyword guesses never remove a daily item here.
         let allEntries = DailyKnowledgeEngine().entries(in: state, includingHighlights: true)
