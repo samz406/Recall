@@ -503,12 +503,13 @@ public enum LocalBriefing {
                 let key = canonicalKey(topicID: topicID, topicName: topic, fallbackTitle: title)
                 guard owned && isMatter else { return }
                 let text = title + " " + detail
-                let isWaiting = status == "waiting"
-                let stage = classify(status, text)
+                let resolvedStatus = effectiveStatus(rawStatus: status, text: text, isManualNote: false)
+                let isWaiting = resolvedStatus == "waiting"
+                let stage = classify(resolvedStatus, text)
                 let delegated = assistantRequest(title) || assistantRequest(detail)
                 let machine = evidence.compactMap { usableByID[$0] }.allSatisfy(aiConversation)
                 if isWaiting && (delegated || (machine && stage == .waiting)) { return }
-                if status == "pending" && machine && stage == .pending && section?.canonical != .actions &&
+                if resolvedStatus == "pending" && machine && stage == .pending && section?.canonical != .actions &&
                     text.range(of: "请求|询问|请教|提问|帮忙|请你|让助手", options: .regularExpression) != nil { return }
                 if isWaiting && stage == .running {
                     guard evidence.contains(where: { id in
@@ -516,11 +517,11 @@ public enum LocalBriefing {
                         return classify("waiting", r.ocrText) == .running
                     }) else { return }
                 }
-                if delegated && status == "pending" { return }
+                if delegated && resolvedStatus == "pending" { return }
                 if isWaiting && stage == .waiting && text.range(of: "构建|部署任务|流水线|自动任务|编译|后台任务|CI 任务", options: .regularExpression) != nil { return }
                 let terminal = text.range(of: "决定暂缓|暂缓开发|暂不继续处理|手动标记完成|不再跟进|已搁置|决定取消该事项", options: .regularExpression) != nil
-                let isOpen = !terminal && (["pending", "blocked", "inProgress", "progressed"].contains(status) ||
-                    (status == "unknown" && stage == .unconfirmed))
+                let isOpen = !terminal && (["pending", "blocked", "inProgress", "progressed"].contains(resolvedStatus) ||
+                    (resolvedStatus == "unknown" && stage == .unconfirmed))
                 let explicitNext: String? = if section?.canonical == .actions && isOpen && stage != .unconfirmed && stage != .local {
                     title.trimmingCharacters(in: .whitespacesAndNewlines)
                 } else {
@@ -531,7 +532,7 @@ public enum LocalBriefing {
                     key: key,
                     title: title,
                     detail: detail,
-                    status: status,
+                    status: resolvedStatus,
                     owned: owned && isMatter,
                     open: isOpen,
                     waiting: isWaiting && !terminal,
@@ -650,11 +651,25 @@ public enum LocalBriefing {
                 return left.title < right.title
             }
             let newest = ordered.last
+            let latestManualCompletion = ordered.last(where: { $0.isManualNote && $0.status == "completed" })
+            let isManuallyReopened = registry.resolvedTopic(id: topic, fallbackTitle: newest?.topic)?.manualLifecycle == .active
+            let activeOrdered: [Mention]
+            if let manualDone = latestManualCompletion, !isManuallyReopened {
+                // An explicit user "做完了" note closes all earlier slices under the same topic,
+                // even when an earlier day had multiple same-day branches. Later open entries still show.
+                activeOrdered = ordered.filter { mention in
+                    if mention.recordedAt > manualDone.recordedAt { return true }
+                    if mention.recordedAt == manualDone.recordedAt && mention.isManualNote && mention.status == "completed" { return true }
+                    return false
+                }
+            } else {
+                activeOrdered = ordered
+            }
             let pinnedOlderStep = newest.map { newest in
-                !newest.userLeftNextStep && events.contains { $0.userLeftNextStep && $0.open && $0.feature != newest.feature }
+                !newest.userLeftNextStep && activeOrdered.contains { $0.userLeftNextStep && $0.open && $0.feature != newest.feature }
             } ?? false
             let split = sameDayBranches || pinnedOlderStep
-            for mention in ordered {
+            for mention in activeOrdered {
                 let identity = split ? topic + "|" + mention.feature : topic
                 latest[identity] = mention
             }
@@ -685,10 +700,17 @@ public enum LocalBriefing {
         let completedTopicIDs = Set(state.matterCorrections.compactMap { $0.isTopicCompletion ? $0.topicID.map { state.canonicalTopicID($0) } : nil })
         func isClosed(_ mention: Mention, matched: MatterFile?) -> Bool {
             if let matched {
-                if latest[mention.key] != nil, matched.latest.status == .completed,
+                let reg = registry.resolvedTopic(for: matched)
+                let regLifecycle = reg?.manualLifecycle
+                if matched.latest.status == .completed,
                    matched.latest.date > mention.recordedAt,
-                   Set(matched.latest.evidenceIDs).isSuperset(of: mention.evidence) { return true }
-                if let reg = registry.resolvedTopic(for: matched),
+                   regLifecycle != .active {
+                    let isManualDone = matched.latest.evidenceIDs.contains { usableByID[$0]?.manualMatter?.status == .completed }
+                    if isManualDone || (latest[mention.key] != nil && Set(matched.latest.evidenceIDs).isSuperset(of: mention.evidence)) {
+                        return true
+                    }
+                }
+                if let reg,
                    let manual = reg.manualLifecycle,
                    [.done, .dormant, .archived].contains(manual) {
                     if manual == .dormant,
@@ -739,12 +761,12 @@ public enum LocalBriefing {
                 if lhs.mention.day != rhs.mention.day { return lhs.mention.day > rhs.mention.day }
                 return lhs.mention.recordedAt > rhs.mention.recordedAt
             }
-        let openItems: [ResumeItem] = openCandidates.map { entry in
+        let openItems: [ResumeItem] = openCandidates.compactMap { entry in
                 let mention = entry.mention
                 let matched = entry.matched
-                let rank = entry.rank
-                let status = statusLabel(mention.status)
-                let episodeStatus: WorkEpisodeStatus = switch mention.status {
+                var rank = entry.rank
+                var effectiveStatusString = mention.status
+                var episodeStatus: WorkEpisodeStatus = switch mention.status {
                 case "blocked": .blocked
                 case "pending": .pending
                 default: .progressed
@@ -769,7 +791,7 @@ public enum LocalBriefing {
                     id: "matter-" + mention.key + "|" + mention.feature,
                     kind: .openMatter,
                     title: mention.title,
-                    detail: first.isEmpty ? status : status + " · " + first,
+                    detail: first.isEmpty ? statusLabel(effectiveStatusString) : statusLabel(effectiveStatusString) + " · " + first,
                     destination: destination,
                     date: mention.day,
                     status: episodeStatus,
@@ -784,9 +806,21 @@ public enum LocalBriefing {
                     referenceToken: extractReferenceToken(from: mention.title + " " + mention.detail),
                     priorityRank: rank
                 )
-                item.stage = classify(mention.status, mention.title + " " + mention.detail)
+                let decision = state.todayDecisions[item.decisionKey]
+                if let replacement = decision?.supersededBy, usableIDs.contains(replacement) {
+                    return nil
+                }
+                if decision?.unblockedAt != nil && episodeStatus == .blocked {
+                    episodeStatus = .progressed
+                    effectiveStatusString = "progressed"
+                    rank = userNext ? 0 : 4
+                    item.status = episodeStatus
+                    item.priorityRank = rank
+                    item.detail = first.isEmpty ? statusLabel(effectiveStatusString) : statusLabel(effectiveStatusString) + " · " + first
+                }
+                item.stage = classify(effectiveStatusString, mention.title + " " + mention.detail)
                 item.category = mention.category
-                return ranking.scored(item, decision: state.todayDecisions[item.decisionKey])
+                return ranking.scored(item, decision: decision)
             }
 
         let waitingItems: [ResumeItem] = latest.values

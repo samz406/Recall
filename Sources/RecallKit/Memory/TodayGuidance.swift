@@ -10,7 +10,7 @@ extension LocalBriefing {
         case blocked, validation, development, local, unconfirmed, pending, ongoing, waiting, condition, running
         public var title: String {
             switch self {
-            case .blocked: RecallLocalization.both("受阻", "Blocked")
+            case .blocked: RecallLocalization.both("卡住了", "Blocked")
             case .validation: RecallLocalization.both("待验收", "Verify")
             case .development: RecallLocalization.both("待开发", "To build")
             case .local: RecallLocalization.both("本地提交", "Committed locally")
@@ -31,7 +31,7 @@ extension LocalBriefing {
         public var sources: [UUID]
     }
 
-    static func shortText(_ text: String) -> String {
+    public static func shortText(_ text: String) -> String {
         let cleaned = text.replacingOccurrences(of: #"(?i)(?:commit\s*)?\b(?=[a-f0-9]*[0-9])(?=[a-f0-9]*[a-f])[a-f0-9]{7,40}\b"#,
                                                  with: "", options: .regularExpression)
             .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
@@ -48,6 +48,28 @@ extension LocalBriefing {
         text.range(of: #"(?i)(?:向|让|问|请|等|等待|交给|ask |wait for )\s*(?:AI|助手|ChatGPT|Claude|Gemini|Grok|Codex|Orca|DeepSeek|Copilot)|(?:相关问题|相关事项)$|^(?:请你|帮我|麻烦你)(?:分析|修改|翻译|生成|看看)"#, options: .regularExpression) != nil
     }
 
+    private static let genuineBlockerPattern = #"阻塞|阻碍|受阻|卡住|卡在|失败|报错|异常|超时|拒绝|无法|不能|不可用|不支持|无权限|权限不足|缺少|缺失|依赖未|冲突|崩溃|挂了|断开|未通过|不通过|打回|拦截|\b(?:403|404|500|502|503|504)\b|command not found|permission denied|\berror\b|\bfail(?:ed|ure)?\b|\bblocked\b|\btimeout\b|\bdenied\b"#
+
+    private static let nonBlockerPendingPattern = #"尚未出现实现结果|尚未实现|尚未进入.{0,8}开发|尚未开始|待开发|弹出确认提示|等待确认是否继续"#
+
+    private static let nonBlockerProgressPattern = #"进入研究阶段|调研中|研究中|排查中|分析中|讨论中|方案阶段|未核实|待核实|待验收|待验证|待确认|结果未确认|尚未确认|未见(?:完成|实现)?结果"#
+
+    /// Tightens AI-assigned "blocked" statuses so research, unverified results, unstarted work, or routine
+    /// confirmation prompts do not trigger red "卡住了" alarms. Explicit user-authored manual notes are always respected.
+    public static func effectiveStatus(rawStatus: String, text: String, isManualNote: Bool) -> String {
+        guard rawStatus == "blocked", !isManualNote else { return rawStatus }
+        if text.range(of: genuineBlockerPattern, options: [.regularExpression, .caseInsensitive]) != nil {
+            return "blocked"
+        }
+        if text.range(of: nonBlockerPendingPattern, options: .regularExpression) != nil {
+            return "pending"
+        }
+        if text.range(of: nonBlockerProgressPattern, options: .regularExpression) != nil {
+            return "progressed"
+        }
+        return "blocked"
+    }
+
     static func classify(_ status: String, _ text: String) -> Stage {
         if status == "blocked" { return .blocked }
         if status == "waiting" {
@@ -55,7 +77,7 @@ extension LocalBriefing {
             if text.range(of: "权限|授权|依赖|凭证|外部条件|审批", options: .regularExpression) != nil { return .condition }
             return .waiting
         }
-        if text.range(of: "待验收|待实测|仍需验收|待核对原型|待上线验证|尚待线上验证|待浏览器验证|仍需实际听感|待验证", options: .regularExpression) != nil { return .validation }
+        if text.range(of: "待验收|待实测|仍需验收|待核对原型|待上线验证|尚待线上验证|待浏览器验证|仍需实际听感|待验证|未核实|待核实", options: .regularExpression) != nil { return .validation }
         if text.range(of: "已本地提交|已在本地提交|已形成本地提交|本地已提交|本地提交完成", options: .regularExpression) != nil,
            text.range(of: "已推送|已合并|已上线", options: .regularExpression) == nil { return .local }
         if text.range(of: "结果未确认|尚未确认|未见完成记录|未单独确认|缺少.{0,6}回执|没有后续.{0,6}回执|尚无回执|不确定是否|尚无明确", options: .regularExpression) != nil { return .unconfirmed }

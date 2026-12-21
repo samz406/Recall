@@ -432,6 +432,8 @@ public struct DailyKnowledgeEngine: Sendable {
     /// Long-term personal context, principles and people/terminology stated by the user.
     /// Business/implementation rules belonging to a specific ticket stay in `matterFiles` and are excluded here.
     public func personalClaims(in state: RecallState, now: Date = .now) -> [MemoryClaim] {
+        let safe = state.correctedForAnalysis()
+        let sourcesByID = Dictionary(uniqueKeysWithValues: safe.captures.map { ($0.id, $0) })
         let kinds: [DailyItemKind: MemoryClaimKind] = [.preference: .preference, .agreement: .constraint, .person: .person]
         let grouped = Dictionary(grouping: entries(in: state).filter { entry in
             guard kinds[entry.knowledge.kind] != nil, entry.knowledge.ownedByUser else { return false }
@@ -450,7 +452,8 @@ public struct DailyKnowledgeEngine: Sendable {
             let evidence = entries.flatMap { entry in
                 entry.sources.map { id in
                     MemoryEvidence(captureID: id, fragment: 0, quote: entry.knowledge.quotes.first ?? entry.item.title,
-                        speaker: "每日回顾（本人表述）", sourceVersion: WeeklyReviewEngine.sourceVersion(id: id, state: state) ?? "",
+                        speaker: "每日回顾（本人表述）",
+                        sourceVersion: sourcesByID[id].map { MemoryKnowledgeEngine.version(of: $0, corrections: state.matterCorrections) } ?? "",
                         recordedAt: entry.summary.day, eventAt: nil, sourceApp: nil, sourceBundle: nil)
                 }
             }

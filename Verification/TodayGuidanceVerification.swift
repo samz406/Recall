@@ -120,6 +120,7 @@ enum TodayGuidanceVerification {
         try check(!overview(await reopened.snapshot(), now).brief.setAside.contains { $0.id == recording.id }, "删除来源后仍有暂放条目")
         try await commitments(now: now)
         try await overviewImprovements(now: now, calendar: calendar)
+        try await todayInteractionAndBlockerTightening(now: now, calendar: calendar)
         print("PASS: Today guidance, independent status, evidence, goals, local choices, archive reopen, time windows and commitment attribution")
     }
 
@@ -279,5 +280,128 @@ enum TodayGuidanceVerification {
         try check(LocalBriefing.commitments(in: state, now: now).map(\.counterpart) == ["B"], "跨会话串项或错误承诺归属")
         try chat("A", "Chat", seconds: -5)
         try check(LocalBriefing.commitments(in: state, now: now).map(\.counterpart) == ["A", "B"], "历史结案覆盖新承诺")
+    }
+
+    /// Verifies tightened AI blocker gate, manual completion closing same-day multi-branch topics,
+    /// reversible one-click unblock, and inline progress superseding without duplicates. Synthetic data only.
+    private static func todayInteractionAndBlockerTightening(now: Date, calendar: Calendar) async throws {
+        func day(_ n: Int) -> Date { calendar.date(byAdding: .day, value: n, to: now)! }
+        var state = RecallState()
+        let cleanup = Topic(title: "磁盘清理合成主题", isProject: true)
+        let research = Topic(title: "代理通信研究主题", isProject: true)
+        let verify = Topic(title: "短信推送优化主题", isProject: true)
+        let unstarted = Topic(title: "日志同步需求主题", isProject: true)
+        let realBlock = Topic(title: "发布运价校验主题", isProject: true)
+        state.topicRegistry = TopicRegistry(topics: [cleanup, research, verify, unstarted, realBlock])
+
+        @discardableResult
+        func row(_ topic: Topic, _ title: String, _ detail: String, _ status: String, _ date: Date) -> CaptureRecord {
+            let source = CaptureRecord(eventTemplate: .workCheckpoint, createdAt: date, sourceAppName: "Editor",
+                contentHash: UUID().uuidString, ocrText: detail, textOrigin: .userInput)
+            state.captures.append(source)
+            var info = DailyItemKnowledge(topic: topic.title, kind: .matter, status: status, ownedByUser: true, quotes: [detail])
+            info.topicID = topic.id
+            let item = DailySummaryItem(section: .progress, title: title, detail: detail, evidenceIDs: [source.id], knowledge: info)
+            if let i = state.dailySummaries.firstIndex(where: { calendar.isDate($0.day, inSameDayAs: date) }) {
+                state.dailySummaries[i].items.append(item)
+                state.dailySummaries[i].sourceCaptureIDs.append(source.id)
+            } else {
+                state.dailySummaries.append(DailySummary(day: calendar.startOfDay(for: date), content: detail,
+                    sourceCaptureIDs: [source.id], todos: [], generationKind: .cloud, items: [item]))
+            }
+            return source
+        }
+
+        // Same-day multi-branch topic: one real failure blocker + one unrelated sub-item on the same day.
+        row(cleanup, "目录删除失败", "执行目录清理失败，权限不足导致无法删除。", "blocked", day(-2))
+        row(cleanup, "旧配置核对", "旧配置目录正在整理中。", "progressed", day(-2))
+        // False-positive AI "blocked" items that must be downgraded calmly.
+        row(research, "代理通信机制研究", "代理通信机制进入研究阶段。", "blocked", day(-2))
+        row(verify, "推送结果核实", "改造通过测试但推送结果未核实。", "blocked", day(-2))
+        row(unstarted, "操作日志需求", "操作日志需求尚未出现实现结果。", "blocked", day(-2))
+        row(Topic(title: "交互提示主题"), "确认提示", "执行删除时终端因文件数较多弹出确认提示。", "blocked", day(-2))
+        // Genuine external failure blocker that must remain blocked.
+        row(realBlock, "发布运价校验", "改期受历史运价匹配失败阻塞。", "blocked", day(-2))
+
+        func overview(_ value: RecallState) -> LocalBriefing.TodayOverviewData {
+            LocalBriefing.todayOverviewData(in: value, matters: [], now: now, calendar: calendar)
+        }
+
+        let initial = overview(state)
+        let blockedTopics = Set(initial.brief.actionItems.filter { $0.status == .blocked }.compactMap(\.topicTitle))
+        try check(blockedTopics == ["磁盘清理合成主题", "发布运价校验主题"],
+                  "AI 误标受阻未收紧或误伤真实阻塞，实际受阻：\(blockedTopics)")
+        let verifyItem = initial.brief.actionItems.first { $0.topicTitle == "短信推送优化主题" }
+        try check(verifyItem?.stage == .validation && verifyItem?.status != .blocked,
+                  "未核实事项应归为待验收而非卡住了")
+
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let storage = try RecallStorage(rootURL: root)
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        try encoder.encode(state).write(to: storage.stateURL)
+        let store = try FileMemoryStore(storage: storage, deferMaintenance: true, credentials: InMemoryCredentialStore())
+
+        // 1. One-click unblock on a multi-branch blocked item immediately removes blocked state & is reversible.
+        guard let blockedCleanup = overview(await store.snapshot()).brief.actionItems.first(where: {
+            $0.topicTitle == "磁盘清理合成主题" && $0.status == .blocked
+        }) else {
+            throw Failure(errorDescription: "缺少多分支受阻测试项")
+        }
+        try await store.updateToday(blockedCleanup, choice: .unblock, now: now, calendar: calendar)
+        let afterUnblock = overview(await store.snapshot())
+        let unblockedItem = afterUnblock.brief.actionItems.first { $0.id == blockedCleanup.id }
+        try check(unblockedItem != nil && unblockedItem?.status == .progressed && unblockedItem?.stage != .blocked,
+                  "一键解除阻碍后卡片仍保持受阻状态")
+        // Survives archive reopen and reverses cleanly.
+        let reopened = try FileMemoryStore(storage: storage, deferMaintenance: true, credentials: InMemoryCredentialStore())
+        let afterReopen = overview(await reopened.snapshot()).brief.actionItems.first { $0.id == blockedCleanup.id }
+        try check(afterReopen?.status == .progressed, "解除阻碍状态重启后丢失")
+        try await reopened.updateToday(blockedCleanup, choice: .restoreBlocker, now: now, calendar: calendar)
+        let afterUndoUnblock = overview(await reopened.snapshot()).brief.actionItems.first { $0.id == blockedCleanup.id }
+        try check(afterUndoUnblock?.status == .blocked, "撤销解除阻碍后未恢复受阻状态")
+
+        // 2. Inline progress update supersedes the old multi-branch card without duplicating or harming sibling branch,
+        //    and deleting the manual note restores the original card.
+        let progressRecord = try await reopened.addManualMatter(
+            ManualMatterNote(title: "磁盘清理合成主题", detail: "已解决权限并删完大目录，下一步检查残留。", status: .progressed, eventAt: now),
+            now: now
+        )
+        try await reopened.supersedeToday(blockedCleanup, by: progressRecord.id, now: now)
+        let afterInline = overview(await reopened.snapshot()).brief.actionItems.filter { $0.topicTitle == "磁盘清理合成主题" }
+        try check(!afterInline.contains { $0.id == blockedCleanup.id }, "原地更新进展后旧受阻子项仍重复出现")
+        try check(afterInline.contains { $0.fullDetail.contains("下一步检查残留") } && afterInline.contains { $0.title.contains("旧配置核对") },
+                  "原地更新进展未展示新进展或误伤同日另一子项")
+        _ = try await reopened.deleteCapture(id: progressRecord.id)
+        let afterDeleteNote = overview(await reopened.snapshot()).brief.actionItems.filter { $0.topicTitle == "磁盘清理合成主题" }
+        try check(afterDeleteNote.contains { $0.id == blockedCleanup.id }, "删除原地进展记录后旧卡片未自动恢复")
+
+        // 3. Explicit manual "做完了" note closes all earlier slices under a same-day multi-branch topic,
+        //    and deleting that completion note restores them.
+        let doneRecord = try await reopened.addManualMatter(
+            ManualMatterNote(title: "磁盘清理合成主题", detail: "已完成。", status: .completed, eventAt: now),
+            now: now
+        )
+        let afterManualDone = overview(await reopened.snapshot()).brief.actionItems.filter { $0.topicTitle == "磁盘清理合成主题" }
+        try check(afterManualDone.isEmpty, "手动记下“做完了”后，同主题多分支旧卡片仍残留在今天概览")
+        _ = try await reopened.deleteCapture(id: doneRecord.id)
+        let afterDeleteDone = overview(await reopened.snapshot()).brief.actionItems.filter { $0.topicTitle == "磁盘清理合成主题" }
+        try check(afterDeleteDone.count == 2, "删除手动完成记录后，原主题未完成项未恢复")
+
+        // 4. User-authored manual "卡住了" note is always respected regardless of text phrasing.
+        _ = try await reopened.addManualMatter(
+            ManualMatterNote(title: "手工卡住主题", detail: "方案讨论中先记一下", status: .blocked, eventAt: now),
+            now: now
+        )
+        let manualBlocked = overview(await reopened.snapshot()).brief.actionItems.first { $0.topicTitle == "手工卡住主题" }
+        try check(manualBlocked?.status == .blocked, "用户手动标记的卡住了被错误降级")
+
+        // 5. Concise headline strips deep filesystem container paths, filler prefixes, and long clauses cleanly.
+        let pathHeadline = LocalBriefing.conciseHeadline("目前进入 WPS Office 的 Group Containers/UBF8T346G9.Office/SolutionPackages 后执行目录删除，终端弹出确认提示")
+        try check(!pathHeadline.contains("Group Containers/") && pathHeadline.contains("SolutionPackages") && pathHeadline.count <= 37,
+                  "精炼标题未压缩冗长路径或超长截断异常：\(pathHeadline)")
+        let urlHeadline = LocalBriefing.conciseHeadline("核对 https://example.com/a/b/c 验收页")
+        try check(urlHeadline.contains("https://example.com/a/b/c"), "精炼标题误截断了 URL：\(urlHeadline)")
     }
 }

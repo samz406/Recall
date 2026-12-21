@@ -254,7 +254,9 @@ public enum AboutMeStatementNormalizer {
 
     /// Strips leading conversational filler ("所以，", "然后，") and trailing broken punctuation (",", "，").
     public static func cleanUserStatement(_ raw: String) -> String {
-        var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        var text = raw
+            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return "" }
         while let range = text.range(
             of: #"^(?:所以说|所以|因此|然后|另外|还有|而且|总之|反正|就是说|也就是说|顺便说下|那)[，,、：:\s]+"#,
@@ -262,6 +264,14 @@ public enum AboutMeStatementNormalizer {
         ) {
             let candidate = String(text[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
             guard candidate.count >= 4 else { break }
+            text = candidate
+        }
+        while let range = text.range(
+            of: #"^(?:补充一下|补充下|记一下|顺便提下)[，,、：:\s]+"#,
+            options: .regularExpression
+        ) {
+            let candidate = String(text[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard candidate.count >= 6 else { break }
             text = candidate
         }
         while let last = text.last, ["，", ",", "；", ";", "、"].contains(String(last)) {
@@ -448,6 +458,125 @@ public enum AboutMeStatementNormalizer {
         return prev[b.count]
     }
 
+    /// Identifies durable cross-task environment or prerequisite gotchas phrased with an explicit causal failure consequence.
+    public static func isEnvironmentCausalGotcha(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        let patterns = [
+            #"has to be running.*(?:or|otherwise).*(?:fail|error|timeout)"#,
+            #"must be (?:running|enabled|configured).*(?:or|otherwise)"#,
+            #"(?:必须|一定得|需要先).{2,30}(?:否则|不然|要不然).{2,30}(?:失败|报错|超时|不可用|无法)"#
+        ]
+        return patterns.contains {
+            trimmed.range(of: $0, options: [.regularExpression, .caseInsensitive]) != nil
+        }
+    }
+
+    /// Detects one-off ticket progress, code identifiers, branch names, status enums, or colloquial CR fragments
+    /// that should never enter long-term "About Me" memory.
+    public static func containsTransientOrTicketImplementationNoise(
+        _ raw: String,
+        topic: String? = nil,
+        allowLexiconDefinition: Bool = false
+    ) -> Bool {
+        if let topic {
+            let trimmedTopic = topic.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmedTopic.range(of: #"^\s*\[?#?\d{4,}"#, options: .regularExpression) != nil
+                || trimmedTopic.range(of: #"(?<!\d)\d{5,}(?!\d)"#, options: .regularExpression) != nil {
+                return true
+            }
+        }
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return false }
+
+        if text.range(of: #"(?<!\d)\d{5,}(?!\d)"#, options: .regularExpression) != nil {
+            return true
+        }
+        if text.range(of: #"(?:工单|需求|缺陷|单号|bug|issue|pr|mr)\s*[#：:]?\s*\d{3,}"#, options: [.regularExpression, .caseInsensitive]) != nil {
+            return true
+        }
+
+        let transientProgressMarkers = [
+            "已开发完", "开发完成", "代码已提交", "已提交到", "已合入", "已合并到",
+            "已提测", "已上线", "已发布", "联调通过", "已修复完"
+        ]
+        if transientProgressMarkers.contains(where: text.contains) {
+            return true
+        }
+
+        if text.range(
+            of: #"(?:^|[。；;！!？?\s])(?:区分下|区分一下|改一下|改下|调一下|调下|看下|看一下|注意下|不要顺手|别顺手)(?:[。，,：:\s]|把)"#,
+            options: .regularExpression
+        ) != nil {
+            return true
+        }
+        if text.contains("不要换在一起") || text.contains("别换在一起") {
+            return true
+        }
+
+        if !allowLexiconDefinition {
+            if text.range(
+                of: #"(?<![A-Za-z0-9])(?:dev|feat|fix|hotfix|bugfix|release)[/_-][A-Za-z0-9_-]{2,}"#,
+                options: [.regularExpression, .caseInsensitive]
+            ) != nil {
+                return true
+            }
+            if text.range(
+                of: #"(?<![A-Za-z0-9])[a-z]{2,}_[a-z0-9_]{2,}(?![A-Za-z0-9])"#,
+                options: .regularExpression
+            ) != nil {
+                return true
+            }
+            if text.range(
+                of: #"(?<![A-Za-z0-9])[a-z]{2,}[A-Z][A-Za-z0-9]+(?![A-Za-z0-9])"#,
+                options: .regularExpression
+            ) != nil {
+                return true
+            }
+            if text.range(
+                of: #"[（(]\s*(?:UNKNOWN|NULL|NIL|ERROR|FAIL|FAILED|SUCCESS|TIMEOUT)\s*[）)]"#,
+                options: .regularExpression
+            ) != nil {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Strict admission gate for reusable principles / environment gotchas entering "About Me".
+    public static func qualifiesAsReusablePrinciple(_ raw: String, topic: String? = nil) -> Bool {
+        let cleaned = cleanUserStatement(raw)
+        guard (8...180).contains(cleaned.count),
+              validationFailureReason(for: cleaned) == nil else {
+            return false
+        }
+        if containsTransientOrTicketImplementationNoise(cleaned, topic: topic, allowLexiconDefinition: false) {
+            return false
+        }
+        if isEnvironmentCausalGotcha(cleaned) {
+            return true
+        }
+        let implementationMarkers = [
+            "失效时间", "设置为空", "设置为null", "设为null", "操作日志", "定时任务", "接口", "字段",
+            "弹框", "弹窗", "生单", "表结构", "状态码", "返回值", "入参", "出参", "数据库", "索引",
+            "重试次数", "幂等", "鉴权", "报错", "回调", "新建 pnr", "新建pnr", "补出票", "补单", "订单停在"
+        ]
+        let durablePrincipleCues = [
+            "我的原则", "个人原则", "原则是", "铁律是", "红线是", "踩坑经验", "跨项目", "所有项目",
+            "以后都", "今后都", "以后不要", "今后不要", "一律按", "一律不",
+            "回答时", "整理回顾", "周报", "总结时", "希望 recall"
+        ]
+        let lower = cleaned.lowercased()
+        guard durablePrincipleCues.contains(where: lower.contains) else {
+            return false
+        }
+        let hasImplMarker = implementationMarkers.contains(where: lower.contains)
+        if hasImplMarker && !["跨项目", "所有项目", "我的原则", "原则是", "铁律是", "回答", "回顾", "总结", "希望 recall"].contains(where: lower.contains) {
+            return false
+        }
+        return true
+    }
+
     /// Filters out ticket-specific business logic / code implementation rules (e.g. "定时任务不需要操作日志",
     /// "生效后把失效时间设置为空…") from being promoted into global "About Me" personal principles.
     public static func qualifiesAsPersonalBackground(
@@ -459,6 +588,10 @@ public enum AboutMeStatementNormalizer {
     ) -> Bool {
         let cleanedTitle = cleanUserStatement(title)
         guard (4...180).contains(cleanedTitle.count) else { return false }
+        let isLexiconOrPerson = kind == .person || AboutMeCategoryFilter.isLexiconText(cleanedTitle)
+        if containsTransientOrTicketImplementationNoise(cleanedTitle, topic: topic, allowLexiconDefinition: isLexiconOrPerson) {
+            return false
+        }
         let combined = ([cleanedTitle, detail] + quotes).joined(separator: " ")
 
         if kind == .person {

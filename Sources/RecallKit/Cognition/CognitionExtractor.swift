@@ -8,7 +8,7 @@ public enum CognitionExtractor {
     public static func ledgerVersion(for summary: DailySummary, in state: RecallState) -> String {
         let recordsByID = Dictionary(uniqueKeysWithValues: EvidenceAccess.records(state).map { ($0.id, $0) })
         var parts: [String] = [
-            "cognition-extractor-v2",
+            "cognition-extractor-v3",
             summary.id.uuidString,
             String(Int(summary.day.timeIntervalSince1970))
         ]
@@ -76,21 +76,23 @@ public enum CognitionExtractor {
         return false
     }
 
-    /// 识别已沉淀的确定性踩坑铁律、环境规则或跨任务协作边界（如“Shadowsocks has to be running, or GitHub pulls will fail”）。
+    /// 识别已沉淀的确定性踩坑铁律、环境规则或明确声明的跨项目长期原则（如“Shadowsocks has to be running, or GitHub pulls will fail”）。
     /// 这类表述本身已经是结论/经验，应进入「可沉淀的原则与经验」，而不是被误归类为“未决受阻”。
     public static func isSettledGotchaOrPrinciple(_ raw: String) -> Bool {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.count >= 10, !isNoiseOrFragmentQuote(trimmed) else { return false }
-        let lower = trimmed.lowercased()
-        // 明确的环境/前置铁律（英文 + 中文）
-        let gotchaPatterns = [
-            #"has to be running.*(?:or|otherwise).*(?:fail|error|timeout)"#,
-            #"must be (?:running|enabled|configured).*(?:or|otherwise)"#,
-            #"(?:必须|一定得|需要先).{2,24}(?:否则|不然|要不然).{2,24}(?:失败|报错|超时|不可用|无法)"#,
-            #"(?:不要|禁止|绝不|一律不|以后不要|统一).{2,30}"#,
-            #"(?:原则是|铁律是|踩坑|经验是|约定是|以后都|一律按|默认关闭|默认必须)"#
+        guard trimmed.count >= 10,
+              !isNoiseOrFragmentQuote(trimmed),
+              AboutMeStatementNormalizer.qualifiesAsReusablePrinciple(trimmed) else { return false }
+        if AboutMeStatementNormalizer.isEnvironmentCausalGotcha(trimmed) {
+            return true
+        }
+        let explicitDurablePatterns = [
+            #"(?:我的|个人|长期|跨项目)(?:做事)?(?:原则是|铁律是|红线是|踩坑经验是)"#,
+            #"(?:以后|今后|跨项目|所有项目)(?:都要|都必须|一律不|一律按|绝不|千万不要)"#
         ]
-        return gotchaPatterns.contains { lower.range(of: $0, options: .regularExpression) != nil }
+        return explicitDurablePatterns.contains {
+            trimmed.range(of: $0, options: [.regularExpression, .caseInsensitive]) != nil
+        }
     }
 
     public static func containsPromptInjection(_ text: String) -> Bool {
@@ -250,7 +252,8 @@ public enum CognitionExtractor {
                     }
                 }
                 if let rawPrinciple = hint.principleCandidate,
-                   let cleanPrinciple = sanitizedText(rawPrinciple, maxLength: 160, minLength: 8),
+                   let cleanPrinciple = sanitizedText(AboutMeStatementNormalizer.cleanUserStatement(rawPrinciple), maxLength: 160, minLength: 8),
+                   AboutMeStatementNormalizer.qualifiesAsReusablePrinciple(cleanPrinciple, topic: topicTitle),
                    let primaryEv = userEvidences.first {
                     if let principleStance = buildStanceSnapshot(
                         statement: cleanPrinciple,
@@ -266,29 +269,14 @@ public enum CognitionExtractor {
                         mergeStance(principleStance, into: &state.cognition)
                         extractedCount += 1
                     }
-                } else {
-                    for evidence in userEvidences where Self.isSettledGotchaOrPrinciple(evidence.quote) {
-                        if let principleStance = buildStanceSnapshot(
-                            statement: evidence.quote,
-                            kind: .principle,
-                            mentionedAlternatives: nil,
-                            evidence: evidence,
-                            unit: unit,
-                            topicUUID: topicUUID,
-                            topicTitle: topicTitle,
-                            day: summaryDay,
-                            summaryID: summary.id
-                        ) {
-                            mergeStance(principleStance, into: &state.cognition)
-                            extractedCount += 1
-                        }
-                    }
                 }
             } else {
                 for evidence in userEvidences {
-                    if Self.isSettledGotchaOrPrinciple(evidence.quote) {
+                    if Self.isSettledGotchaOrPrinciple(evidence.quote),
+                       AboutMeStatementNormalizer.qualifiesAsReusablePrinciple(evidence.quote, topic: topicTitle) {
+                        let cleanQuote = AboutMeStatementNormalizer.cleanUserStatement(evidence.quote)
                         if let principleStance = buildStanceSnapshot(
-                            statement: evidence.quote,
+                            statement: cleanQuote,
                             kind: .principle,
                             mentionedAlternatives: nil,
                             evidence: evidence,

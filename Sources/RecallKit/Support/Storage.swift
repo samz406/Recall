@@ -2269,7 +2269,7 @@ public actor FileMemoryStore {
             state.todayDecisions[key]?.completionHour = nil
             state.todayDecisions[key]?.vote = nil
         }
-        state.todayDecisions = state.todayDecisions.filter { $0.value.disposition != nil }
+        state.todayDecisions = state.todayDecisions.filter { !$0.value.isEmpty }
         state.dismissedTodayHints = [:]
         state.memoryKnowledge = MemoryKnowledge()
         state.episodes = []

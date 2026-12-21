@@ -389,7 +389,7 @@ public enum CaptureUnderstandingEngine {
         主体必须是具体事情，不是应用、日期、标题碎片或代码。subject 是完整短句（4–80 字），detail 是完整事实（4–600 字），不可重复标题；condition 最多 160 字。最多 32 条事实，ID 非空且唯一；每条 evidence 1–12 项。
         同一事情的相邻描述合并，detail 简洁说明变化和限制，不逐行复述。quote 只引用足以支持主张的最短连续原文；完整 coverage 仍需逐块返回，不因精简而遗漏重要信息。
         必须区分说话人 speaker 与事情负责人 actor：user/other/unknown。unknown 不能猜成 user。资料、引用、AI 建议不等于本人经历或承诺。
-        kind: event/decision/commitment/request/reference；status: unknown/inProgress/pending/blocked/completed/cancelled。
+        kind: event/decision/commitment/request/reference；status: unknown/inProgress/pending/blocked/completed/cancelled。blocked 仅用于存在明确外部阻塞、报错失败或缺少依赖/权限导致无法推进的情况；研究排查、待核实或尚未开始用 inProgress/pending/unknown。
         仅本人明确承诺、且仍未完成的具体行动可用 commitment+pending。他人的陈述或请求不能变成我的承诺。我发给 AI、工具或他人的指令用 request，执行者为 other 或 unknown；只有发起或收到确认时用 unknown，实际开工才用 inProgress。
         已完成输出是来源的陈述，不是独立验证。计划、条件句、待验证、部分完成不得升级为 completed。保留条件 condition，否则 null。
         messageTime/eventTime/deadline 分别是原文显示的消息时间、事情发生时间、截止时间，三者不能混用。只保留原文明示的文字及证据，不能用采集时间或文档发布日期补齐；不能确定则 null。

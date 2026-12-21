@@ -150,6 +150,16 @@ extension FileMemoryStore {
     @discardableResult
     public func confirmAboutMeCandidate(_ candidate: AboutMeCandidate, customContent: String? = nil, now: Date = .now) throws -> CaptureRecord {
         let content = (customContent ?? candidate.directiveContent).trimmingCharacters(in: .whitespacesAndNewlines)
+        if let signalID = candidate.signalID,
+           state.cognition.signals.contains(where: { $0.id == signalID && $0.isVisible(at: now) }) {
+            return try promotePrincipleFromSignal(
+                signalID: signalID,
+                statement: content,
+                kind: candidate.kind,
+                scope: candidate.scope,
+                now: now
+            )
+        }
         var directive = MemoryDirective.fromUserInput(content)
             ?? MemoryDirective(content: content, key: "discovery:" + CaptureUnderstandingEngine.digest(candidate.key), kind: candidate.kind, scope: candidate.scope, scopeID: candidate.scopeID)
         directive.kind = candidate.kind
@@ -161,22 +171,54 @@ extension FileMemoryStore {
 
     /// Dismisses a candidate card from "关于我" so it won't keep reappearing unless reset.
     public func dismissAboutMeCandidate(_ candidate: AboutMeCandidate) throws {
-        if !candidate.observationIDs.isEmpty {
-            let ids = Set(candidate.observationIDs)
-            let keys = state.personaTraitObservations.filter { ids.contains($0.id) }.map(PersonaProfileEngine.evidenceKey)
-            state.rejectedPersonaEvidence = Array(Set(state.rejectedPersonaEvidence + keys)).sorted()
-            state.personaTraitObservations.removeAll { ids.contains($0.id) }
+        let before = state
+        do {
+            if !candidate.observationIDs.isEmpty {
+                let ids = Set(candidate.observationIDs)
+                let keys = state.personaTraitObservations.filter { ids.contains($0.id) }.map(PersonaProfileEngine.evidenceKey)
+                state.rejectedPersonaEvidence = Array(Set(state.rejectedPersonaEvidence + keys)).sorted()
+                state.personaTraitObservations.removeAll { ids.contains($0.id) }
+            }
+            if !state.personaProfileSettings.dismissedDiscoveryKeys.contains(candidate.key) {
+                state.personaProfileSettings.dismissedDiscoveryKeys.append(candidate.key)
+            }
+            if let signalID = candidate.signalID,
+               let sIdx = state.cognition.signals.firstIndex(where: { $0.id == signalID }) {
+                let sig = state.cognition.signals[sIdx]
+                state.cognition.signals[sIdx].state = .dismissed
+                state.cognition.suppress(subjectKey: sig.subjectKey)
+                state.attentionInbox.removeAll { $0.kind == .cognition && $0.signalID == signalID }
+                state.cognition.revision = UUID()
+            }
+            state.personaProfileRevision = UUID()
+            try persistReviewState()
+        } catch {
+            state = before
+            throw error
         }
-        if !state.personaProfileSettings.dismissedDiscoveryKeys.contains(candidate.key) {
-            state.personaProfileSettings.dismissedDiscoveryKeys.append(candidate.key)
-        }
-        state.personaProfileRevision = UUID()
-        try persistReviewState()
     }
 
     public func restoreDismissedAboutMeCandidates() throws {
-        state.personaProfileSettings.dismissedDiscoveryKeys = []
-        state.personaProfileRevision = UUID()
-        try persistReviewState()
+        let before = state
+        do {
+            state.personaProfileSettings.dismissedDiscoveryKeys = []
+            let dismissedIndices = state.cognition.signals.indices.filter {
+                state.cognition.signals[$0].kind == .principleCandidate
+                    && state.cognition.signals[$0].state == .dismissed
+            }
+            if !dismissedIndices.isEmpty {
+                for idx in dismissedIndices {
+                    let key = state.cognition.signals[idx].subjectKey
+                    state.cognition.signals[idx].state = .new
+                    state.cognition.unsuppress(subjectKey: key)
+                }
+                state.cognition.revision = UUID()
+            }
+            state.personaProfileRevision = UUID()
+            try persistReviewState()
+        } catch {
+            state = before
+            throw error
+        }
     }
 }

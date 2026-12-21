@@ -12,6 +12,7 @@ enum PersonaInsightVerification {
     static func run() async throws {
         try await legacyAboutMeCleanReset()
         try await businessRuleIsolationAndImmediateReviewSync()
+        try await unifiedInboxGatekeeperAndLegacyCleanup()
         try await structuredPreferencesAndDeduplication()
         try await semanticRefinementAndLocalFallback()
         try independentDatesAndDecay()
@@ -20,7 +21,7 @@ enum PersonaInsightVerification {
         try await deletionAndPrivacyRaces()
         try await cancellationAndCoalescing()
         try await modelPriority()
-        print("PASS: About Me clean legacy reset, business-rule isolation, immediate daily-review candidate sync, structured preferences, typo/semantic deduplication, LLM refinement with local fallback, Ask attribution, and store safety")
+        print("PASS: About Me clean legacy reset, business-rule isolation, unified inbox gatekeeper & v3 cleanup, immediate daily-review candidate sync, structured preferences, typo/semantic deduplication, LLM refinement with local fallback, Ask attribution, and store safety")
     }
 
     /// Legacy archives predating `aboutMeCleanResetVersion` wipe old synthetic directives, personal claims,
@@ -143,6 +144,232 @@ enum PersonaInsightVerification {
         let afterConfirm = await store.snapshot()
         try expect(afterConfirm.memoryKnowledge.claims.contains(where: { $0.explicit && $0.usable(at: now) && $0.content.contains("R2") }), "确认候选未写入明确记忆")
         try expect(AboutMePortraitEngine.build(in: afterConfirm, now: now, calendar: calendar).candidates.isEmpty, "确认后的候选仍重复出现在待确认中")
+    }
+
+    /// Verifies the single About Me inbox gatekeeper against 4 high-frequency synthetic dev-noise patterns
+    /// (both when `cognitionHint != nil && principleCandidate == nil` and when `cognitionHint == nil`),
+    /// first-frame isolation + v3 automatic cleanup of legacy dirty `.principleCandidate` signals,
+    /// unified badge naming, dismiss-all + restore semantics, and confirm linkage to cognition signals.
+    @MainActor
+    static func unifiedInboxGatekeeperAndLegacyCleanup() async throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "Asia/Shanghai")!
+        let now = calendar.date(from: DateComponents(year: 2026, month: 12, day: 21, hour: 10))!
+        let today = calendar.startOfDay(for: now)
+        let yesterday = calendar.date(byAdding: .day, value: -1, to: today)!
+
+        let storage = try RecallStorage(rootURL: FileManager.default.temporaryDirectory.appendingPathComponent("about-me-unified-gate-" + UUID().uuidString))
+        defer { try? FileManager.default.removeItem(at: storage.rootURL) }
+
+        let noise1 = "804210 统一结算接口已开发完：saveOrder代码已提交到 dev_804210"
+        let noise2 = "对账本身失败 (UNKNOWN)：禁止新建结算单，订单停在 settle_ticket_fail 等人工/下次补单。"
+        let noise3 = "不要顺手把 trade_status 改成 settle_success。"
+        let noise4 = "区分下。把更新单独写一个接口。不要换在一起"
+        let gotchaText = "Local proxy has to be running, or remote git pulls will fail with a connection error."
+        let lexiconText = "在我的记录里，「S2」指的是二代清结算对账中心"
+
+        for text in [noise1, noise2, noise3, noise4] {
+            try expect(!AboutMeStatementNormalizer.qualifiesAsReusablePrinciple(text), "高频研发噪声不应通过可复用原则门禁：\(text)")
+            try expect(!CognitionExtractor.isSettledGotchaOrPrinciple(text), "高频研发噪声不应被正则误判为长期原则：\(text)")
+        }
+
+        func makeCap(_ text: String, at offset: TimeInterval) -> CaptureRecord {
+            CaptureRecord(
+                eventTemplate: .workCheckpoint,
+                createdAt: today.addingTimeInterval(offset),
+                sourceAppName: "Synthetic Chat",
+                sourceBundleIdentifier: "synthetic.chat",
+                windowTitle: "研发沟通",
+                contentHash: UUID().uuidString,
+                ocrText: text,
+                textOrigin: .screenOCR
+            )
+        }
+
+        let c1 = makeCap(noise1, at: 3600)
+        let c2 = makeCap(noise2, at: 7200)
+        let c3 = makeCap(noise3, at: 10800)
+        let c4 = makeCap(noise4, at: 14400)
+        let cGotcha = CaptureRecord(
+            eventTemplate: .workCheckpoint,
+            createdAt: yesterday.addingTimeInterval(3600),
+            sourceAppName: "Synthetic Notes",
+            sourceBundleIdentifier: "synthetic.notes",
+            windowTitle: "开发环境",
+            contentHash: UUID().uuidString,
+            ocrText: gotchaText,
+            textOrigin: .screenOCR
+        )
+        let cLex = makeCap(lexiconText, at: 18000)
+
+        func makeEntry(_ cap: CaptureRecord, topic: String, kind: DailyItemKind = .matter, hint: DailyCognitionHint? = nil) -> DailyMatterLedgerEntry {
+            DailyMatterLedgerEntry(
+                topic: topic,
+                kind: kind,
+                status: "progressed",
+                section: kind == .matter ? "progress" : "insights",
+                title: kind == .matter ? topic : cap.ocrText,
+                detail: cap.ocrText,
+                ownedByUser: true,
+                quotes: [DailyLedgerQuote(text: cap.ocrText, sourceIDs: [cap.id], speaker: "user")],
+                evidenceIDs: [cap.id],
+                occurredAt: cap.createdAt,
+                category: "work",
+                cognitionHint: hint
+            )
+        }
+
+        // c1/c2 exercise structured `cognitionHint != nil && principleCandidate == nil`; c3/c4 exercise `cognitionHint == nil`.
+        let emptyHint = DailyCognitionHint(concepts: ["结算单"])
+        let todayEntries: [DailyMatterLedgerEntry] = [
+            makeEntry(c1, topic: "804210 统一结算接口", hint: emptyHint),
+            makeEntry(c2, topic: "804210 对账异常处理", hint: emptyHint),
+            makeEntry(c3, topic: "结算状态字段评审", hint: nil),
+            makeEntry(c4, topic: "更新接口拆分沟通", hint: nil),
+            makeEntry(cLex, topic: "个人术语约定", kind: .preference, hint: nil)
+        ]
+        let yesterdayEntries: [DailyMatterLedgerEntry] = [
+            makeEntry(cGotcha, topic: "本地开发环境网络", hint: nil)
+        ]
+
+        func buildSummary(day: Date, entries: [DailyMatterLedgerEntry], caps: [CaptureRecord]) -> DailySummary {
+            let items = entries.map { e in
+                DailySummaryItem(
+                    section: e.kind == .matter ? .progress : .insights,
+                    title: e.title,
+                    detail: e.detail,
+                    evidenceIDs: e.evidenceIDs,
+                    knowledge: DailyItemKnowledge(
+                        topic: e.topic,
+                        kind: e.kind,
+                        status: e.status,
+                        ownedByUser: e.ownedByUser,
+                        quotes: e.quotes.map(\.text),
+                        category: e.category
+                    )
+                )
+            }
+            var summary = DailySummary(
+                day: day,
+                content: entries.map(\.title).joined(separator: "\n"),
+                sourceCaptureIDs: caps.map(\.id),
+                todos: [],
+                generationKind: .cloud,
+                items: items
+            )
+            summary.ledger = entries
+            return summary
+        }
+
+        let todaySummary = buildSummary(day: today, entries: todayEntries, caps: [c1, c2, c3, c4, cLex])
+        let yesterdaySummary = buildSummary(day: yesterday, entries: yesterdayEntries, caps: [cGotcha])
+
+        var state = RecallState(captures: [c1, c2, c3, c4, cGotcha, cLex], dailySummaries: [yesterdaySummary, todaySummary])
+        state.aboutMeCleanResetVersion = RecallState.currentAboutMeCleanResetVersion
+        state.topicRegistry = TopicRegistry.migrated(from: state)
+        state.cognition.settings.enabled = true
+        state.cognition.settings.weeklySignalLimit = 8
+        state.cognition.processedLedgerVersions[yesterdaySummary.id.uuidString] = "legacy-v2-hash-" + yesterdaySummary.id.uuidString
+        state.cognition.processedLedgerVersions[todaySummary.id.uuidString] = "legacy-v2-hash-" + todaySummary.id.uuidString
+        let iso = ISO8601DateFormatter()
+        let dirtyEvPayload: [String: Any] = [
+            "captureID": c1.id.uuidString,
+            "fragment": 0,
+            "quote": noise1,
+            "speaker": "user",
+            "sourceVersion": CaptureUnderstandingEngine.sourceVersion(c1, in: state),
+            "recordedAt": iso.string(from: c1.createdAt),
+            "eventAt": iso.string(from: c1.createdAt),
+            "sourceApp": c1.sourceAppName ?? "Synthetic Chat",
+            "sourceBundle": c1.sourceBundleIdentifier ?? "synthetic.chat"
+        ]
+        let evDecoder = JSONDecoder()
+        evDecoder.dateDecodingStrategy = .iso8601
+        let dirtyEv = try evDecoder.decode(MemoryEvidence.self, from: JSONSerialization.data(withJSONObject: dirtyEvPayload))
+        let dirtyStance = StanceSnapshot(
+            subjectKey: "concept:dirty-804210",
+            subjectLabel: "804210 统一结算接口",
+            statement: noise1,
+            kind: .principle,
+            day: LocalDay(today, timeZone: calendar.timeZone),
+            evidence: [dirtyEv],
+            originSummaryIDs: [todaySummary.id],
+            createdAt: c1.createdAt
+        )
+        let dirtySignal = CognitiveSignal(
+            kind: .principleCandidate,
+            subkind: "steeringPrinciple",
+            subjectKey: "principle:dirty-804210",
+            headline: "可沉淀的协作/工程原则 · 804210 统一结算接口已开发完",
+            body: noise1,
+            question: "这条做法适合长期保留吗？",
+            whyShown: "legacy v2",
+            evidence: [dirtyEv],
+            stanceIDs: [dirtyStance.id],
+            topicLabels: ["804210 统一结算接口"],
+            suggestedPrinciple: noise1,
+            suggestedPrincipleKind: .constraint,
+            score: 1.5,
+            inputStamp: CognitionDetectors.inputStamp(for: [c1.id], in: state),
+            createdAt: now.addingTimeInterval(-600),
+            expiresAt: now.addingTimeInterval(20 * 86_400)
+        )
+        state.cognition.stances = [dirtyStance]
+        state.cognition.signals = [dirtySignal]
+        state.memoryKnowledge = MemoryKnowledgeEngine().reconcile(state, force: true, now: now)
+
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        try encoder.encode(state).write(to: storage.stateURL)
+
+        let store = try verificationStore(storage: storage, deferMaintenance: true)
+
+        // Assertion 1: First-frame zero leakage before processCognition runs.
+        let beforeSnap = await store.snapshot()
+        let firstFrameCandidates = AboutMePortraitEngine.build(in: beforeSnap, now: now, calendar: calendar).candidates
+        for noise in ["804210", "saveOrder", "settle_ticket_fail", "trade_status", "不要换在一起"] {
+            try expect(!firstFrameCandidates.contains(where: { $0.title.contains(noise) || $0.directiveContent.contains(noise) }), "首帧统一待确认列表仍泄漏了旧版研发噪声：\(noise)")
+        }
+
+        // Assertion 2: Background v3 ledger re-extraction purges legacy dirty signal & stance automatically.
+        _ = try await store.processCognition(forceDetectors: false, now: now, calendar: calendar)
+        try await store.organizeMemory(force: true, now: now)
+        let afterSnap = await store.snapshot()
+        try expect(!afterSnap.cognition.signals.contains(where: { $0.id == dirtySignal.id }), "v3 自动迁移未清除旧版脏 principleCandidate 信号")
+        try expect(!afterSnap.cognition.stances.contains(where: { $0.statement.contains("804210") || $0.statement.contains("settle_ticket_fail") || $0.statement.contains("trade_status") || $0.statement.contains("不要换在一起") }), "v3 自动重抽仍将研发噪声抽取为 principle 快照")
+
+        // Positive cases: both durable environment gotcha and personal lexicon appear through the single exit.
+        let unified = AboutMePortraitEngine.build(in: afterSnap, now: now, calendar: calendar).candidates
+        try expect(unified.count == 2, "预期仅浮现 2 条高价值正例（踩坑铁律 + 专属术语），实际 \(unified.count): \(unified.map(\.title))")
+        try expect(!unified.contains(where: { $0.badge.contains("长期做法") }), "候选徽章不应再使用孤立的「长期做法」文案")
+        guard let gotchaCandidate = unified.first(where: { $0.directiveContent.contains("Local proxy") && $0.signalID != nil }),
+              let lexCandidate = unified.first(where: { $0.directiveContent.contains("S2") }) else {
+            throw Failure(errorDescription: "统一出口缺少预期正例候选：\(unified.map(\.title))")
+        }
+        try expect(gotchaCandidate.badge == RecallLocalization.both("原则与不要做", "Principles & redlines"), "原则候选徽章应统一为「原则与不要做」")
+        try expect(lexCandidate.badge.contains("术语"), "术语候选徽章应包含「术语」")
+
+        // Dismiss all and restore: positives return, purged dirty signal never resurrects.
+        for item in unified {
+            try await store.dismissAboutMeCandidate(item)
+        }
+        let dismissedSnap = await store.snapshot()
+        try expect(AboutMePortraitEngine.build(in: dismissedSnap, now: now, calendar: calendar).candidates.isEmpty, "全部忽略后待确认列表应为空")
+        try await store.restoreDismissedAboutMeCandidates()
+        let restoredSnap = await store.snapshot()
+        let restoredCandidates = AboutMePortraitEngine.build(in: restoredSnap, now: now, calendar: calendar).candidates
+        try expect(restoredCandidates.count == 2 && !restoredCandidates.contains(where: { $0.directiveContent.contains("804210") }), "恢复已忽略提议应只恢复合规正例且不复活脏信号")
+
+        // Confirm cognition-sourced candidate via unified API: links back to signal `.answered` and `.promotedPrinciple`.
+        guard let restoredGotcha = restoredCandidates.first(where: { $0.signalID == gotchaCandidate.signalID }) else {
+            throw Failure(errorDescription: "恢复后未找到踩坑铁律候选")
+        }
+        _ = try await store.confirmAboutMeCandidate(restoredGotcha, now: now)
+        let confirmedSnap = await store.snapshot()
+        try expect(confirmedSnap.memoryKnowledge.claims.contains(where: { $0.explicit && $0.usable(at: now) && $0.content.contains("Local proxy") }), "确认认知来源候选未写入明确记忆")
+        try expect(confirmedSnap.cognition.signals.first(where: { $0.id == restoredGotcha.signalID })?.state == .answered, "确认认知来源候选未将关联信号标记为 answered")
+        try expect(confirmedSnap.cognition.actionEvents.contains(where: { $0.action == .promotedPrinciple }), "确认认知来源候选未记录 promotedPrinciple 事件")
+        try expect(!AboutMePortraitEngine.build(in: confirmedSnap, now: now, calendar: calendar).candidates.contains(where: { $0.directiveContent.contains("Local proxy") }), "确认后该原则仍重复出现在待确认列表中")
     }
 
     private actor BoundaryDailyReviewResponder: LLMResponding {

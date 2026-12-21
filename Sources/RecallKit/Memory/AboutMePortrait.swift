@@ -9,9 +9,9 @@ public enum AboutMeCategoryFilter: String, CaseIterable, Sendable {
     public var title: String {
         switch self {
         case .all: RecallLocalization.both("全部", "All")
-        case .arenas: RecallLocalization.both("角色与方向", "Role & focus")
-        case .lexicon: RecallLocalization.both("人物与术语", "People & terms")
-        case .principles: RecallLocalization.both("原则与偏好", "Principles & rules")
+        case .arenas: RecallLocalization.both("我在做什么", "What I work on")
+        case .lexicon: RecallLocalization.both("人物与专属术语", "People & terms")
+        case .principles: RecallLocalization.both("原则与不要做", "Principles & redlines")
         }
     }
 
@@ -37,13 +37,11 @@ public enum AboutMeCategoryFilter: String, CaseIterable, Sendable {
         }
         switch claim.kind {
         case .goal:
-            return RecallLocalization.both("角色与方向", "Role & focus")
-        case .constraint, .workflow:
-            return RecallLocalization.both("原则与边界", "Principles & rules")
-        case .habit, .preference:
-            return RecallLocalization.both("习惯与偏好", "Preference")
+            return RecallLocalization.both("我在做什么", "What I work on")
+        case .constraint, .workflow, .habit, .preference:
+            return RecallLocalization.both("原则与不要做", "Principles & redlines")
         default:
-            return RecallLocalization.both("原则与偏好", "Preference")
+            return RecallLocalization.both("原则与不要做", "Principles & redlines")
         }
     }
 
@@ -238,6 +236,7 @@ public struct AboutMeCandidate: Identifiable, Hashable, Sendable {
     public var evidenceQuote: String
     public var sourceIDs: [UUID]
     public var observationIDs: [UUID]
+    public var signalID: UUID?
 
     public init(
         key: String,
@@ -251,7 +250,8 @@ public struct AboutMeCandidate: Identifiable, Hashable, Sendable {
         effectLine: String? = nil,
         evidenceQuote: String,
         sourceIDs: [UUID] = [],
-        observationIDs: [UUID] = []
+        observationIDs: [UUID] = [],
+        signalID: UUID? = nil
     ) {
         self.key = key
         self.badge = badge
@@ -265,6 +265,7 @@ public struct AboutMeCandidate: Identifiable, Hashable, Sendable {
         self.evidenceQuote = evidenceQuote
         self.sourceIDs = sourceIDs
         self.observationIDs = observationIDs
+        self.signalID = signalID
     }
 }
 
@@ -422,7 +423,7 @@ public enum AboutMePortraitEngine {
             let key = "feedback-rule:" + entry.rule.kind.rawValue
             appendIfNovel(AboutMeCandidate(
                 key: key,
-                badge: RecallLocalization.both("原则与偏好", "Principles & rules"),
+                badge: RecallLocalization.both("原则与不要做", "Principles & redlines"),
                 kind: .preference,
                 scope: .global,
                 title: instruction,
@@ -434,6 +435,35 @@ public enum AboutMePortraitEngine {
                 ),
                 evidenceQuote: String((entry.note.isEmpty ? entry.rule.quote : entry.note).prefix(140)),
                 sourceIDs: Array(Set(entry.sources))
+            ))
+        }
+
+        // 3. Reusable principles / environment gotchas distilled from Thinking history (same strict gatekeeper)
+        let principleSignals = ThinkingDigest.selection(in: state, principles: true, now: now, calendar: calendar)
+        for signal in principleSignals {
+            let raw = signal.suggestedPrinciple ?? signal.evidence.first?.quote ?? ""
+            let cleaned = AboutMeStatementNormalizer.cleanUserStatement(raw)
+            guard !signal.sourceIDs.isEmpty,
+                  Set(signal.sourceIDs).isSubset(of: allowedIDs),
+                  AboutMeStatementNormalizer.qualifiesAsReusablePrinciple(cleaned, topic: signal.topicLabels.first) else {
+                continue
+            }
+            let quote = signal.evidence.first?.quote ?? cleaned
+            appendIfNovel(AboutMeCandidate(
+                key: "cognition-principle:" + signal.subjectKey,
+                badge: RecallLocalization.both("原则与不要做", "Principles & redlines"),
+                kind: signal.suggestedPrincipleKind ?? .constraint,
+                scope: .global,
+                title: cleaned,
+                directiveContent: cleaned,
+                supportLabel: RecallLocalization.both("来自思考脉络提炼", "From thinking history"),
+                effectLine: RecallLocalization.both(
+                    "确认记住后，后续相关提问与回顾会参考这条原则。",
+                    "Once remembered, future relevant answers and reviews will use this rule."
+                ),
+                evidenceQuote: String(quote.prefix(140)),
+                sourceIDs: signal.sourceIDs,
+                signalID: signal.id
             ))
         }
 

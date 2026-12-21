@@ -769,14 +769,8 @@ struct MatterWorkspaceView: View {
                         model.topicToOpen = file.id
                     }
                 },
-                onMarkDone: {
-                    Task { await model.completeMatter(file) }
-                },
-                onShelve: {
-                    Task { await model.setTopicLifecycle(id: file.id, fallbackTitle: file.title, lifecycle: .dormant) }
-                },
-                onResume: {
-                    Task { await model.reopenTopic(file) }
+                menuBuilder: {
+                    AnyView(topicContextMenu(file, lifecycle: lifecycle))
                 }
             )
             .accessibilityIdentifier("open-topic-" + file.id)
@@ -927,9 +921,7 @@ private struct TopicListRowView: View {
     let isSaving: Bool
     let showLifecycleBadge: Bool
     let onSelect: () -> Void
-    let onMarkDone: () -> Void
-    let onShelve: () -> Void
-    let onResume: () -> Void
+    let menuBuilder: () -> AnyView
 
     @State private var isHovered = false
 
@@ -972,41 +964,13 @@ private struct TopicListRowView: View {
                     .lineLimit(1)
                     .frame(maxWidth: .infinity, alignment: .leading)
 
-                if isHovered && !isSaving && (lifecycle == .active || lifecycle == .dormant) {
-                    HStack(spacing: 4) {
-                        if lifecycle == .dormant {
-                            Button(action: onResume) {
-                                Image(systemName: "arrow.uturn.backward.circle")
-                                    .font(.system(size: 13.5, weight: .medium))
-                                    .foregroundStyle(RecallPalette.accent)
-                                    .frame(width: 22, height: 18)
-                                    .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                            .help(t("恢复跟进", "Resume"))
-                        }
-                        Button(action: onMarkDone) {
-                            Image(systemName: "checkmark.circle")
-                                .font(.system(size: 13.5, weight: .medium))
-                                .foregroundStyle(RecallPalette.accent)
-                                .frame(width: 22, height: 18)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .help(t("已完成", "Mark as done"))
-                        if lifecycle == .active {
-                            Button(action: onShelve) {
-                                Image(systemName: "pause.circle")
-                                    .font(.system(size: 13.5, weight: .medium))
-                                    .foregroundStyle(RecallPalette.secondary)
-                                    .frame(width: 22, height: 18)
-                                    .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                            .help(t("先放下", "Shelve for now"))
-                        }
+                if isHovered && !isSaving {
+                    RecallOverflowMenu(
+                        accessibilityLabel: t("更多主题操作", "More topic actions"),
+                        helpText: t("更多操作", "More actions")
+                    ) {
+                        menuBuilder()
                     }
-                    .fixedSize()
                 } else if let quietLabel {
                     Text(quietLabel)
                         .font(.caption.monospacedDigit())
@@ -1596,7 +1560,8 @@ private struct TopicDetailContentView: View {
                 .foregroundStyle(RecallPalette.secondary)
             Spacer()
             Button(RecallLocalization.text("停止生成")) { model.cancelTopicReview() }
-                .controlSize(.mini)
+                .buttonStyle(.bordered)
+                .controlSize(.small)
         }
     }
 
@@ -2038,33 +2003,19 @@ private struct TopicTimelineRowView: View {
                     } else {
                         Spacer(minLength: 0)
                     }
-                    if isHovered {
-                        HStack(spacing: 6) {
-                            Button(action: onMove) {
-                                Label(t("移至…", "Move…"), systemImage: "arrow.right.square")
-                                    .font(RecallTypography.annotation)
-                                    .foregroundStyle(RecallPalette.secondary)
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 3)
-                                    .background(RecallPalette.border.opacity(0.28), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-                            }
-                            .buttonStyle(.plain)
-                            .help(t("将这条记录移动到其他主题或拆分为新主题", "Move this record to another topic or split into a new topic"))
-
-                            Button(action: onCorrect) {
-                                Label(t("有误？", "Correct"), systemImage: "pencil")
-                                    .font(RecallTypography.annotation)
-                                    .foregroundStyle(RecallPalette.secondary)
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 3)
-                                    .background(RecallPalette.border.opacity(0.28), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-                            }
-                            .buttonStyle(.plain)
-                            .help(t("更正这条记录的内容、状态或时间", "Correct what this record says, its status, or when it happened"))
+                    RecallOverflowMenu(
+                        accessibilityLabel: t("更多记录操作", "More entry actions"),
+                        helpText: t("移动或更正这条记录", "Move or correct this record")
+                    ) {
+                        Button(action: onMove) {
+                            Label(t("移至其他主题…", "Move to another topic…"), systemImage: "arrow.right.square")
                         }
-                        .fixedSize()
-                        .transition(.opacity)
+                        Button(action: onCorrect) {
+                            Label(t("更正这条记录…", "Correct this record…"), systemImage: "pencil")
+                        }
                     }
+                    .opacity(isHovered ? 1 : 0)
+                    .allowsHitTesting(isHovered)
                 }
                 .animation(.easeOut(duration: 0.14), value: isHovered)
 

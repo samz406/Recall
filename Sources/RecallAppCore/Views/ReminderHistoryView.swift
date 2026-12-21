@@ -371,25 +371,21 @@ private struct ReminderHistoryEntry: View {
     }
     @ViewBuilder private var trailingControls: some View {
         if showsActions {
-            if compact { compactActions } else { wideActions }
+            HStack(spacing: 8) {
+                Button(RecallLocalization.both("再提醒一次", "Remind again"), action: remindAgain)
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .focused($focus, equals: Focus.remind)
+                RecallOverflowMenu(
+                    accessibilityLabel: RecallLocalization.text("更多历史操作"),
+                    helpText: RecallLocalization.both("更多操作", "More actions")
+                ) {
+                    visibleActions
+                }
+                .focused($focus, equals: Focus.more)
+            }
+            .fixedSize()
         }
-    }
-    private var compactActions: some View {
-        HStack(spacing: 12) {
-            Button(RecallLocalization.both("再提醒一次", "Remind again"), action: remindAgain).buttonStyle(.plain).focused($focus, equals: Focus.remind)
-            Menu { visibleActions } label: { Image(systemName: "ellipsis") }
-                .menuStyle(.borderlessButton).fixedSize().accessibilityLabel("历史记录操作").focused($focus, equals: Focus.more)
-        }
-    }
-    private var wideActions: some View {
-        HStack(spacing: 12) {
-            Button(RecallLocalization.both("再提醒一次", "Remind again"), action: remindAgain).focused($focus, equals: Focus.remind)
-            Button(RecallLocalization.both("详情", "Details"), action: source).focused($focus, equals: Focus.source)
-            Button(action: delete) { Image(systemName: "trash") }
-                .accessibilityLabel("删除历史记录").focused($focus, equals: Focus.delete)
-            Menu { overflowActions } label: { Image(systemName: "ellipsis") }
-                .menuStyle(.borderlessButton).fixedSize().accessibilityLabel("更多历史操作").focused($focus, equals: Focus.more)
-        }.buttonStyle(.plain)
     }
     @ViewBuilder private var actions: some View {
         Button(RecallLocalization.text("恢复为待确认"), action: restore)
@@ -400,10 +396,6 @@ private struct ReminderHistoryEntry: View {
     @ViewBuilder private var visibleActions: some View {
         Button(RecallLocalization.both("详情", "Details"), action: source)
         actions
-    }
-    @ViewBuilder private var overflowActions: some View {
-        Button(RecallLocalization.text("恢复为待确认"), action: restore).focused($focus, equals: Focus.restore)
-        applicationActions
     }
     @ViewBuilder private var applicationActions: some View {
         ForEach(row.sources.filter(\.isApplication)) { application in

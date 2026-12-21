@@ -76,6 +76,11 @@ public enum CognitionDetectors {
                 let hasFreshEvidence = signal.evidence.contains { ($0.eventAt ?? $0.recordedAt) >= blockerFreshCutoff }
                 if !hasFreshEvidence { return true }
             }
+            if signal.kind == .principleCandidate,
+               let suggested = signal.suggestedPrinciple,
+               !AboutMeStatementNormalizer.qualifiesAsReusablePrinciple(suggested, topic: signal.topicLabels.first) {
+                return true
+            }
             let src = signal.sourceIDs
             if src.isEmpty || !Set(src).isSubset(of: allowedIDs) { return true }
             let minCaptures = (signal.kind == .reentryBrief || signal.kind == .principleCandidate) ? 1 : 2
@@ -677,17 +682,21 @@ public enum CognitionDetectors {
         var seenNormKeys = Set<String>()
 
         for stance in principleStances {
-            let normKey = DailyKnowledgeEngine.topicKey(stance.statement)
+            let topicTitle = stance.topicID.flatMap { state.topicRegistry.topic(id: $0)?.title } ?? stance.subjectLabel
+            let cleanedStmt = AboutMeStatementNormalizer.cleanUserStatement(stance.statement)
+            guard AboutMeStatementNormalizer.qualifiesAsReusablePrinciple(cleanedStmt, topic: topicTitle) else { continue }
+            let normKey = DailyKnowledgeEngine.topicKey(cleanedStmt)
             guard normKey.count >= 4,
                   !existingKeys.contains(normKey),
                   seenNormKeys.insert(normKey).inserted else { continue }
 
-            let stmtTerms = Set(QuestionTerms.topicTerms(stance.statement))
-            let alreadyCovered = existingTermSets.contains { existingTerms in
-                guard !stmtTerms.isEmpty, !existingTerms.isEmpty else { return false }
-                let overlap = Double(stmtTerms.intersection(existingTerms).count) / Double(min(stmtTerms.count, existingTerms.count))
-                return overlap >= 0.72
-            }
+            let stmtTerms = Set(QuestionTerms.topicTerms(cleanedStmt))
+            let alreadyCovered = existingClaims.contains { AboutMeStatementNormalizer.areNearDuplicates($0.content, cleanedStmt) }
+                || existingTermSets.contains { existingTerms in
+                    guard !stmtTerms.isEmpty, !existingTerms.isEmpty else { return false }
+                    let overlap = Double(stmtTerms.intersection(existingTerms).count) / Double(min(stmtTerms.count, existingTerms.count))
+                    return overlap >= 0.72
+                }
             if alreadyCovered { continue }
 
             // 优先附带同一主题或相同关键词的另一条支撑证据（如“git push timed out”+“Shadowsocks has to be running”）
@@ -706,14 +715,14 @@ public enum CognitionDetectors {
             let stamp = inputStamp(for: evidences.map(\.captureID), using: context)
             guard !stamp.isEmpty else { continue }
 
-            let lower = stance.statement.lowercased()
+            let lower = cleanedStmt.lowercased()
             let isEnvGotcha = ["running", "fail", "error", "timeout", "踩坑", "否则", "不然", "代理", "权限", "证书", "配置", "shadowsocks", "github"].contains(where: lower.contains)
             let suggestedKind: MemoryClaimKind = isEnvGotcha ? .workflow : .constraint
             let badgePrefix = isEnvGotcha
                 ? RecallLocalization.both("可沉淀的踩坑经验", "Reusable gotcha")
                 : RecallLocalization.both("可沉淀的协作/工程原则", "Reusable principle")
             let dayStr = "\(stance.day.month)/\(stance.day.day)"
-            let shortStmt = String(stance.statement.prefix(70))
+            let shortStmt = String(cleanedStmt.prefix(70))
             let body = RecallLocalization.both(
                 "记录里你在 \(dayStr) 明确写下结论：「\(shortStmt)」，尚未收入「关于我」。",
                 "On \(dayStr) you noted a clear rule: '\(shortStmt)', which isn't saved in About Me yet."
@@ -727,13 +736,12 @@ public enum CognitionDetectors {
                 "Distilled from your explicit gotcha or steering boundary and not yet stored in About Me."
             )
             let score = (evidences.count >= 2 ? 1.36 : 1.18) + stats.scoreBoost - stats.noveltyThresholdDelta
-            let topicTitle = stance.topicID.flatMap { state.topicRegistry.topic(id: $0)?.title } ?? stance.subjectLabel
 
             results.append(CognitiveSignal(
                 kind: .principleCandidate,
                 subkind: isEnvGotcha ? "envGotcha" : "steeringPrinciple",
                 subjectKey: "principle:\(normKey)",
-                headline: "\(badgePrefix) · \(String(stance.statement.prefix(28)))",
+                headline: "\(badgePrefix) · \(String(cleanedStmt.prefix(28)))",
                 body: body,
                 question: question,
                 whyShown: why,
@@ -741,7 +749,7 @@ public enum CognitionDetectors {
                 stanceIDs: [stance.id],
                 topicIDs: stance.topicID.map { [$0] } ?? [],
                 topicLabels: topicTitle.isEmpty ? [] : [topicTitle],
-                suggestedPrinciple: stance.statement,
+                suggestedPrinciple: cleanedStmt,
                 suggestedPrincipleKind: suggestedKind,
                 score: score,
                 inputStamp: stamp,

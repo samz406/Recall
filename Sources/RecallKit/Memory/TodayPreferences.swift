@@ -2,7 +2,7 @@ import Foundation
 
 /// Local, reversible decisions on a single occurrence. No record text, URL or goal is copied.
 public enum TodayChoice: String, Codable, Sendable {
-    case finished, milestone, tomorrow, nextWeek, parked, dropped, prefer, demote, reset, restore
+    case finished, milestone, tomorrow, nextWeek, parked, dropped, prefer, demote, reset, restore, unblock, restoreBlocker
 }
 struct TodayDecision: Codable, Equatable, Sendable {
     var sources: Set<UUID>
@@ -12,6 +12,14 @@ struct TodayDecision: Codable, Equatable, Sendable {
     var vote: TodayChoice?
     var updated: Date
     var completionHour: Int?
+    /// Set when the user explicitly marks a blocked Today card as unblocked without leaving a note.
+    var unblockedAt: Date? = nil
+    /// Live capture ID of a user-authored ManualMatterNote that updated/replaced this card.
+    var supersededBy: UUID? = nil
+
+    var isEmpty: Bool {
+        vote == nil && disposition == nil && unblockedAt == nil && supersededBy == nil
+    }
 }
 
 extension LocalBriefing.ResumeItem {
@@ -29,9 +37,51 @@ extension LocalBriefing.ResumeItem {
         }
         return LocalBriefing.shortText(text)
     }
+
+    /// Scannable headline for Today cards: strips raw multi-segment file paths and filler lead-ins,
+    /// then trims overly long old-archive sentences at a clean clause boundary so users read it in 1 second.
+    public var displayHeadline: String {
+        let base = hasUserNextStep ? (nextAction.map(LocalBriefing.shortText) ?? compactTitle) : compactTitle
+        let candidate = base.trimmingCharacters(in: .whitespacesAndNewlines)
+        let fallback = LocalBriefing.shortText(title)
+        return LocalBriefing.conciseHeadline(candidate.isEmpty ? fallback : candidate)
+    }
 }
 
 extension LocalBriefing {
+    /// Strips long filesystem path prefixes (leaving the readable leaf component), removes filler lead-ins,
+    /// and cuts overly long headlines cleanly on a clause boundary without fabricating meaning.
+    public static func conciseHeadline(_ text: String, limit: Int = 36) -> String {
+        var cleaned = shortText(text)
+        // Compress 3+ segment file paths (not URLs) like "Group Containers/UBF8T346G9.Office/SolutionPackages" -> "SolutionPackages"
+        if !cleaned.contains("://") {
+            cleaned = cleaned.replacingOccurrences(
+                of: #"(?:/|(?:[A-Za-z0-9._-]+(?:\s+[A-Za-z0-9._-]+)?/))(?:[A-Za-z0-9._-]+/)+([A-Za-z0-9._-]+)"#,
+                with: "$1",
+                options: .regularExpression
+            )
+        }
+        let strippedLead = cleaned.replacingOccurrences(
+            of: #"^(?:目前|当前|关于|针对|需要确认|请确认|继续推进)\s*"#,
+            with: "",
+            options: .regularExpression
+        ).trimmingCharacters(in: .whitespacesAndNewlines)
+        if strippedLead.count >= 4 {
+            cleaned = strippedLead
+        }
+        cleaned = cleaned
+            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "。；，.;,").union(.whitespacesAndNewlines))
+        guard cleaned.count > limit else { return cleaned }
+        let head = String(cleaned.prefix(limit))
+        if let cutoff = head.lastIndex(where: { "，。；！？、,.;!?— ".contains($0) }),
+           cleaned.distance(from: cleaned.startIndex, to: cutoff) >= 12 {
+            return String(head[head.startIndex..<cutoff])
+                .trimmingCharacters(in: CharacterSet(charactersIn: "，。；！？、,.;!?— ").union(.whitespacesAndNewlines)) + "…"
+        }
+        return String(cleaned.prefix(limit - 1)).trimmingCharacters(in: .whitespacesAndNewlines) + "…"
+    }
+
     /// Drops a repeated lead-in (4+ identical leading characters) plus the connector after it,
     /// keeping the incremental part. Never empties the text.
     static func trimmingSharedPrefix(_ text: String, against reference: String?) -> String {
@@ -106,6 +156,23 @@ extension FileMemoryStore {
         try persistReviewState(invalidateAnalysis: false)
     }
 
+    /// Links an older Today card to a newly saved user progress note so multi-branch topics
+    /// cleanly replace the updated card without duplicating it. Reverts automatically if that note is deleted.
+    public func supersedeToday(_ item: LocalBriefing.ResumeItem, by captureID: UUID, now: Date = .now) throws {
+        let live = Set(EvidenceAccess.records(state).map(\.id))
+        let ids = Set(item.evidenceIDs)
+        guard item.kind == .openMatter || item.kind == .waitingOnOthers,
+              !ids.isEmpty, ids.isSubset(of: live), live.contains(captureID) else { return }
+        var decisions = state.todayDecisions
+        let key = item.decisionKey
+        var decision = decisions[key] ?? TodayDecision(sources: ids, topicHash: item.topicHash, updated: now)
+        decision.updated = now
+        decision.supersededBy = captureID
+        decisions[key] = decision
+        state.todayDecisions = decisions
+        try persistReviewState(invalidateAnalysis: false)
+    }
+
     private static func applyToday(_ item: LocalBriefing.ResumeItem, choice: TodayChoice, to decisions: inout [String: TodayDecision],
                                    live: Set<UUID>, now: Date, calendar: Calendar) -> Bool {
         let ids = Set(item.evidenceIDs)
@@ -116,6 +183,10 @@ extension FileMemoryStore {
         switch choice {
         case .prefer, .demote, .reset:
             decision.vote = choice == .reset ? nil : choice
+        case .unblock:
+            decision.unblockedAt = now
+        case .restoreBlocker:
+            decision.unblockedAt = nil
         default:
             decision.disposition = choice == .restore ? nil : choice
             decision.until = nil
@@ -126,7 +197,7 @@ extension FileMemoryStore {
                 decision.until = LocalDay(date, timeZone: calendar.timeZone)
             }
         }
-        decisions[key] = decision.vote == nil && decision.disposition == nil ? nil : decision
+        decisions[key] = decision.isEmpty ? nil : decision
         return true
     }
 }

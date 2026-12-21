@@ -2227,7 +2227,7 @@ private struct ChatSessionListContent: View {
                                         commitRename(session)
                                     }
                                     .buttonStyle(.borderedProminent)
-                                    .controlSize(.mini)
+                                    .controlSize(.small)
 
                                     Button(RecallLocalization.text("取消")) {
                                         cancelRename()
@@ -2293,47 +2293,32 @@ private struct ChatSessionListContent: View {
                                     .disabled(isDisabled)
 
                                     if hoveredID == session.id || highlighted {
-                                        HStack(spacing: 2) {
+                                        RecallOverflowMenu(
+                                            accessibilityLabel: RecallLocalization.both("对话操作", "Chat actions"),
+                                            helpText: RecallLocalization.both("更多操作", "More actions")
+                                        ) {
                                             Button {
                                                 onTogglePin(session)
                                             } label: {
-                                                Image(systemName: session.isPinned ? "pin.slash" : "pin")
-                                                    .font(.system(size: 10.5))
-                                                    .foregroundStyle(session.isPinned ? RecallPalette.accent : RecallPalette.secondary)
-                                                    .frame(width: 22, height: 24)
-                                                    .contentShape(Rectangle())
+                                                Label(
+                                                    session.isPinned ? RecallLocalization.both("取消置顶", "Unpin") : RecallLocalization.both("置顶", "Pin"),
+                                                    systemImage: session.isPinned ? "pin.slash" : "pin"
+                                                )
                                             }
-                                            .buttonStyle(.plain)
-                                            .disabled(isDisabled)
-                                            .help(session.isPinned ? RecallLocalization.both("取消置顶", "Unpin") : RecallLocalization.both("置顶对话", "Pin chat"))
-
                                             Button {
                                                 beginRenaming(session)
                                             } label: {
-                                                Image(systemName: "pencil")
-                                                    .font(.system(size: 10.5))
-                                                    .foregroundStyle(RecallPalette.secondary)
-                                                    .frame(width: 22, height: 24)
-                                                    .contentShape(Rectangle())
+                                                Label(RecallLocalization.both("重命名", "Rename"), systemImage: "pencil")
                                             }
-                                            .buttonStyle(.plain)
-                                            .disabled(isDisabled)
-                                            .help(RecallLocalization.both("重命名对话", "Rename chat"))
-
-                                            Button {
+                                            Divider()
+                                            Button(role: .destructive) {
                                                 cancelRename()
                                                 onDelete(session)
                                             } label: {
-                                                Image(systemName: "trash")
-                                                    .font(.system(size: 10.5))
-                                                    .foregroundStyle(RecallPalette.secondary)
-                                                    .frame(width: 22, height: 24)
-                                                    .contentShape(Rectangle())
+                                                Label(RecallLocalization.text("删除对话"), systemImage: "trash")
                                             }
-                                            .buttonStyle(.plain)
-                                            .disabled(isDisabled)
-                                            .help(RecallLocalization.text("删除对话"))
                                         }
+                                        .disabled(isDisabled)
                                         .padding(.trailing, 4)
                                     }
                                 }

@@ -100,13 +100,11 @@ struct RecallStatusBadge: View {
 /// Avoids macOS default bezeled Menu rendering dark text on dark surfaces in Dark Mode.
 struct RecallActionMenu<Content: View>: View {
     enum Size {
-        case mini
         case small
         case regular
 
         var font: Font {
             switch self {
-            case .mini: .system(size: 11, weight: .medium)
             case .small: .system(size: 12, weight: .medium)
             case .regular: .system(size: 12.5, weight: .medium)
             }
@@ -114,7 +112,6 @@ struct RecallActionMenu<Content: View>: View {
 
         var chevronSize: CGFloat {
             switch self {
-            case .mini: 8
             case .small: 8.5
             case .regular: 9
             }
@@ -122,7 +119,6 @@ struct RecallActionMenu<Content: View>: View {
 
         var horizontalPadding: CGFloat {
             switch self {
-            case .mini: 8
             case .small: 10
             case .regular: 11
             }
@@ -130,9 +126,8 @@ struct RecallActionMenu<Content: View>: View {
 
         var verticalPadding: CGFloat {
             switch self {
-            case .mini: 2.5
-            case .small: 4
-            case .regular: 5
+            case .small: 4.5
+            case .regular: 5.5
             }
         }
     }
@@ -182,7 +177,7 @@ struct RecallActionMenu<Content: View>: View {
         Menu {
             content()
         } label: {
-            HStack(spacing: size == .mini ? 4 : 5) {
+            HStack(spacing: 5) {
                 Text(title).lineLimit(1)
                 Image(systemName: "chevron.down")
                     .font(.system(size: size.chevronSize, weight: .semibold))
@@ -204,6 +199,57 @@ struct RecallActionMenu<Content: View>: View {
         .opacity(isEnabled ? 1 : 0.45)
         .onHover { isHovered = $0 }
         .accessibilityLabel(title)
+    }
+}
+
+/// Consistent `···` overflow menu button sized to pair cleanly with `.controlSize(.small)` buttons.
+/// Keeps secondary and destructive actions accessible without cramming miniature pills into compact rows.
+struct RecallOverflowMenu<Content: View>: View {
+    @Environment(\.isEnabled) private var isEnabled
+    @State private var isHovered = false
+
+    let accessibilityLabel: String
+    var helpText: String? = nil
+    @ViewBuilder let content: () -> Content
+
+    init(
+        accessibilityLabel: String = RecallLocalization.both("更多操作", "More actions"),
+        helpText: String? = nil,
+        @ViewBuilder content: @escaping () -> Content
+    ) {
+        self.accessibilityLabel = accessibilityLabel
+        self.helpText = helpText
+        self.content = content
+    }
+
+    var body: some View {
+        Menu {
+            content()
+        } label: {
+            Image(systemName: "ellipsis")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(isHovered ? RecallPalette.text : RecallPalette.secondary)
+                .frame(width: 28, height: 24)
+                .background(
+                    isHovered ? RecallPalette.border.opacity(0.55) : RecallPalette.border.opacity(0.32),
+                    in: Capsule()
+                )
+                .overlay(
+                    Capsule().strokeBorder(
+                        isHovered ? RecallPalette.accent.opacity(0.45) : RecallPalette.border.opacity(0.8),
+                        lineWidth: 1
+                    )
+                )
+                .contentShape(Capsule())
+        }
+        .menuStyle(.button)
+        .buttonStyle(.plain)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .opacity(isEnabled ? 1 : 0.45)
+        .onHover { isHovered = $0 }
+        .accessibilityLabel(accessibilityLabel)
+        .help(helpText ?? accessibilityLabel)
     }
 }
 
