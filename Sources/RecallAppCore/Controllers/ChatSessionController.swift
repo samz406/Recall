@@ -11,6 +11,8 @@ import RecallKit
 package final class ChatStreamState {
     var isThinking = false
     var typingMessageContent = ""
+    /// Redacted interpreted memory previews located for the in-flight turn (never raw screen OCR).
+    var evidencePreviews: [ChatEvidencePreviewItem] = []
 
     package init() {}
 }
@@ -91,6 +93,7 @@ extension RecallAppModel {
         isThinking = false
         chatStatusMessage = nil
         typingMessageContent = ""
+        chatController.streamState.evidencePreviews = []
         chatEvidenceCount = nil
         chatScope = .all
         state.messages = []
@@ -317,6 +320,7 @@ extension RecallAppModel {
         let requestID = UUID()
         chatRequestID = requestID
         typingMessageContent = ""
+        chatController.streamState.evidencePreviews = []
         chatEvidenceCount = nil
         chatStatusMessage = isCompact
             ? RecallLocalization.both("正在压缩当前对话上下文…", "Compacting conversation context…")
@@ -359,11 +363,20 @@ extension RecallAppModel {
                     scope: requestScope,
                     onUserMessageSaved: { [weak self] in
                         guard let self else { return }
-                        let snapshot = await self.store.snapshot()
                         let sessions = await self.store.conversationSessions()
-                        guard !Task.isCancelled, self.chatRequestID == requestID else { return }
-                        self.state = snapshot
-                        self.chatSessions = sessions
+                        if isClear {
+                            let snapshot = await self.store.snapshot()
+                            guard !Task.isCancelled, self.chatRequestID == requestID else { return }
+                            self.state = snapshot
+                            self.chatSessions = sessions
+                        } else {
+                            let convo = await self.store.activeConversationMessagesSnapshot()
+                            guard !Task.isCancelled, self.chatRequestID == requestID else { return }
+                            self.state.messages = convo.messages
+                            self.state.conversationSummary = convo.summary
+                            self.state.conversationSummaryCoveredMessageCount = convo.coveredMessageCount
+                            self.chatSessions = sessions
+                        }
                     },
                     onRetrievalWarning: { [weak self] in
                         self?.recordDiagnostic(.warning, source: "Memory", message: "语义补查未完成，已使用本地检索结果")
@@ -385,6 +398,10 @@ extension RecallAppModel {
                         let isReason = name.hasPrefix("grounding:") || name.hasPrefix("agent-fallback:")
                         self?.recordDiagnostic(isReason ? .warning : .info, source: "Chat", message: isReason ? "问一问回退原因" : "问一问耗时", metadata: ["step": name, "ms": "\(ms)"])
                     },
+                    onEvidencePreview: { [weak self] items in
+                        guard let self, self.chatRequestID == requestID else { return }
+                        self.chatController.streamState.evidencePreviews = items
+                    },
                     scheduleReminder: { [weak self] candidate in
                         guard let self else { return ReminderCreationError.scheduleSaveFailed.localizedDescription }
                         return await self.scheduleReminderFromChat(candidate)
@@ -402,6 +419,7 @@ extension RecallAppModel {
                 isThinking = false
                 chatStatusMessage = nil
                 typingMessageContent = ""
+                chatController.streamState.evidencePreviews = []
                 state = snapshot
                 chatSessions = sessions
                 if chatRequestID == requestID { chatTask = nil }
@@ -409,12 +427,14 @@ extension RecallAppModel {
                 guard chatRequestID == requestID else { return }
                 isThinking = false
                 chatStatusMessage = nil
+                chatController.streamState.evidencePreviews = []
                 chatTask = nil
             } catch {
                 guard !Task.isCancelled, chatRequestID == requestID else { return }
                 isThinking = false
                 chatStatusMessage = nil
                 typingMessageContent = ""
+                chatController.streamState.evidencePreviews = []
                 chatTask = nil
                 recordDiagnostic(.error, source: "Chat", message: "问一问请求失败", metadata: ["error": recallSafeErrorCode(error)])
                 noticeMessage = "未能完成回答，请检查模型连接或重试。"
@@ -539,7 +559,7 @@ extension RecallAppModel {
         let lastUser = state.messages.last(where: { $0.role == .user })
         chatRequestID = UUID()
         chatTask?.cancel(); chatTask = nil
-        isThinking = false; chatStatusMessage = nil; typingMessageContent = ""
+        isThinking = false; chatStatusMessage = nil; typingMessageContent = ""; chatController.streamState.evidencePreviews = []
         if !partial.isEmpty {
             let suffix = RecallLocalization.both("\n\n*（已停止生成）*", "\n\n*(Stopped generating)*")
             let preserved = ConversationMessage(role: .assistant, content: partial + suffix)

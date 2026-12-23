@@ -1857,7 +1857,8 @@ private struct ChatView: View {
                             if model.chatController.streamState.isThinking {
                                 ThinkingCard(
                                     streamState: model.chatController.streamState,
-                                    chatController: model.chatController
+                                    chatController: model.chatController,
+                                    onOpenSource: openPreviewSource
                                 ) {
                                     if isAtLatestMessage { scrollToLatest(using: proxy, animated: false) }
                                 }
@@ -1934,6 +1935,11 @@ private struct ChatView: View {
                 }
             }
         }
+    }
+
+    private func openPreviewSource(_ id: UUID) {
+        guard let current = model.chatSources.record(id: id) else { return }
+        model.sourceToOpen = current
     }
 
     private func scrollToLatest(using proxy: ScrollViewProxy, animated: Bool = true) {
@@ -3059,16 +3065,78 @@ private enum MarkdownParagraphCache {
 private struct ThinkingCard: View {
     let streamState: ChatStreamState
     let chatController: ChatSessionController
+    var onOpenSource: ((UUID) -> Void)? = nil
     let onStreamUpdate: () -> Void
+
+    private static let zhPreviewDayFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "M月d日"
+        return formatter
+    }()
+
+    private static let enPreviewDayFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "MMM d"
+        return formatter
+    }()
+
+    private static func previewDayText(_ date: Date) -> String {
+        RecallLocalization.both(
+            zhPreviewDayFormatter.string(from: date),
+            enPreviewDayFormatter.string(from: date)
+        )
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 10) {
-                Image(systemName: chatController.chatEvidenceCount == nil ? "text.bubble" : "checkmark.circle").foregroundStyle(RecallPalette.accent)
+                Image(systemName: (chatController.chatEvidenceCount != nil || !streamState.evidencePreviews.isEmpty) ? "checkmark.circle" : "text.bubble")
+                    .foregroundStyle(RecallPalette.accent)
                 Text(chatController.chatStatusMessage ?? RecallLocalization.both("正在理解这个问题…", "Reading the question…"))
                     .font(.callout).foregroundStyle(RecallPalette.secondary)
                 ChatThinkingWave()
                 Spacer(minLength: 0)
+            }
+            if !streamState.evidencePreviews.isEmpty {
+                let visible = Array(streamState.evidencePreviews.prefix(4))
+                let overflow = max(0, streamState.evidencePreviews.count - visible.count)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(visible) { item in
+                            Button {
+                                if let firstID = item.sourceIDs.first {
+                                    onOpenSource?(firstID)
+                                }
+                            } label: {
+                                HStack(spacing: 5) {
+                                    Text(Self.previewDayText(item.day))
+                                        .font(.caption2.weight(.medium))
+                                        .foregroundStyle(RecallPalette.accent)
+                                    Text(item.title)
+                                        .font(.caption)
+                                        .foregroundStyle(RecallPalette.secondary)
+                                        .lineLimit(1)
+                                }
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 4)
+                                .background(RecallPalette.surface, in: Capsule())
+                                .overlay(Capsule().strokeBorder(RecallPalette.border.opacity(0.65), lineWidth: 1))
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(onOpenSource == nil || item.sourceIDs.isEmpty)
+                            .help(item.label)
+                        }
+                        if overflow > 0 {
+                            Text("+\(overflow)")
+                                .font(.caption2.weight(.medium))
+                                .foregroundStyle(RecallPalette.secondary)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+                                .background(RecallPalette.surface, in: Capsule())
+                                .overlay(Capsule().strokeBorder(RecallPalette.border.opacity(0.5), lineWidth: 1))
+                        }
+                    }
+                }
             }
             if !streamState.typingMessageContent.isEmpty {
                 MarkdownParagraphText(markdown: streamState.typingMessageContent)
@@ -3077,6 +3145,9 @@ private struct ThinkingCard: View {
         .padding(.vertical, 12)
         .frame(maxWidth: .infinity, alignment: .leading)
         .onChange(of: streamState.typingMessageContent) { _, _ in
+            onStreamUpdate()
+        }
+        .onChange(of: streamState.evidencePreviews) { _, _ in
             onStreamUpdate()
         }
     }

@@ -35,6 +35,58 @@ struct AskTranscript: Sendable {
 /// Interpreted items the answer may cite, in the order they were read.
 private let shownLimit = 60
 
+/// Compact, already-redacted preview of an interpreted memory item located for the current Ask turn.
+/// Built strictly from `InterpretedEvidence.Entry` so raw screen OCR can never surface during loading.
+public struct ChatEvidencePreviewItem: Identifiable, Hashable, Sendable {
+    public var id: UUID
+    public var sourceIDs: [UUID]
+    public var day: Date
+    public var label: String
+    public var title: String
+
+    public init(id: UUID, sourceIDs: [UUID], day: Date, label: String, title: String) {
+        self.id = id
+        self.sourceIDs = sourceIDs
+        self.day = day
+        self.label = label
+        self.title = title
+    }
+
+    public static func make(from entries: [InterpretedEvidence.Entry], limit: Int = 5) -> [ChatEvidencePreviewItem] {
+        guard limit > 0 else { return [] }
+        let privacy = PrivacyEngine()
+        var seenTitles = Set<String>()
+        var items: [ChatEvidencePreviewItem] = []
+        for entry in InterpretedEvidence.deduplicate(entries) {
+            guard !entry.sourceIDs.isEmpty else { continue }
+            let firstLine = privacy.redact(ExtractiveMemoryResponder.stripInternalAnnotations(entry.text))
+                .components(separatedBy: .newlines)
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .first(where: { !$0.isEmpty }) ?? ""
+            guard !firstLine.isEmpty else { continue }
+            let concise: String = {
+                if let colon = firstLine.firstIndex(where: { $0 == "：" || $0 == ":" }) {
+                    let head = String(firstLine[..<colon]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    if head.count >= 4 { return head }
+                }
+                return firstLine
+            }()
+            let shortTitle = concise.count > 28 ? String(concise.prefix(27)) + "…" : concise
+            let key = shortTitle.lowercased()
+            guard seenTitles.insert(key).inserted else { continue }
+            items.append(ChatEvidencePreviewItem(
+                id: entry.id,
+                sourceIDs: entry.sourceIDs,
+                day: entry.day,
+                label: entry.label,
+                title: shortTitle
+            ))
+            if items.count >= limit { break }
+        }
+        return items
+    }
+}
+
 /// The model chooses which local reads to make. Planning uses JSON text, and the final answer streams.
 /// Every read returns interpreted items (review items, understood facts, topics, reminders). Raw screen text is
 /// never sent to the model and never shown.
@@ -56,6 +108,7 @@ public enum AskAgent {
         onPartial: (@MainActor @Sendable (String) -> Void)? = nil,
         onStatus: (@MainActor @Sendable (String) -> Void)? = nil,
         onStep: (@MainActor @Sendable (String, Int) -> Void)? = nil,
+        onEvidencePreview: (@MainActor @Sendable ([ChatEvidencePreviewItem]) -> Void)? = nil,
         now: Date = .now
     ) async throws -> AskTranscript {
         guard !EvidenceAccess.records(scoped).filter({ record in scoped.rules.first { $0.template == record.eventTemplate }?.participatesInChat ?? true }).isEmpty else {
@@ -102,6 +155,15 @@ public enum AskAgent {
             )
         }
 
+        var lastPreview: [ChatEvidencePreviewItem] = []
+        func emitPreview(from entries: [InterpretedEvidence.Entry]) async {
+            guard let onEvidencePreview, !entries.isEmpty else { return }
+            let preview = ChatEvidencePreviewItem.make(from: entries)
+            guard !preview.isEmpty, preview != lastPreview else { return }
+            lastPreview = preview
+            await onEvidencePreview(preview)
+        }
+
         // "总结本周进展" and similar: the span and the tool are already known, so read locally and skip planning.
         if !metaFollowUp, let args = overviewArguments(question, now: now, calendar: tools.calendar) {
             await onStatus?(RecallLocalization.both("正在读取这段时间的每日回顾。", "Reading the daily reviews for this period."))
@@ -111,6 +173,7 @@ public enum AskAgent {
             guard !reading.shown.isEmpty else {
                 return finish(reading.missingReviewDays.isEmpty ? AnswerGrounding.noEvidence : missingReviewNote(reading.missingReviewDays, alone: true), citations: [])
             }
+            await emitPreview(from: reading.shown)
             forceAnswer = true
         } else if !metaFollowUp, let calls = cognitionDirectCalls(question, in: scoped) {
             await onStatus?(RecallLocalization.both("正在直接读取你的思考脉络与认知记录。", "Reading your thinking threads and cognitive records."))
@@ -119,6 +182,17 @@ public enum AskAgent {
             await onStep?("cognition-local", milliseconds(since: started))
             // 有结果直接跳过首轮规划进入流式作答；为空时平滑回退到原有的全文检索 + planning 路径
             if !reading.shown.isEmpty {
+                await emitPreview(from: reading.shown)
+                forceAnswer = true
+            }
+        } else if !metaFollowUp, let utility = utilityDirectCalls(question, in: scoped) {
+            await onStatus?(utility.status)
+            let started = ContinuousClock().now
+            _ = await run(utility.calls, tools: tools, reading: &reading, limit: limits.maxResultCharacters, onStep: onStep)
+            await onStep?("utility-local", milliseconds(since: started))
+            // 有结果直接跳过首轮规划进入流式作答；为空时平滑回退到既有检索 + planning 路径
+            if !reading.shown.isEmpty {
+                await emitPreview(from: reading.shown)
                 forceAnswer = true
             }
         } else if !metaFollowUp, let args = datedSpanArguments(question, now: now, calendar: tools.calendar) {
@@ -137,6 +211,7 @@ public enum AskAgent {
             guard !reading.shown.isEmpty else {
                 return finish(reading.missingReviewDays.isEmpty ? AnswerGrounding.noEvidence : missingReviewNote(reading.missingReviewDays, alone: true), citations: [])
             }
+            await emitPreview(from: reading.shown)
             forceAnswer = true
         }
 
@@ -193,6 +268,12 @@ public enum AskAgent {
             }
         }
 
+        if !reading.shown.isEmpty {
+            await emitPreview(from: reading.shown)
+        } else if !candidates.isEmpty {
+            await emitPreview(from: candidates)
+        }
+
         // Agent 中途失败时，用已经读到的事项直接回答，不重跑整条回退流水线。
         func degrade(_ reason: String) async throws -> AskTranscript {
             await onStep?("agent-fallback:" + reason, 0)
@@ -247,6 +328,7 @@ public enum AskAgent {
                 let note = status?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                 await onStatus?(note.isEmpty ? RecallLocalization.both("正在按你的问题查找本地记录。", "Looking through local records for this.") : String(note.prefix(160)))
                 let exceeded = await run(Array(calls.prefix(limits.maxCallsPerRound)), tools: tools, reading: &reading, limit: limits.maxResultCharacters, onStep: onStep)
+                await emitPreview(from: reading.shown)
                 if calls.count > limits.maxCallsPerRound || exceeded || round == limits.maxRounds { forceAnswer = true }
             }
             if forceAnswer { break }
@@ -536,6 +618,55 @@ public enum AskAgent {
         let meaningful = cleaned.filter { $0.isLetter || $0.isNumber }
         guard meaningful.count >= 2 else { return nil }
         return String(cleaned.prefix(40))
+    }
+
+    /// Explicit reminder-list or saved-memory/preference inquiries: read locally and skip round-1 planning.
+    /// Excludes creation, editing, troubleshooting, and commitment prompts so those keep their own handlers.
+    public static func utilityDirectCalls(
+        _ question: String,
+        in state: RecallState
+    ) -> (calls: [(tool: String, args: [String: Any])], status: String)? {
+        let trimmed = question.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+
+        let reminderTriggers = [
+            "我有哪些提醒", "有哪些提醒", "有什么提醒", "我的提醒", "待处理提醒", "待办提醒",
+            "我有哪些待办", "有哪些待办", "有什么待办", "待办事项", "待办列表",
+            "what reminders", "my reminders", "list reminders", "my todos", "pending reminders"
+        ]
+        let reminderExclusions = [
+            "为什么", "为何", "怎么", "如何", "没弹", "不弹", "失败", "设置", "创建", "新增", "新建",
+            "取消", "删除", "改时间", "推迟", "答应", "承诺", "why", "how", "create", "set a"
+        ]
+        if reminderTriggers.contains(where: { trimmed.localizedCaseInsensitiveContains($0) }),
+           !reminderExclusions.contains(where: { trimmed.localizedCaseInsensitiveContains($0) }) {
+            let asksCompleted = ["已完成", "已经完成", "completed"].contains { trimmed.localizedCaseInsensitiveContains($0) }
+            let args: [String: Any] = asksCompleted ? ["status": "completed"] : [:]
+            return (
+                calls: [(tool: "list_reminders", args: args)],
+                status: RecallLocalization.both("正在读取你的提醒记录。", "Reading your reminders.")
+            )
+        }
+
+        if state.memoryKnowledgeSettings.referencesEnabled {
+            let memoryTriggers = [
+                "你记住了我哪些", "你记住了我什么", "关于我你记住了", "关于我有哪些",
+                "我设定了哪些偏好", "我设置过哪些偏好", "我的回答偏好", "我记过哪些长期记忆", "长期记忆里有哪些",
+                "what do you remember about me", "my saved memories", "my preferences"
+            ]
+            let memoryExclusions = [
+                "忘记", "删除", "修改", "改成", "记住：", "记住:", "别记住", "以后", "每次", "为什么", "如何", "怎么"
+            ]
+            if memoryTriggers.contains(where: { trimmed.localizedCaseInsensitiveContains($0) }),
+               !memoryExclusions.contains(where: { trimmed.localizedCaseInsensitiveContains($0) }) {
+                return (
+                    calls: [(tool: "get_memories", args: [:])],
+                    status: RecallLocalization.both("正在读取你保存的长期记忆与偏好。", "Reading your saved memories and preferences.")
+                )
+            }
+        }
+
+        return nil
     }
 
     /// A question scoped to an explicit <= 90-day window that also names a topic or category (e.g. "recall 最近一周有什么进展", "最近一个月我学了哪些管理知识").

@@ -33,6 +33,7 @@ public final class MemoryAssistant: Sendable {
         model: (any LLMResponding)? = nil,
         onPartial: (@MainActor @Sendable (String) -> Void)? = nil,
         onStep: (@MainActor @Sendable (String, Int) -> Void)? = nil,
+        onEvidencePreview: (@MainActor @Sendable ([ChatEvidencePreviewItem]) -> Void)? = nil,
         scheduleReminder: (@Sendable (ReminderCandidate) async throws -> String?)? = nil,
         cancelScheduledReminder: (@Sendable (ReminderCandidate) async -> Void)? = nil,
         limits: AskLimits = .standard,
@@ -198,7 +199,7 @@ public final class MemoryAssistant: Sendable {
             question: question, conversationID: conversation.id, sessionID: sessionID, userMessageID: userMessage.id, scope: scope,
             fullState: fullState, state: state, originalState: activeOriginalState, originalCaptureRevision: activeCaptureRevision, textIndex: textIndex,
             model: model, limits: limits, skipPersonalContext: skipPersonalContext, retryFeedback: retryFeedback, priorRevisions: priorRevisions,
-            onPartial: onPartial, onStatus: onStatus, onStep: onStep, onRetrievalWarning: onRetrievalWarning, onEvidenceReady: onEvidenceReady
+            onPartial: onPartial, onStatus: onStatus, onStep: onStep, onEvidencePreview: onEvidencePreview, onRetrievalWarning: onRetrievalWarning, onEvidenceReady: onEvidenceReady
         ) { return answer }
         let retrievalStarted = clock.now
 
@@ -524,6 +525,7 @@ public final class MemoryAssistant: Sendable {
         onPartial: (@MainActor @Sendable (String) -> Void)?,
         onStatus: (@MainActor @Sendable (String) -> Void)?,
         onStep: (@MainActor @Sendable (String, Int) -> Void)?,
+        onEvidencePreview: (@MainActor @Sendable ([ChatEvidencePreviewItem]) -> Void)?,
         onRetrievalWarning: (@MainActor @Sendable () -> Void)?,
         onEvidenceReady: (@MainActor @Sendable (Int) -> Void)?
     ) async throws -> ConversationMessage? {
@@ -569,7 +571,7 @@ public final class MemoryAssistant: Sendable {
                 question: question, conversationID: sessionID, scoped: state, scope: scope, textIndex: textIndex, responder: responder,
                 history: scopedHistory.messages, conversationSummary: effectiveSummary, coveredMessageCount: effectiveCovered,
                 previousSourceIDs: previousSources, limits: limits, skipPersonalContext: skipPersonalContext, retryFeedback: retryFeedback,
-                onPartial: onPartial, onStatus: onStatus, onStep: onStep
+                onPartial: onPartial, onStatus: onStatus, onStep: onStep, onEvidencePreview: onEvidencePreview
             )
         } catch is CancellationError {
             throw CancellationError()
@@ -915,17 +917,32 @@ public final class MemoryAssistant: Sendable {
         }
         guard !uncoveredToday.isEmpty else { return }
 
+        let isBroadOverview = AskAgent.overviewArguments(question, now: now, calendar: calendar) != nil
+        let baseTerms = QuestionTerms.topicTerms(question)
+        let genericOverviewWords: Set<String> = [
+            "总结", "回顾", "汇总", "概览", "事情", "工作", "日常", "近期", "最近",
+            "summary", "recap", "overview"
+        ]
+        let specificTerms = baseTerms.filter { term in
+            !term.allSatisfy(\.isNumber) && !genericOverviewWords.contains(term.lowercased())
+        }
         let explicitlyCoversToday = questionRange != nil || scope.start != nil || scope.recentDays != nil || scope.topicID != nil
-        if !explicitlyCoversToday {
-            let terms = QuestionTerms.topicTerms(question)
-            guard !terms.isEmpty else { return }
+        let needsKeywordRelevanceCheck: Bool = {
+            if scope.topicID != nil { return false }
+            if isBroadOverview { return false }
+            if !explicitlyCoversToday { return true }
+            return !specificTerms.isEmpty
+        }()
+        if needsKeywordRelevanceCheck {
+            let expandedTerms = AboutMeLexicon.expandedSearchTerms(for: question, baseTerms: specificTerms, in: prepared)
+            guard !expandedTerms.isEmpty else { return }
             let matchedToday: Bool
             if let textIndex = await store.captureTextIndex() {
-                let ids = Set(textIndex.ids(matching: terms, start: windowStart, end: windowEnd, limit: 20))
+                let ids = Set(textIndex.ids(matching: expandedTerms, start: windowStart, end: windowEnd, limit: 20))
                 matchedToday = uncoveredToday.contains { ids.contains($0.id) }
             } else {
                 matchedToday = uncoveredToday.contains { record in
-                    terms.contains { record.searchableText.localizedCaseInsensitiveContains($0) }
+                    expandedTerms.contains { record.searchableText.localizedCaseInsensitiveContains($0) }
                 }
             }
             guard matchedToday else { return }

@@ -872,6 +872,44 @@ public actor FileMemoryStore {
         (conversationID, state, captureContentRev)
     }
 
+    /// Lightweight conversation-only snapshot so saving a chat message doesn't copy all captures/reviews across actors.
+    public func activeConversationMessagesSnapshot() -> (messages: [ConversationMessage], summary: String?, coveredMessageCount: Int?) {
+        (state.messages, state.conversationSummary, state.conversationSummaryCoveredMessageCount)
+    }
+
+    /// In-actor privacy and source-immutability validation for live Ask requests, avoiding copying `RecallState`
+    /// across actor boundaries before every planning/answer/verification model call.
+    public func validateLiveMemoryAccess(original: RecallState, originalCaptureRevision: UInt64) throws {
+        try Task.checkCancellation()
+        guard state.allowsModelTextProcessing,
+              state.privacy.excludedBundleIdentifiers == original.privacy.excludedBundleIdentifiers,
+              state.llmConfiguration == original.llmConfiguration,
+              state.matterCorrections == original.matterCorrections,
+              state.memoryKnowledgeSettings == original.memoryKnowledgeSettings,
+              state.workflow.identityBindings == original.workflow.identityBindings,
+              state.dataGeneration == original.dataGeneration,
+              state.personaProfileRevision == original.personaProfileRevision,
+              state.dismissedPersonaDimensions == original.dismissedPersonaDimensions,
+              state.memoryKnowledge.suppressedKeys == original.memoryKnowledge.suppressedKeys,
+              SummaryFeedbackLearning.revision(in: state) == SummaryFeedbackLearning.revision(in: original) else {
+            throw LLMError.serviceError(RecallLocalization.both("记忆或隐私设置已变化，请重新提问。", "Memory or privacy settings changed. Ask again to use the current scope."))
+        }
+        if captureContentRev == originalCaptureRevision { return }
+        func text(_ record: CaptureRecord) -> String { record.searchableText }
+        // Captures are normally append-only, so a positional comparison avoids building a dictionary on every call.
+        let unchanged = state.captures.count >= original.captures.count
+            && zip(original.captures, state.captures).allSatisfy { $0.id == $1.id && text($0) == text($1) }
+        if unchanged { return }
+        guard Set(original.captures.map(\.id)).isSubset(of: Set(state.captures.map(\.id))) else {
+            throw LLMError.serviceError(RecallLocalization.both("记忆或隐私设置已变化，请重新提问。", "Memory or privacy settings changed. Ask again to use the current scope."))
+        }
+        let versions = Dictionary(uniqueKeysWithValues: state.captures.map { ($0.id, $0) })
+        guard original.captures.allSatisfy({ source in
+            guard let current = versions[source.id] else { return false }
+            return text(source) == text(current)
+        }) else { throw LLMError.serviceError("记忆已更正，请重新提问。") }
+    }
+
     @discardableResult
     public func clearConversation() throws -> ConversationMessage {
         try Task.checkCancellation()
