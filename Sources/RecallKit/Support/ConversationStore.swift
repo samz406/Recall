@@ -5,6 +5,8 @@ public struct ConversationSessionSummary: Identifiable, Hashable, Sendable {
     public var title: String
     public var topicID: String?
     public var recentDays: Int?
+    public var category: MemoryScopeCategory?
+    public var appName: String?
     public var messageCount: Int
     public var updatedAt: Date
     public var isActive: Bool
@@ -17,6 +19,8 @@ public struct ConversationSessionSummary: Identifiable, Hashable, Sendable {
         title: String,
         topicID: String?,
         recentDays: Int? = nil,
+        category: MemoryScopeCategory? = nil,
+        appName: String? = nil,
         messageCount: Int,
         updatedAt: Date,
         isActive: Bool,
@@ -28,6 +32,8 @@ public struct ConversationSessionSummary: Identifiable, Hashable, Sendable {
         self.title = title
         self.topicID = topicID
         self.recentDays = recentDays
+        self.category = category
+        self.appName = appName
         self.messageCount = messageCount
         self.updatedAt = updatedAt
         self.isActive = isActive
@@ -133,6 +139,8 @@ struct ConversationArchive: Codable, Sendable {
         var isPinned: Bool = false
         var topicID: String? = nil
         var recentDays: Int? = nil
+        var category: MemoryScopeCategory? = nil
+        var appName: String? = nil
         var messages: [ConversationMessage] = []
         var lastCitedSourceIDs: [UUID] = []
         var conversationSummary: String? = nil
@@ -147,6 +155,8 @@ struct ConversationArchive: Codable, Sendable {
             isPinned: Bool = false,
             topicID: String? = nil,
             recentDays: Int? = nil,
+            category: MemoryScopeCategory? = nil,
+            appName: String? = nil,
             messages: [ConversationMessage] = [],
             lastCitedSourceIDs: [UUID] = [],
             conversationSummary: String? = nil,
@@ -160,6 +170,8 @@ struct ConversationArchive: Codable, Sendable {
             self.isPinned = isPinned
             self.topicID = topicID
             self.recentDays = recentDays
+            self.category = category
+            self.appName = appName
             self.messages = messages
             self.lastCitedSourceIDs = lastCitedSourceIDs
             self.conversationSummary = conversationSummary
@@ -169,7 +181,7 @@ struct ConversationArchive: Codable, Sendable {
         }
 
         private enum CodingKeys: String, CodingKey {
-            case id, title, customTitle, isPinned, topicID, recentDays, messages, lastCitedSourceIDs, conversationSummary, coveredMessageCount, createdAt, updatedAt
+            case id, title, customTitle, isPinned, topicID, recentDays, category, appName, messages, lastCitedSourceIDs, conversationSummary, coveredMessageCount, createdAt, updatedAt
         }
 
         init(from decoder: Decoder) throws {
@@ -180,6 +192,8 @@ struct ConversationArchive: Codable, Sendable {
             isPinned = try c.decodeIfPresent(Bool.self, forKey: .isPinned) ?? false
             topicID = try c.decodeIfPresent(String.self, forKey: .topicID)
             recentDays = try c.decodeIfPresent(Int.self, forKey: .recentDays)
+            category = try c.decodeIfPresent(MemoryScopeCategory.self, forKey: .category)
+            appName = try c.decodeIfPresent(String.self, forKey: .appName)
             messages = try c.decodeIfPresent([ConversationMessage].self, forKey: .messages) ?? []
             lastCitedSourceIDs = try c.decodeIfPresent([UUID].self, forKey: .lastCitedSourceIDs) ?? []
             conversationSummary = try c.decodeIfPresent(String.self, forKey: .conversationSummary)
@@ -330,13 +344,25 @@ struct ConversationArchive: Codable, Sendable {
     }
 
     /// 在当前 Session 内更新检索范围（不切换 Session，不清空当前聊天记录）。
-    mutating func updateCurrentScope(topicID: String?, recentDays: Int?) {
+    mutating func updateCurrentScope(
+        topicID: String?,
+        recentDays: Int?,
+        category: MemoryScopeCategory? = nil,
+        appName: String? = nil
+    ) {
         let current = ensureActiveThread()
         guard let index = threads.firstIndex(where: { $0.id == current.id }) else { return }
         let normalizedDays = topicID == nil ? recentDays : nil
-        guard threads[index].topicID != topicID || threads[index].recentDays != normalizedDays else { return }
+        let trimmedApp = appName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalizedApp = (trimmedApp?.isEmpty ?? true) ? nil : trimmedApp
+        guard threads[index].topicID != topicID
+                || threads[index].recentDays != normalizedDays
+                || threads[index].category != category
+                || threads[index].appName != normalizedApp else { return }
         threads[index].topicID = topicID
         threads[index].recentDays = normalizedDays
+        threads[index].category = category
+        threads[index].appName = normalizedApp
         activeScope = threads[index].scopeKey
         activeThreadByScope[activeScope] = threads[index].id
         syncLegacyScopes()
@@ -392,14 +418,21 @@ struct ConversationArchive: Codable, Sendable {
     }
 
     @discardableResult
-    mutating func startNewThread(topicID: String?, recentDays: Int? = nil) -> Thread {
+    mutating func startNewThread(
+        topicID: String?,
+        recentDays: Int? = nil,
+        category: MemoryScopeCategory? = nil,
+        appName: String? = nil
+    ) -> Thread {
         let current = ensureActiveThread()
         threads.removeAll { $0.id != current.id && $0.nonSystemMessages.isEmpty }
         let normalizedDays = topicID == nil ? recentDays : nil
+        let trimmedApp = appName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalizedApp = (trimmedApp?.isEmpty ?? true) ? nil : trimmedApp
         if current.nonSystemMessages.isEmpty {
             threads.removeAll { $0.id == current.id }
         }
-        let fresh = Thread(topicID: topicID, recentDays: normalizedDays)
+        let fresh = Thread(topicID: topicID, recentDays: normalizedDays, category: category, appName: normalizedApp)
         threads.append(fresh)
         activeThreadID = fresh.id
         activeScope = fresh.scopeKey
@@ -509,6 +542,8 @@ struct ConversationArchive: Codable, Sendable {
                     title: thread.displayTitle,
                     topicID: thread.topicID,
                     recentDays: thread.recentDays,
+                    category: thread.category,
+                    appName: thread.appName,
                     messageCount: thread.nonSystemMessages.count,
                     updatedAt: thread.updatedAt,
                     isActive: thread.id == activeID,

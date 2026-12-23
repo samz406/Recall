@@ -37,7 +37,8 @@ public final class MemoryAssistant: Sendable {
         cancelScheduledReminder: (@Sendable (ReminderCandidate) async -> Void)? = nil,
         limits: AskLimits = .standard,
         skipPersonalContext: Bool = false,
-        retryFeedback: ChatRetryFeedback? = nil
+        retryFeedback: ChatRetryFeedback? = nil,
+        priorRevisions: [ConversationMessageRevision] = []
     ) async throws -> ConversationMessage {
         try Task.checkCancellation()
         if ChatCommand.parse(question) == .clear {
@@ -160,6 +161,14 @@ public final class MemoryAssistant: Sendable {
         let fullState = await store.preparedForChat()
         await onStep?("analysis", Self.milliseconds(from: analysisStarted, clock: clock))
         var state = scope.applying(to: fullState, questionRange: questionRange)
+        if let excluded = retryFeedback?.excludedSourceIDs, !excluded.isEmpty {
+            state.captures.removeAll { excluded.contains($0.id) }
+            let remainingIDs = Set(state.captures.map(\.id))
+            state.dailySummaries = state.dailySummaries.compactMap { $0.scoping(to: remainingIDs, category: scope.category) }
+            state.memoryKnowledge.claims.removeAll { $0.sourceIDs.isEmpty || !Set($0.sourceIDs).isSubset(of: remainingIDs) }
+            state.episodes.removeAll { !Set($0.evidenceIDs).isSubset(of: remainingIDs) }
+            state.userMemories.removeAll { !Set($0.evidenceIDs).isSubset(of: remainingIDs) }
+        }
         state.messages.removeAll { $0.id == userMessage.id }
         if scope.topicID != nil, questionRange != nil {
             let rangedParticipating = EvidenceAccess.records(state).filter { record in
@@ -188,7 +197,8 @@ public final class MemoryAssistant: Sendable {
         if let answer = try await cloudAgentAnswer(
             question: question, conversationID: conversation.id, sessionID: sessionID, userMessageID: userMessage.id, scope: scope,
             fullState: fullState, state: state, originalState: activeOriginalState, originalCaptureRevision: activeCaptureRevision, textIndex: textIndex,
-            model: model, limits: limits, skipPersonalContext: skipPersonalContext, retryFeedback: retryFeedback, onPartial: onPartial, onStatus: onStatus, onStep: onStep, onRetrievalWarning: onRetrievalWarning, onEvidenceReady: onEvidenceReady
+            model: model, limits: limits, skipPersonalContext: skipPersonalContext, retryFeedback: retryFeedback, priorRevisions: priorRevisions,
+            onPartial: onPartial, onStatus: onStatus, onStep: onStep, onRetrievalWarning: onRetrievalWarning, onEvidenceReady: onEvidenceReady
         ) { return answer }
         let retrievalStarted = clock.now
 
@@ -481,6 +491,15 @@ public final class MemoryAssistant: Sendable {
             if !fallbackPersonal.personaDimensions.isEmpty { assistantMessage.appliedPersonaDimensions = fallbackPersonal.personaDimensions }
             if !fallbackPersonal.appliedStyleBadges.isEmpty { assistantMessage.appliedStyleBadges = fallbackPersonal.appliedStyleBadges }
         }
+        if scope.topicID == nil, AskAgent.isTopicShift(question: question, history: scopedSessionHistory.messages) {
+            assistantMessage.startedNewTopic = true
+        }
+        if !priorRevisions.isEmpty {
+            var versions = Array(priorRevisions.suffix(4))
+            versions.append(assistantMessage.asRevision())
+            assistantMessage.revisions = versions
+            assistantMessage.activeRevisionIndex = versions.count - 1
+        }
         try Task.checkCancellation()
         try await store.addAnswer(assistantMessage, inConversation: conversation.id, topicID: scope.topicID)
         return assistantMessage
@@ -501,6 +520,7 @@ public final class MemoryAssistant: Sendable {
         limits: AskLimits,
         skipPersonalContext: Bool,
         retryFeedback: ChatRetryFeedback?,
+        priorRevisions: [ConversationMessageRevision],
         onPartial: (@MainActor @Sendable (String) -> Void)?,
         onStatus: (@MainActor @Sendable (String) -> Void)?,
         onStep: (@MainActor @Sendable (String, Int) -> Void)?,
@@ -593,6 +613,13 @@ public final class MemoryAssistant: Sendable {
         if !outcome.appliedClaimIDs.isEmpty { message.appliedMemoryClaimIDs = outcome.appliedClaimIDs }
         if !outcome.appliedPersonaDimensions.isEmpty { message.appliedPersonaDimensions = outcome.appliedPersonaDimensions }
         if !outcome.appliedStyleBadges.isEmpty { message.appliedStyleBadges = outcome.appliedStyleBadges }
+        if outcome.didShiftTopic { message.startedNewTopic = true }
+        if !priorRevisions.isEmpty {
+            var versions = Array(priorRevisions.suffix(4))
+            versions.append(message.asRevision())
+            message.revisions = versions
+            message.activeRevisionIndex = versions.count - 1
+        }
         try Task.checkCancellation()
         try await store.addAnswer(message, inConversation: conversationID, topicID: scope.topicID)
         return message

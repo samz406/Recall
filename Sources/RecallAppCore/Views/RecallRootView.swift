@@ -1376,9 +1376,16 @@ private struct ChatView: View {
     }
 
     private var scopeTitle: String {
-        if let days = model.chatScope.recentDays { return RecallLocalization.both("最近\(days)天", "Last \(days) days") }
-        if let id = model.chatScope.topicID { return model.matterFileLookupTable()[id]?.title ?? RecallLocalization.both("所选主题", "Selected topic") }
-        return RecallLocalization.text("全部记忆")
+        var parts: [String] = []
+        if let id = model.chatScope.topicID {
+            parts.append(model.matterFileLookupTable()[id]?.title ?? RecallLocalization.both("所选主题", "Selected topic"))
+        } else if let days = model.chatScope.recentDays {
+            parts.append(days == 1 ? RecallLocalization.both("今天", "Today") : RecallLocalization.both("最近\(days)天", "Last \(days) days"))
+        }
+        if let appName = model.chatScope.appName, !appName.isEmpty {
+            parts.append(appName)
+        }
+        return parts.isEmpty ? RecallLocalization.text("全部记忆") : parts.joined(separator: " · ")
     }
 
     private var hasChatMessages: Bool {
@@ -1402,16 +1409,46 @@ private struct ChatView: View {
         if !hasChatMessages {
             return RecallLocalization.text("问一问")
         }
-        if let active = model.chatSessions.first(where: \.isActive), !active.title.isEmpty {
-            return active.title
+        let activeSession = model.chatSessions.first(where: \.isActive)
+        if let activeSession, activeSession.hasCustomTitle, !activeSession.title.isEmpty {
+            return activeSession.title
         }
-        if let firstUser = model.state.messages.first(where: { $0.role == .user }) {
+        // When a later turn in the same session shifted to a brand-new topic, reflect the current topic in the header
+        // so the top bar never lies by showing an unrelated first question.
+        let messages = model.state.messages
+        if let lastShiftIndex = messages.lastIndex(where: { $0.role == .assistant && $0.startedNewTopic == true }),
+           let shiftedUser = messages[..<lastShiftIndex].last(where: { $0.role == .user }) {
+            let trimmed = shiftedUser.content.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                return trimmed.count > 34 ? String(trimmed.prefix(34)) + "…" : trimmed
+            }
+        }
+        if let activeSession, !activeSession.title.isEmpty {
+            return activeSession.title
+        }
+        if let firstUser = messages.first(where: { $0.role == .user }) {
             let trimmed = firstUser.content.trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmed.isEmpty {
                 return trimmed.count > 34 ? String(trimmed.prefix(34)) + "…" : trimmed
             }
         }
         return RecallLocalization.text("问一问")
+    }
+
+    /// Count of recent (last 24h) screenOCR captures not yet covered by a DailySummary or CaptureUnderstanding,
+    /// so users know transparently whether freshly captured screen moments are included in the current answer.
+    private var unorganizedRecentScreenCount: Int {
+        let cutoff = Date.now.addingTimeInterval(-86_400)
+        let coveredIDs = Set(model.state.dailySummaries.flatMap(\.sourceCaptureIDs))
+        let excludedBundles = model.state.privacy.excludedBundleIdentifiers
+        return model.state.captures.reduce(into: 0) { count, record in
+            guard record.createdAt >= cutoff,
+                  record.textOrigin == .screenOCR,
+                  record.understanding == nil,
+                  !coveredIDs.contains(record.id),
+                  !excludedBundles.contains(record.sourceBundleIdentifier ?? "") else { return }
+            count += 1
+        }
     }
 
     private var latestSystemReceipt: String? {
@@ -1557,6 +1594,7 @@ private struct ChatView: View {
                             emptyStateWorkspace
                         } else {
                             messageTimeline
+                            unorganizedStatusBanner
                             ChatComposer(
                                 question: $question,
                                 isSending: model.isThinking,
@@ -1722,6 +1760,52 @@ private struct ChatView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
+    @ViewBuilder
+    private var unorganizedStatusBanner: some View {
+        let pendingCount = unorganizedRecentScreenCount
+        if pendingCount > 0 {
+            ChatReadingColumn {
+                HStack(spacing: 8) {
+                    if model.isOrganizingMemory || model.isGeneratingDailySummary {
+                        ProgressView().controlSize(.mini)
+                    } else {
+                        Image(systemName: "clock.arrow.circlepath")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(RecallPalette.secondary)
+                    }
+                    Text(
+                        (model.isOrganizingMemory || model.isGeneratingDailySummary)
+                            ? RecallLocalization.both(
+                                "后台正在整理 \(pendingCount) 条近期屏幕记录，完成后重答即可纳入最新内容",
+                                "Organizing \(pendingCount) recent screen capture\(pendingCount == 1 ? "" : "s") in the background; retry once ready to include them"
+                            )
+                            : RecallLocalization.both(
+                                "有 \(pendingCount) 条近 24 小时屏幕记录尚未整理，暂未纳入当前回答",
+                                "\(pendingCount) recent screen capture\(pendingCount == 1 ? "" : "s") not yet organized and excluded from this answer"
+                            )
+                    )
+                    .font(.caption)
+                    .foregroundStyle(RecallPalette.secondary)
+                    .lineLimit(1)
+                    Spacer(minLength: 4)
+                    if model.state.allowsModelTextProcessing && !model.isGeneratingDailySummary {
+                        Button(RecallLocalization.both("立即整理今天", "Organize today")) {
+                            model.backfillDailyReviews([Calendar.current.startOfDay(for: .now)])
+                        }
+                        .buttonStyle(.borderless)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(RecallPalette.accent)
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(RecallPalette.surface.opacity(0.85), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(RecallPalette.border.opacity(0.45), lineWidth: 1))
+            }
+            .padding(.top, 4)
+        }
+    }
+
     private var messageTimeline: some View {
         GeometryReader { viewport in
             ScrollViewReader { proxy in
@@ -1730,7 +1814,27 @@ private struct ChatView: View {
                         VStack(spacing: 16) {
                             let displayed = visibleMessages
                             let lastAssistant = latestAssistantID
-                            ForEach(displayed) { message in
+                            ForEach(Array(displayed.enumerated()), id: \.element.id) { index, message in
+                                let startsFreshTopic = index > 0
+                                    && message.role == .user
+                                    && index + 1 < displayed.count
+                                    && displayed[index + 1].role == .assistant
+                                    && displayed[index + 1].startedNewTopic == true
+                                if startsFreshTopic {
+                                    HStack(spacing: 10) {
+                                        Rectangle()
+                                            .fill(RecallPalette.border.opacity(0.55))
+                                            .frame(height: 1)
+                                        Text(RecallLocalization.both("已按新话题独立检索", "Switched to a new topic"))
+                                            .font(.caption2)
+                                            .foregroundStyle(RecallPalette.secondary)
+                                            .fixedSize()
+                                        Rectangle()
+                                            .fill(RecallPalette.border.opacity(0.55))
+                                            .frame(height: 1)
+                                    }
+                                    .padding(.vertical, 4)
+                                }
                                 RecallMessageCard(
                                     message: message,
                                     isLatestAssistant: message.id == lastAssistant,
@@ -2075,13 +2179,19 @@ private struct ChatSessionListContent: View {
     @FocusState private var renameFieldFocused: Bool
 
     private func scopeLabel(for session: ConversationSessionSummary) -> String {
+        var parts: [String] = []
         if let topicID = session.topicID {
-            return topicTitle(topicID)
+            parts.append(topicTitle(topicID))
+        } else if let days = session.recentDays {
+            parts.append(days == 1 ? RecallLocalization.both("今天", "Today") : RecallLocalization.both("最近\(days)天", "Last \(days) days"))
         }
-        if let days = session.recentDays {
-            return RecallLocalization.both("最近\(days)天", "Last \(days) days")
+        if let category = session.category {
+            parts.append(category.title)
         }
-        return RecallLocalization.text("全部记忆")
+        if let appName = session.appName, !appName.isEmpty {
+            parts.append(appName)
+        }
+        return parts.isEmpty ? RecallLocalization.text("全部记忆") : parts.joined(separator: " · ")
     }
 
     private struct FilteredSession: Identifiable {
@@ -2373,6 +2483,7 @@ private struct RecallMessageCard: View {
     @State private var isEditingUserMessage = false
     @State private var editedQuestion = ""
     @State private var showsDislikeSources = false
+    @State private var inlineCitationPreview: (number: Int, id: UUID)? = nil
 
     private func copyContent(_ text: String) {
         NSPasteboard.general.clearContents()
@@ -2501,19 +2612,83 @@ private struct RecallMessageCard: View {
     }
 
     private var assistantMessageView: some View {
-        let showsActions = isLatestAssistant || isHovered || copiedFeedback || message.helpful != nil
+        let showsActions = isLatestAssistant || isHovered || copiedFeedback || message.helpful != nil || message.versionCount > 1
+        let actionableItems = isLatestAssistant ? ChatActionableExtractor.extract(from: message, limit: 2) : []
         return VStack(alignment: .leading, spacing: 12) {
             MarkdownParagraphText(
                 markdown: ChatResponseFormatter().format(message.content),
                 citations: message.citations
             )
             .environment(\.openURL, OpenURLAction { url in
-                guard EvidenceLinkRouter.captureID(url) != nil else { return .discarded }
-                model.openChatCitationURL(url)
+                guard let captureID = EvidenceLinkRouter.captureID(url) else { return .discarded }
+                if let index = message.citations.firstIndex(of: captureID) {
+                    inlineCitationPreview = (number: index + 1, id: captureID)
+                } else {
+                    model.openChatCitationURL(url)
+                }
                 return .handled
             })
+            .popover(
+                isPresented: Binding(
+                    get: { inlineCitationPreview != nil },
+                    set: { if !$0 { inlineCitationPreview = nil } }
+                ),
+                arrowEdge: .bottom
+            ) {
+                if let preview = inlineCitationPreview {
+                    let citedNumbers = ChatSourceIndex.inlineCitationNumbers(in: message.content)
+                    let clusters = model.chatSources.clusters(for: message.citations, citedNumbers: citedNumbers.isEmpty ? nil : citedNumbers)
+                    let matchedCluster = clusters.first { $0.memberIDs.contains(preview.id) }
+                    ChatInlineCitationPreviewPopover(
+                        workspace: model.chatSources,
+                        citationNumber: preview.number,
+                        recordID: preview.id,
+                        cluster: matchedCluster,
+                        onOpenDetail: { id in
+                            inlineCitationPreview = nil
+                            if let record = model.chatSources.record(id: id) {
+                                model.sourceToOpen = record
+                            }
+                        },
+                        onExcludeAndRegenerate: { excluded in
+                            inlineCitationPreview = nil
+                            model.regenerateChatAnswer(message, excludingSourceIDs: excluded)
+                        },
+                        isActionDisabled: model.isThinking
+                    )
+                }
+            }
             if let attachment = message.reminderAttachment {
                 ChatInlineReminderCard(attachment: attachment, sourceCaptureIDs: message.citations)
+            }
+            if !actionableItems.isEmpty {
+                SettingsChipFlow(spacing: 6) {
+                    ForEach(actionableItems) { item in
+                        Button {
+                            model.openActionableReminderDraft(
+                                title: item.title,
+                                detail: item.detail,
+                                sourceCaptureIDs: item.sourceIDs
+                            )
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "bell.badge.plus")
+                                    .font(.system(size: 10.5, weight: .medium))
+                                    .foregroundStyle(RecallPalette.accent)
+                                Text(RecallLocalization.both("设为提醒：\(item.label)", "Remind: \(item.label)"))
+                                    .font(.caption)
+                                    .foregroundStyle(RecallPalette.text.opacity(0.88))
+                                    .lineLimit(1)
+                            }
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 4.5)
+                            .background(RecallPalette.surface, in: Capsule())
+                            .overlay(Capsule().strokeBorder(RecallPalette.accent.opacity(0.28), lineWidth: 1))
+                        }
+                        .buttonStyle(.plain)
+                        .help(item.detail)
+                    }
+                }
             }
             if let pending = model.pendingChatContinuation, pending.assistantMessageID == message.id {
                 let remaining = model.remainingDays(for: pending)
@@ -2578,12 +2753,47 @@ private struct RecallMessageCard: View {
             ChatAnswerSources(
                 workspace: model.chatSources,
                 citations: message.citations,
+                content: message.content,
                 appliedClaimIDs: message.appliedMemoryClaimIDs ?? [],
                 appliedPersonaDimensions: message.appliedPersonaDimensions ?? [],
                 appliedStyleBadges: message.appliedStyleBadges ?? [],
-                onRegenerateNeutral: { model.regenerateChatAnswer(message, skipPersonalContext: true) }
+                onRegenerateNeutral: { model.regenerateChatAnswer(message, skipPersonalContext: true) },
+                onExcludeSources: { excluded in
+                    model.regenerateChatAnswer(message, excludingSourceIDs: excluded)
+                },
+                isActionDisabled: model.isThinking
             )
             HStack(spacing: 14) {
+                if message.versionCount > 1 {
+                    let currentIdx = message.activeVersionIndex
+                    HStack(spacing: 4) {
+                        Button {
+                            model.switchChatAnswerVersion(message, toIndex: currentIdx - 1)
+                        } label: {
+                            Image(systemName: "chevron.left")
+                                .font(.system(size: 10, weight: .semibold))
+                        }
+                        .disabled(currentIdx <= 0 || model.isThinking)
+                        .help(RecallLocalization.both("查看上一版回答", "Previous answer version"))
+
+                        Text("\(currentIdx + 1) / \(message.versionCount)")
+                            .font(.system(size: 11, weight: .medium, design: .rounded))
+                            .monospacedDigit()
+
+                        Button {
+                            model.switchChatAnswerVersion(message, toIndex: currentIdx + 1)
+                        } label: {
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 10, weight: .semibold))
+                        }
+                        .disabled(currentIdx + 1 >= message.versionCount || model.isThinking)
+                        .help(RecallLocalization.both("查看下一版回答", "Next answer version"))
+                    }
+                    .foregroundStyle(RecallPalette.secondary)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2.5)
+                    .background(RecallPalette.border.opacity(0.22), in: Capsule())
+                }
                 Button {
                     copyContent(message.content)
                 } label: {
@@ -2644,12 +2854,11 @@ private struct RecallMessageCard: View {
 
     @ViewBuilder
     private var dislikeTroubleshootingRow: some View {
-        let numberedCitations = model.chatSources.numberedEntries(for: message.citations).compactMap { entry -> ChatSourceIndex.NumberedCitation? in
-            guard entry.record != nil else { return nil }
-            return ChatSourceIndex.NumberedCitation(number: entry.number, id: entry.id)
-        }
+        let citedNumbers = ChatSourceIndex.inlineCitationNumbers(in: message.content)
+        let clusters = model.chatSources.clusters(for: message.citations, citedNumbers: citedNumbers.isEmpty ? nil : citedNumbers)
         let hasPersonalContext = !(message.appliedMemoryClaimIDs ?? []).isEmpty || !(message.appliedStyleBadges ?? []).isEmpty
         let selectedReasons = Set(message.feedbackReasons ?? [])
+        let hasNonVerboseReason = !selectedReasons.subtracting([.tooVerbose]).isEmpty
         let learningEnabled = model.state.chatFeedbackProfile.settings.learningEnabled
 
         VStack(alignment: .leading, spacing: 8) {
@@ -2682,15 +2891,30 @@ private struct RecallMessageCard: View {
                 }
             }
 
-            HStack(spacing: 8) {
-                if !numberedCitations.isEmpty {
+            SettingsChipFlow(spacing: 8) {
+                if hasNonVerboseReason {
                     Button {
-                        if numberedCitations.count == 1, let first = numberedCitations.first,
-                           let record = model.chatSources.record(id: first.id) {
-                            model.sourceToOpen = record
-                        } else {
-                            showsDislikeSources = true
+                        model.regenerateChatAnswer(message)
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "arrow.clockwise")
+                                .font(.system(size: 10, weight: .semibold))
+                            Text(RecallLocalization.both("按所选反馈重答", "Retry with feedback"))
                         }
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(RecallPalette.accent)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4.5)
+                        .background(RecallPalette.selected, in: Capsule())
+                        .overlay(Capsule().strokeBorder(RecallPalette.accent.opacity(0.32), lineWidth: 1))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(model.isThinking)
+                }
+
+                if !clusters.isEmpty {
+                    Button {
+                        showsDislikeSources = true
                     } label: {
                         HStack(spacing: 4) {
                             Image(systemName: "doc.text.magnifyingglass")
@@ -2708,30 +2932,39 @@ private struct RecallMessageCard: View {
                     .popover(isPresented: $showsDislikeSources, arrowEdge: .bottom) {
                         ChatSourcesPopover(
                             workspace: model.chatSources,
-                            numberedCitations: numberedCitations,
+                            clusters: clusters,
                             onOpen: { id in
                                 showsDislikeSources = false
                                 if let record = model.chatSources.record(id: id) {
                                     model.sourceToOpen = record
                                 }
-                            }
+                            },
+                            onExcludeAndRegenerate: { excluded in
+                                showsDislikeSources = false
+                                model.regenerateChatAnswer(message, excludingSourceIDs: excluded)
+                            },
+                            isActionDisabled: model.isThinking
                         )
                     }
                 }
 
-                Button {
-                    model.simplifyDislikedAnswer(message, isLatestAssistant: isLatestAssistant)
-                } label: {
-                    Text(RecallLocalization.both("精简重答", "Answer more concisely"))
-                        .font(.caption)
-                        .foregroundStyle(RecallPalette.text.opacity(0.88))
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 4.5)
-                        .background(RecallPalette.surface, in: Capsule())
-                        .overlay(Capsule().strokeBorder(RecallPalette.border.opacity(0.75), lineWidth: 1))
+                if !selectedReasons.contains(.tooBrief) && !(hasNonVerboseReason && selectedReasons.contains(.tooVerbose)) {
+                    Button {
+                        model.simplifyDislikedAnswer(message, isLatestAssistant: isLatestAssistant)
+                    } label: {
+                        Text(hasNonVerboseReason
+                             ? RecallLocalization.both("精简并按反馈重答", "Simplify & retry")
+                             : RecallLocalization.both("精简重答", "Answer more concisely"))
+                            .font(.caption)
+                            .foregroundStyle(RecallPalette.text.opacity(0.88))
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 4.5)
+                            .background(RecallPalette.surface, in: Capsule())
+                            .overlay(Capsule().strokeBorder(RecallPalette.border.opacity(0.75), lineWidth: 1))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(model.isThinking)
                 }
-                .buttonStyle(.plain)
-                .disabled(model.isThinking)
 
                 if hasPersonalContext {
                     Button {
@@ -2768,10 +3001,10 @@ private struct RecallMessageCard: View {
 
             Text(
                 !learningEnabled
-                    ? RecallLocalization.both("已保存标记（问一问反馈学习已暂停，可在设置中开启）", "Saved (Ask feedback learning is paused in Settings)")
+                    ? RecallLocalization.both("已保存标记（问一问反馈学习已暂停，可在设置中开启；仍可手动排除来源重答）", "Saved (Ask feedback learning is paused; manual source exclusion still works)")
                     : (selectedReasons.isEmpty
-                        ? RecallLocalization.both("已记录反馈；可选具体原因，重答和后续提问将自动针对性调整", "Feedback saved; pick a reason to guide retries and future answers")
-                        : RecallLocalization.both("已记入反馈学习，重新回答或后续提问时将自动调整", "Saved to feedback learning for retries and future answers"))
+                        ? RecallLocalization.both("已记录反馈；可选具体原因，点击重答将原地重新核对并调整", "Feedback saved; pick a reason to guide in-place regeneration")
+                        : RecallLocalization.both("已记入反馈学习，点击重答将结合全部所选原因原地重新生成", "Saved to feedback learning; retrying will regenerate in place using all selected reasons"))
             )
             .font(.caption2)
             .foregroundStyle(RecallPalette.secondary)
@@ -2883,13 +3116,26 @@ private struct ChatComposer: View {
     }
 
     private var isScoped: Bool {
-        model.chatScope.topicID != nil || model.chatScope.recentDays != nil
+        model.chatScope.topicID != nil || model.chatScope.recentDays != nil || model.chatScope.appName != nil
     }
 
     private var scopeSymbol: String {
         if model.chatScope.topicID != nil { return "square.stack.3d.up" }
+        if model.chatScope.appName != nil { return "app.badge" }
         if model.chatScope.recentDays != nil { return "calendar" }
         return "line.3.horizontal.decrease"
+    }
+
+    private var availableAppNames: [String] {
+        var counts: [String: Int] = [:]
+        for capture in model.state.captures {
+            guard let raw = capture.sourceAppName?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { continue }
+            counts[raw, default: 0] += 1
+        }
+        return counts
+            .sorted { lhs, rhs in lhs.value == rhs.value ? lhs.key < rhs.key : lhs.value > rhs.value }
+            .prefix(15)
+            .map(\.key)
     }
 
     private var commandSuggestions: [ChatCommand] {
@@ -2950,7 +3196,7 @@ private struct ChatComposer: View {
 
             HStack(spacing: 8) {
                 composerScopeControl
-                composerSlashControl
+                composerCategoryControl
                 Spacer(minLength: 8)
                 sendControl
             }
@@ -2981,10 +3227,13 @@ private struct ChatComposer: View {
     }
 
     private var composerScopeControl: some View {
-        HStack(spacing: 3) {
+        let currentCategory = model.chatScope.category
+        let currentApp = model.chatScope.appName
+        let apps = availableAppNames
+        return HStack(spacing: 3) {
             Menu {
                 Button {
-                    model.setChatScope(.all)
+                    model.setChatScope(MemoryQueryScope(category: currentCategory))
                 } label: {
                     if !isScoped {
                         Label(RecallLocalization.text("全部记忆"), systemImage: "checkmark")
@@ -2992,22 +3241,62 @@ private struct ChatComposer: View {
                         Text(RecallLocalization.text("全部记忆"))
                     }
                 }
+                Divider()
                 Button {
-                    model.setChatScope(MemoryQueryScope(recentDays: 7))
+                    model.setChatScope(MemoryQueryScope(recentDays: 1, category: currentCategory, appName: currentApp))
                 } label: {
-                    if model.chatScope.recentDays == 7 {
+                    if model.chatScope.recentDays == 1 && model.chatScope.topicID == nil {
+                        Label(RecallLocalization.both("今天", "Today"), systemImage: "checkmark")
+                    } else {
+                        Text(RecallLocalization.both("今天", "Today"))
+                    }
+                }
+                Button {
+                    model.setChatScope(MemoryQueryScope(recentDays: 7, category: currentCategory, appName: currentApp))
+                } label: {
+                    if model.chatScope.recentDays == 7 && model.chatScope.topicID == nil {
                         Label(RecallLocalization.text("最近七天"), systemImage: "checkmark")
                     } else {
                         Text(RecallLocalization.text("最近七天"))
                     }
                 }
                 Button {
-                    model.setChatScope(MemoryQueryScope(recentDays: 30))
+                    model.setChatScope(MemoryQueryScope(recentDays: 30, category: currentCategory, appName: currentApp))
                 } label: {
-                    if model.chatScope.recentDays == 30 {
+                    if model.chatScope.recentDays == 30 && model.chatScope.topicID == nil {
                         Label(RecallLocalization.text("最近三十天"), systemImage: "checkmark")
                     } else {
                         Text(RecallLocalization.text("最近三十天"))
+                    }
+                }
+                if !apps.isEmpty {
+                    Divider()
+                    Menu(RecallLocalization.both("指定应用", "By app")) {
+                        Button {
+                            var next = model.chatScope
+                            next.appName = nil
+                            model.setChatScope(next)
+                        } label: {
+                            if currentApp == nil {
+                                Label(RecallLocalization.both("全部应用", "All apps"), systemImage: "checkmark")
+                            } else {
+                                Text(RecallLocalization.both("全部应用", "All apps"))
+                            }
+                        }
+                        Divider()
+                        ForEach(apps, id: \.self) { app in
+                            Button {
+                                var next = model.chatScope
+                                next.appName = app
+                                model.setChatScope(next)
+                            } label: {
+                                if currentApp?.caseInsensitiveCompare(app) == .orderedSame {
+                                    Label(app, systemImage: "checkmark")
+                                } else {
+                                    Text(app)
+                                }
+                            }
+                        }
                     }
                 }
                 if !model.matterFiles.isEmpty {
@@ -3015,7 +3304,12 @@ private struct ChatComposer: View {
                     Menu(RecallLocalization.text("指定主题")) {
                         ForEach(model.matterFiles) { file in
                             Button {
-                                model.setChatScope(MemoryQueryScope(topicID: file.id, topicEvidenceIDs: Set(file.evidenceIDs)))
+                                model.setChatScope(MemoryQueryScope(
+                                    topicID: file.id,
+                                    category: currentCategory,
+                                    appName: currentApp,
+                                    topicEvidenceIDs: Set(file.evidenceIDs)
+                                ))
                             } label: {
                                 if model.chatScope.topicID == file.id {
                                     Label(file.title, systemImage: "checkmark")
@@ -3033,7 +3327,7 @@ private struct ChatComposer: View {
                     Text(scopeTitle)
                         .font(.caption.weight(isScoped ? .medium : .regular))
                         .lineLimit(1)
-                        .frame(maxWidth: 150, alignment: .leading)
+                        .frame(maxWidth: 165, alignment: .leading)
                     Image(systemName: "chevron.down")
                         .font(.system(size: 8.5, weight: .semibold))
                         .opacity(0.75)
@@ -3046,7 +3340,7 @@ private struct ChatComposer: View {
 
             if isScoped {
                 Button {
-                    model.setChatScope(.all)
+                    model.setChatScope(MemoryQueryScope(category: currentCategory))
                 } label: {
                     Image(systemName: "xmark.circle.fill")
                         .font(.system(size: 11.5))
@@ -3054,7 +3348,7 @@ private struct ChatComposer: View {
                 }
                 .buttonStyle(.plain)
                 .disabled(isSending)
-                .help(RecallLocalization.both("恢复为全部记忆", "Reset to all memories"))
+                .help(RecallLocalization.both("清除时间/应用/主题范围", "Clear time/app/topic scope"))
             }
         }
         .padding(.horizontal, 9)
@@ -3069,34 +3363,83 @@ private struct ChatComposer: View {
                 lineWidth: 1
             )
         )
-        .help(RecallLocalization.text("限制本次提问检索的记忆范围"))
+        .help(RecallLocalization.text("限制本次提问检索的时间、应用或主题范围"))
     }
 
-    private var composerSlashControl: some View {
-        Menu {
-            ForEach(ChatCommand.allCases) { command in
+    private var composerCategoryControl: some View {
+        let selected = model.chatScope.category
+        return HStack(spacing: 3) {
+            Menu {
                 Button {
-                    applyMenuCommand(command)
+                    var next = model.chatScope
+                    next.category = nil
+                    model.setChatScope(next)
                 } label: {
-                    Label("\(command.rawValue)  \(command.title)", systemImage: command.symbol)
+                    if selected == nil {
+                        Label(RecallLocalization.both("全部类型", "All types"), systemImage: "checkmark")
+                    } else {
+                        Text(RecallLocalization.both("全部类型", "All types"))
+                    }
                 }
+                Divider()
+                ForEach(MemoryScopeCategory.allCases) { category in
+                    Button {
+                        var next = model.chatScope
+                        next.category = category
+                        model.setChatScope(next)
+                    } label: {
+                        if selected == category {
+                            Label(category.title, systemImage: "checkmark")
+                        } else {
+                            Label(category.title, systemImage: category.symbol)
+                        }
+                    }
+                }
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: selected?.symbol ?? "square.grid.2x2")
+                        .font(.system(size: 10.5, weight: .medium))
+                    Text(selected?.title ?? RecallLocalization.both("记忆类型", "Memory type"))
+                        .font(.caption.weight(selected != nil ? .medium : .regular))
+                        .lineLimit(1)
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 8.5, weight: .semibold))
+                        .opacity(0.75)
+                }
+                .foregroundStyle(selected != nil ? RecallPalette.accent : RecallPalette.secondary)
             }
-        } label: {
-            HStack(spacing: 4) {
-                Text("/")
-                    .font(.system(size: 11.5, weight: .bold, design: .monospaced))
-                Text(RecallLocalization.both("指令", "Commands"))
-                    .font(.caption)
+            .menuStyle(.borderlessButton)
+            .fixedSize()
+            .disabled(isSending)
+
+            if selected != nil {
+                Button {
+                    var next = model.chatScope
+                    next.category = nil
+                    model.setChatScope(next)
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(RecallPalette.accent.opacity(0.8))
+                }
+                .buttonStyle(.plain)
+                .disabled(isSending)
+                .help(RecallLocalization.both("恢复全部记忆类型", "Reset memory type"))
             }
-            .foregroundStyle(RecallPalette.secondary)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 4.5)
-            .background(RecallPalette.border.opacity(0.24), in: Capsule())
         }
-        .menuStyle(.borderlessButton)
-        .fixedSize()
-        .disabled(isSending)
-        .help(RecallLocalization.both("插入快捷指令 (/remind、/compact、/clear)", "Insert slash command (/remind, /compact, /clear)"))
+        .padding(.horizontal, 9)
+        .padding(.vertical, 4.5)
+        .background(
+            selected != nil ? RecallPalette.selected : RecallPalette.border.opacity(0.24),
+            in: Capsule()
+        )
+        .overlay(
+            Capsule().strokeBorder(
+                selected != nil ? RecallPalette.accent.opacity(0.28) : Color.clear,
+                lineWidth: 1
+            )
+        )
+        .help(RecallLocalization.both("按沟通承诺、工作进展或笔记资料筛选（输入 / 仍可使用快捷指令）", "Filter by chats/promises, work, or notes (type / for slash commands)"))
     }
 
     private var canSend: Bool {
@@ -3201,18 +3544,6 @@ private struct ChatComposer: View {
             RoundedRectangle(cornerRadius: 18, style: .continuous)
                 .stroke(RecallPalette.border.opacity(0.65), lineWidth: 1)
         }
-    }
-
-    private func applyMenuCommand(_ command: ChatCommand) {
-        let trimmed = question.trimmingCharacters(in: .whitespacesAndNewlines)
-        if command == .remind, !trimmed.isEmpty, !ChatCommand.isCommandInput(trimmed) {
-            let next = "/remind " + trimmed
-            dismissedCommandQuery = next
-            question = next
-        } else {
-            insertCommand(command)
-        }
-        localFocusRequest += 1
     }
 
     private func insertCommand(_ command: ChatCommand) {

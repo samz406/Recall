@@ -38,14 +38,17 @@ package final class ChatSessionController {
 
 @MainActor
 extension RecallAppModel {
-    func applyRestoredChatScope(topicID: String?, recentDays: Int?) {
+    func applyRestoredChatScope(
+        topicID: String?,
+        recentDays: Int?,
+        category: MemoryScopeCategory? = nil,
+        appName: String? = nil
+    ) {
         if let topicID {
             let evidenceIDs = matterFiles.first(where: { $0.id == topicID }).map { Set($0.evidenceIDs) }
-            chatScope = MemoryQueryScope(topicID: topicID, topicEvidenceIDs: evidenceIDs)
-        } else if let recentDays {
-            chatScope = MemoryQueryScope(recentDays: recentDays)
+            chatScope = MemoryQueryScope(topicID: topicID, category: category, appName: appName, topicEvidenceIDs: evidenceIDs)
         } else {
-            chatScope = .all
+            chatScope = MemoryQueryScope(recentDays: recentDays, category: category, appName: appName)
         }
     }
 
@@ -67,7 +70,12 @@ extension RecallAppModel {
         chatScope = scope
         Task {
             do {
-                try await store.updateConversationScope(topicID: scope.topicID, recentDays: scope.recentDays)
+                try await store.updateConversationScope(
+                    topicID: scope.topicID,
+                    recentDays: scope.recentDays,
+                    category: scope.category,
+                    appName: scope.appName
+                )
                 chatSessions = await store.conversationSessions()
             } catch {
                 recordError(error, source: "Chat", message: "更新检索范围失败")
@@ -105,7 +113,12 @@ extension RecallAppModel {
         Task {
             do {
                 let restored = try await store.selectConversationSession(id: session.id)
-                applyRestoredChatScope(topicID: restored.topicID, recentDays: restored.recentDays)
+                applyRestoredChatScope(
+                    topicID: restored.topicID,
+                    recentDays: restored.recentDays,
+                    category: restored.category,
+                    appName: restored.appName
+                )
                 state = await store.snapshot()
                 chatSessions = await store.conversationSessions()
             } catch {
@@ -121,7 +134,12 @@ extension RecallAppModel {
             do {
                 let undoSnapshot = try await store.deleteConversationCapturingUndo(id: session.id)
                 let active = await store.activeConversationState()
-                applyRestoredChatScope(topicID: active.topicID, recentDays: active.recentDays)
+                applyRestoredChatScope(
+                    topicID: active.topicID,
+                    recentDays: active.recentDays,
+                    category: active.category,
+                    appName: active.appName
+                )
                 state = await store.snapshot()
                 chatSessions = await store.conversationSessions()
                 deletedConversationUndo = undoSnapshot
@@ -138,7 +156,12 @@ extension RecallAppModel {
             do {
                 try await store.restoreDeletedConversation(snapshot)
                 let active = await store.activeConversationState()
-                applyRestoredChatScope(topicID: active.topicID, recentDays: active.recentDays)
+                applyRestoredChatScope(
+                    topicID: active.topicID,
+                    recentDays: active.recentDays,
+                    category: active.category,
+                    appName: active.appName
+                )
                 state = await store.snapshot()
                 chatSessions = await store.conversationSessions()
             } catch {
@@ -181,22 +204,65 @@ extension RecallAppModel {
         openAskRequested = true
     }
 
-    func regenerateChatAnswer(_ message: ConversationMessage, skipPersonalContext: Bool = false) {
+    func regenerateChatAnswer(
+        _ message: ConversationMessage,
+        skipPersonalContext: Bool = false,
+        excludingSourceIDs: Set<UUID> = []
+    ) {
         guard !isThinking else { return }
         Task {
             do {
-                guard let context = try await store.prepareRegenerationContext(removingAssistantMessageID: message.id) else { return }
+                guard let context = try await store.prepareRegenerationContext(
+                    removingAssistantMessageID: message.id,
+                    explicitlyExcludedSourceIDs: excludingSourceIDs
+                ) else { return }
                 state = await store.snapshot()
                 chatSessions = await store.conversationSessions()
                 ask(
                     context.question,
                     skipPersonalContext: skipPersonalContext,
-                    retryFeedback: skipPersonalContext ? nil : context.retryFeedback
+                    retryFeedback: skipPersonalContext ? nil : context.retryFeedback,
+                    priorRevisions: context.preservedRevisions
                 )
             } catch {
                 recordError(error, source: "Chat", message: "准备重新回答失败")
             }
         }
+    }
+
+    func switchChatAnswerVersion(_ message: ConversationMessage, toIndex index: Int) {
+        guard !isThinking else { return }
+        Task {
+            do {
+                if try await store.switchAssistantMessageVersion(messageID: message.id, toIndex: index) {
+                    state = await store.snapshot()
+                }
+            } catch {
+                recordError(error, source: "Chat", message: "切换回答版本失败")
+            }
+        }
+    }
+
+    func openActionableReminderDraft(title: String, detail: String, sourceCaptureIDs: [UUID]) {
+        let preferredHour = state.reminderLearningProfile.preferredHour
+        let dueAt = ReminderSnoozeOption.tomorrow.date(preferredHour: preferredHour)
+        let semanticKey = String(
+            title
+                .folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
+                .filter { $0.isLetter || $0.isNumber }
+        )
+        reminderDraft = ReminderCandidate(
+            id: UUID(),
+            title: String(title.prefix(80)),
+            detail: String(detail.prefix(240)),
+            dueAt: dueAt,
+            sourceCaptureIDs: sourceCaptureIDs,
+            confidence: 1,
+            status: .proposed,
+            origin: .manual,
+            recurrence: .none,
+            semanticKey: semanticKey
+        )
     }
 
     func broadenScopeAndRegenerate(_ message: ConversationMessage) {
@@ -205,11 +271,15 @@ extension RecallAppModel {
         chatScope = .all
         Task {
             do {
-                try await store.updateConversationScope(topicID: nil, recentDays: nil)
+                try await store.updateConversationScope(topicID: nil, recentDays: nil, category: nil, appName: nil)
                 guard let context = try await store.prepareRegenerationContext(removingAssistantMessageID: message.id) else { return }
                 state = await store.snapshot()
                 chatSessions = await store.conversationSessions()
-                ask(context.question, retryFeedback: context.retryFeedback)
+                ask(
+                    context.question,
+                    retryFeedback: context.retryFeedback,
+                    priorRevisions: context.preservedRevisions
+                )
             } catch {
                 recordError(error, source: "Chat", message: "切换范围并重查失败")
             }
@@ -235,7 +305,8 @@ extension RecallAppModel {
         _ question: String,
         startingNewSession: Bool = false,
         skipPersonalContext: Bool = false,
-        retryFeedback: ChatRetryFeedback? = nil
+        retryFeedback: ChatRetryFeedback? = nil,
+        priorRevisions: [ConversationMessageRevision] = []
     ) {
         let question = question.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !question.isEmpty else { return }
@@ -268,9 +339,19 @@ extension RecallAppModel {
         chatTask = Task {
             do {
                 if startingNewSession {
-                    _ = try? await store.startNewConversation(topicID: requestScope.topicID, recentDays: requestScope.recentDays)
+                    _ = try? await store.startNewConversation(
+                        topicID: requestScope.topicID,
+                        recentDays: requestScope.recentDays,
+                        category: requestScope.category,
+                        appName: requestScope.appName
+                    )
                 } else {
-                    try? await store.updateConversationScope(topicID: requestScope.topicID, recentDays: requestScope.recentDays)
+                    try? await store.updateConversationScope(
+                        topicID: requestScope.topicID,
+                        recentDays: requestScope.recentDays,
+                        category: requestScope.category,
+                        appName: requestScope.appName
+                    )
                 }
                 _ = try await assistant.ask(
                     question,
@@ -312,7 +393,8 @@ extension RecallAppModel {
                         await self?.cancelChatReminderSchedule(candidate)
                     },
                     skipPersonalContext: skipPersonalContext,
-                    retryFeedback: retryFeedback
+                    retryFeedback: retryFeedback,
+                    priorRevisions: priorRevisions
                 )
                 let snapshot = await store.snapshot()
                 let sessions = await store.conversationSessions()
@@ -507,8 +589,9 @@ extension RecallAppModel {
         }
     }
 
-    func simplifyDislikedAnswer(_ message: ConversationMessage, isLatestAssistant: Bool) {
+    func simplifyDislikedAnswer(_ message: ConversationMessage, isLatestAssistant: Bool = true) {
         guard !isThinking else { return }
+        _ = isLatestAssistant
         Task {
             var reasons = message.feedbackReasons ?? []
             if !reasons.contains(.tooVerbose) {
@@ -516,11 +599,9 @@ extension RecallAppModel {
                 try? await store.rateMessage(id: message.id, helpful: false, reasons: reasons)
                 state = await store.snapshot()
             }
-            if isLatestAssistant {
-                ask(RecallLocalization.both("请把上一轮回答精简为最核心的几条结论", "Please simplify the last answer to the core points."))
-            } else {
-                regenerateChatAnswer(message)
-            }
+            // Always regenerate in-place carrying ALL selected feedback reasons (e.g. tooVerbose + irrelevantSources)
+            // instead of injecting a synthetic follow-up bubble that locks in prior irrelevant citations.
+            regenerateChatAnswer(message)
         }
     }
 

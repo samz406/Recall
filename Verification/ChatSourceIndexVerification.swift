@@ -11,9 +11,10 @@ enum ChatSourceIndexVerification {
         try largeArchive()
         try await cancellation()
         try citationLinksAndNumbering()
+        try await sourceClusteringAndContiguousRenumbering()
         try sourceTitleSanitization()
         try await offlineModeSanitization()
-        print("PASS: 6 chat-source suites (citation identity/order, bounded pages/search, large OCR archive and cancellation, citation links & fixed numbering, screenOCR title sanitization, offline InterpretedEvidence formatting)")
+        print("PASS: 7 chat-source suites (citation identity/order, bounded pages/search, large OCR archive and cancellation, citation links & fixed numbering, source clustering & contiguous renumbering, screenOCR title sanitization, offline InterpretedEvidence formatting)")
     }
     static func records(_ count: Int) -> [CaptureRecord] {
         let text = String(repeating: "合成原始记录保留完整证据，不应在打开来源列表时重新概括。", count: 500)
@@ -102,6 +103,63 @@ enum ChatSourceIndexVerification {
         ])
         try expect(explicitPage.rows.first?.citationNumber == 3 && explicitPage.rows.first?.id == r3.id, "弹窗分页未保留指定引用编号")
         _ = id3
+    }
+
+    private static func sourceClusteringAndContiguousRenumbering() async throws {
+        // 1. Multiple screenshots under one interpreted entry must not cause inline citation gaps like [1], [7].
+        let a1 = UUID(), a2 = UUID(), a3 = UUID(), a4 = UUID()
+        let b1 = UUID(), b2 = UUID()
+        let entryA = AnswerGrounding.testEntry(text: "为知笔记：借鉴 Agent 遇到问题立即转向。", sourceIDs: [a1, a2, a3, a4])
+        let entryB = AnswerGrounding.testEntry(text: "Recall 周回顾已完成本地验证，待真机验收。", sourceIDs: [b1, b2])
+        let silent = ScriptedNoopVerifier()
+        let verified = try await AnswerGrounding.verify(
+            draft: "- **个人成长**：借鉴 Agent 遇到问题立即转向。[1]\n\n- **周回顾**：已完成本地验证，待真机验收。[2]",
+            question: "梳理核心结论",
+            entries: [entryA, entryB],
+            responder: silent
+        )
+        try expect(verified.content.contains("[1]") && verified.content.contains("[2]") && !verified.content.contains("[5]"),
+                   "多截图事项重排后出现跳号：\(verified.content)")
+        try expect(verified.sourceIDs.prefix(2) == [a1, b1] && Set(verified.sourceIDs) == Set([a1, a2, a3, a4, b1, b2]),
+                   "重排后主引用未前置或丢失了同事项追溯来源：\(verified.sourceIDs)")
+
+        // 2. Same-event/note captures collapse into one cluster (eliminating duplicate twin capsules) & include safe snippet.
+        let now = Date.now
+        let wiz1 = CaptureRecord(id: a1, eventTemplate: .enterKeyTrigger, createdAt: now, sourceAppName: "为知笔记", sourceBundleIdentifier: "wiz", contentHash: "w1", ocrText: "RAW-WIZ-1", textOrigin: .screenOCR)
+        let wiz2 = CaptureRecord(id: a2, eventTemplate: .enterKeyTrigger, createdAt: now.addingTimeInterval(-30), sourceAppName: "为知笔记", sourceBundleIdentifier: "wiz", contentHash: "w2", ocrText: "RAW-WIZ-2", textOrigin: .screenOCR)
+        let wiz3 = CaptureRecord(id: a3, eventTemplate: .enterKeyTrigger, createdAt: now.addingTimeInterval(-60), sourceAppName: "为知笔记", sourceBundleIdentifier: "wiz", contentHash: "w3", ocrText: "RAW-WIZ-3", textOrigin: .screenOCR)
+        let recB = CaptureRecord(id: b1, eventTemplate: .enterKeyTrigger, createdAt: now.addingTimeInterval(-120), sourceAppName: "Recall", sourceBundleIdentifier: "recall", contentHash: "rb1", ocrText: "RAW-REC-1", textOrigin: .screenOCR)
+        let review = DailySummary(
+            day: Calendar.current.startOfDay(for: now),
+            content: "",
+            sourceCaptureIDs: [a1, a2, a3, b1],
+            todos: [],
+            generationKind: .cloud,
+            items: [
+                DailySummaryItem(section: .progress, title: "我开始借鉴 Agent 遇到问题后立即转向的处理方式", detail: "把注意力放回当前步骤，减少反复自责", evidenceIDs: [a1, a2, a3]),
+                DailySummaryItem(section: .progress, title: "Recall 周回顾改造", detail: "离线回归通过，待真机界面验收", evidenceIDs: [b1])
+            ]
+        )
+        let index = ChatSourceIndex(captures: [wiz1, wiz2, wiz3, recB], reviews: [review])
+        let citedNums = ChatSourceIndex.inlineCitationNumbers(in: "成长结论 [1]\n周回顾结论 [2]")
+        let clusters = index.clusters(for: [a1, b1, a2, a3], citedNumbers: citedNums)
+        try expect(clusters.count == 2, "同标题同应用的 3 条为知笔记应聚合为 1 组，总计 2 组：\(clusters.count)")
+        try expect(clusters[0].count == 3 && Set(clusters[0].memberIDs) == Set([a1, a2, a3]), "为知笔记来源簇成员未完整聚合")
+        try expect(clusters[0].primaryRow.snippet?.contains("减少反复自责") == true, "安全摘要 snippet 未从回顾 detail 透出")
+        try expect(clusters[1].primaryRow.citationNumber == 2 && clusters[1].primaryRow.title == "Recall 周回顾改造", "第二组引用序号或标题错位")
+
+        // 3. Middle-dot bullet formatting normalizes `· 主题：结论 [1]` with bold lead-in label & clickable citation.
+        let formatted = ChatResponseFormatter().attributedParagraphs("· 个人成长主线：减少反刍并主动换路径。[1]", citations: [a1])
+        try expect(formatted.count == 1, "中点列表段落解析失败")
+        let plain = String(formatted[0].characters)
+        try expect(plain.hasPrefix("• 个人成长主线："), "中点列表未规范化为标准圆点列表：\(plain)")
+        try expect(formatted[0].runs.contains { $0.link != nil && String(formatted[0][$0.range].characters) == "[1]" }, "中点列表末尾引用链接丢失")
+    }
+
+    private struct ScriptedNoopVerifier: LLMResponding {
+        func answer(to request: LLMRequest) async throws -> LLMAnswer {
+            LLMAnswer(content: #"{"unsupported":[]}"#, citedCaptureIDs: [])
+        }
     }
 
     private static func sourceTitleSanitization() throws {

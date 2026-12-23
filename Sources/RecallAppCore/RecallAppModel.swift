@@ -614,7 +614,12 @@ package final class RecallAppModel: ObservableObject {
             state = await store.snapshot()
             chatSessions = await store.conversationSessions()
             let activeChat = await store.activeConversationState()
-            applyRestoredChatScope(topicID: activeChat.topicID, recentDays: activeChat.recentDays)
+            applyRestoredChatScope(
+                topicID: activeChat.topicID,
+                recentDays: activeChat.recentDays,
+                category: activeChat.category,
+                appName: activeChat.appName
+            )
             credentialMaintenanceWarning = await store.credentialMaintenanceWarning
             isLoadingSavedState = false
             configureShortcuts()

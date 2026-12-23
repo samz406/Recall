@@ -183,6 +183,9 @@ extension RecallState {
         self.reminderLearningProfile.removeHistorySources([id])
         self.chatFeedbackProfile.purgeSources([id])
         self.messages.removeAll { $0.role == .assistant && $0.citations.contains(id) }
+        for i in self.messages.indices where self.messages[i].role == .assistant {
+            self.messages[i].purgeRevisions(referencing: [id])
+        }
         self.conversationSummary = nil
         self.conversationSummaryCoveredMessageCount = 0
         self.reminderDiscoveryCheckpoint.processedCaptureHashes.removeValue(forKey: id.uuidString)

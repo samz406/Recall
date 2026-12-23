@@ -237,8 +237,9 @@ public struct ChatResponseFormatter: Sendable {
                 let title = String(trimmed[headingRange.upperBound...]).trimmingCharacters(in: .whitespaces)
                 return title.hasPrefix("**") ? title : "**\(title)**"
             }
-            if let bulletRange = trimmed.range(of: #"^[-*]\s+"#, options: .regularExpression) {
-                return "• " + String(trimmed[bulletRange.upperBound...])
+            if let bulletRange = trimmed.range(of: #"^[-*•·▪]\s+"#, options: .regularExpression) {
+                let body = Self.emphasizeLeadLabel(String(trimmed[bulletRange.upperBound...]))
+                return "• " + body
             }
             return trimmed
         }
@@ -254,6 +255,22 @@ public struct ChatResponseFormatter: Sendable {
             result[run.range].link = nil
         }
         return result
+    }
+
+    /// Auto-bolds short unbolded lead-in labels at the start of a bullet (e.g. `个人成长主线：...` -> `**个人成长主线**：...`)
+    /// so concise bullet lists remain immediately scannable even when a model omits Markdown emphasis.
+    private static func emphasizeLeadLabel(_ body: String) -> String {
+        let trimmed = body.trimmingCharacters(in: .whitespaces)
+        guard !trimmed.hasPrefix("**"), !trimmed.hasPrefix("__") else { return trimmed }
+        guard let colonRange = trimmed.range(of: #"^([^：:。！？!?\[\]]{2,18})([：:])"#, options: .regularExpression) else {
+            return trimmed
+        }
+        let prefix = String(trimmed[colonRange])
+        guard let colonChar = prefix.last else { return trimmed }
+        let label = String(prefix.dropLast()).trimmingCharacters(in: .whitespaces)
+        guard !label.isEmpty, !label.contains("http") else { return trimmed }
+        let rest = String(trimmed[colonRange.upperBound...])
+        return "**\(label)**\(colonChar)\(rest)"
     }
 
     private func attachCitationLinks(to source: AttributedString, citations: [UUID]) -> AttributedString {

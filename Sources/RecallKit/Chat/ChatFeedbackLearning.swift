@@ -59,8 +59,8 @@ public enum ChatFeedbackRuleKind: String, Codable, CaseIterable, Hashable, Senda
         switch self {
         case .concise:
             RecallLocalization.both(
-                "回答尽量精简，少铺垫、直接保留最核心结论与必要来源",
-                "Keep answers concise with minimal preamble and only core conclusions"
+                "回答尽量精简：先用 1 句话给出总览结论，再用简短要点（每条 1 句话）呈现核心事实，不重复同义边界说明，不堆砌琐碎技术细节",
+                "Keep answers concise: lead with a 1-sentence takeaway followed by brief single-sentence bullets without repetition or minor trivia"
             )
         case .detailed:
             RecallLocalization.both(
@@ -241,11 +241,19 @@ public struct ChatLearnedRule: Equatable, Identifiable, Sendable {
 public struct ChatRetryFeedback: Equatable, Sendable {
     public var reasons: [ChatFeedbackReason]
     public var deprioritizedSourceIDs: Set<UUID>
+    /// Sources explicitly excluded by the user for this retry; strictly omitted from retrieval in this retry pass.
+    public var excludedSourceIDs: Set<UUID>
     public var guidanceText: String
 
-    public init(reasons: [ChatFeedbackReason], deprioritizedSourceIDs: Set<UUID>, guidanceText: String) {
+    public init(
+        reasons: [ChatFeedbackReason],
+        deprioritizedSourceIDs: Set<UUID>,
+        excludedSourceIDs: Set<UUID> = [],
+        guidanceText: String
+    ) {
         self.reasons = reasons
         self.deprioritizedSourceIDs = deprioritizedSourceIDs
+        self.excludedSourceIDs = excludedSourceIDs
         self.guidanceText = guidanceText
     }
 }
@@ -413,26 +421,39 @@ public enum ChatFeedbackLearning {
         return max(-6, min(4, Int((Double(total) / Double(matched)).rounded())))
     }
 
-    /// Builds immediate retry guidance when regenerating an assistant message that was marked unhelpful.
+    /// Builds immediate retry guidance when regenerating an assistant message that was marked unhelpful
+    /// or when the user explicitly excludes one or more cited sources for this retry.
     public static func retryFeedback(
         for message: ConversationMessage,
-        in profile: ChatFeedbackProfile
+        in profile: ChatFeedbackProfile,
+        explicitlyExcludedSourceIDs: Set<UUID> = []
     ) -> ChatRetryFeedback? {
-        guard profile.settings.learningEnabled else { return nil }
+        let hasExplicitExclusions = !explicitlyExcludedSourceIDs.isEmpty
+        guard hasExplicitExclusions || profile.settings.learningEnabled else { return nil }
         let entry = profile.entries.first { $0.messageID == message.id }
         let isDisliked = message.helpful == false || entry?.helpful == false
-        guard isDisliked else { return nil }
+        guard hasExplicitExclusions || isDisliked else { return nil }
 
-        let reasons = (message.feedbackReasons ?? entry?.reasons ?? []).memoryUnique()
+        var reasons = (message.feedbackReasons ?? entry?.reasons ?? []).memoryUnique()
+        if hasExplicitExclusions && !reasons.contains(.irrelevantSources) {
+            reasons.append(.irrelevantSources)
+        }
         var directives: [String] = []
-        var deprioritized: Set<UUID> = []
+        var deprioritized: Set<UUID> = explicitlyExcludedSourceIDs
+
+        if hasExplicitExclusions {
+            directives.append(RecallLocalization.both(
+                "用户已手动排除部分不相关引用来源，本次严格忽略被排除的记录，仅依据剩余直接相关的记录作答。",
+                "The user explicitly excluded irrelevant sources; strictly ignore them and answer only from the remaining relevant records."
+            ))
+        }
 
         for reason in reasons {
             switch reason {
             case .tooVerbose:
                 directives.append(RecallLocalization.both(
-                    "上一版回答偏冗长，本次请大幅精简，直接保留最核心结论与必要事实。",
-                    "The previous answer was too verbose; keep this version concise with only core conclusions."
+                    "上一版回答偏冗长，本次请大幅精简：先用 1 句话总结核心结论，再列出最多 3–5 条精简要点（每条 1 句话，使用 `- **主题**：结论` 格式，禁止不同要点重复同类说明，省去琐碎技术细节）。",
+                    "The previous answer was too verbose; keep this version tightly concise: lead with a 1-sentence summary followed by at most 3–5 brief bullets without repetition or minor trivia."
                 ))
             case .tooBrief:
                 directives.append(RecallLocalization.both(
@@ -444,8 +465,10 @@ public enum ChatFeedbackLearning {
                     "上一版引用了相关性不足的记录，本次请优先核对与问题直接相关的记录，剔除无关线索。",
                     "The previous answer cited irrelevant sources; prioritize directly relevant records and drop unrelated noise."
                 ))
-                deprioritized.formUnion(message.citations)
-                if let entry { deprioritized.formUnion(entry.citedSourceIDs) }
+                if !hasExplicitExclusions {
+                    deprioritized.formUnion(message.citations)
+                    if let entry { deprioritized.formUnion(entry.citedSourceIDs) }
+                }
             case .missingInfo:
                 directives.append(RecallLocalization.both(
                     "上一版遗漏了关键信息，本次请更全面地核对同主题记录与时间线后再归纳。",
@@ -481,6 +504,7 @@ public enum ChatFeedbackLearning {
         return ChatRetryFeedback(
             reasons: reasons,
             deprioritizedSourceIDs: deprioritized,
+            excludedSourceIDs: explicitlyExcludedSourceIDs,
             guidanceText: header + body
         )
     }

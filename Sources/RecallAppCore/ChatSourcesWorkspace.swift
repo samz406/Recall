@@ -33,6 +33,9 @@ package final class ChatSourcesWorkspace: ObservableObject {
     package func numberedEntries(for citations: [UUID]) -> [(number: Int, id: UUID, record: CaptureRecord?)] {
         index.numberedEntries(for: citations)
     }
+    package func clusters(for citations: [UUID], citedNumbers: Set<Int>? = nil) -> [ChatSourceCluster] {
+        index.clusters(for: citations, citedNumbers: citedNumbers)
+    }
     package func row(for id: UUID, citationNumber: Int? = nil) -> ChatSourceRow? {
         index.row(for: id, citationNumber: citationNumber)
     }

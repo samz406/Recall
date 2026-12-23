@@ -307,5 +307,118 @@ enum ConversationSessionVerification {
         )
         try expect(overviewSuggestions.contains { $0.prompt.contains("Nova存储迁移") || $0.prompt.contains("Atlas检索提速") },
                    "跨主题盘点未生成带主题名的动态展开追问：\(overviewSuggestions)")
+
+        // 5. Multi-topic answer that already discusses boundaries must not emit singular "这个方案" or redundant boundary follow-up,
+        //    and disliked answers suppress follow-up chips so they don't compete with troubleshooting controls.
+        let multiTopicWithBoundary = ConversationMessage(
+            role: .assistant,
+            content: "- **个人成长**：减少反刍。[1]\n- **周回顾**：已完成离线验证，待验收。[2]\n- **当前边界**：离线结果不能替代真机界面验收。[3]",
+            citations: [refCapID, openCapID, topic2CapID]
+        )
+        let multiSuggestions = ChatFollowUpGenerator.suggestions(
+            lastQuestion: "为什么这样定方案？",
+            lastAnswer: multiTopicWithBoundary,
+            scope: .all,
+            matterFiles: [openMatter, secondMatter],
+            state: state
+        )
+        try expect(!multiSuggestions.contains { $0.label.contains("方案演变") || $0.label.contains("边界条件") },
+                   "多主题且已含边界说明的回答不应再推单数方案/重复边界追问：\(multiSuggestions)")
+
+        var dislikedAnswer = decisionAnswer
+        dislikedAnswer.helpful = false
+        let dislikedSuggestions = ChatFollowUpGenerator.suggestions(
+            lastQuestion: "当时为什么决定采用这个方案？",
+            lastAnswer: dislikedAnswer,
+            scope: .all,
+            matterFiles: [openMatter, secondMatter],
+            state: state
+        )
+        try expect(dislikedSuggestions.isEmpty, "已点踩的回答不应继续展示追问气泡：\(dislikedSuggestions)")
+
+        // 6. Cross-topic shift detection & MemoryQueryScope category/app filtering.
+        let priorHistory = [
+            ConversationMessage(role: .user, content: "我答应了谁什么事？"),
+            ConversationMessage(role: .assistant, content: "在当前范围内，没有找到能确认是你本人作出的承诺。")
+        ]
+        try expect(AskAgent.isTopicShift(question: "总结一下 Recall 周回顾改造进展", history: priorHistory),
+                   "无重叠词的跨话题新问题应识别为 topic shift 以防串味")
+        try expect(!AskAgent.isTopicShift(question: "具体说说这件事", history: priorHistory),
+                   "包含指代词的追问不应误判为跨话题")
+
+        let wizCap = CaptureRecord(id: UUID(), eventTemplate: .manualMoment, createdAt: now, sourceAppName: "为知笔记", sourceBundleIdentifier: "wiz", contentHash: "cat-wiz", ocrText: "读书反思笔记", textOrigin: .userInput)
+        let codeCap = CaptureRecord(id: UUID(), eventTemplate: .manualMoment, createdAt: now, sourceAppName: "Xcode", sourceBundleIdentifier: "xcode", contentHash: "cat-code", ocrText: "Recall 周回顾代码改造", textOrigin: .userInput)
+        let chatCap = CaptureRecord(id: UUID(), eventTemplate: .taskCommitment, createdAt: now, sourceAppName: "微信", sourceBundleIdentifier: "wechat", contentHash: "cat-chat", ocrText: "周五前把方案发你", textOrigin: .userInput)
+        let mixedReview = DailySummary(
+            day: Calendar.current.startOfDay(for: now),
+            content: "",
+            sourceCaptureIDs: [wizCap.id, codeCap.id, chatCap.id],
+            todos: [],
+            generationKind: .cloud,
+            items: [
+                DailySummaryItem(section: .progress, title: "读书反思", detail: "减少反刍", evidenceIDs: [wizCap.id], knowledge: DailyItemKnowledge(topic: "成长", kind: .reference, status: "done", ownedByUser: true, quotes: ["读书反思笔记"])),
+                DailySummaryItem(section: .progress, title: "Recall 周回顾改造", detail: "已完成合入", evidenceIDs: [codeCap.id], knowledge: DailyItemKnowledge(topic: "Recall", kind: .matter, status: "inProgress", ownedByUser: true, quotes: ["Recall 周回顾代码改造"])),
+                DailySummaryItem(section: .progress, title: "周五前发方案", detail: "微信约定", evidenceIDs: [chatCap.id], knowledge: DailyItemKnowledge(topic: "协作", kind: .agreement, status: "pending", ownedByUser: true, quotes: ["周五前把方案发你"]))
+            ]
+        )
+        let mixedState = RecallState(captures: [wizCap, codeCap, chatCap], dailySummaries: [mixedReview])
+        let workScoped = MemoryQueryScope(category: .work).applying(to: mixedState)
+        try expect(workScoped.captures.map(\.id).contains(codeCap.id) && !workScoped.captures.map(\.id).contains(wizCap.id),
+                   "工作进展筛选未剔除为知笔记资料记录")
+        try expect(workScoped.dailySummaries.first?.items.map(\.title) == ["Recall 周回顾改造"],
+                   "工作进展筛选未过滤每日回顾中的非工作事项")
+        let refScoped = MemoryQueryScope(category: .reference).applying(to: mixedState)
+        try expect(refScoped.captures.map(\.id) == [wizCap.id], "笔记与资料筛选未准确命中为知笔记记录")
+        let commScoped = MemoryQueryScope(category: .communication).applying(to: mixedState)
+        try expect(commScoped.captures.map(\.id) == [chatCap.id], "沟通与承诺筛选未准确命中微信承诺记录")
+        let appScoped = MemoryQueryScope(appName: "Xcode").applying(to: mixedState)
+        try expect(appScoped.captures.map(\.id) == [codeCap.id], "按应用筛选未准确限定到 Xcode 记录")
+
+        // 7. Generic overlap noise filtering in isTopicShift, auto work-vs-reference split, and actionable bullet extractor.
+        let genericPrior = [
+            ConversationMessage(role: .user, content: "Atlas 方案为什么这样设计？"),
+            ConversationMessage(role: .assistant, content: "Atlas 方案最终选择了轻量本地索引。")
+        ]
+        try expect(AskAgent.isTopicShift(question: "Nova 方案最近有什么优化？", history: genericPrior),
+                   "仅共享泛词（如“方案”）的不同主题应正确识别为跨话题切换")
+
+        try expect(AskAgent.prefersWorkOverReference(question: "总结本周进展"),
+                   "工作进展提问应自动优先工作与承诺事项")
+        try expect(!AskAgent.prefersWorkOverReference(question: "最近学了哪些管理笔记？"),
+                   "明确询问学习/笔记时不得降权资料记录")
+
+        let ref2 = CaptureRecord(id: UUID(), eventTemplate: .webResearchClip, createdAt: now, sourceAppName: "为知笔记", sourceBundleIdentifier: "wiz", contentHash: "r2-auto", ocrText: "读书笔记二", textOrigin: .userInput)
+        let ref3 = CaptureRecord(id: UUID(), eventTemplate: .webResearchClip, createdAt: now, sourceAppName: "为知笔记", sourceBundleIdentifier: "wiz", contentHash: "r3-auto", ocrText: "读书笔记三", textOrigin: .userInput)
+        let ref4 = CaptureRecord(id: UUID(), eventTemplate: .webResearchClip, createdAt: now, sourceAppName: "为知笔记", sourceBundleIdentifier: "wiz", contentHash: "r4-auto", ocrText: "读书笔记四", textOrigin: .userInput)
+        let autoSplitReview = DailySummary(
+            day: Calendar.current.startOfDay(for: now),
+            content: "",
+            sourceCaptureIDs: [wizCap.id, ref2.id, ref3.id, ref4.id, codeCap.id],
+            todos: [],
+            generationKind: .cloud,
+            items: [
+                DailySummaryItem(section: .progress, title: "读书反思一", detail: "笔记一", evidenceIDs: [wizCap.id], knowledge: DailyItemKnowledge(topic: "成长", kind: .reference, status: "done", ownedByUser: true, quotes: ["读书反思笔记"])),
+                DailySummaryItem(section: .progress, title: "读书反思二", detail: "笔记二", evidenceIDs: [ref2.id], knowledge: DailyItemKnowledge(topic: "成长", kind: .reference, status: "done", ownedByUser: true, quotes: ["读书笔记二"])),
+                DailySummaryItem(section: .progress, title: "读书反思三", detail: "笔记三", evidenceIDs: [ref3.id], knowledge: DailyItemKnowledge(topic: "成长", kind: .reference, status: "done", ownedByUser: true, quotes: ["读书笔记三"])),
+                DailySummaryItem(section: .progress, title: "读书反思四", detail: "笔记四", evidenceIDs: [ref4.id], knowledge: DailyItemKnowledge(topic: "成长", kind: .reference, status: "done", ownedByUser: true, quotes: ["读书笔记四"])),
+                DailySummaryItem(section: .progress, title: "Recall 周回顾改造", detail: "已完成合入，待验收", evidenceIDs: [codeCap.id], knowledge: DailyItemKnowledge(topic: "Recall", kind: .matter, status: "inProgress", ownedByUser: true, quotes: ["Recall 周回顾代码改造"]))
+            ]
+        )
+        let autoState = RecallState(captures: [wizCap, ref2, ref3, ref4, codeCap], dailySummaries: [autoSplitReview])
+        let dayFmt = DateFormatter()
+        dayFmt.dateFormat = "yyyy-MM-dd"
+        let todayStr = dayFmt.string(from: now)
+        let workOverview = MemoryReadTools(state: autoState, preferWorkOverReference: true).call(name: "get_overview", args: ["from": todayStr, "to": todayStr])
+        try expect(workOverview.entries.first?.sourceIDs == [codeCap.id], "工作进展提问的概览检索应将工作事项排在资料笔记之前")
+        try expect(workOverview.entries.filter { $0.label == "每日回顾·资料线索" }.count <= 2, "存在工作事项时应限制资料线索条数避免淹没工作进展")
+
+        let actionableMsg = ConversationMessage(
+            role: .assistant,
+            content: "核心进展如下：\n- **个人成长**：已完成阶段总结。[1]\n- **周回顾**：本地已提交，真实模型与 macOS 界面待验收。[2]\n- **每日回顾**：旧回顾仍需重新生成才会应用新规则。[3]",
+            citations: [wizCap.id, codeCap.id, chatCap.id]
+        )
+        let extractedActions = ChatActionableExtractor.extract(from: actionableMsg, limit: 2)
+        try expect(extractedActions.count == 2 && extractedActions[0].sourceIDs == [codeCap.id] && extractedActions[1].sourceIDs == [chatCap.id],
+                   "应从回答要点中准确提取 2 条待跟进/待验收行动项并绑定对应来源：\(extractedActions)")
     }
 }

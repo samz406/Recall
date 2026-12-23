@@ -2035,6 +2035,9 @@ public actor FileMemoryStore {
         state.captures.removeAll { actualIDs.contains($0.id) }
         state.dailySummaries.removeAll { summary in removedSummaries.contains(where: { $0.id == summary.id }) }
         state.messages.removeAll { message in removedMessages.contains(where: { $0.id == message.id }) }
+        for i in state.messages.indices where state.messages[i].role == .assistant {
+            state.messages[i].purgeRevisions(referencing: actualIDs)
+        }
         for i in state.reminders.indices where state.reminders[i].status == .planned && !Set(state.reminders[i].sourceCaptureIDs).isDisjoint(with: actualIDs) {
             state.reminders[i].sourceCaptureIDs.removeAll { actualIDs.contains($0) }
             state.reminders[i].analysis = nil
@@ -2476,19 +2479,29 @@ public actor FileMemoryStore {
     }
 
     /// 返回当前激活 Session 的稳定身份及其持久化的检索范围。
-    public func activeConversationState() -> (sessionID: UUID, topicID: String?, recentDays: Int?) {
+    public func activeConversationState() -> (sessionID: UUID, topicID: String?, recentDays: Int?, category: MemoryScopeCategory?, appName: String?) {
         let active = conversationArchive.ensureActiveThread()
-        return (active.id, active.topicID, active.recentDays)
+        return (active.id, active.topicID, active.recentDays, active.category, active.appName)
     }
 
-    /// 仅更新当前 Session 的检索范围（全部记忆 / 最近 N 天 / 指定主题），不切换 Session 也不清空聊天记录。
-    public func updateConversationScope(topicID: String?, recentDays: Int? = nil) throws {
+    /// 仅更新当前 Session 的检索范围（全部记忆 / 时间 / 记忆性质 / 指定应用 / 指定主题），不切换 Session 也不清空聊天记录。
+    public func updateConversationScope(
+        topicID: String?,
+        recentDays: Int? = nil,
+        category: MemoryScopeCategory? = nil,
+        appName: String? = nil
+    ) throws {
         try Task.checkCancellation()
         guard pendingLegacyCredential == nil else { throw CredentialError.unavailable }
         let canonicalTopicID = topicID.map { state.topicRegistry.canonicalID($0) }
         let previousArchive = conversationArchive
         do {
-            conversationArchive.updateCurrentScope(topicID: canonicalTopicID, recentDays: recentDays)
+            conversationArchive.updateCurrentScope(
+                topicID: canonicalTopicID,
+                recentDays: recentDays,
+                category: category,
+                appName: appName
+            )
             try saveConversationArchiveToStore()
         } catch {
             conversationArchive = previousArchive
@@ -2528,7 +2541,12 @@ public actor FileMemoryStore {
 
     /// 保留当前非空会话到历史记录，并开启一个全新的空白 Session（默认回到全部记忆，除非显式指定范围）。
     @discardableResult
-    public func startNewConversation(topicID: String? = nil, recentDays: Int? = nil) throws -> UUID {
+    public func startNewConversation(
+        topicID: String? = nil,
+        recentDays: Int? = nil,
+        category: MemoryScopeCategory? = nil,
+        appName: String? = nil
+    ) throws -> UUID {
         try Task.checkCancellation()
         let previousState = state
         let previousArchive = conversationArchive
@@ -2536,7 +2554,12 @@ public actor FileMemoryStore {
         do {
             try persistConversation(touchUpdatedAt: false)
             let canonicalTopicID = topicID.map { state.topicRegistry.canonicalID($0) }
-            let fresh = conversationArchive.startNewThread(topicID: canonicalTopicID, recentDays: recentDays)
+            let fresh = conversationArchive.startNewThread(
+                topicID: canonicalTopicID,
+                recentDays: recentDays,
+                category: category,
+                appName: appName
+            )
             state.messages = fresh.messages
             state.conversationSummary = nil
             state.conversationSummaryCoveredMessageCount = 0
@@ -2558,7 +2581,7 @@ public actor FileMemoryStore {
     }
 
     /// 切换到指定的历史 Session，并返回该 Session 持久化的检索范围。
-    public func selectConversationSession(id: UUID) throws -> (topicID: String?, recentDays: Int?) {
+    public func selectConversationSession(id: UUID) throws -> (topicID: String?, recentDays: Int?, category: MemoryScopeCategory?, appName: String?) {
         try Task.checkCancellation()
         let previousState = state
         let previousArchive = conversationArchive
@@ -2566,14 +2589,14 @@ public actor FileMemoryStore {
             try persistConversation(touchUpdatedAt: false)
             guard let thread = conversationArchive.selectThread(id: id) else {
                 let fallback = conversationArchive.ensureActiveThread()
-                return (fallback.topicID, fallback.recentDays)
+                return (fallback.topicID, fallback.recentDays, fallback.category, fallback.appName)
             }
             state.messages = thread.messages
             state.conversationSummary = thread.conversationSummary
             state.conversationSummaryCoveredMessageCount = thread.coveredMessageCount
             conversationID = UUID()
             try saveConversationArchiveToStore()
-            return (thread.topicID, thread.recentDays)
+            return (thread.topicID, thread.recentDays, thread.category, thread.appName)
         } catch {
             state = previousState
             conversationArchive = previousArchive
@@ -2693,10 +2716,11 @@ public actor FileMemoryStore {
         try prepareRegenerationContext(removingAssistantMessageID: id)?.question
     }
 
-    /// 重新回答某条助手消息前：捕获该条消息已提交的负反馈纠偏信号，再原地移除该轮问答。
+    /// 重新回答某条助手消息前：捕获该条消息已提交的负反馈纠偏信号、手动排除来源与已有版本历史，再原地移除该轮问答。
     public func prepareRegenerationContext(
-        removingAssistantMessageID id: UUID
-    ) throws -> (question: String, retryFeedback: ChatRetryFeedback?)? {
+        removingAssistantMessageID id: UUID,
+        explicitlyExcludedSourceIDs: Set<UUID> = []
+    ) throws -> (question: String, retryFeedback: ChatRetryFeedback?, preservedRevisions: [ConversationMessageRevision])? {
         try Task.checkCancellation()
         guard let assistantIndex = state.messages.firstIndex(where: { $0.id == id && $0.role == .assistant }),
               let userIndex = state.messages[..<assistantIndex].lastIndex(where: { $0.role == .user }) else {
@@ -2705,9 +2729,28 @@ public actor FileMemoryStore {
         let previousState = state
         let previousArchive = conversationArchive
         let question = state.messages[userIndex].content
+        let targetMessage = state.messages[assistantIndex]
+        let preservedRevisions = targetMessage.collectedRevisions(limit: 4)
+        if !explicitlyExcludedSourceIDs.isEmpty && state.chatFeedbackProfile.settings.learningEnabled {
+            var updatedReasons = (targetMessage.feedbackReasons ?? []).memoryUnique()
+            if !updatedReasons.contains(.irrelevantSources) {
+                updatedReasons.append(.irrelevantSources)
+            }
+            let activeTopic = conversationArchive.ensureActiveThread().topicID
+            state.chatFeedbackProfile.record(
+                messageID: targetMessage.id,
+                helpful: false,
+                reasons: updatedReasons,
+                citedSourceIDs: Array(explicitlyExcludedSourceIDs),
+                topicID: activeTopic,
+                answerLength: targetMessage.content.count,
+                hadConclusionLead: ChatFeedbackLearning.hasConclusionLead(targetMessage.content)
+            )
+        }
         let retryFeedback = ChatFeedbackLearning.retryFeedback(
-            for: state.messages[assistantIndex],
-            in: state.chatFeedbackProfile
+            for: targetMessage,
+            in: state.chatFeedbackProfile,
+            explicitlyExcludedSourceIDs: explicitlyExcludedSourceIDs
         )
         state.messages.removeSubrange(userIndex...)
         if (state.conversationSummaryCoveredMessageCount ?? 0) > state.messages.count {
@@ -2719,7 +2762,33 @@ public actor FileMemoryStore {
         conversationID = UUID()
         do {
             try persistConversation()
-            return (question: question, retryFeedback: retryFeedback)
+            if !explicitlyExcludedSourceIDs.isEmpty && state.chatFeedbackProfile.settings.learningEnabled {
+                try writeState()
+            }
+            return (question: question, retryFeedback: retryFeedback, preservedRevisions: preservedRevisions)
+        } catch {
+            state = previousState
+            conversationArchive = previousArchive
+            throw error
+        }
+    }
+
+    /// 在某条助手消息的多个重答版本之间切换（`< 1 / 2 >`），支持随时对比或回退到上一版。
+    @discardableResult
+    public func switchAssistantMessageVersion(messageID id: UUID, toIndex index: Int) throws -> Bool {
+        try Task.checkCancellation()
+        guard let msgIndex = state.messages.firstIndex(where: { $0.id == id && $0.role == .assistant }) else {
+            return false
+        }
+        let previousState = state
+        let previousArchive = conversationArchive
+        guard state.messages[msgIndex].applyRevision(at: index) else { return false }
+        if state.messages.last(where: { $0.role == .assistant })?.id == id {
+            conversationArchive.setCurrentCitations(state.messages[msgIndex].citations)
+        }
+        do {
+            try persistConversation(touchUpdatedAt: false)
+            return true
         } catch {
             state = previousState
             conversationArchive = previousArchive

@@ -344,6 +344,38 @@ public struct ChatReminderAttachment: Codable, Hashable, Sendable {
     }
 }
 
+/// Preserved snapshot of an earlier generated version of an assistant reply, enabling reversible `< 1 / 2 >` comparison.
+public struct ConversationMessageRevision: Codable, Hashable, Sendable {
+    public var content: String
+    public var createdAt: Date
+    public var citations: [UUID]
+    public var appliedMemoryClaimIDs: [UUID]? = nil
+    public var appliedPersonaDimensions: [PersonaDimension]? = nil
+    public var appliedStyleBadges: [String]? = nil
+    public var missingReviewDays: [Date]? = nil
+    public var suggestsBroadeningScope: Bool? = nil
+
+    public init(
+        content: String,
+        createdAt: Date = .now,
+        citations: [UUID] = [],
+        appliedMemoryClaimIDs: [UUID]? = nil,
+        appliedPersonaDimensions: [PersonaDimension]? = nil,
+        appliedStyleBadges: [String]? = nil,
+        missingReviewDays: [Date]? = nil,
+        suggestsBroadeningScope: Bool? = nil
+    ) {
+        self.content = content
+        self.createdAt = createdAt
+        self.citations = citations
+        self.appliedMemoryClaimIDs = appliedMemoryClaimIDs
+        self.appliedPersonaDimensions = appliedPersonaDimensions
+        self.appliedStyleBadges = appliedStyleBadges
+        self.missingReviewDays = missingReviewDays
+        self.suggestsBroadeningScope = suggestsBroadeningScope
+    }
+}
+
 public struct ConversationMessage: Identifiable, Codable, Hashable, Sendable {
     public var id: UUID
     public var role: ChatRole
@@ -366,6 +398,12 @@ public struct ConversationMessage: Identifiable, Codable, Hashable, Sendable {
     public var appliedStyleBadges: [String]? = nil
     /// Set when a restricted scope (recent days or topic) yielded no usable citations, prompting the UI to offer broadening to all memories.
     public var suggestsBroadeningScope: Bool? = nil
+    /// Saved answer versions (oldest -> newest, max 5) when regenerated so users can compare or revert via `< 1 / 2 >`.
+    public var revisions: [ConversationMessageRevision]? = nil
+    /// 0-based index of the active entry in `revisions`.
+    public var activeRevisionIndex: Int? = nil
+    /// Set when Ask detected an unrelated topic shift in a global session and retrieved independently from prior turns.
+    public var startedNewTopic: Bool? = nil
 
     public init(id: UUID = UUID(), role: ChatRole, content: String, createdAt: Date = .now, citations: [UUID] = []) {
         self.id = id
@@ -373,6 +411,73 @@ public struct ConversationMessage: Identifiable, Codable, Hashable, Sendable {
         self.content = content
         self.createdAt = createdAt
         self.citations = citations
+    }
+
+    public var versionCount: Int {
+        max(1, revisions?.count ?? 0)
+    }
+
+    public var activeVersionIndex: Int {
+        guard let revisions, !revisions.isEmpty else { return 0 }
+        let idx = activeRevisionIndex ?? (revisions.count - 1)
+        return min(max(0, idx), revisions.count - 1)
+    }
+
+    public func asRevision() -> ConversationMessageRevision {
+        ConversationMessageRevision(
+            content: content,
+            createdAt: createdAt,
+            citations: citations,
+            appliedMemoryClaimIDs: appliedMemoryClaimIDs,
+            appliedPersonaDimensions: appliedPersonaDimensions,
+            appliedStyleBadges: appliedStyleBadges,
+            missingReviewDays: missingReviewDays,
+            suggestsBroadeningScope: suggestsBroadeningScope
+        )
+    }
+
+    public func collectedRevisions(limit: Int = 4) -> [ConversationMessageRevision] {
+        let base: [ConversationMessageRevision]
+        if let existing = revisions, !existing.isEmpty {
+            base = existing
+        } else {
+            base = [asRevision()]
+        }
+        return Array(base.suffix(max(1, limit)))
+    }
+
+    @discardableResult
+    public mutating func applyRevision(at index: Int) -> Bool {
+        guard let revisions, revisions.indices.contains(index) else { return false }
+        let chosen = revisions[index]
+        content = chosen.content
+        citations = chosen.citations
+        appliedMemoryClaimIDs = chosen.appliedMemoryClaimIDs
+        appliedPersonaDimensions = chosen.appliedPersonaDimensions
+        appliedStyleBadges = chosen.appliedStyleBadges
+        missingReviewDays = chosen.missingReviewDays
+        suggestsBroadeningScope = chosen.suggestsBroadeningScope
+        activeRevisionIndex = index
+        return true
+    }
+
+    public mutating func purgeRevisions(referencing deletedIDs: Set<UUID>) {
+        guard !deletedIDs.isEmpty, var existing = revisions, !existing.isEmpty else { return }
+        let currentIndex = activeVersionIndex
+        let kept = existing.enumerated().filter { Set($0.element.citations).isDisjoint(with: deletedIDs) }
+        guard kept.count != existing.count else { return }
+        if kept.count <= 1 {
+            revisions = nil
+            activeRevisionIndex = nil
+            return
+        }
+        existing = kept.map(\.element)
+        revisions = existing
+        if let mappedIndex = kept.firstIndex(where: { $0.offset == currentIndex }) {
+            activeRevisionIndex = mappedIndex
+        } else {
+            activeRevisionIndex = existing.count - 1
+        }
     }
 }
 

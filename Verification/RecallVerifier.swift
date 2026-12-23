@@ -8,6 +8,17 @@ struct RecallVerifier {
         UserDefaults.standard.set("zh-Hans", forKey: RecallLocalization.languageKey)
 
         do {
+            if CommandLine.arguments.suffix(2).elementsEqual(["--only", "ask"]) {
+                try await ChatFeedbackLearningVerification.run()
+                try await AskAgentVerification.run()
+                try await AskPerformanceVerification.run()
+                try await ConversationSessionVerification.run()
+                try await MemoryReliabilityVerification.run()
+                try await ChatSourceIndexVerification.run()
+                try await MemoryExperienceVerification.run()
+                try await PageExperienceVerification.run()
+                return
+            }
             if CommandLine.arguments.suffix(2).elementsEqual(["--only", "today"]) {
                 try await TodayGuidanceVerification.run()
                 try TopicListVerification.run()

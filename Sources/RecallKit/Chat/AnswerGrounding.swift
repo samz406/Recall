@@ -173,7 +173,7 @@ public struct AnswerGrounding: Sendable {
 
     /// Removes list numbering such as "1. ", "2、", "(1) " at the start of a sentence so structural markers are not treated as ungrounded data numbers.
     private static func stripStructuralPrefix(_ text: String) -> String {
-        text.replacingOccurrences(of: #"^\s*(?:[-*•]\s*)?(?:\d+[.、)）]|[（(]\d+[)）])\s*"#, with: "", options: .regularExpression)
+        text.replacingOccurrences(of: #"^\s*(?:[-*•·▪]\s*)?(?:\d+[.、)）]|[（(]\d+[)）])\s*"#, with: "", options: .regularExpression)
     }
 
     /// Removes `<think>...</think>` or `<thinking>...</thinking>` blocks emitted by reasoning gateways.
@@ -263,15 +263,26 @@ public struct AnswerGrounding: Sendable {
     }
 
     /// `[n]` in the draft points at items. The answer shows records, so each item's mark becomes the position of its
-    /// first record in the citation list. Unknown marks are removed.
+    /// first record in the citation list. Primary records of all cited items are placed first in order of appearance
+    /// so inline marks are always contiguous `[1]`, `[2]`, `[3]`... while sibling records remain traceable afterwards.
     static func renumber(_ text: String, entries: [InterpretedEvidence.Entry]) -> (content: String, sourceIDs: [UUID]) {
         var sources: [UUID] = []
         var position: [Int: Int] = [:]
-        for number in citationNumbers(text) where position[number] == nil {
+        var orderedEntries: [InterpretedEvidence.Entry] = []
+        var seenNumbers = Set<Int>()
+        for number in citationNumbers(text) where seenNumbers.insert(number).inserted {
             guard number >= 1, number <= entries.count else { continue }
             let entry = entries[number - 1]
-            for id in entry.sourceIDs where !sources.contains(id) { sources.append(id) }
-            if let first = entry.sourceIDs.first, let index = sources.firstIndex(of: first) { position[number] = index + 1 }
+            orderedEntries.append(entry)
+            if let first = entry.sourceIDs.first {
+                if !sources.contains(first) { sources.append(first) }
+                if let index = sources.firstIndex(of: first) { position[number] = index + 1 }
+            }
+        }
+        for entry in orderedEntries {
+            for id in entry.sourceIDs.dropFirst() where !sources.contains(id) {
+                sources.append(id)
+            }
         }
         guard let regex = try? NSRegularExpression(pattern: #"\[(\d+)\]"#) else { return (text, sources) }
         let ns = text as NSString

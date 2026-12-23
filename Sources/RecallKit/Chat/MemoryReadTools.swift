@@ -31,19 +31,37 @@ public struct MemoryReadTools: Sendable {
     public var textIndex: CaptureTextIndex?
     public var calendar: Calendar = .current
     public var deprioritizedSourceIDs: Set<UUID> = []
+    public var excludedSourceIDs: Set<UUID> = []
+    /// When true and no explicit category filter is chosen, prioritize work/agreement items over reading/reference notes.
+    public var preferWorkOverReference: Bool = false
 
     public init(
         state: RecallState,
         scope: MemoryQueryScope = .all,
         textIndex: CaptureTextIndex? = nil,
         calendar: Calendar = .current,
-        deprioritizedSourceIDs: Set<UUID> = []
+        deprioritizedSourceIDs: Set<UUID> = [],
+        excludedSourceIDs: Set<UUID> = [],
+        preferWorkOverReference: Bool = false
     ) {
         self.state = state
         self.scope = scope
         self.textIndex = textIndex
         self.calendar = calendar
         self.deprioritizedSourceIDs = deprioritizedSourceIDs
+        self.excludedSourceIDs = excludedSourceIDs
+        self.preferWorkOverReference = preferWorkOverReference
+    }
+
+    private func prioritizeWorkEntries(_ entries: [InterpretedEvidence.Entry], maxTrailingReferences: Int? = nil) -> [InterpretedEvidence.Entry] {
+        guard preferWorkOverReference, scope.category == nil, entries.count > 1 else { return entries }
+        let work = entries.filter { $0.label != "每日回顾·资料线索" }
+        let refs = entries.filter { $0.label == "每日回顾·资料线索" }
+        guard !work.isEmpty, !refs.isEmpty else { return entries }
+        if let cap = maxTrailingReferences {
+            return work + Array(refs.prefix(max(0, cap)))
+        }
+        return work + refs
     }
 
     private var feedbackSourceBias: [UUID: Int] {
@@ -149,7 +167,7 @@ public struct MemoryReadTools: Sendable {
                 }
             }
         }
-        return Array(rerankByFeedback(InterpretedEvidence.deduplicate(entries)).prefix(limit)).map { item in
+        return Array(prioritizeWorkEntries(rerankByFeedback(InterpretedEvidence.deduplicate(entries))).prefix(limit)).map { item in
             var copy = item
             if copy.text.count > 600 { copy.text = String(copy.text.prefix(599)) + "…" }
             return copy
@@ -249,7 +267,8 @@ public struct MemoryReadTools: Sendable {
                 }
                 day = next
             }
-            let entries = Self.interleaved(blocks.map { $0.map(\.id) }).compactMap { id in blocks.joined().first { $0.id == id } }
+            let rawEntries = Self.interleaved(blocks.map { $0.map(\.id) }).compactMap { id in blocks.joined().first { $0.id == id } }
+            let entries = prioritizeWorkEntries(rawEntries, maxTrailingReferences: 2)
             guard !entries.isEmpty || !missing.isEmpty else { return note("这一段没有记录。") }
             return pack(lines.joined(separator: "\n"), entries: entries, missingReviewDays: missing)
         }
@@ -689,17 +708,21 @@ public struct MemoryReadTools: Sendable {
 
     func allowedCaptures() -> [CaptureRecord] {
         EvidenceAccess.records(state).filter { record in
+            guard !excludedSourceIDs.contains(record.id) else { return false }
             let participates = state.rules.first { $0.template == record.eventTemplate }?.participatesInChat ?? true
             guard participates else { return false }
             if let start = scope.start, record.createdAt < start { return false }
             if let end = scope.end, record.createdAt >= end { return false }
+            if let appName = scope.appName, record.sourceAppName?.localizedCaseInsensitiveCompare(appName) != .orderedSame {
+                return false
+            }
             return true
         }
     }
 
     private func allowedReviews() -> [DailySummary] {
         let ids = Set(allowedCaptures().map(\.id))
-        return state.dailySummaries.compactMap { $0.scoping(to: ids) }
+        return state.dailySummaries.compactMap { $0.scoping(to: ids, category: scope.category) }
     }
 
     private func sourcesAllowed(_ ids: [UUID], allowedIDs: Set<UUID>) -> Bool {

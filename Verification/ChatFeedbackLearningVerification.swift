@@ -13,8 +13,9 @@ enum ChatFeedbackLearningVerification {
         try explicitAboutMePrecedenceAndPauseControls()
         try sourceBiasReordersWithoutDroppingSoleEvidence()
         try await regenerationInjectsRetryFeedbackAndRespectsSkipPersonal()
+        try await explicitSourceExclusionFiltersRetryEvenWhenLearningPaused()
         try await deletionAndClearCleanup()
-        print("PASS: 5 chat-feedback-learning scenarios (persistence/withdrawal, precedence/pause, source reranking, retry injection, deletion/clear)")
+        print("PASS: 6 chat-feedback-learning scenarios (persistence/withdrawal, precedence/pause, source reranking, retry injection, explicit source exclusion, deletion/clear)")
     }
 
     private final class CapturingResponder: LLMResponding, @unchecked Sendable {
@@ -240,6 +241,90 @@ enum ChatFeedbackLearningVerification {
         let neutralSupplementary = responderNeutral.requests.first?.supplementaryContext ?? ""
         try expect(!neutralSupplementary.contains("赞/踩反馈学到的回答偏好"), "不带个人偏好重答时不得注入反馈学习规则")
         try expect(neutral.appliedStyleBadges == nil, "不带个人偏好重答时不应标注偏好徽章")
+    }
+
+    private static func explicitSourceExclusionFiltersRetryEvenWhenLearningPaused() async throws {
+        let storage = try RecallStorage(rootURL: FileManager.default.temporaryDirectory.appendingPathComponent("recall-chat-fb-exclude-" + UUID().uuidString))
+        defer { try? FileManager.default.removeItem(at: storage.rootURL) }
+
+        let now = Date.now
+        let noisy = CaptureRecord(
+            id: UUID(),
+            eventTemplate: .manualMoment,
+            createdAt: now,
+            sourceAppName: "为知笔记",
+            sourceBundleIdentifier: "example.wiz",
+            contentHash: "exclude-noisy",
+            ocrText: "Orion 个人感悟笔记：减少反刍",
+            textOrigin: .userInput
+        )
+        let relevant = CaptureRecord(
+            id: UUID(),
+            eventTemplate: .manualMoment,
+            createdAt: now.addingTimeInterval(-60),
+            sourceAppName: "Xcode",
+            sourceBundleIdentifier: "example.xcode",
+            contentHash: "exclude-relevant",
+            ocrText: "Orion 模块完成了核心接口联调，待验收",
+            textOrigin: .userInput
+        )
+        let summary = DailySummary(
+            day: Calendar.current.startOfDay(for: now),
+            content: "Orion 进展",
+            sourceCaptureIDs: [noisy.id, relevant.id],
+            todos: [],
+            generationKind: .cloud,
+            items: [
+                DailySummaryItem(section: .progress, title: "Orion 个人感悟笔记", detail: "减少反刍与焦虑", evidenceIDs: [noisy.id]),
+                DailySummaryItem(section: .progress, title: "Orion 接口联调", detail: "完成核心接口联调，待验收。", evidenceIDs: [relevant.id])
+            ]
+        )
+        var initial = RecallState(captures: [noisy, relevant], dailySummaries: [summary])
+        initial.privacy.cloudUseEnabled = true
+        initial.llmConfiguration.provider = .openAICompatible
+        initial.llmConfiguration.baseURLString = "https://example.invalid/v1"
+        initial.llmConfiguration.model = "synthetic-model"
+        initial.chatFeedbackProfile.settings.learningEnabled = false
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        try encoder.encode(initial).write(to: storage.stateURL)
+
+        let store = try verificationStore(storage: storage)
+        let user = ConversationMessage(role: .user, content: "Orion 现在什么进展？")
+        let badAnswer = ConversationMessage(role: .assistant, content: "包含无关笔记的回答。", citations: [noisy.id, relevant.id])
+        try await store.addMessage(user)
+        try await store.addMessage(badAnswer)
+
+        // Even with learning paused, explicit user exclusion must build retryFeedback and omit excluded sources.
+        let context = try await store.prepareRegenerationContext(
+            removingAssistantMessageID: badAnswer.id,
+            explicitlyExcludedSourceIDs: [noisy.id]
+        )
+        try expect(context?.retryFeedback?.excludedSourceIDs == [noisy.id], "手动排除来源重答必须携带 excludedSourceIDs")
+
+        let assistant = MemoryAssistant(store: store)
+        let responder = CapturingResponder(replyText: "Orion 已完成接口联调，目前待验收。")
+        let retried = try await assistant.ask(
+            context!.question,
+            model: responder,
+            retryFeedback: context?.retryFeedback,
+            priorRevisions: context?.preservedRevisions ?? []
+        )
+        try expect(!retried.citations.contains(noisy.id), "手动排除的不相关来源不得再出现在重答引用中：\(retried.citations)")
+        try expect(retried.citations.contains(relevant.id), "未被排除的相关来源必须保留在重答结果中：\(retried.citations)")
+        try expect(retried.versionCount == 2 && retried.activeVersionIndex == 1, "原地重答必须保留上一版形成 < 1 / 2 > 版本历史")
+
+        // Switch back to v1 and confirm persistence, then switch to v2 and verify deleting noisy capture purges v1 safely.
+        let switchedToV1 = try await store.switchAssistantMessageVersion(messageID: retried.id, toIndex: 0)
+        try expect(switchedToV1, "应支持切回上一版回答进行对比")
+        let reopened = try verificationStore(storage: storage)
+        let afterSwitch = await reopened.snapshot().messages.first { $0.id == retried.id }
+        try expect(afterSwitch?.activeVersionIndex == 0 && afterSwitch?.content == badAnswer.content, "切换回答版本后必须持久生效")
+
+        _ = try await reopened.switchAssistantMessageVersion(messageID: retried.id, toIndex: 1)
+        _ = try await reopened.deleteCapture(id: noisy.id)
+        let afterDelete = await reopened.snapshot().messages.first { $0.id == retried.id }
+        try expect(afterDelete?.revisions == nil, "删除旧版本引用的原始记录后，不得在版本历史中残留已删证据")
     }
 
     private static func deletionAndClearCleanup() async throws {

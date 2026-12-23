@@ -8,8 +8,10 @@ public struct ChatSourceRow: Identifiable, Sendable, Equatable {
     public let app: String
     public let createdAt: Date
     public let citationNumber: Int?
+    /// Safe, interpreted preview snippet (review detail, user note, or user-authored text — never raw screen OCR).
+    public let snippet: String?
 
-    public init(_ record: CaptureRecord, reviewTitle: String? = nil, citationNumber: Int? = nil) {
+    public init(_ record: CaptureRecord, reviewTitle: String? = nil, reviewDetail: String? = nil, citationNumber: Int? = nil) {
         id = record.id
         createdAt = record.createdAt
         self.citationNumber = citationNumber
@@ -23,7 +25,22 @@ public struct ChatSourceRow: Identifiable, Sendable, Equatable {
             Self.sanitizedWindowTitle(record.windowTitle, appName: app)
         ]
         let chosen = choices.compactMap(Self.firstNonEmptyLine).first ?? ""
-        title = Self.bounded(chosen, limit: 96)
+        let resolvedTitle = Self.bounded(chosen, limit: 96)
+        title = resolvedTitle
+
+        let snippetChoices: [String?] = [
+            reviewDetail,
+            record.understanding?.facts.first?.statement,
+            record.userNote,
+            InterpretedEvidence.readableText(record)
+        ]
+        let chosenSnippet = snippetChoices
+            .compactMap(Self.firstNonEmptyLine)
+            .first(where: { candidate in
+                let normalized = Self.bounded(candidate, limit: 140)
+                return !normalized.isEmpty && normalized != resolvedTitle
+            })
+        snippet = chosenSnippet.map { Self.bounded($0, limit: 140) }
     }
 
     private static func sanitizedWindowTitle(_ raw: String?, appName: String) -> String? {
@@ -60,6 +77,23 @@ public struct ChatSourcePage: Sendable {
     public var lastPosition: Int { min(total, (page + 1) * Self.pageSize) }
 }
 
+/// Grouped source cluster collapsing repeated screenshots/frames of the same event or note into one readable citation entry.
+public struct ChatSourceCluster: Identifiable, Sendable, Equatable {
+    public var id: UUID { primaryRow.id }
+    public let primaryRow: ChatSourceRow
+    public let memberIDs: [UUID]
+    public let citationNumbers: [Int]
+    public var count: Int { memberIDs.count }
+    public var isCitedInline: Bool
+
+    public init(primaryRow: ChatSourceRow, memberIDs: [UUID], citationNumbers: [Int], isCitedInline: Bool) {
+        self.primaryRow = primaryRow
+        self.memberIDs = memberIDs
+        self.citationNumbers = citationNumbers
+        self.isCitedInline = isCitedInline
+    }
+}
+
 public struct ChatSourceIndex: Sendable {
     public struct NumberedCitation: Hashable, Sendable {
         public let number: Int
@@ -73,30 +107,102 @@ public struct ChatSourceIndex: Sendable {
 
     private let records: [UUID: CaptureRecord]
     private let reviewTitles: [UUID: String]
+    private let reviewDetails: [UUID: String]
 
     public init(captures: [CaptureRecord], reviews: [DailySummary] = []) {
         records = Dictionary(captures.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
         var titles: [UUID: String] = [:]
+        var details: [UUID: String] = [:]
         for review in reviews.sorted(by: { $0.day < $1.day }) {
             for entry in review.ledger {
                 let text = entry.title.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !text.isEmpty else { continue }
-                for id in entry.evidenceIDs { titles[id] = text }
+                let detail = entry.detail.trimmingCharacters(in: .whitespacesAndNewlines)
+                for id in entry.evidenceIDs {
+                    if !text.isEmpty { titles[id] = text }
+                    if !detail.isEmpty { details[id] = detail }
+                }
             }
             for item in review.items {
                 let text = item.title.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !text.isEmpty else { continue }
-                for id in item.evidenceIDs { titles[id] = text }
+                let detail = item.detail.trimmingCharacters(in: .whitespacesAndNewlines)
+                for id in item.evidenceIDs {
+                    if !text.isEmpty { titles[id] = text }
+                    if !detail.isEmpty { details[id] = detail }
+                }
             }
         }
         reviewTitles = titles
+        reviewDetails = details
     }
 
     public func record(id: UUID) -> CaptureRecord? { records[id] }
     public func reviewTitle(for id: UUID) -> String? { reviewTitles[id] }
 
     public func row(for id: UUID, citationNumber: Int? = nil) -> ChatSourceRow? {
-        records[id].map { ChatSourceRow($0, reviewTitle: reviewTitles[id], citationNumber: citationNumber) }
+        records[id].map { ChatSourceRow($0, reviewTitle: reviewTitles[id], reviewDetail: reviewDetails[id], citationNumber: citationNumber) }
+    }
+
+    /// Parses inline `[n]` citation numbers referenced in an assistant message body.
+    public static func inlineCitationNumbers(in content: String) -> Set<Int> {
+        Set(AnswerGrounding.citationNumbers(content))
+    }
+
+    /// Clusters citations by event/note identity (`title + app`, or `app + day` when untitled) so repeated frames
+    /// from the same note/event never appear as duplicate twin capsules. Cited clusters are always ordered first.
+    public func clusters(for citations: [UUID], citedNumbers: Set<Int>? = nil) -> [ChatSourceCluster] {
+        let entries = numberedEntries(for: citations).compactMap { entry -> ChatSourceRow? in
+            guard entry.record != nil else { return nil }
+            return row(for: entry.id, citationNumber: entry.number)
+        }
+        guard !entries.isEmpty else { return [] }
+        let calendar = Calendar.current
+        var grouped: [ChatSourceCluster] = []
+        var keyToIndex: [String: Int] = [:]
+
+        for row in entries {
+            let num = row.citationNumber ?? 0
+            let rowIsCited = citedNumbers.map { $0.contains(num) } ?? true
+            let normalizedTitle = row.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let normalizedApp = row.app.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let key: String
+            if !normalizedTitle.isEmpty {
+                key = "t:\(normalizedTitle)|a:\(normalizedApp)"
+            } else {
+                let dayKey = Int(calendar.startOfDay(for: row.createdAt).timeIntervalSince1970)
+                key = "d:\(dayKey)|a:\(normalizedApp)"
+            }
+            if let idx = keyToIndex[key] {
+                var existing = grouped[idx]
+                var members = existing.memberIDs
+                if !members.contains(row.id) { members.append(row.id) }
+                var numbers = existing.citationNumbers
+                if num > 0 && !numbers.contains(num) { numbers.append(num) }
+                // Prefer an inline-cited row as primary so the capsule badge matches the inline [n] marker.
+                let primary = (!existing.isCitedInline && rowIsCited) ? row : existing.primaryRow
+                existing = ChatSourceCluster(
+                    primaryRow: primary,
+                    memberIDs: members,
+                    citationNumbers: numbers,
+                    isCitedInline: existing.isCitedInline || rowIsCited
+                )
+                grouped[idx] = existing
+            } else {
+                keyToIndex[key] = grouped.count
+                grouped.append(ChatSourceCluster(
+                    primaryRow: row,
+                    memberIDs: [row.id],
+                    citationNumbers: num > 0 ? [num] : [],
+                    isCitedInline: rowIsCited
+                ))
+            }
+        }
+
+        if let citedNumbers, !citedNumbers.isEmpty {
+            let cited = grouped.filter(\.isCitedInline)
+            let supporting = grouped.filter { !$0.isCitedInline }
+            return cited + supporting
+        }
+        return grouped
     }
 
     /// Keep citation order, remove duplicates and references whose sources are no longer permitted.
