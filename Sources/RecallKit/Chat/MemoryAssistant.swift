@@ -925,34 +925,36 @@ public final class MemoryAssistant: Sendable {
         guard !uncoveredToday.isEmpty else { return }
 
         let isBroadOverview = AskAgent.overviewArguments(question, now: now, calendar: calendar) != nil
-        let baseTerms = QuestionTerms.topicTerms(question)
-        let genericOverviewWords: Set<String> = [
-            "总结", "回顾", "汇总", "概览", "事情", "工作", "日常", "近期", "最近",
-            "summary", "recap", "overview"
-        ]
-        let specificTerms = baseTerms.filter { term in
-            !term.allSatisfy(\.isNumber) && !genericOverviewWords.contains(term.lowercased())
-        }
-        let explicitlyCoversToday = questionRange != nil || scope.start != nil || scope.recentDays != nil || scope.topicID != nil
-        let needsKeywordRelevanceCheck: Bool = {
-            if scope.topicID != nil { return false }
-            if isBroadOverview { return false }
-            if !explicitlyCoversToday { return true }
-            return !specificTerms.isEmpty
-        }()
-        if needsKeywordRelevanceCheck {
-            let expandedTerms = AboutMeLexicon.expandedSearchTerms(for: question, baseTerms: specificTerms, in: prepared)
-            guard !expandedTerms.isEmpty else { return }
-            let matchedToday: Bool
-            if let textIndex = await store.captureTextIndex() {
-                let ids = Set(textIndex.ids(matching: expandedTerms, start: windowStart, end: windowEnd, limit: 20))
-                matchedToday = uncoveredToday.contains { ids.contains($0.id) }
-            } else {
-                matchedToday = uncoveredToday.contains { record in
-                    expandedTerms.contains { record.searchableText.localizedCaseInsensitiveContains($0) }
-                }
+        let isDatedMemorySpan = AskAgent.datedSpanArguments(question, now: now, calendar: calendar) != nil
+        let isScopedMemoryInquiry = (scope.topicID != nil || scope.start != nil || scope.recentDays != nil)
+            && AskAgent.hasMemorySpanCue(question)
+        // Never hijack unscoped general conversation (e.g. "你好啊", "帮我写段 Swift") into a blocking
+        // full-day daily-review synthesis just because a raw OCR screenshot today contains a common word.
+        guard isBroadOverview || isDatedMemorySpan || isScopedMemoryInquiry else { return }
+
+        if !isBroadOverview && scope.topicID == nil {
+            let baseTerms = QuestionTerms.topicTerms(question)
+            let genericOverviewWords: Set<String> = [
+                "总结", "回顾", "汇总", "概览", "事情", "工作", "日常", "近期", "最近",
+                "summary", "recap", "overview"
+            ]
+            let specificTerms = baseTerms.filter { term in
+                !term.allSatisfy(\.isNumber) && !genericOverviewWords.contains(term.lowercased())
             }
-            guard matchedToday else { return }
+            if !specificTerms.isEmpty {
+                let expandedTerms = AboutMeLexicon.expandedSearchTerms(for: question, baseTerms: specificTerms, in: prepared)
+                guard !expandedTerms.isEmpty else { return }
+                let matchedToday: Bool
+                if let textIndex = await store.captureTextIndex() {
+                    let ids = Set(textIndex.ids(matching: expandedTerms, start: windowStart, end: windowEnd, limit: 20))
+                    matchedToday = uncoveredToday.contains { ids.contains($0.id) }
+                } else {
+                    matchedToday = uncoveredToday.contains { record in
+                        expandedTerms.contains { record.searchableText.localizedCaseInsensitiveContains($0) }
+                    }
+                }
+                guard matchedToday else { return }
+            }
         }
 
         do {

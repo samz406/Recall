@@ -198,6 +198,32 @@ enum AskPerformanceVerification {
         let purposes = await model.recorded().map(\.purpose)
         try expect(!steps.contains("today-review") && !purposes.contains(.reviewSynthesis), "无关今日截图触发了整天回顾刷新：\(steps) \(purposes)")
         try expect(answer.citations == [atlasCap.id] && answer.content.contains("Atlas"), "跳过无关今日刷新后未正常回答 Atlas 进展：\(answer.content)")
+
+        // Casual unscoped chat ("你好啊") must NEVER trigger today-review synthesis even when an unreviewed
+        // screenshot from today happens to contain the matching bigram ("你好").
+        let greetingShot = CaptureRecord(
+            eventTemplate: .enterKeyTrigger,
+            createdAt: todayStart.addingTimeInterval(max(2, now.timeIntervalSince(todayStart) * 0.6)),
+            sourceAppName: "合成聊天",
+            sourceBundleIdentifier: "example.allowed",
+            contentHash: "greeting-today",
+            ocrText: "RAWOCR-CHAT 你好，下午两点联调见",
+            textOrigin: .screenOCR
+        )
+        try await store.addCapture(greetingShot)
+        let casualModel = ScriptedAskModel { request in
+            if request.purpose == .reviewSynthesis {
+                throw Failure(message: "普通闲聊命中今日裸 OCR 词条不应触发整天回顾重算")
+            }
+            return LLMAnswer(content: #"{"reply":"你好！有什么我可以帮你的？"}"#, citedCaptureIDs: [])
+        }
+        var casualSteps: [String] = []
+        let casualAnswer = try await MemoryAssistant(store: store).ask("你好啊", model: casualModel, onStep: { name, _ in casualSteps.append(name) })
+        let casualPurposes = await casualModel.recorded().map(\.purpose)
+        try expect(!casualSteps.contains("today-review") && !casualPurposes.contains(.reviewSynthesis),
+                   "普通闲聊“你好啊”误触发了今日回顾整理：\(casualSteps) \(casualPurposes)")
+        try expect(casualAnswer.content.contains("你好") && casualAnswer.citations.isEmpty,
+                   "普通闲聊未能直接回复：\(casualAnswer.content)")
     }
 
     /// 核验模型只接收风险句实际引用的材料条目（并保留原始编号），无引用风险句仍回退发送全部材料。

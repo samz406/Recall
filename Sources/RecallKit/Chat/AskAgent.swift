@@ -747,13 +747,9 @@ public enum AskAgent {
         return nil
     }
 
-    /// A question scoped to an explicit <= 90-day window that clearly queries personal records, progress, or study notes
-    /// (e.g. "recall 最近一周有什么进展", "最近一个月我学了哪些管理知识"), avoiding hijacking casual date mentions
-    /// like "今天星期几" or "明天帮我拟个提纲".
-    static func datedSpanArguments(_ question: String, now: Date, calendar: Calendar) -> [String: Any]? {
-        guard !["提醒", "待办", "关于我", "偏好", "未决", "一直没解决", "悬而未决", "观念", "看法变化", "观点变化", "观点演进", "盲区", "重心偏移", "重心偏离", "目标偏离", "注意力偏离", "记录分布变化", "思考信号", "待验证的假设", "跨领域联系"].contains(where: { question.localizedCaseInsensitiveContains($0) }),
-              let range = MemoryTimeRangeResolver().resolve(question, now: now, calendar: calendar),
-              range.requestedDayCount <= 90 else { return nil }
+    /// Shared cues indicating the user is asking about their saved records, progress, work, or study notes
+    /// (as opposed to casual greetings, clock checks, or general coding/writing prompts).
+    static func hasMemorySpanCue(_ question: String) -> Bool {
         let memorySpanCues = [
             "进展", "进度", "总结", "梳理", "回顾", "汇总", "概览",
             "做了", "干了", "学了", "看了", "读了", "写了", "聊了", "说了", "谈了", "记了",
@@ -761,7 +757,17 @@ public enum AskAgent {
             "工作", "项目", "会议", "沟通", "安排", "发生了", "有哪些", "有什么",
             "progress", "status", "summary", "recap", "overview", "learned", "notes", "did i", "what happened"
         ]
-        guard memorySpanCues.contains(where: { question.localizedCaseInsensitiveContains($0) }) else { return nil }
+        return memorySpanCues.contains { question.localizedCaseInsensitiveContains($0) }
+    }
+
+    /// A question scoped to an explicit <= 90-day window that clearly queries personal records, progress, or study notes
+    /// (e.g. "recall 最近一周有什么进展", "最近一个月我学了哪些管理知识"), avoiding hijacking casual date mentions
+    /// like "今天星期几" or "明天帮我拟个提纲".
+    static func datedSpanArguments(_ question: String, now: Date, calendar: Calendar) -> [String: Any]? {
+        guard !["提醒", "待办", "关于我", "偏好", "未决", "一直没解决", "悬而未决", "观念", "看法变化", "观点变化", "观点演进", "盲区", "重心偏移", "重心偏离", "目标偏离", "注意力偏离", "记录分布变化", "思考信号", "待验证的假设", "跨领域联系"].contains(where: { question.localizedCaseInsensitiveContains($0) }),
+              let range = MemoryTimeRangeResolver().resolve(question, now: now, calendar: calendar),
+              range.requestedDayCount <= 90,
+              hasMemorySpanCue(question) else { return nil }
         let end = max(range.startDate, min(range.endDate, now).addingTimeInterval(-0.001))
         return ["from": MemoryReadTools.dayString(range.startDate, calendar: calendar), "to": MemoryReadTools.dayString(end, calendar: calendar)]
     }
