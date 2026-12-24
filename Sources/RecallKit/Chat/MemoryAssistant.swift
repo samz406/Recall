@@ -161,24 +161,31 @@ public final class MemoryAssistant: Sendable {
         let textIndex = await store.captureTextIndex()
         let fullState = await store.preparedForChat()
         await onStep?("analysis", Self.milliseconds(from: analysisStarted, clock: clock))
+        var uiState = scope.applying(to: fullState)
         var state = scope.applying(to: fullState, questionRange: questionRange)
         if let excluded = retryFeedback?.excludedSourceIDs, !excluded.isEmpty {
-            state.captures.removeAll { excluded.contains($0.id) }
-            let remainingIDs = Set(state.captures.map(\.id))
-            state.dailySummaries = state.dailySummaries.compactMap { $0.scoping(to: remainingIDs, category: scope.category) }
-            state.memoryKnowledge.claims.removeAll { $0.sourceIDs.isEmpty || !Set($0.sourceIDs).isSubset(of: remainingIDs) }
-            state.episodes.removeAll { !Set($0.evidenceIDs).isSubset(of: remainingIDs) }
-            state.userMemories.removeAll { !Set($0.evidenceIDs).isSubset(of: remainingIDs) }
+            func stripExcluded(from target: inout RecallState) {
+                target.captures.removeAll { excluded.contains($0.id) }
+                let remainingIDs = Set(target.captures.map(\.id))
+                target.dailySummaries = target.dailySummaries.compactMap { $0.scoping(to: remainingIDs, category: scope.category) }
+                target.memoryKnowledge.claims.removeAll { $0.sourceIDs.isEmpty || !Set($0.sourceIDs).isSubset(of: remainingIDs) }
+                target.episodes.removeAll { !Set($0.evidenceIDs).isSubset(of: remainingIDs) }
+                target.userMemories.removeAll { !Set($0.evidenceIDs).isSubset(of: remainingIDs) }
+            }
+            stripExcluded(from: &uiState)
+            stripExcluded(from: &state)
         }
+        uiState.messages.removeAll { $0.id == userMessage.id }
         state.messages.removeAll { $0.id == userMessage.id }
-        if scope.topicID != nil, questionRange != nil {
+        let isDatedMemoryInquiry = AskAgent.overviewArguments(question, now: .now, calendar: .current) != nil
+            || AskAgent.datedSpanArguments(question, now: .now, calendar: .current) != nil
+        if scope.topicID != nil, questionRange != nil, isDatedMemoryInquiry {
             let rangedParticipating = EvidenceAccess.records(state).filter { record in
                 state.rules.first { $0.template == record.eventTemplate }?.participatesInChat ?? true
             }
             if rangedParticipating.isEmpty {
-                let topicState = scope.applying(to: fullState)
-                let topicParticipating = EvidenceAccess.records(topicState).filter { record in
-                    topicState.rules.first { $0.template == record.eventTemplate }?.participatesInChat ?? true
+                let topicParticipating = EvidenceAccess.records(uiState).filter { record in
+                    uiState.rules.first { $0.template == record.eventTemplate }?.participatesInChat ?? true
                 }
                 if let latest = topicParticipating.max(by: { $0.createdAt < $1.createdAt }) {
                     let formatter = DateFormatter()
@@ -197,7 +204,7 @@ public final class MemoryAssistant: Sendable {
         }
         if let answer = try await cloudAgentAnswer(
             question: question, conversationID: conversation.id, sessionID: sessionID, userMessageID: userMessage.id, scope: scope,
-            fullState: fullState, state: state, originalState: activeOriginalState, originalCaptureRevision: activeCaptureRevision, textIndex: textIndex,
+            fullState: fullState, state: uiState, originalState: activeOriginalState, originalCaptureRevision: activeCaptureRevision, textIndex: textIndex,
             model: model, limits: limits, skipPersonalContext: skipPersonalContext, retryFeedback: retryFeedback, priorRevisions: priorRevisions,
             onPartial: onPartial, onStatus: onStatus, onStep: onStep, onEvidencePreview: onEvidencePreview, onRetrievalWarning: onRetrievalWarning, onEvidenceReady: onEvidenceReady
         ) { return answer }

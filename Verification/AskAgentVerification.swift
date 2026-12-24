@@ -38,7 +38,8 @@ enum AskAgentVerification {
         try await groundingCompositeNumbersQuotesAndOrphanHeadings()
         try await streamingProgressAndAuditStatusWithoutPartialLeak()
         try await longSpanOverviewWeeklyReportAndBroadenScope()
-        print("PASS: 28 ask-agent scenarios (stream, direct answer, tools, refusal, budget, fallback, deletion, cancellation, greeting, reply, status, synthesis, topic scope, grounding, midday refresh, multi-turn meta follow-up, inline reminders, composite-number/quote/heading grounding, streaming/audit status, 90-day weekly-report overview & broaden scope)")
+        try await universalGeneralChatOnEmptyAndPopulatedArchives()
+        print("PASS: 29 ask-agent scenarios (stream, direct answer, tools, refusal, budget, fallback, deletion, cancellation, greeting, reply, status, synthesis, topic scope, grounding, midday refresh, multi-turn meta follow-up, inline reminders, composite-number/quote/heading grounding, streaming/audit status, 90-day weekly-report overview & broaden scope, universal general chat)")
     }
 
     private static func streamLines() throws {
@@ -1091,6 +1092,86 @@ enum AskAgentVerification {
         let narrowAnswer = try await MemoryAssistant(store: reloadedStore).ask("存储架构分阶段迁移评审结果", scope: narrowScope, model: emptyModel)
         try expect(narrowAnswer.citations.isEmpty && narrowAnswer.suggestsBroadeningScope == true,
                    "受限范围查无结果时未标记 suggestsBroadeningScope")
+    }
+
+    /// 通用 Chat 底座 + 按需挂载本地记忆工具：
+    /// 1. 空库（或今天早上无新记录）下，任意常识/时间/长文写作提问均可由模型直接回答，不再被空库或时间词锁死；
+    /// 2. 有历史记录时问“今天星期几”或长文润色/通用流式，零私人记录外发、突破 280 字限制、目录携带精确星期与时刻；
+    /// 3. 通用回复仍严格拦截伪造 [1] 引用或编造“根据你的记录已完成”等虚假背书。
+    private static func universalGeneralChatOnEmptyAndPopulatedArchives() async throws {
+        // 1. Fresh empty archive (0 captures): general question ("今天星期几") streams directly via .chatGeneral.
+        let (emptyStorage, emptyStore, placeholder) = try await fixture("placeholder")
+        defer { try? FileManager.default.removeItem(at: emptyStorage.rootURL) }
+        _ = try await emptyStore.deleteCapture(id: placeholder.id)
+
+        let clockModel = ScriptedAskModel { request in
+            if request.purpose == .chatGeneral {
+                return LLMAnswer(content: "今天是 2026年12月24日，星期四。", citedCaptureIDs: [])
+            }
+            throw Failure(message: "空库通用提问应直接走单次 chatGeneral，而不是 \(request.purpose)")
+        }
+        let weekdayAnswer = try await MemoryAssistant(store: emptyStore).ask("今天星期几", model: clockModel)
+        let emptyRecorded = await clockModel.recorded()
+        try expect(emptyRecorded.count == 1 && emptyRecorded[0].purpose == .chatGeneral && emptyRecorded[0].context.isEmpty,
+                   "空库通用提问应仅发 1 次零上下文 chatGeneral 请求：\(emptyRecorded.map(\.purpose))")
+        try expect(weekdayAnswer.content.contains("星期四") && weekdayAnswer.citations.isEmpty,
+                   "空库询问今天星期几应直接正常回答：\(weekdayAnswer.content)")
+
+        // 2. Populated archive with yesterday capture (0 captures today):
+        //    "今天星期几" must NOT get date-sliced into empty today scope or hijacked by datedSpanArguments.
+        let (popStorage, popStore, yesterdayCap) = try await fixture("昨天完成了支付网关压测")
+        defer { try? FileManager.default.removeItem(at: popStorage.rootURL) }
+        let yesterday = Calendar.current.date(byAdding: .day, value: -1, to: Calendar.current.startOfDay(for: .now))!.addingTimeInterval(3_600)
+        var oldCap = yesterdayCap
+        oldCap.createdAt = yesterday
+        _ = try await popStore.deleteCapture(id: yesterdayCap.id)
+        try await popStore.addCapture(oldCap)
+
+        let weekdayInPopulated = ScriptedAskModel { request in
+            if request.purpose == .chatPlanning {
+                return LLMAnswer(content: #"{"reply":"今天是星期四，祝你工作顺利。"}"#, citedCaptureIDs: [])
+            }
+            throw Failure(message: "有历史记录时问今天星期几不应强制进入记忆工具循环：\(request.purpose)")
+        }
+        let popWeekday = try await MemoryAssistant(store: popStore).ask("今天星期几", model: weekdayInPopulated)
+        let popReqs = await weekdayInPopulated.recorded()
+        try expect(popReqs.count == 1 && popReqs[0].purpose == .chatPlanning && popReqs[0].context.isEmpty,
+                   "有历史记录时问今天星期几应零私人记录外发并直接答复：\(popReqs.map(\.purpose))")
+        try expect(popReqs[0].question.contains("当前本机时间：") && popReqs[0].question.contains("星期"),
+                   "目录首行应注入精确的当前本机时间与星期")
+        try expect(popWeekday.content.contains("星期四") && popWeekday.citations.isEmpty,
+                   "有历史记录但今天无截图时问今天星期几未能正常回答：\(popWeekday.content)")
+
+        // 3. Long general reply (> 400 chars) and explicit {"mode":"general"} streaming both succeed without 280-char cutoff.
+        let longText = String(repeating: "这是一段完整的通用技术原理解释，用于验证解除 280 字限制后长文可以正常返回。", count: 12)
+        let longReplyModel = ScriptedAskModel { _ in
+            LLMAnswer(content: json(["reply": longText]), citedCaptureIDs: [])
+        }
+        let longAnswer = try await MemoryAssistant(store: popStore).ask("详细解释一下 SQLite WAL 模式的写入原理", model: longReplyModel)
+        try expect(longAnswer.content.count > 350 && longAnswer.citations.isEmpty,
+                   "超过 280 字的通用回答仍被误截断或拒绝：count=\(longAnswer.content.count)")
+
+        let streamGeneralModel = ScriptedAskModel { request in
+            if request.purpose == .chatPlanning {
+                return LLMAnswer(content: #"{"mode":"general"}"#, citedCaptureIDs: [])
+            }
+            if request.purpose == .chatGeneral {
+                return LLMAnswer(content: "这是流式生成的完整润色版本：\n\n" + longText, citedCaptureIDs: [])
+            }
+            throw Failure(message: "未走通用流式通道：\(request.purpose)")
+        }
+        let streamGeneralAnswer = try await MemoryAssistant(store: popStore).ask("帮我把这段发言稿润色得更专业", model: streamGeneralModel)
+        let streamPurposes = await streamGeneralModel.recorded().map(\.purpose)
+        try expect(streamPurposes == [.chatPlanning, .chatGeneral] && streamGeneralAnswer.content.contains("完整润色版本") && streamGeneralAnswer.citations.isEmpty,
+                   "mode=general 未切换到通用流式通道：\(streamPurposes)")
+
+        // 4. General reply fabricating personal record attribution or [1] citation must be rejected.
+        let rogueGeneral = ScriptedAskModel { _ in
+            LLMAnswer(content: "根据你的记录，Atlas 已经在昨天上线。[1]", citedCaptureIDs: [])
+        }
+        let blocked = try await MemoryAssistant(store: emptyStore).ask("帮我随便说句话", model: rogueGeneral)
+        try expect(blocked.content == AnswerGrounding.noEvidence && blocked.citations.isEmpty,
+                   "通用通道伪造本地记录归属或 [1] 引用时未被安全护栏拦截：\(blocked.content)")
     }
 
     static func fixture(_ text: String) async throws -> (RecallStorage, FileMemoryStore, CaptureRecord) {

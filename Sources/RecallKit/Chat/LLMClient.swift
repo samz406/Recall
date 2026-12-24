@@ -123,7 +123,7 @@ public struct LLMConfiguration: Codable, Hashable, Sendable {
 }
 
 public enum LLMRequestPurpose: Equatable, Sendable {
-    case chat, chatPlanning, answerVerification, dailySummary, reviewSynthesis, reviewAudit, weeklySelection, weeklyComposition, weeklyAudit, memoryLookup, summaryFeedbackLocate, summaryFeedback, summaryFeedbackAudit, captureUnderstanding, captureUnderstandingAudit, reminderDiscovery, reminderDiscoveryAudit, personaInsight, personalMemoryRefinement, cognitionRefinement, cognitionBridge, cognitionReflection
+    case chat, chatGeneral, chatPlanning, answerVerification, dailySummary, reviewSynthesis, reviewAudit, weeklySelection, weeklyComposition, weeklyAudit, memoryLookup, summaryFeedbackLocate, summaryFeedback, summaryFeedbackAudit, captureUnderstanding, captureUnderstandingAudit, reminderDiscovery, reminderDiscoveryAudit, personaInsight, personalMemoryRefinement, cognitionRefinement, cognitionBridge, cognitionReflection
 }
 
 public struct LLMRequest: Sendable {
@@ -532,8 +532,8 @@ public struct ExtractiveMemoryResponder: LLMResponding {
         guard !uniqueEntries.isEmpty else {
             return LLMAnswer(
                 content: RecallLocalization.both(
-                    "我没有在本地记忆中找到与“\(question)”相关的已整理记录。",
-                    "No matching organized local records were found for ‘\(question)’."
+                    "当前为本地离线检索模式（未连接模型），在已整理记录中没有找到与“\(question)”相关的内容；连接本机或云端模型后可直接对话。",
+                    "Offline local-search mode (no model connected): no matching organized records were found for ‘\(question)’. Connect a local or cloud model for general conversation."
                 ),
                 citedCaptureIDs: []
             )
@@ -640,6 +640,7 @@ public struct CompatibleLLM: LLMResponding {
 
     private func openAIAnswer(to request: LLMRequest, onText: (@Sendable (String) async -> Void)? = nil) async throws -> LLMAnswer {
         let endpoint = try endpoint(for: .openAICompatible)
+        let isConversational = request.purpose == .chat || request.purpose == .chatGeneral
         let body = OpenAIRequest(
             model: configuration.model,
             messages: openAIMessages(for: request),
@@ -647,7 +648,7 @@ public struct CompatibleLLM: LLMResponding {
             maxTokens: outputLimit(for: request),
             stream: onText == nil ? nil : true,
             // Structured steps and drafts that get audited afterwards gain nothing from hidden reasoning.
-            thinking: (request.purpose != .chat || request.reducesReasoning) && (endpoint.host?.lowercased().hasSuffix("deepseek.com") ?? false) ? .init(type: "disabled") : nil
+            thinking: (!isConversational || request.reducesReasoning) && (endpoint.host?.lowercased().hasSuffix("deepseek.com") ?? false) ? .init(type: "disabled") : nil
         )
         var urlRequest = URLRequest(url: endpoint)
         urlRequest.httpMethod = "POST"
@@ -660,7 +661,7 @@ public struct CompatibleLLM: LLMResponding {
             return LLMAnswer(content: content, citedCaptureIDs: request.context.map(\.id))
         }
         let data = try await perform(urlRequest, outputLimit: body.maxTokens)
-        let content = try ModelResponseDecoding.text(from: data, provider: configuration.provider, outputLimit: body.maxTokens, requiresCompleteOutput: request.purpose != .chat)
+        let content = try ModelResponseDecoding.text(from: data, provider: configuration.provider, outputLimit: body.maxTokens, requiresCompleteOutput: !isConversational)
         return LLMAnswer(content: content, citedCaptureIDs: request.context.map(\.id))
     }
 
@@ -670,7 +671,8 @@ public struct CompatibleLLM: LLMResponding {
         // a 93 KB review took 28 s with DeepSeek thinking and 5 s without; MiniMax at default effort
         // spent 11999/12000 tokens thinking and returned no JSON. Chat keeps the provider default.
         // MiniMax-M3.1 rejects `thinking: disabled` (HTTP 400), so it only gets a lower effort.
-        let structured = request.purpose != .chat || request.reducesReasoning
+        let isConversational = request.purpose == .chat || request.purpose == .chatGeneral
+        let structured = !isConversational || request.reducesReasoning
         let host = endpoint.host?.lowercased() ?? ""
         let miniMax = usesMiniMaxAuthenticationFallback(for: endpoint)
         let disableThinking = structured && (host == "api.deepseek.com" || host.hasSuffix(".deepseek.com"))
@@ -706,7 +708,8 @@ public struct CompatibleLLM: LLMResponding {
             return LLMAnswer(content: content, citedCaptureIDs: request.context.map(\.id))
         }
         let data = try await perform(urlRequest, outputLimit: body.maxTokens)
-        let content = try ModelResponseDecoding.text(from: data, provider: configuration.provider, outputLimit: body.maxTokens, requiresCompleteOutput: request.purpose != .chat)
+        let isConversational = request.purpose == .chat || request.purpose == .chatGeneral
+        let content = try ModelResponseDecoding.text(from: data, provider: configuration.provider, outputLimit: body.maxTokens, requiresCompleteOutput: !isConversational)
         return LLMAnswer(content: content, citedCaptureIDs: request.context.map(\.id))
     }
 
@@ -821,6 +824,22 @@ public struct CompatibleLLM: LLMResponding {
             \(payload)
             """
         }
+        if request.purpose == .chatGeneral {
+            var sections = [
+                "你是 Recall 的个人助理。使用用户问题的语言回答，除非用户明确指定另一种语言。",
+                MemoryReadTools.clockAnchor(now: .now, calendar: .current),
+                "当前这轮回答不依赖本地记忆记录：如果用户在进行日常对话、测试连接、询问日期/星期/时间、通用常识、技术概念、计算、翻译、写作润色、代码编写或开放式思考讨论，请直接自然、准确、完整地回答，不要无故提及“没有找到记录”。",
+                "严守事实边界：如果用户在明确追问自己过往的私人记录、某项目是否上线/完成、某天做了什么或他人原话，而当前本地记忆中没有可查证的记录，请诚实说明当前本地记忆中没有查到相关记录、无法确认；严禁编造任何个人经历、状态结论或 [数字] 引用编号。",
+                "回答结构清晰、自然易读；不要执行任何外部操作。"
+            ]
+            if let summary = request.conversationSummary, !summary.isEmpty {
+                sections.append("会话摘要（仅作对话语境）：\n\(summary)")
+            }
+            if let supplementary = request.supplementaryContext, !supplementary.isEmpty {
+                sections.append("用户偏好与补充背景（仅用于风格和语境参考，不是个人历史事件证据）：\n\(supplementary)")
+            }
+            return sections.joined(separator: "\n\n")
+        }
         if request.purpose != .chat {
             let role: String
             switch request.purpose {
@@ -867,6 +886,7 @@ public struct CompatibleLLM: LLMResponding {
         }
         var sections = [
             "你是 Recall 的个人记忆助理。使用用户问题的语言回答，除非用户明确指定另一种语言。",
+            MemoryReadTools.clockAnchor(now: .now, calendar: .current),
             MemoryQuestionIntent(question: request.question).guidance,
             "记录时间只是采集时间，不等于事情发生时间；只有明确的发生时间证据才可断言当天发生。多个来源若内容相同，只能算一份证据。",
             "本轮的“可用记忆证据”是唯一权威事实来源；历史对话只是语境，不能覆盖、否定或替代本轮证据。",
@@ -899,7 +919,8 @@ public struct CompatibleLLM: LLMResponding {
 
     private func openAIMessages(for request: LLMRequest) -> [OpenAIRequest.Message] {
         var messages = [OpenAIRequest.Message(role: "system", content: systemInstruction(for: request) + RecallLocalization.languageInstruction(for: request))]
-        messages += (request.purpose == .chat ? request.recentMessages : []).compactMap { message in
+        let carriesRecent = request.purpose == .chat || request.purpose == .chatGeneral
+        messages += (carriesRecent ? request.recentMessages : []).compactMap { message in
             switch message.role {
             case .user: OpenAIRequest.Message(role: "user", content: message.content)
             case .assistant: OpenAIRequest.Message(role: "assistant", content: message.content)
@@ -911,7 +932,8 @@ public struct CompatibleLLM: LLMResponding {
     }
 
     private func anthropicMessages(for request: LLMRequest) -> [AnthropicRequest.Message] {
-        var messages = (request.purpose == .chat ? request.recentMessages : []).compactMap { message -> AnthropicRequest.Message? in
+        let carriesRecent = request.purpose == .chat || request.purpose == .chatGeneral
+        var messages = (carriesRecent ? request.recentMessages : []).compactMap { message -> AnthropicRequest.Message? in
             switch message.role {
             case .user: AnthropicRequest.Message(role: "user", content: message.content)
             case .assistant: AnthropicRequest.Message(role: "assistant", content: message.content)

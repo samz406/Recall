@@ -95,7 +95,7 @@ public struct MemoryReadTools: Sendable {
         }
         var reviewDays: Set<Date> = []
         for review in reviews { reviewDays.insert(calendar.startOfDay(for: review.day)) }
-        var lines = ["今天 \(Self.dayString(now, calendar: calendar))，时区 \(calendar.timeZone.identifier)。"]
+        var lines = [Self.clockAnchor(now: now, calendar: calendar)]
         if let earliest, let latest {
             lines.append("可引用记录从 \(Self.dayString(earliest, calendar: calendar)) 到 \(Self.dayString(latest, calendar: calendar))。")
         } else {
@@ -795,6 +795,22 @@ public struct MemoryReadTools: Sendable {
     }
 
     private static let pending: Set<ReminderStatus> = [.planned, .proposed, .scheduled, .snoozed]
+
+    static func clockAnchor(now: Date = .now, calendar: Calendar = .current) -> String {
+        let day = dayString(now, calendar: calendar)
+        let weekdayIndex = calendar.component(.weekday, from: now)
+        let zhWeekdays = ["", "星期日", "星期一", "星期二", "星期三", "星期四", "星期五", "星期六"]
+        let enWeekdays = ["", "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
+        let zhWeekday = (1...7).contains(weekdayIndex) ? zhWeekdays[weekdayIndex] : ""
+        let enWeekday = (1...7).contains(weekdayIndex) ? enWeekdays[weekdayIndex] : ""
+        let hour = calendar.component(.hour, from: now)
+        let minute = calendar.component(.minute, from: now)
+        let clock = String(format: "%02d:%02d", hour, minute)
+        return RecallLocalization.both(
+            "当前本机时间：\(day)（\(zhWeekday)）\(clock)，时区 \(calendar.timeZone.identifier)。",
+            "Current local time: \(day) (\(enWeekday)) \(clock), timezone \(calendar.timeZone.identifier)."
+        )
+    }
 
     static func dayString(_ date: Date, calendar: Calendar) -> String {
         let formatter = DateFormatter()

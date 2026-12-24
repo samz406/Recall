@@ -172,10 +172,18 @@ enum MemoryReliabilityVerification {
         catch is LLMError {}
         try expect(await revoke.calls == 1, "Verification sent data after cloud permission was revoked")
         try await store.clearAllMemoryData()
+        // Offline / cloud-disabled empty archive: zero model calls, no fabricated evidence.
+        try await store.updatePrivacy(PrivacySettings(cloudUseEnabled: false))
+        let offlineEmpty = ReliabilityModel(source: source)
+        let offlineMissing = try await MemoryAssistant(store: store).ask("Atlas 是否上线", model: offlineEmpty)
+        try expect(await offlineEmpty.calls == 0 && offlineMissing.citations.isEmpty && offlineMissing.content.contains("离线"),
+                   "Offline empty scope called a model or failed to explain local-search mode")
+        // Cloud-enabled empty archive: rogue model attempting to fabricate citations/answers is still blocked cleanly.
         try await store.updatePrivacy(PrivacySettings(cloudUseEnabled: true))
         let empty = ReliabilityModel(source: source)
         let missing = try await MemoryAssistant(store: store).ask("Atlas 是否上线", model: empty)
-        try expect(await empty.calls == 0 && missing.content == AnswerGrounding.noEvidence && missing.citations.isEmpty, "Empty scope called a model or asserted that no event happened")
+        try expect(missing.content == AnswerGrounding.noEvidence && missing.citations.isEmpty,
+                   "Empty scope allowed fabricated citations or ungrounded event claims")
         try await store.addCapture(source)
         _ = try await MemoryAssistant(store: store).ask("记住：以后回答简洁一点，先给结论")
         try await store.updateLLMConfiguration(LLMConfiguration(provider: .openAICompatible, baseURLString: "https://example.test/v1", model: "synthetic", apiKey: "synthetic"))
