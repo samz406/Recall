@@ -300,6 +300,8 @@ extension RecallAppModel {
     }
 
     func dismissReminder(_ reminder: ReminderCandidate) {
+        let previous = reminder
+        let previousProfile = state.reminderLearningProfile
         Task {
             do {
                 var updated = reminder
@@ -311,15 +313,23 @@ extension RecallAppModel {
                 }
                 updated.updatedAt = .now
                 updated.closedAt = updated.updatedAt
-                var learningProfile = state.reminderLearningProfile
+                var learningProfile = previousProfile
                 if reminder.status == .proposed {
                     learningProfile.record(.dismissed, semanticKey: reminderSemanticKey(updated))
                 }
                 try await store.updateReminder(updated, learningProfile: learningProfile)
                 notificationScheduler.cancel(updated)
                 await refresh()
-                noticeMessage = reminder.status == .proposed ? "已忽略该候选，30 天内不会重复建议。"
-                    : (reminder.status == .planned ? "已从今天的安排中移除。" : "提醒已取消，系统通知已撤回。")
+                if reminder.status == .proposed {
+                    addedTodayUndo = nil
+                    let shortTitle = LocalBriefing.conciseHeadline(reminder.title, limit: 24)
+                    todayUndo = TodayUndoNotice(
+                        label: RecallLocalization.both("已忽略「\(shortTitle)」", "Dismissed “\(shortTitle)”"),
+                        kind: .dismissedReminder(previous: previous, previousProfile: previousProfile)
+                    )
+                } else {
+                    noticeMessage = reminder.status == .planned ? "已从今天的安排中移除。" : "提醒已取消，系统通知已撤回。"
+                }
             } catch {
                 recordError(error, source: "Reminders", message: "更新提醒状态失败")
             }

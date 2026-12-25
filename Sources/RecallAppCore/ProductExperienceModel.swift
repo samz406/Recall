@@ -10,8 +10,11 @@ struct TodayUndoNotice: Identifiable, Equatable {
     }
     enum Kind: Equatable {
         case items([LocalBriefing.ResumeItem], syncedTopic: SyncedTopicCompletion? = nil)
+        case keptOpen(LocalBriefing.ResumeItem)
         case unblocked(LocalBriefing.ResumeItem)
         case hint(LocalBriefing.Hint, focus: LocalBriefing.ResumeItem?)
+        case dismissedReminder(previous: ReminderCandidate, previousProfile: ReminderLearningProfile)
+        case dismissedAttention([AttentionNotice])
     }
     let id = UUID()
     let label: String
@@ -261,6 +264,7 @@ package extension RecallAppModel {
                 ? RecallLocalization.both("已完成这一步（「\(displayName)」另有 \(siblingOpenCount) 项待续）",
                                           "Completed this step (\(siblingOpenCount) more open in “\(displayName)”)")
                 : RecallLocalization.both("已标记「\(displayName)」完成", "Marked “\(displayName)” done")
+            addedTodayUndo = nil
             todayUndo = TodayUndoNotice(
                 label: label,
                 kind: .items([item], syncedTopic: syncedTopic),
@@ -270,12 +274,50 @@ package extension RecallAppModel {
         return true
     }
 
+    /// Moves a check item back into Today's active list when the user confirms "还没完".
+    @discardableResult
+    func keepTodayCheckOpen(_ item: LocalBriefing.ResumeItem) async -> Bool {
+        guard await changeToday(item, .keepOpen) else { return false }
+        let displayName = item.displayHeadline
+        addedTodayUndo = nil
+        todayUndo = TodayUndoNotice(
+            label: RecallLocalization.both("已将「\(displayName)」放回「接着干」", "Returned “\(displayName)” to Resume"),
+            kind: .keptOpen(item)
+        )
+        return true
+    }
+
+    /// Removes a Today item (defer or drop) with a one-click Undo safety net.
+    @discardableResult
+    func setAsideTodayItem(_ item: LocalBriefing.ResumeItem, choice: TodayChoice) async -> Bool {
+        guard await changeToday(item, choice) else { return false }
+        let displayName = item.displayHeadline
+        let label: String
+        switch choice {
+        case .tomorrow:
+            label = RecallLocalization.both("已将「\(displayName)」推迟到明天", "Moved “\(displayName)” to tomorrow")
+        case .nextWeek:
+            label = RecallLocalization.both("已将「\(displayName)」推迟到下周一", "Moved “\(displayName)” to Monday")
+        case .dropped:
+            label = RecallLocalization.both("已不再跟进「\(displayName)」", "Stopped following “\(displayName)”")
+        default:
+            return true
+        }
+        addedTodayUndo = nil
+        todayUndo = TodayUndoNotice(
+            label: label,
+            kind: .items([item])
+        )
+        return true
+    }
+
     /// Immediately clears the blocked state on a Today card without requiring a form or modal.
     @discardableResult
     func unblockTodayItem(_ item: LocalBriefing.ResumeItem, announceUndo: Bool = true) async -> Bool {
         guard await changeToday(item, .unblock) else { return false }
         if announceUndo {
             let displayName = item.topicTitle ?? item.compactTitle
+            addedTodayUndo = nil
             todayUndo = TodayUndoNotice(
                 label: RecallLocalization.both("已解除「\(displayName)」的阻碍", "Unblocked “\(displayName)”"),
                 kind: .unblocked(item)
@@ -370,8 +412,9 @@ package extension RecallAppModel {
         do {
             let count = try await store.dismissTodayChecks(items)
             state = await store.snapshot()
+            addedTodayUndo = nil
             todayUndo = TodayUndoNotice(
-                label: RecallLocalization.both("已收起 \(count) 件待核对事项", "Dismissed \(count) items to check"),
+                label: RecallLocalization.both("已忽略 \(count) 件待确认事项", "Dismissed \(count) items"),
                 kind: .items(items))
             return true
         } catch {
@@ -386,6 +429,7 @@ package extension RecallAppModel {
         do {
             try await store.dismissTodayHint(hint, focus: focus)
             state = await store.snapshot()
+            addedTodayUndo = nil
             todayUndo = TodayUndoNotice(
                 label: RecallLocalization.both("已收起这条历史想法提示", "Hid this earlier-thought hint"),
                 kind: .hint(hint, focus: focus))
@@ -416,10 +460,16 @@ package extension RecallAppModel {
                         applyTopicOverlayInPlace()
                         return
                     }
+                case .keptOpen(let item):
+                    try await store.updateToday(item, choice: .restore)
                 case .unblocked(let item):
                     try await store.updateToday(item, choice: .restoreBlocker)
                 case .hint(let hint, let focus):
                     try await store.restoreTodayHint(hint, focus: focus)
+                case .dismissedReminder(let previous, let previousProfile):
+                    try await store.updateReminder(previous, learningProfile: previousProfile)
+                case .dismissedAttention(let notices):
+                    try await store.restoreAttention(notices)
                 }
                 state = await store.snapshot()
             } catch {

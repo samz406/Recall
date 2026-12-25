@@ -65,7 +65,7 @@ struct RecallFilterChip: View {
                         Capsule().stroke(RecallPalette.accent.opacity(0.35), lineWidth: 1)
                     }
                 }
-        }.buttonStyle(.plain).accessibilityAddTraits(selected ? .isSelected : [])
+        }.buttonStyle(.plain).focusEffectDisabled(false).accessibilityAddTraits(selected ? .isSelected : [])
     }
 }
 
@@ -73,26 +73,133 @@ struct RecallStatusBadge: View {
     let title: String
     let tone: RecallStatusTone
     var compact = false
+    var icon: String? = nil
 
-    init(title: String, warning: Bool = false) {
+    init(title: String, warning: Bool = false, icon: String? = nil) {
         self.title = title
         self.tone = warning ? .warning : .accent
         self.compact = false
+        self.icon = icon
     }
 
-    init(title: String, tone: RecallStatusTone, compact: Bool = false) {
+    init(title: String, tone: RecallStatusTone, compact: Bool = false, icon: String? = nil) {
         self.title = title
         self.tone = tone
         self.compact = compact
+        self.icon = icon
     }
 
     var body: some View {
-        Text(RecallLocalization.text(title))
-            .font(.system(size: 12, weight: .medium))
-            .padding(.horizontal, compact ? 7 : 8)
-            .padding(.vertical, compact ? 2 : 3)
-            .foregroundStyle(tone.foreground)
-            .background(tone.background, in: Capsule())
+        HStack(spacing: 4) {
+            if let icon {
+                Image(systemName: icon)
+                    .font(.system(size: compact ? 10 : 10.5, weight: .semibold))
+                    .accessibilityHidden(true)
+            }
+            Text(RecallLocalization.text(title))
+        }
+        .font(.system(size: 12, weight: .medium))
+        .padding(.horizontal, compact ? 7 : 8)
+        .padding(.vertical, compact ? 2 : 3)
+        .foregroundStyle(tone.foreground)
+        .background(tone.background, in: Capsule())
+        .overlay {
+            if tone == .warning || tone == .danger {
+                Capsule().strokeBorder(tone.foreground.opacity(0.32), lineWidth: 1)
+            }
+        }
+        .fixedSize()
+    }
+}
+
+/// Weakened tonal button style (soft tinted background + accent foreground) for persistent
+/// non-primary actions like "记下进展" so at most one solid primary button owns page focus.
+struct RecallTonalButtonStyle: ButtonStyle {
+    @Environment(\.isEnabled) private var isEnabled
+    @State private var isHovered = false
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.system(size: 12.5, weight: .semibold))
+            .foregroundStyle(RecallPalette.accent)
+            .padding(.horizontal, 11)
+            .padding(.vertical, 6)
+            .background(
+                (configuration.isPressed || isHovered
+                    ? RecallPalette.accent.opacity(0.16)
+                    : RecallPalette.selected),
+                in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .strokeBorder(
+                        RecallPalette.accent.opacity(isHovered ? 0.45 : 0.25),
+                        lineWidth: 1
+                    )
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+            .opacity(isEnabled ? 1 : 0.45)
+            .onHover { isHovered = $0 }
+            .focusEffectDisabled(false)
+    }
+}
+
+/// Unified expand/collapse toggle used across Today sections (extra queue items, handled/paused,
+/// overflow checks/commitments, and extra context) so every disclosure has one predictable visual grammar.
+struct RecallExpandToggle: View {
+    let title: String
+    var subtitle: String? = nil
+    let isExpanded: Bool
+    var prominentSurface: Bool = false
+    let action: () -> Void
+
+    @State private var isHovered = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 7) {
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(RecallPalette.secondary)
+                    .rotationEffect(.degrees(isExpanded ? 90 : 0))
+                    .frame(width: 12)
+                    .accessibilityHidden(true)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(isHovered ? RecallPalette.text : RecallPalette.secondary)
+                        .lineLimit(1)
+                    if let subtitle, !subtitle.isEmpty, !isExpanded {
+                        Text(subtitle)
+                            .font(.caption)
+                            .foregroundStyle(RecallPalette.secondary)
+                            .lineLimit(1)
+                    }
+                }
+                Spacer(minLength: 4)
+            }
+            .padding(.horizontal, prominentSurface ? 12 : 8)
+            .padding(.vertical, prominentSurface ? 10 : 6)
+            .background(
+                RoundedRectangle(cornerRadius: prominentSurface ? 10 : 7, style: .continuous)
+                    .fill(prominentSurface
+                          ? (isHovered ? RecallPalette.selected : RecallPalette.surface)
+                          : (isHovered ? RecallPalette.selected.opacity(0.75) : Color.clear))
+            )
+            .overlay {
+                if prominentSurface {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .stroke(isHovered ? RecallPalette.accent.opacity(0.35) : RecallPalette.border, lineWidth: 1)
+                }
+            }
+            .contentShape(RoundedRectangle(cornerRadius: prominentSurface ? 10 : 7, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .focusEffectDisabled(false)
+        .onHover { isHovered = $0 }
+        .accessibilityAddTraits(.isButton)
+        .accessibilityValue(isExpanded ? RecallLocalization.both("已展开", "Expanded") : RecallLocalization.both("已收起", "Collapsed"))
     }
 }
 
@@ -138,28 +245,34 @@ struct RecallActionMenu<Content: View>: View {
     let title: String
     var size: Size = .regular
     var subtle: Bool = false
+    var textOnly: Bool = false
     @ViewBuilder let content: () -> Content
 
     init(
         _ title: String,
         size: Size = .regular,
         subtle: Bool = false,
+        textOnly: Bool = false,
         @ViewBuilder content: @escaping () -> Content
     ) {
         self.title = title
         self.size = size
         self.subtle = subtle
+        self.textOnly = textOnly
         self.content = content
     }
 
     private var foreground: Color {
-        if subtle {
+        if textOnly || subtle {
             return isHovered ? RecallPalette.text : RecallPalette.secondary
         }
         return RecallPalette.text
     }
 
     private var fill: Color {
+        if textOnly {
+            return isHovered ? RecallPalette.selected : Color.clear
+        }
         if subtle {
             return isHovered ? RecallPalette.border.opacity(0.55) : RecallPalette.border.opacity(0.28)
         }
@@ -167,6 +280,9 @@ struct RecallActionMenu<Content: View>: View {
     }
 
     private var stroke: Color {
+        if textOnly {
+            return Color.clear
+        }
         if isHovered {
             return RecallPalette.accent.opacity(0.45)
         }
@@ -177,23 +293,24 @@ struct RecallActionMenu<Content: View>: View {
         Menu {
             content()
         } label: {
-            HStack(spacing: 5) {
+            HStack(spacing: 4) {
                 Text(title).lineLimit(1)
                 Image(systemName: "chevron.down")
                     .font(.system(size: size.chevronSize, weight: .semibold))
-                    .foregroundStyle(subtle ? foreground : RecallPalette.secondary)
+                    .foregroundStyle(textOnly || subtle ? foreground : RecallPalette.secondary)
             }
             .font(size.font)
             .foregroundStyle(foreground)
-            .padding(.horizontal, size.horizontalPadding)
+            .padding(.horizontal, textOnly ? 7 : size.horizontalPadding)
             .padding(.vertical, size.verticalPadding)
-            .background(fill, in: Capsule())
-            .overlay(Capsule().strokeBorder(stroke, lineWidth: 1))
-            .contentShape(Capsule())
+            .background(fill, in: RoundedRectangle(cornerRadius: textOnly ? 6 : 999, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: textOnly ? 6 : 999, style: .continuous).strokeBorder(stroke, lineWidth: textOnly ? 0 : 1))
+            .contentShape(RoundedRectangle(cornerRadius: textOnly ? 6 : 999, style: .continuous))
         }
         // The custom label already draws the one trailing chevron; a plain button style keeps AppKit from adding its own.
         .menuStyle(.button)
         .buttonStyle(.plain)
+        .focusEffectDisabled(false)
         .menuIndicator(.hidden)
         .fixedSize()
         .opacity(isEnabled ? 1 : 0.45)
@@ -244,6 +361,7 @@ struct RecallOverflowMenu<Content: View>: View {
         }
         .menuStyle(.button)
         .buttonStyle(.plain)
+        .focusEffectDisabled(false)
         .menuIndicator(.hidden)
         .fixedSize()
         .opacity(isEnabled ? 1 : 0.45)

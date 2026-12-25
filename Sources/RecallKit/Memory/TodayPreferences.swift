@@ -2,7 +2,7 @@ import Foundation
 
 /// Local, reversible decisions on a single occurrence. No record text, URL or goal is copied.
 public enum TodayChoice: String, Codable, Sendable {
-    case finished, milestone, tomorrow, nextWeek, parked, dropped, prefer, demote, reset, restore, unblock, restoreBlocker
+    case finished, milestone, tomorrow, nextWeek, parked, dropped, prefer, demote, reset, restore, unblock, restoreBlocker, keepOpen
 }
 struct TodayDecision: Codable, Equatable, Sendable {
     var sources: Set<UUID>
@@ -16,9 +16,11 @@ struct TodayDecision: Codable, Equatable, Sendable {
     var unblockedAt: Date? = nil
     /// Live capture ID of a user-authored ManualMatterNote that updated/replaced this card.
     var supersededBy: UUID? = nil
+    /// Set when the user clicks "还没完" on a check item to bring it back to Today's active list for the day.
+    var keptOpenDay: LocalDay? = nil
 
     var isEmpty: Bool {
-        vote == nil && disposition == nil && unblockedAt == nil && supersededBy == nil
+        vote == nil && disposition == nil && unblockedAt == nil && supersededBy == nil && keptOpenDay == nil
     }
 }
 
@@ -187,9 +189,14 @@ extension FileMemoryStore {
             decision.unblockedAt = now
         case .restoreBlocker:
             decision.unblockedAt = nil
+        case .keepOpen:
+            decision.disposition = nil
+            decision.until = nil
+            decision.keptOpenDay = LocalDay(now, timeZone: calendar.timeZone)
         default:
             decision.disposition = choice == .restore ? nil : choice
             decision.until = nil
+            decision.keptOpenDay = nil
             decision.completionHour = [.finished, .milestone].contains(choice) ? calendar.component(.hour, from: now) : nil
             if choice == .tomorrow || choice == .nextWeek {
                 let days = choice == .tomorrow ? 1 : 7 - ((calendar.component(.weekday, from: now) + 5) % 7)

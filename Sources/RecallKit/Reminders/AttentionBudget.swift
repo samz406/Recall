@@ -58,6 +58,18 @@ public extension FileMemoryStore {
         state.attentionInbox.removeAll { ids.contains($0.id) }
         do { try persistReviewState(invalidateAnalysis: false) } catch { state = before; throw error }
     }
+    func restoreAttention(_ notices: [AttentionNotice]) throws {
+        guard !notices.isEmpty else { return }
+        let before = state
+        let existingIDs = Set(state.attentionInbox.map(\.id))
+        let toRestore = notices.filter { !existingIDs.contains($0.id) }
+        state.attentionInbox = (toRestore + state.attentionInbox)
+            .sorted { $0.createdAt > $1.createdAt }
+        if state.attentionInbox.count > AttentionBudget.inboxLimit {
+            state.attentionInbox.removeLast(state.attentionInbox.count - AttentionBudget.inboxLimit)
+        }
+        do { try persistReviewState(invalidateAnalysis: false) } catch { state = before; throw error }
+    }
     func updateAttentionSettings(limit: Int) throws {
         let before = state
         state.attentionSettings.dailyProactiveLimit = min(max(limit, 0), 10)

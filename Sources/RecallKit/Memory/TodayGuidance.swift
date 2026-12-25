@@ -1,5 +1,39 @@
 import Foundation
 
+extension LocalBriefing.ResumeItem {
+    /// Unified blocked predicate shared by badge counts, first-screen visibility, and card actions.
+    public var isBlocked: Bool {
+        status == .blocked || stage == .blocked
+    }
+
+    /// Plain-language system rationale explaining why this item appeared in "这几件做完了吗？".
+    public func checkReason(now: Date = .now, calendar: Calendar = .current) -> String {
+        let age = max(0, calendar.dateComponents([.day], from: calendar.startOfDay(for: date), to: calendar.startOfDay(for: now)).day ?? 0)
+        if kind == .waitingOnOthers {
+            if age > 0 {
+                return RecallLocalization.both("系统判断：\(age) 天未见对方新进展，建议确认是否已闭环", "System note: no update from others for \(age)d — check if closed")
+            }
+            return RecallLocalization.both("系统判断：等待结果已较久，建议确认是否已闭环", "System note: waiting for a while — check if closed")
+        }
+        if stage == .unconfirmed {
+            if age >= 2 {
+                return RecallLocalization.both("系统判断：\(age) 天前记录且未见明确结果，建议确认现状", "System note: logged \(age)d ago with no clear outcome — check status")
+            }
+            return RecallLocalization.both("系统判断：上次记录未见明确结果，建议确认现状", "System note: last record had no clear outcome — check status")
+        }
+        if stage == .validation && age >= 3 {
+            return RecallLocalization.both("系统判断：待验收已 \(age) 天无新进展，建议结案", "System note: in verification for \(age)d with no updates — ready to close?")
+        }
+        if stage == .local && age >= 3 {
+            return RecallLocalization.both("系统判断：本地提交已 \(age) 天无后续，建议结案", "System note: committed locally \(age)d ago with no follow-up — ready to close?")
+        }
+        if age >= 1 {
+            return RecallLocalization.both("系统判断：\(age) 天无新进展，建议结案", "System note: \(age)d with no new progress — ready to close?")
+        }
+        return RecallLocalization.both("系统判断：久未更新，建议确认是否已结案", "System note: stale item — check if it can be closed")
+    }
+}
+
 extension LocalBriefing {
     public enum Moment: Sendable, Equatable {
         case morning, working, evening

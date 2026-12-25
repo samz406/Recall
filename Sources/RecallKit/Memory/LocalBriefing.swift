@@ -243,8 +243,15 @@ public enum LocalBriefing {
         var extraByTopic: [String: Int] = [:]
         let collapsed = brief.actionItems.filter { item in
             guard item.kind == .openMatter else { return true }
-            // One slot per topic on the first screen; the rest stay reachable in the full queue.
             let topic = item.canonicalTopic
+            // Never fold blocked items out of the first screen so the blocked badge count
+            // always matches the exact number of visible blocked cards/rows.
+            if item.isBlocked {
+                shownTopics.insert(topic)
+                openSeen += 1
+                return true
+            }
+            // One slot per topic on the first screen; the rest stay reachable in the full queue.
             if !shownTopics.insert(topic).inserted {
                 extraByTopic[topic, default: 0] += 1
                 return false
@@ -355,10 +362,13 @@ public enum LocalBriefing {
                 priorityRank: 10
             )
             item.stage = .waiting
+            let todayKey = LocalDay(today, timeZone: calendar.timeZone).sortKey
             if let decision = state.todayDecisions[item.decisionKey], decision.isHidden(now: now, calendar: calendar) {
                 item.disposition = decision.disposition
                 item.until = decision.until
                 setAside.append(item)
+            } else if state.todayDecisions[item.decisionKey]?.keptOpenDay?.sortKey == todayKey {
+                waitingItems.append(item)
             } else if (calendar.dateComponents([.day], from: calendar.startOfDay(for: owed.date), to: today).day ?? 0) >= 7 {
                 checks.append(item)
             } else { waitingItems.append(item) }
@@ -857,15 +867,17 @@ public enum LocalBriefing {
             }
 
         var open: [ResumeItem] = [], waiting: [ResumeItem] = [], checks: [ResumeItem] = [], hidden: [ResumeItem] = []
+        let todayDayKey = LocalDay(today, timeZone: calendar.timeZone).sortKey
         for var item in openItems + waitingItems {
             let age = calendar.dateComponents([.day], from: item.date, to: today).day ?? 0
             let decision = state.todayDecisions[item.decisionKey]
+            let keptOpenToday = decision?.keptOpenDay?.sortKey == todayDayKey
             if let decision, decision.isHidden(now: now, calendar: calendar) {
                 item.disposition = decision.disposition
                 item.until = decision.until
                 hidden.append(item)
-            } else if item.stage == .unconfirmed || (decision?.until?.sortKey != LocalDay(today, timeZone: calendar.timeZone).sortKey &&
-                      (age >= 7 || (age >= 3 && [.validation, .local].contains(item.stage) && !item.hasUserNextStep))) {
+            } else if !keptOpenToday && (item.stage == .unconfirmed || (decision?.until?.sortKey != todayDayKey &&
+                      (age >= 7 || (age >= 3 && [.validation, .local].contains(item.stage) && !item.hasUserNextStep)))) {
                 let statusRaw: String = switch item.status {
                 case .blocked: "blocked"
                 case .pending: "pending"

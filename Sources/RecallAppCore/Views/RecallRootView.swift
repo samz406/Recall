@@ -55,7 +55,8 @@ package struct RecallRootView: View {
                             Button(RecallLocalization.both("导入文件…", "Import files…")) { importFilesPanel() }
                             Divider()
                             Button(RecallLocalization.both("会议记录", "Meeting moments")) { model.showsMeetingPanel = true }
-                        } label: { Label(RecallLocalization.text("记录此刻"), systemImage: "plus.square") }
+                        } label: { Label(RecallLocalization.text("记录此刻"), systemImage: "camera.viewfinder") }
+                            .help(RecallLocalization.both("采集此刻：截屏记录、剪贴板、导入文件或会议片段", "Capture a moment: screenshot, clipboard, files, or meeting notes"))
                     }
                     ToolbarItem(id: "recall-search", placement: .automatic) {
                         Button { model.showsGlobalSearch = true } label: { Label(RecallLocalization.text("搜索记忆"), systemImage: "magnifyingglass") }
@@ -309,15 +310,20 @@ private struct RecallSidebarView: View {
                         Image(systemName: item.2).frame(width: 18)
                         Text(RecallLocalization.text(item.1)).fontWeight(section == item.0 ? .semibold : .regular)
                         Spacer(minLength: 0)
-                        if item.0 == .today && proposedReminderCount + model.state.attentionInbox.count > 0 {
-                            Text("\(proposedReminderCount + model.state.attentionInbox.count)").font(.caption.weight(.medium)).padding(.horizontal, 6).padding(.vertical, 2)
+                        let pendingTodayBadge = proposedReminderCount + model.state.attentionInbox.count
+                        if item.0 == .today && section != .today && pendingTodayBadge > 0 {
+                            Text("\(pendingTodayBadge)")
+                                .font(.caption.weight(.medium))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
                                 .background(RecallPalette.surface, in: Capsule())
+                                .help(RecallLocalization.both("「今天」有 \(pendingTodayBadge) 项待确认或未读通知", "\(pendingTodayBadge) items to confirm in Today"))
                         }
                     }.padding(.horizontal, 12).padding(.vertical, 10)
                         .foregroundStyle(section == item.0 ? RecallPalette.accent : RecallPalette.text)
                         .background(section == item.0 ? RecallPalette.selected : .clear, in: RoundedRectangle(cornerRadius: 8))
                         .contentShape(RoundedRectangle(cornerRadius: 8))
-                }.buttonStyle(.plain).accessibilityAddTraits(section == item.0 ? .isSelected : [])
+                }.buttonStyle(.plain).focusEffectDisabled(false).accessibilityAddTraits(section == item.0 ? .isSelected : [])
             }
         }
     }

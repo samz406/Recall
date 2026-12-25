@@ -17,8 +17,24 @@ extension RecallAppModel {
             return false
         }
     }
-    func dismissAttention(_ ids: Set<UUID>) {
-        Task { do { try await store.dismissAttention(ids); state = await store.snapshot() } catch { recordError(error, source: "Attention", message: "清除收件箱失败") } }
+    func dismissAttention(_ ids: Set<UUID>, allowUndo: Bool = false) {
+        let removed = state.attentionInbox.filter { ids.contains($0.id) }
+        Task {
+            do {
+                try await store.dismissAttention(ids)
+                state = await store.snapshot()
+                if allowUndo, !removed.isEmpty {
+                    addedTodayUndo = nil
+                    let label = removed.count == 1
+                        ? RecallLocalization.both("已移除通知「\(LocalBriefing.conciseHeadline(removed[0].title, limit: 22))」",
+                                                  "Dismissed “\(LocalBriefing.conciseHeadline(removed[0].title, limit: 22))”")
+                        : RecallLocalization.both("已清除 \(removed.count) 条收件箱通知", "Cleared \(removed.count) inbox notices")
+                    todayUndo = TodayUndoNotice(label: label, kind: .dismissedAttention(removed))
+                }
+            } catch {
+                recordError(error, source: "Attention", message: "清除收件箱失败")
+            }
+        }
     }
     func openAttention(_ notice: AttentionNotice) {
         if let id = notice.dailyReviewID { destination = .daily(id) }

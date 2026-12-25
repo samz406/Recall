@@ -403,5 +403,67 @@ enum TodayGuidanceVerification {
                   "精炼标题未压缩冗长路径或超长截断异常：\(pathHeadline)")
         let urlHeadline = LocalBriefing.conciseHeadline("核对 https://example.com/a/b/c 验收页")
         try check(urlHeadline.contains("https://example.com/a/b/c"), "精炼标题误截断了 URL：\(urlHeadline)")
+
+        // 6. Blocked badge parity: multiple blocked items (even in the same topic) are never folded out of collapsedActionItems.
+        var parityState = RecallState()
+        let sharedTopic = Topic(title: "共享阻塞合成主题", isProject: true)
+        parityState.topicRegistry = TopicRegistry(topics: [sharedTopic])
+        func addParityRow(_ title: String, _ detail: String, _ status: String, _ date: Date) {
+            let source = CaptureRecord(eventTemplate: .workCheckpoint, createdAt: date, sourceAppName: "Editor",
+                contentHash: UUID().uuidString, ocrText: detail, textOrigin: .userInput)
+            parityState.captures.append(source)
+            var info = DailyItemKnowledge(topic: sharedTopic.title, kind: .matter, status: status, ownedByUser: true, quotes: [detail])
+            info.topicID = sharedTopic.id
+            let item = DailySummaryItem(section: .progress, title: title, detail: detail, evidenceIDs: [source.id], knowledge: info)
+            if let i = parityState.dailySummaries.firstIndex(where: { calendar.isDate($0.day, inSameDayAs: date) }) {
+                parityState.dailySummaries[i].items.append(item)
+                parityState.dailySummaries[i].sourceCaptureIDs.append(source.id)
+            } else {
+                parityState.dailySummaries.append(DailySummary(day: calendar.startOfDay(for: date), content: detail,
+                    sourceCaptureIDs: [source.id], todos: [], generationKind: .cloud, items: [item]))
+            }
+        }
+        addParityRow("接口鉴权失败", "调用外部接口返回 403 权限不足导致阻塞。", "blocked", day(-1))
+        addParityRow("数据库迁移冲突", "脚本执行报错冲突无法继续。", "blocked", day(-1))
+        addParityRow("文档整理", "接口文档正在整理。", "progressed", day(-1))
+        addParityRow("旧发布核对", "此前版本更新已推进。", "progressed", day(-8))
+        let parityOverview = LocalBriefing.todayOverviewData(in: parityState, matters: [], now: now, calendar: calendar, collapsedMatterLimit: 1)
+        let fullBlocked = parityOverview.brief.actionItems.filter(\.isBlocked).count
+        let visibleBlocked = parityOverview.collapsedActionItems.filter(\.isBlocked).count
+        try check(fullBlocked == 2 && visibleBlocked == 2,
+                  "首屏折叠隐藏了阻塞项，导致徽标数(\(fullBlocked))与展示数(\(visibleBlocked))不一致")
+
+        // 7. Check rationale explains why each item is in "这几件做完了吗？", and "还没完" (keepOpen) returns it to active reversibly.
+        guard let staleCheck = parityOverview.brief.checks.first else {
+            throw Failure(errorDescription: "缺少 8 天无更新的待确认测试项")
+        }
+        let reason = staleCheck.checkReason(now: now, calendar: calendar)
+        try check(reason.contains("8 天") && reason.contains("系统判断"), "待确认判断依据缺失或不准确：\(reason)")
+
+        let parityRoot = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: parityRoot) }
+        let parityStorage = try RecallStorage(rootURL: parityRoot)
+        try encoder.encode(parityState).write(to: parityStorage.stateURL)
+        let parityStore = try FileMemoryStore(storage: parityStorage, deferMaintenance: true, credentials: InMemoryCredentialStore())
+
+        try await parityStore.updateToday(staleCheck, choice: .keepOpen, now: now, calendar: calendar)
+        let afterKeepOpen = LocalBriefing.todayOverviewData(in: await parityStore.snapshot(), matters: [], now: now, calendar: calendar)
+        try check(afterKeepOpen.brief.checks.isEmpty && afterKeepOpen.brief.actionItems.contains { $0.id == staleCheck.id },
+                  "点击「还没完」后事项未从待确认移回「接着干」")
+        let parityReopened = try FileMemoryStore(storage: parityStorage, deferMaintenance: true, credentials: InMemoryCredentialStore())
+        let afterKeepOpenReopen = LocalBriefing.todayOverviewData(in: await parityReopened.snapshot(), matters: [], now: now, calendar: calendar)
+        try check(afterKeepOpenReopen.brief.actionItems.contains { $0.id == staleCheck.id }, "「还没完」选择重启后丢失")
+        try await parityReopened.updateToday(staleCheck, choice: .restore, now: now, calendar: calendar)
+        let afterUndoKeepOpen = LocalBriefing.todayOverviewData(in: await parityReopened.snapshot(), matters: [], now: now, calendar: calendar)
+        try check(afterUndoKeepOpen.brief.checks.contains { $0.id == staleCheck.id }, "撤销「还没完」未恢复回待确认队列")
+
+        // 8. Inbox dismissal undo restores AttentionNotice cleanly.
+        try await parityReopened.updateAttentionSettings(limit: 0)
+        let notice = AttentionNotice(kind: .dailyReview, title: "合成收件箱测试", body: "用于验证撤回")
+        _ = try await parityReopened.admitAttention(notice, now: now)
+        try await parityReopened.dismissAttention([notice.id])
+        try check((await parityReopened.snapshot()).attentionInbox.isEmpty, "收件箱清除失败")
+        try await parityReopened.restoreAttention([notice])
+        try check((await parityReopened.snapshot()).attentionInbox.contains { $0.id == notice.id }, "撤销收件箱移除失败")
     }
 }

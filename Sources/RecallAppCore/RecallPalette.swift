@@ -10,10 +10,10 @@ package enum RecallPalette {
     package static let text = adaptive("text", light: 0x1F2A24, dark: 0xECEDE8)
     package static let selected = adaptive("selected", light: 0xF1F6F3, dark: 0x26352D)
     package static let surface = adaptive("surface", light: 0xFFFFFF, dark: 0x242622)
-    package static let secondary = adaptive("secondary", light: 0x525F58, dark: 0xB3B8B0)
+    package static let secondary = adaptive("secondary", light: 0x435049, dark: 0xC2C7BF)
     package static let border = adaptive("border", light: 0xE3E1D8, dark: 0x383C33)
     package static let onAccent = adaptive("on-accent", light: 0xFFFFFF, dark: 0x1C1D1B)
-    package static let warning = adaptive("warning", light: 0x916227, dark: 0xDCB87E)
+    package static let warning = adaptive("warning", light: 0x82531C, dark: 0xE2BF85)
     package static let danger = adaptive("danger", light: 0xB04C43, dark: 0xE9A096)
     package static let shadow = adaptive("shadow", light: 0x292F2B, dark: 0x000000)
 
