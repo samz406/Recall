@@ -381,7 +381,7 @@ private struct RecallNoticeAndUndoModifier: ViewModifier {
     func body(content: Content) -> some View {
         content
             .overlay(alignment: .topTrailing) {
-                if let notice = model.noticeMessage, model.topicActionUndo == nil {
+                if let notice = model.noticeMessage, model.topicActionUndo == nil, model.addedTodayUndo == nil {
                     NoticeBanner(text: notice) {
                         model.noticeMessage = nil
                     }
@@ -397,7 +397,14 @@ private struct RecallNoticeAndUndoModifier: ViewModifier {
             }
             .animation(.easeInOut(duration: 0.22), value: model.noticeMessage)
             .animation(.easeInOut(duration: 0.2), value: model.topicActionUndo)
+            .animation(.easeInOut(duration: 0.2), value: model.addedTodayUndo?.id)
             .animation(.easeInOut(duration: 0.22), value: model.activeCognitionEcho?.id)
+            .task(id: model.addedTodayUndo?.id) {
+                guard let id = model.addedTodayUndo?.id else { return }
+                try? await Task.sleep(for: .seconds(5))
+                guard !Task.isCancelled, model.addedTodayUndo?.id == id else { return }
+                model.addedTodayUndo = nil
+            }
             .task(id: model.activeCognitionEcho?.id) {
                 guard let id = model.activeCognitionEcho?.id else { return }
                 try? await Task.sleep(for: .seconds(8))
@@ -438,15 +445,36 @@ private struct RecallNoticeAndUndoModifier: ViewModifier {
 
     @ViewBuilder
     private var bottomBanner: some View {
-        if model.addedTodayUndo != nil {
-            HStack(spacing: 16) {
-                Label(RecallLocalization.text("已加入今天"), systemImage: "checkmark.circle")
-                Button(RecallLocalization.text("撤销")) { model.undoToday() }
+        if let added = model.addedTodayUndo {
+            HStack(spacing: 12) {
+                Image(systemName: "checkmark.circle.fill")
+                    .foregroundStyle(RecallPalette.accent)
+                Text(RecallLocalization.both("已确认待办，进入「待处理」", "Confirmed — moved to Pending"))
+                    .font(.subheadline.weight(.medium))
+                    .lineLimit(1)
+                Button(RecallLocalization.both("去查看", "View")) {
+                    model.addedTodayUndo = nil
+                    model.destination = .reminder(added.id)
+                    NotificationCenter.default.post(name: .recallOpenReminders, object: nil)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                Button(RecallLocalization.both("撤销", "Undo")) { model.undoToday() }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
                 Button { model.addedTodayUndo = nil } label: { Image(systemName: "xmark") }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(RecallPalette.secondary)
+                    .accessibilityLabel(RecallLocalization.both("关闭", "Dismiss"))
             }
-            .padding(14)
-            .background(RecallPalette.surface, in: RoundedRectangle(cornerRadius: 10))
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+            .background(.regularMaterial, in: Capsule())
+            .overlay(Capsule().stroke(RecallPalette.border, lineWidth: 1))
+            .shadow(color: RecallPalette.shadow.opacity(0.14), radius: 12, y: 5)
             .padding(.bottom, 22)
+            .transition(.move(edge: .bottom).combined(with: .opacity))
+            .zIndex(110)
         } else if let topicUndo = model.topicActionUndo {
             HStack(spacing: 14) {
                 Image(systemName: "checkmark.circle.fill")

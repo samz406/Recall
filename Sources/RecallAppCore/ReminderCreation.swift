@@ -59,10 +59,13 @@ package struct ReminderCreationResult {
     package let notificationIssue: String?
     package var message: String {
         if let notificationIssue {
-            return RecallLocalization.both("提醒已保存，到点不会弹出。", "Saved, but it will not pop up. ") + notificationIssue
+            return RecallLocalization.both("待办已保存，但定时提醒未能弹出。", "To-do saved, but notifications will not pop up. ") + notificationIssue
+        }
+        if reminder.status == .planned {
+            return RecallLocalization.both("已加入「待处理」（未设提醒）。", "Added to Pending without an alert.")
         }
         let date = reminder.dueAt?.formatted(date: .abbreviated, time: .shortened) ?? ""
-        return RecallLocalization.both("已创建，将在 \(date) 提醒。", "Created. Reminder set for \(date).")
+        return RecallLocalization.both("已创建待办，将在 \(date) 提醒。", "To-do created. Reminder set for \(date).")
     }
 }
 
@@ -70,9 +73,9 @@ package enum ReminderCreationError: LocalizedError {
     case invalidInput, saveFailed, scheduleSaveFailed
     package var errorDescription: String? {
         switch self {
-        case .invalidInput: RecallLocalization.both("请输入提醒内容，并选择未来的时间。", "Enter a reminder and choose a future time.")
-        case .saveFailed: RecallLocalization.both("提醒未能保存，请重试。输入内容已保留。", "Unable to save. Your input has been kept; please retry.")
-        case .scheduleSaveFailed: RecallLocalization.both("通知安排未完成，请在待确认中重试。", "Notification scheduling was not completed. Retry from To confirm.")
+        case .invalidInput: RecallLocalization.both("请输入待办内容，如开启定时提醒请选择未来时间。", "Enter a to-do, and choose a future time if setting a reminder.")
+        case .saveFailed: RecallLocalization.both("待办未能保存，请重试。输入内容已保留。", "Unable to save. Your input has been kept; please retry.")
+        case .scheduleSaveFailed: RecallLocalization.both("定时提醒未完成安排，请在待确认中重试。", "Notification scheduling was not completed. Retry from To confirm.")
         }
     }
 }

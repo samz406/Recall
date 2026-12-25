@@ -40,7 +40,7 @@ struct ReminderDiscoveryStatusView: View {
         let latest = reports.max { $0.day < $1.day }
         let paused = model.state.reminderLearningProfile.reviewDiscoveryEnabled == false
         return HStack(spacing: 8) {
-            if paused { Text(RecallLocalization.text("已暂停从每日回顾更新提醒")) }
+            if paused { Text(RecallLocalization.text("已暂停从每日回顾自动识别待办")) }
             else if let latest {
                 Text(RecallLocalization.text("已同步每日回顾 · ") + latest.day.formatted(.dateTime.month().day()))
             } else { Text(RecallLocalization.text("生成每日回顾后，明确行动会自动进入待确认")) }

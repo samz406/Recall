@@ -39,6 +39,7 @@ extension RecallLayoutPreviews {
             try await verifyManualCreation(permission: permission, queueFails: false)
         }
         try await verifyManualCreation(permission: .allowed, queueFails: true)
+        try await verifyPlannedTaskCreation()
         try await verifyManualWriteFailures()
         try verifyReminderCalendar()
         try await verifyReminderLifecycle()
@@ -118,6 +119,26 @@ extension RecallLayoutPreviews {
         if succeeds {
             let thirdPage = ReminderListLocation(id: result.reminder.id, reminders: earlier + [result.reminder], pageSize: 6)
             guard thirdPage?.tab == 0 && thirdPage?.page == 3 else { throw MemoryReminderFailure.failed("较晚的新建提醒没有定位到第三页") }
+        }
+    }
+    @MainActor private static func verifyPlannedTaskCreation() async throws {
+        let probe = NotificationProbe(.denied), model = try RecallAppModel(previewState: RecallState(), reminderCreationScheduler: probe)
+        defer { try? FileManager.default.removeItem(at: model.storage.rootURL) }
+        do {
+            _ = try await model.createPlannedTask(title: "   ", detail: "空标题")
+            throw MemoryReminderFailure.failed("空白待办标题没有被拦截")
+        } catch is ReminderCreationError {}
+        let result = try await model.createPlannedTask(title: "  整理合成待办清单  ", detail: "不需要弹窗提醒")
+        let reopened = try FileMemoryStore(storage: model.storage, deferMaintenance: true, credentials: InMemoryCredentialStore())
+        let persisted = await reopened.snapshot().reminders
+        let location = ReminderListLocation(id: result.reminder.id, reminders: model.state.reminders, pageSize: 6)
+        guard probe.requests == 0, probe.scheduled.isEmpty,
+              persisted.count == 1, persisted[0].id == result.reminder.id,
+              result.reminder.status == .planned, result.reminder.dueAt == nil,
+              result.reminder.plannedForDay != nil, result.reminder.origin == .manual,
+              result.reminder.title == "整理合成待办清单", result.notificationIssue == nil,
+              location?.tab == 0, model.noticeMessage == result.message else {
+            throw MemoryReminderFailure.failed("无定时待办创建没有按待处理持久保存或错误触发了通知授权")
         }
     }
     @MainActor private static func verifyManualWriteFailures() async throws {

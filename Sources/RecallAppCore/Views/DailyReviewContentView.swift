@@ -378,9 +378,9 @@ private struct DailySummaryItemRow: View {
             if item.section == .actions, let action {
                 HStack(spacing: 16) {
                     if let reminder, reminder.status == .proposed {
-                        Button(RecallLocalization.text("加入今天")) { onAddToToday(reminder.id) }
+                        Button(RecallLocalization.text("确认待办")) { onAddToToday(reminder.id) }
                     }
-                    Button(reminder == nil ? RecallLocalization.text("设为提醒") : RecallLocalization.text("查看提醒")) {
+                    Button(reminder == nil ? RecallLocalization.text("定时提醒") : RecallLocalization.text("查看待办")) {
                         onPrepareReminder(action)
                     }
                     Button(isCompletingAction ? RecallLocalization.both("保存中…", "Saving…") : RecallLocalization.both("标记完成", "Mark complete")) {

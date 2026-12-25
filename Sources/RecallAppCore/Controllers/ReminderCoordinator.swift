@@ -123,7 +123,7 @@ extension RecallAppModel {
             do {
                 try await store.setReviewReminderDiscovery(enabled)
                 await refresh()
-                noticeMessage = enabled ? "每日回顾中的明确承诺会进入待确认，不增加模型调用；时间仍由你确认。" : "已暂停从每日回顾更新提醒，已有提醒保留。"
+                noticeMessage = enabled ? "每日回顾中的明确承诺会进入待确认，不增加模型调用；由你决定确认或定时提醒。" : "已暂停从每日回顾自动识别待办，已有待办保留。"
             } catch {
                 noticeMessage = "设置未保存，请重试。"
                 recordError(error, source: "Reminders", message: "保存回顾提醒设置失败")
@@ -244,6 +244,39 @@ extension RecallAppModel {
         }
     }
 
+    package func createPlannedTask(title: String, detail: String, now: Date = .now, timeZone: TimeZone = .current) async throws -> ReminderCreationResult {
+        let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanTitle.isEmpty else { throw ReminderCreationError.invalidInput }
+        var task = ReminderCandidate(
+            title: cleanTitle,
+            detail: detail.trimmingCharacters(in: .whitespacesAndNewlines),
+            dueAt: nil,
+            sourceCaptureIDs: [],
+            confidence: 1,
+            status: .planned,
+            createdAt: now,
+            updatedAt: now,
+            origin: .manual,
+            recurrence: .none,
+            semanticKey: String(
+                cleanTitle
+                    .folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
+                    .filter { $0.isLetter || $0.isNumber }
+            )
+        )
+        task.acceptedAt = now
+        task.plannedForDay = LocalDay(now, timeZone: timeZone)
+        do { try await store.updateReminder(task) }
+        catch {
+            recordError(error, source: "Reminders", message: "手动待办保存失败")
+            throw ReminderCreationError.saveFailed
+        }
+        state = await store.snapshot()
+        let result = ReminderCreationResult(reminder: task, notificationIssue: nil)
+        noticeMessage = result.message
+        return result
+    }
+
     package func createReminder(title: String, detail: String, dueAt: Date, recurrence: ReminderRecurrence) async throws -> ReminderCreationResult {
         let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanTitle.isEmpty, dueAt > .now else { throw ReminderCreationError.invalidInput }
@@ -328,7 +361,7 @@ extension RecallAppModel {
                         kind: .dismissedReminder(previous: previous, previousProfile: previousProfile)
                     )
                 } else {
-                    noticeMessage = reminder.status == .planned ? "已从今天的安排中移除。" : "提醒已取消，系统通知已撤回。"
+                    noticeMessage = reminder.status == .planned ? "已取消这条待办。" : "提醒已取消，系统通知已撤回。"
                 }
             } catch {
                 recordError(error, source: "Reminders", message: "更新提醒状态失败")
@@ -491,10 +524,10 @@ extension RecallAppModel {
             do {
                 let count = try await store.addAllProposedToToday()
                 await refresh()
-                noticeMessage = count > 0 ? "已将 \(count) 项加入今天。未设提醒时间，不会弹出系统通知。" : "待确认事项已变化，请刷新后重试。"
+                noticeMessage = count > 0 ? "已确认 \(count) 项待办，进入「待处理」（未设提醒）。" : "待确认事项已变化，请刷新后重试。"
             } catch {
-                noticeMessage = "未能加入今天，请重试。"
-                recordError(error, source: "Reminders", message: "批量加入今天失败")
+                noticeMessage = "未能确认全部待办，请重试。"
+                recordError(error, source: "Reminders", message: "批量确认待办失败")
             }
         }
     }
@@ -514,8 +547,8 @@ extension RecallAppModel {
                 let dismissedCount = try await store.dismissAllProposedReminders()
                 await refresh()
                 noticeMessage = dismissedCount > 0
-                    ? "已忽略 \(dismissedCount) 项待确认提醒。"
-                    : "当前没有待确认提醒。"
+                    ? "已忽略 \(dismissedCount) 项待确认待办。"
+                    : "当前没有待确认待办。"
             } catch {
                 recordError(error, source: "Reminders", message: "批量忽略提醒失败")
             }

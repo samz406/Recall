@@ -271,11 +271,11 @@ package struct TodayWorkspaceView: View {
             tabButton(t("概览", "Overview"), .overview)
             tabButton(t("回顾", "Reviews"), .reviews)
             tabButton(
-                t("提醒", "Reminders"),
+                t("待办", "To-dos"),
                 .reminders,
                 badgeLabel: proposedReminderCount > 0 ? t("\(proposedReminderCount) 待确认", "\(proposedReminderCount) pending") : nil,
                 helpText: proposedReminderCount > 0
-                    ? t("有 \(proposedReminderCount) 条从回顾识别到的待办等你确认", "\(proposedReminderCount) suggested reminders waiting to confirm")
+                    ? t("有 \(proposedReminderCount) 条从回顾识别到的待办等你确认", "\(proposedReminderCount) suggested to-dos waiting to confirm")
                     : nil
             )
         }
@@ -1804,19 +1804,19 @@ private struct TodayOverview: View {
         }
     }
 
-    // MARK: - Proposed Reminders Triage ("这些要加进今天吗？")
+    // MARK: - Proposed To-dos Triage
 
     private func proposedRemindersCard(_ proposed: [ReminderCandidate]) -> some View {
         let visibleProposed = showsAllProposed ? proposed : Array(proposed.prefix(3))
         return VStack(alignment: .leading, spacing: 12) {
             HStack(alignment: .firstTextBaseline) {
                 HStack(spacing: 8) {
-                    Text(t("这些要加进今天吗？", "Add these to today?"))
+                    Text(t("从回顾发现的待办", "To-dos found in reviews"))
                         .font(.headline)
                     RecallStatusBadge(title: t("\(proposed.count) 条", "\(proposed.count)"))
                 }
                 Spacer()
-                Button(t("去「提醒」查看全部", "All in Reminders")) {
+                Button(t("去「待办」查看全部", "All in To-dos")) {
                     switchToRemindersTab()
                 }
                 .buttonStyle(.plain)
@@ -1825,7 +1825,7 @@ private struct TodayOverview: View {
                 .foregroundStyle(RecallPalette.accent)
                 .fixedSize()
             }
-            Text(t("从最近回顾识别到的明确承诺，与「提醒」页待确认同步。", "Explicit commitments from recent reviews, synced with Reminders."))
+            Text(t("从最近回顾识别到的明确承诺，与「待办」页待确认同步。", "Explicit commitments from recent reviews, synced with To-dos."))
                 .font(.caption)
                 .foregroundStyle(RecallPalette.secondary)
                 .frame(maxWidth: 620, alignment: .leading)
@@ -1847,12 +1847,12 @@ private struct TodayOverview: View {
                     .frame(maxWidth: 520, alignment: .leading)
                     Spacer(minLength: 8)
                     HStack(spacing: 6) {
-                        Button(t("加入今天", "Today")) {
+                        Button(t("确认待办", "Confirm")) {
                             model.addActionToToday(reminder.id)
                         }
-                        .buttonStyle(.bordered)
+                        .buttonStyle(.borderedProminent)
                         .controlSize(.small)
-                        Button(t("设时间", "Schedule")) {
+                        Button(t("定时提醒", "Remind")) {
                             model.reminderDraft = reminder
                         }
                         .buttonStyle(.bordered)

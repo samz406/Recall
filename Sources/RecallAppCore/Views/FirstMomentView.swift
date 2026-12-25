@@ -479,7 +479,7 @@ struct FirstMomentView: View {
                             Button((record.sourceAppName ?? "") + " · " + (record.windowTitle ?? "")) { source = record }
                         }
                         if sampleStep == 1 {
-                            Label(t("有明确承诺时，你可以将它加入今天；样例不会创建真实待办。", "A clear commitment can be added to Today. This sample never creates a real action."), systemImage: "checklist")
+                            Label(t("有明确承诺时，你可以一键确认为待办；样例不会创建真实待办。", "A clear commitment can be confirmed as a to-do. This sample never creates a real to-do."), systemImage: "checklist")
                                 .font(.caption)
                                 .foregroundStyle(RecallPalette.secondary)
                         }

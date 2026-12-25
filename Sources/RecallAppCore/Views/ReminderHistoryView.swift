@@ -85,13 +85,13 @@ struct ReminderHistoryView: View {
         } message: { item in
             Text(item.onlyDismissed
                  ? "清理当前筛选范围内的全部已忽略记录，包含其他页。原始记忆、已完成与已取消记录保留；有效期内的忽略规则继续生效。"
-                 : "只删除所选历史记录，原始记忆和已安排的提醒保留。有效期内的忽略规则继续生效。")
+                 : "只删除所选历史记录，原始记忆和待处理待办保留。有效期内的忽略规则继续生效。")
         }
         .confirmationDialog("不再从此应用识别待办？", isPresented: $confirmsSource, titleVisibility: .visible, presenting: disabledSource) { source in
             Button("停止从“\(source.title)”识别", role: .destructive) { model.setReminderApplication(source, disabled: true) }
             Button(RecallLocalization.text("取消"), role: .cancel) {}
         } message: { source in
-            Text("已有记录、待处理提醒和采集设置保持不变。可在“来源”菜单中恢复从“\(source.title)”识别待办。")
+            Text("已有记录、待处理待办和采集设置保持不变。可在“来源”菜单中恢复从“\(source.title)”识别待办。")
         }
     }
 
@@ -119,7 +119,7 @@ struct ReminderHistoryView: View {
             HStack(spacing: 8) {
                 Image(systemName: "magnifyingglass").foregroundStyle(RecallPalette.secondary)
                 TextField(RecallLocalization.text("搜索历史"), text: $search).textFieldStyle(.plain).font(.system(size: 13))
-                    .accessibilityLabel("搜索提醒历史")
+                    .accessibilityLabel("搜索待办历史")
                 if !search.isEmpty {
                     Button { search = "" } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(RecallPalette.secondary) }
                         .buttonStyle(.plain).accessibilityLabel("清除历史搜索")
