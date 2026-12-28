@@ -634,7 +634,7 @@ enum CognitionVerification {
         try expect(renderedMarkdown.contains("## 认知变化与下周值得想的事"), "勾选认知栏目的周期回顾应在本地拼装认知变化小节")
 
         // 问一问 4 个认知工具校验（启用态 + 应用排除隐私校验 + 关闭态拒绝）
-        let tools = MemoryReadTools(state: liveSnap)
+        let tools = MemoryReadTools(state: liveSnap, now: now)
         try expect(!tools.call(name: "get_open_threads", args: [:]).entries.isEmpty, "get_open_threads 应返回未决问题线")
         try expect(!tools.call(name: "get_stance_history", args: ["subject": "新手引导"]).entries.isEmpty, "get_stance_history 应返回假设/观点记录")
         try expect(!tools.call(name: "get_attention_shift", args: [:]).entries.isEmpty, "get_attention_shift 应返回月度分布")
@@ -642,7 +642,7 @@ enum CognitionVerification {
 
         var excludedState = liveSnap
         excludedState.privacy.excludedBundleIdentifiers.insert("com.synthetic.chat")
-        let excludedTools = MemoryReadTools(state: excludedState)
+        let excludedTools = MemoryReadTools(state: excludedState, now: now)
         try expect(excludedTools.call(name: "get_open_threads", args: [:]).entries.isEmpty, "被隐私排除的应用来源不得通过 get_open_threads 泄露")
 
         // 连续两次不准确 -> 哈希键抑制（零原文残留）；累计 >= 8 次低有启发率 -> 自动降频

@@ -155,7 +155,7 @@ public enum CaptureUnderstandingEngine {
         private let sources: [UUID: CaptureRecord]
         private let excludedBundles: Set<String>
         private let invalidIDs: Set<UUID>
-        private let nonTopicCorrections: [MatterCorrection]
+        private let nonTopicCorrectionsByCapture: [UUID: [MatterCorrection]]
         private var versionCache: [UUID: String?] = [:]
 
         public init(state: RecallState) {
@@ -167,10 +167,11 @@ public enum CaptureUnderstandingEngine {
                     .filter { $0.kind == .notMine || $0.kind == .inaccurate }
                     .flatMap(\.evidenceIDs)
             )
-            self.nonTopicCorrections = state.matterCorrections.filter { !$0.isTopicCompletion }
+            let nonTopic = state.matterCorrections.filter { !$0.isTopicCompletion }
+            self.nonTopicCorrectionsByCapture = MemoryKnowledgeEngine.groupCorrectionsByCaptureID(nonTopic)
         }
 
-        private func isEligible(_ source: CaptureRecord) -> Bool {
+        func isEligible(_ source: CaptureRecord) -> Bool {
             !source.searchableText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 && source.memoryDirective == nil && source.manualMatter == nil && source.isMemoryEvidenceArchive != true
                 && source.eventTemplate != .dailyReview
@@ -186,7 +187,10 @@ public enum CaptureUnderstandingEngine {
             }
             var copy = SummaryFeedbackLearning.adjusted(source, in: state)
             copy.understanding = nil
-            let computed = MemoryKnowledgeEngine.version(of: copy, corrections: nonTopicCorrections)
+            let computed = MemoryKnowledgeEngine.version(
+                of: copy,
+                matchingCorrections: nonTopicCorrectionsByCapture[id] ?? []
+            )
             versionCache[id] = .some(computed)
             return computed
         }
@@ -268,14 +272,22 @@ public enum CaptureUnderstandingEngine {
         // An app name or generic window title is NOT a conversation identity. Neighbours
         // must also share an actual complete message and be captured within two minutes.
         let anchors = Set(primary.filter { $0.text.count >= 20 && $0.speaker != .unknown }.map(\.text))
-        let neighbours = state.captures.filter { candidate in
-            candidate.id != source.id && eligible(candidate, in: state)
-                && candidate.sourceBundleIdentifier == source.sourceBundleIdentifier
-                && candidate.windowTitle == source.windowTitle && !(source.windowTitle ?? "").isEmpty
-                && abs(candidate.createdAt.timeIntervalSince(source.createdAt)) <= 120
-                && candidate.createdAt <= source.createdAt
-                && !anchors.isDisjoint(with: blocks(for: SummaryFeedbackLearning.adjusted(candidate, in: state)).map(\.text))
-        }.sorted { $0.createdAt > $1.createdAt }.prefix(2)
+        let windowTitle = source.windowTitle ?? ""
+        let neighbours: ArraySlice<CaptureRecord>
+        if windowTitle.isEmpty || anchors.isEmpty {
+            neighbours = []
+        } else {
+            let validator = Validator(state: state)
+            neighbours = state.captures.filter { candidate in
+                candidate.id != source.id
+                    && candidate.createdAt <= source.createdAt
+                    && abs(candidate.createdAt.timeIntervalSince(source.createdAt)) <= 120
+                    && candidate.sourceBundleIdentifier == source.sourceBundleIdentifier
+                    && candidate.windowTitle == source.windowTitle
+                    && validator.isEligible(candidate)
+                    && !anchors.isDisjoint(with: blocks(for: SummaryFeedbackLearning.adjusted(candidate, in: state)).map(\.text))
+            }.sorted { $0.createdAt > $1.createdAt }.prefix(2)
+        }
         var seen = Set(primary.map(\.text))
         let context = neighbours.flatMap { blocks(for: SummaryFeedbackLearning.adjusted($0, in: state), contextOnly: true) }
             .filter { seen.insert($0.text).inserted }.suffix(3)
@@ -470,5 +482,5 @@ public enum CaptureUnderstandingEngine {
         let evidence = Set(draft.facts.flatMap { $0.evidence.map(\.blockID) })
         guard draft.coverage.allSatisfy({ $0.disposition != "fact" || evidence.contains($0.blockID) }) else { throw CaptureUnderstandingError.validation(.coverage) }
     }
-    static func digest(_ text: String) -> String { SHA256.hash(data: Data(text.utf8)).map { String(format: "%02x", $0) }.joined() }
+    static func digest(_ text: String) -> String { RecallHex.sha256(utf8: text) }
 }

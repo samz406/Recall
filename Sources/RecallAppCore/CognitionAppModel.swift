@@ -48,9 +48,12 @@ extension RecallAppModel {
             }
             let responder: (any LLMResponding)? = canRefine ? (try? ModelResponderFactory.make(configuration: config)) : nil
             do {
+                let revBefore = await self.store.currentArchiveRevision()
                 let outcome = try await self.store.processCognition(responder: responder, forceDetectors: forceDetectors, forceDiscovery: forceDiscovery)
                 guard !Task.isCancelled else { return }
-                self.state = await self.store.snapshot()
+                if await self.store.currentArchiveRevision() != revBefore {
+                    self.state = await self.store.snapshot()
+                }
                 if let notice = outcome.proactiveNoticeToDeliver {
                     try? await self.notificationScheduler.deliverNotice(
                         title: notice.title,

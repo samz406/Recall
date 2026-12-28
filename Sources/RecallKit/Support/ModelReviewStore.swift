@@ -164,31 +164,71 @@ extension FileMemoryStore {
     /// A newly completed interpretation must not erase a previous review before a new
     /// synthesis succeeds. Never restore after raw edits, corrections, exclusion or deletion.
     func preserveReviewHistory(from previous: RecallState) {
+        let missingDaily = !previous.dailySummaries.isEmpty && {
+            let existingIDs = Set(state.dailySummaries.map(\.id))
+            return previous.dailySummaries.contains { !existingIDs.contains($0.id) }
+        }()
+        let existingWeeklyIndexByID = Dictionary(
+            uniqueKeysWithValues: state.weeklyReports.enumerated().map { ($0.element.id, $0.offset) }
+        )
+        let invalidatedWeekly = previous.weeklyReports.contains { report in
+            guard report.isReadable, let i = existingWeeklyIndexByID[report.id] else { return false }
+            return !state.weeklyReports[i].isReadable
+        }
+        let existingTopicReviewIDs = Set(state.topicReviews.map(\.id))
+        let missingTopicReview = previous.topicReviews.contains { !existingTopicReviewIDs.contains($0.id) }
+        guard missingDaily || invalidatedWeekly || missingTopicReview else { return }
+
         let current = Dictionary(uniqueKeysWithValues: state.captures.map { ($0.id, $0) })
         let before = Dictionary(uniqueKeysWithValues: previous.captures.map { ($0.id, $0) })
+        let correctionsAndFeedbackSame = previous.matterCorrections == state.matterCorrections
+            && previous.summaryFeedback == state.summaryFeedback
+        var prevValidator = CaptureUnderstandingEngine.Validator(state: previous)
+        var currValidator = CaptureUnderstandingEngine.Validator(state: state)
+        let correctionsByCapture = MemoryKnowledgeEngine.groupCorrectionsByCaptureID(state.matterCorrections)
+
         func unchanged(_ ids: Set<UUID>) -> Bool {
             !ids.isEmpty && ids.allSatisfy { id in
                 guard let old = before[id], let source = current[id],
                       !state.privacy.excludedBundleIdentifiers.contains(source.sourceBundleIdentifier ?? "") else { return false }
-                return CaptureUnderstandingEngine.sourceVersion(old, in: previous) == CaptureUnderstandingEngine.sourceVersion(source, in: state)
+                if correctionsAndFeedbackSame && old._rawSourceGeneration == source._rawSourceGeneration {
+                    return true
+                }
+                return prevValidator.currentSourceVersion(for: id) == currValidator.currentSourceVersion(for: id)
             }
         }
-        for report in previous.dailySummaries where unchanged(Set(report.sourceCaptureIDs)) {
-            if !state.dailySummaries.contains(where: { $0.id == report.id }) { state.dailySummaries.append(report) }
+        if missingDaily {
+            var existingDailyIDs = Set(state.dailySummaries.map(\.id))
+            var appended = false
+            for report in previous.dailySummaries where !existingDailyIDs.contains(report.id) && unchanged(Set(report.sourceCaptureIDs)) {
+                state.dailySummaries.append(report)
+                existingDailyIDs.insert(report.id)
+                appended = true
+            }
+            if appended {
+                state.dailySummaries.sort { $0.day > $1.day }
+            }
         }
-        state.dailySummaries.sort { $0.day > $1.day }
-        for var report in previous.weeklyReports where report.isReadable && unchanged(report.sourceIDs) {
-            guard let i = state.weeklyReports.firstIndex(where: { $0.id == report.id }) else { continue }
-            report.sourceVersions = Dictionary(uniqueKeysWithValues: report.sourceIDs.compactMap { id in
-                WeeklyReviewEngine.sourceVersion(id: id, state: state).map { (id, $0) }
-            })
-            state.weeklyReports[i] = report
+        if invalidatedWeekly {
+            for var report in previous.weeklyReports where report.isReadable {
+                guard let i = existingWeeklyIndexByID[report.id], !state.weeklyReports[i].isReadable else { continue }
+                guard unchanged(report.sourceIDs) else { continue }
+                report.sourceVersions = Dictionary(uniqueKeysWithValues: report.sourceIDs.compactMap { id in
+                    guard let source = current[id] else { return nil }
+                    return (id, WeeklyReviewEngine.sourceVersion(source, state: state, matchingCorrections: correctionsByCapture[id] ?? []))
+                })
+                state.weeklyReports[i] = report
+            }
         }
-        for var review in previous.topicReviews where unchanged(Set(review.sourceVersions.keys)) {
-            review.sourceVersions = Dictionary(uniqueKeysWithValues: review.sourceVersions.keys.compactMap { id in
-                WeeklyReviewEngine.sourceVersion(id: id, state: state).map { (id, $0) }
-            })
-            state.topicReviews.removeAll { $0.id == review.id }; state.topicReviews.append(review)
+        if missingTopicReview {
+            for var review in previous.topicReviews where !existingTopicReviewIDs.contains(review.id) && unchanged(Set(review.sourceVersions.keys)) {
+                review.sourceVersions = Dictionary(uniqueKeysWithValues: review.sourceVersions.keys.compactMap { id in
+                    guard let source = current[id] else { return nil }
+                    return (id, WeeklyReviewEngine.sourceVersion(source, state: state, matchingCorrections: correctionsByCapture[id] ?? []))
+                })
+                state.topicReviews.removeAll { $0.id == review.id }
+                state.topicReviews.append(review)
+            }
         }
     }
 }

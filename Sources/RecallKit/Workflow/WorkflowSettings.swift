@@ -59,7 +59,7 @@ public struct MCPGrant: Codable, Hashable, Sendable {
         self.clientName = clientName; self.from = from; self.through = through; self.allowReviews = allowReviews; self.appIdentifiers = appIdentifiers
     }
 }
-public struct WorkflowSettings: Codable, Sendable {
+public struct WorkflowSettings: Codable, Hashable, Sendable {
     public var onboardingCompleted = false
     public var identityBindings: [IdentityBinding] = []
     public var meetings: [MeetingSession] = []

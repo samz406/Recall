@@ -267,6 +267,7 @@ public enum SummaryFeedbackLearning {
     public static func adjusted(_ source: CaptureRecord, in state: RecallState) -> CaptureRecord {
         var result = source
         if let text = source.correctedText { result.ocrText = text; result.summary = nil; result.recognition = nil; result.hasRecognition = false }
+        guard !state.summaryFeedback.isEmpty else { return result }
         // rawVersion JSON-encodes the screenshot. Only captures named by applied feedback need it, and only once.
         let relevant = state.summaryFeedback.filter { $0.state == .applied && $0.sourceVersions[source.id] != nil }
         guard !relevant.isEmpty else { return result }

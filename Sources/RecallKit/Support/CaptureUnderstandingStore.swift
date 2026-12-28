@@ -41,14 +41,18 @@ extension FileMemoryStore {
     public func enqueueCaptureUnderstanding(since: Date? = nil, captureID: UUID? = nil, force: Bool = false, forReview: Bool = false, now: Date = .now) throws -> Int {
         guard forReview || state.understandingSettings.enabled else { throw CaptureUnderstandingError.unavailable }
         let before = state
-        let eligible = state.captures.filter {
-            CaptureUnderstandingEngine.eligible($0, in: state) && (captureID == nil || $0.id == captureID)
-                && (captureID != nil || $0.createdAt >= (since ?? state.understandingSettings.enabledSince ?? now))
-        }
-        var count = 0
+        let cutoff = since ?? state.understandingSettings.enabledSince ?? now
         let existingIDs = Set(state.understandingJobs.map(\.captureID))
-        for source in eligible {
+        let validator = CaptureUnderstandingEngine.Validator(state: state)
+        var count = 0
+        for source in state.captures {
+            if let captureID {
+                guard source.id == captureID else { continue }
+            } else {
+                guard source.createdAt >= cutoff else { continue }
+            }
             if !force, source.understanding?.processorVersion == CaptureUnderstandingEngine.version || existingIDs.contains(source.id) { continue }
+            guard validator.isEligible(source) else { continue }
             if let old = state.understandingJobs.firstIndex(where: { $0.captureID == source.id }) {
                 if !force { continue }
                 state.understandingJobs.remove(at: old)
@@ -200,9 +204,9 @@ extension FileMemoryStore {
               current.state == .processing, current.lease == job.lease, current.nextPage == job.nextPage,
               job.processorVersion == CaptureUnderstandingEngine.version,
               !job.sourceVersions.isEmpty else { throw CaptureUnderstandingError.changed }
-        let sources = Dictionary(uniqueKeysWithValues: state.captures.map { ($0.id, $0) })
+        var validator = CaptureUnderstandingEngine.Validator(state: state)
         guard job.sourceVersions.allSatisfy({ id, signature in
-            sources[id].map { CaptureUnderstandingEngine.eligible($0, in: state) && CaptureUnderstandingEngine.sourceVersion($0, in: state) == signature } ?? false
+            validator.currentSourceVersion(for: id) == signature
         }) else { throw CaptureUnderstandingError.changed }
     }
 

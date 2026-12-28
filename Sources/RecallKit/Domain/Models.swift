@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 public enum CaptureEventTemplate: String, CaseIterable, Codable, Identifiable, Sendable {
     case manualMoment
@@ -165,39 +166,398 @@ public enum CaptureTextOrigin: String, Codable, Sendable {
 }
 
 public struct CaptureRecord: Identifiable, Codable, Hashable, Sendable {
-    public var id: UUID
-    public var eventTemplate: CaptureEventTemplate
-    public var createdAt: Date
-    public var sourceAppName: String?
-    public var sourceBundleIdentifier: String?
-    public var windowTitle: String?
-    public var imageRelativePath: String?
-    public var contentHash: String
-    public var isRedacted: Bool
-    public var ocrText: String
-    public var summary: String?
-    public var tags: [String]
+    private static let generationCounter = OSAllocatedUnfairLock<UInt64>(initialState: 1)
+    private static func nextGeneration() -> UInt64 {
+        generationCounter.withLock { state in
+            state &+= 1
+            return state
+        }
+    }
+
+    private final class Storage: Codable, Hashable, @unchecked Sendable {
+        var contentGeneration: UInt64
+        var rawSourceGeneration: UInt64
+
+        var id: UUID
+        var eventTemplate: CaptureEventTemplate
+        var createdAt: Date
+        var sourceAppName: String?
+        var sourceBundleIdentifier: String?
+        var windowTitle: String?
+        var imageRelativePath: String?
+        var contentHash: String
+        var isRedacted: Bool
+        var ocrText: String
+        var summary: String?
+        var tags: [String]
+        var textOrigin: CaptureTextOrigin?
+        var manualMatter: ManualMatterNote?
+        var memoryDirective: MemoryDirective?
+        var isMemoryEvidenceArchive: Bool?
+        var keepTextIndefinitely: Bool?
+        var correctedText: String?
+        var sourceMessages: [SourceMessage]?
+        var importMetadata: TextImportMetadata?
+        var meetingSessionID: UUID?
+        var recognition: CaptureRecognition?
+        var hasRecognition: Bool
+        var understanding: CaptureUnderstanding?
+        var userNote: String?
+        var pageURL: String?
+
+        init(
+            id: UUID,
+            eventTemplate: CaptureEventTemplate,
+            createdAt: Date,
+            sourceAppName: String?,
+            sourceBundleIdentifier: String?,
+            windowTitle: String?,
+            imageRelativePath: String?,
+            contentHash: String,
+            isRedacted: Bool,
+            ocrText: String,
+            summary: String?,
+            tags: [String],
+            textOrigin: CaptureTextOrigin?,
+            manualMatter: ManualMatterNote?,
+            memoryDirective: MemoryDirective?,
+            isMemoryEvidenceArchive: Bool?,
+            recognition: CaptureRecognition?,
+            hasRecognition: Bool,
+            understanding: CaptureUnderstanding?
+        ) {
+            let gen = CaptureRecord.nextGeneration()
+            self.contentGeneration = gen
+            self.rawSourceGeneration = gen
+            self.id = id
+            self.eventTemplate = eventTemplate
+            self.createdAt = createdAt
+            self.sourceAppName = sourceAppName
+            self.sourceBundleIdentifier = sourceBundleIdentifier
+            self.windowTitle = windowTitle
+            self.imageRelativePath = imageRelativePath
+            self.contentHash = contentHash
+            self.isRedacted = isRedacted
+            self.ocrText = ocrText
+            self.summary = summary
+            self.tags = tags
+            self.textOrigin = textOrigin
+            self.manualMatter = manualMatter
+            self.memoryDirective = memoryDirective
+            self.isMemoryEvidenceArchive = isMemoryEvidenceArchive
+            self.keepTextIndefinitely = nil
+            self.correctedText = nil
+            self.sourceMessages = nil
+            self.importMetadata = nil
+            self.meetingSessionID = nil
+            self.recognition = recognition
+            self.hasRecognition = hasRecognition
+            self.understanding = understanding
+            self.userNote = nil
+            self.pageURL = nil
+        }
+
+        init(copying other: Storage, contentGeneration: UInt64, rawSourceGeneration: UInt64) {
+            self.contentGeneration = contentGeneration
+            self.rawSourceGeneration = rawSourceGeneration
+            self.id = other.id
+            self.eventTemplate = other.eventTemplate
+            self.createdAt = other.createdAt
+            self.sourceAppName = other.sourceAppName
+            self.sourceBundleIdentifier = other.sourceBundleIdentifier
+            self.windowTitle = other.windowTitle
+            self.imageRelativePath = other.imageRelativePath
+            self.contentHash = other.contentHash
+            self.isRedacted = other.isRedacted
+            self.ocrText = other.ocrText
+            self.summary = other.summary
+            self.tags = other.tags
+            self.textOrigin = other.textOrigin
+            self.manualMatter = other.manualMatter
+            self.memoryDirective = other.memoryDirective
+            self.isMemoryEvidenceArchive = other.isMemoryEvidenceArchive
+            self.keepTextIndefinitely = other.keepTextIndefinitely
+            self.correctedText = other.correctedText
+            self.sourceMessages = other.sourceMessages
+            self.importMetadata = other.importMetadata
+            self.meetingSessionID = other.meetingSessionID
+            self.recognition = other.recognition
+            self.hasRecognition = other.hasRecognition
+            self.understanding = other.understanding
+            self.userNote = other.userNote
+            self.pageURL = other.pageURL
+        }
+
+        private enum CodingKeys: String, CodingKey {
+            case id, eventTemplate, createdAt, sourceAppName, sourceBundleIdentifier, windowTitle
+            case imageRelativePath, contentHash, isRedacted, ocrText, summary, tags, textOrigin
+            case manualMatter, memoryDirective, isMemoryEvidenceArchive, keepTextIndefinitely
+            case correctedText, sourceMessages, importMetadata, meetingSessionID
+            case recognition, hasRecognition, understanding, userNote, pageURL
+        }
+
+        init(from decoder: Decoder) throws {
+            let gen = CaptureRecord.nextGeneration()
+            self.contentGeneration = gen
+            self.rawSourceGeneration = gen
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            id = try c.decode(UUID.self, forKey: .id)
+            eventTemplate = try c.decode(CaptureEventTemplate.self, forKey: .eventTemplate)
+            createdAt = try c.decode(Date.self, forKey: .createdAt)
+            sourceAppName = try c.decodeIfPresent(String.self, forKey: .sourceAppName)
+            sourceBundleIdentifier = try c.decodeIfPresent(String.self, forKey: .sourceBundleIdentifier)
+            windowTitle = try c.decodeIfPresent(String.self, forKey: .windowTitle)
+            imageRelativePath = try c.decodeIfPresent(String.self, forKey: .imageRelativePath)
+            contentHash = try c.decode(String.self, forKey: .contentHash)
+            isRedacted = try c.decode(Bool.self, forKey: .isRedacted)
+            ocrText = try c.decode(String.self, forKey: .ocrText)
+            summary = try c.decodeIfPresent(String.self, forKey: .summary)
+            tags = try c.decodeIfPresent([String].self, forKey: .tags) ?? []
+            textOrigin = try c.decodeIfPresent(CaptureTextOrigin.self, forKey: .textOrigin)
+            manualMatter = try c.decodeIfPresent(ManualMatterNote.self, forKey: .manualMatter)
+            memoryDirective = try c.decodeIfPresent(MemoryDirective.self, forKey: .memoryDirective)
+            isMemoryEvidenceArchive = try c.decodeIfPresent(Bool.self, forKey: .isMemoryEvidenceArchive)
+            keepTextIndefinitely = try c.decodeIfPresent(Bool.self, forKey: .keepTextIndefinitely)
+            correctedText = try c.decodeIfPresent(String.self, forKey: .correctedText)
+            sourceMessages = try c.decodeIfPresent([SourceMessage].self, forKey: .sourceMessages)
+            importMetadata = try c.decodeIfPresent(TextImportMetadata.self, forKey: .importMetadata)
+            meetingSessionID = try c.decodeIfPresent(UUID.self, forKey: .meetingSessionID)
+            recognition = try c.decodeIfPresent(CaptureRecognition.self, forKey: .recognition)
+            hasRecognition = try c.decodeIfPresent(Bool.self, forKey: .hasRecognition) ?? (recognition != nil)
+            understanding = try c.decodeIfPresent(CaptureUnderstanding.self, forKey: .understanding)
+            userNote = try c.decodeIfPresent(String.self, forKey: .userNote)
+            pageURL = try c.decodeIfPresent(String.self, forKey: .pageURL)
+        }
+
+        func encode(to encoder: Encoder) throws {
+            var c = encoder.container(keyedBy: CodingKeys.self)
+            try c.encode(id, forKey: .id)
+            try c.encode(eventTemplate, forKey: .eventTemplate)
+            try c.encode(createdAt, forKey: .createdAt)
+            try c.encodeIfPresent(sourceAppName, forKey: .sourceAppName)
+            try c.encodeIfPresent(sourceBundleIdentifier, forKey: .sourceBundleIdentifier)
+            try c.encodeIfPresent(windowTitle, forKey: .windowTitle)
+            try c.encodeIfPresent(imageRelativePath, forKey: .imageRelativePath)
+            try c.encode(contentHash, forKey: .contentHash)
+            try c.encode(isRedacted, forKey: .isRedacted)
+            try c.encode(ocrText, forKey: .ocrText)
+            try c.encodeIfPresent(summary, forKey: .summary)
+            try c.encode(tags, forKey: .tags)
+            try c.encodeIfPresent(textOrigin, forKey: .textOrigin)
+            try c.encodeIfPresent(manualMatter, forKey: .manualMatter)
+            try c.encodeIfPresent(memoryDirective, forKey: .memoryDirective)
+            try c.encodeIfPresent(isMemoryEvidenceArchive, forKey: .isMemoryEvidenceArchive)
+            try c.encodeIfPresent(keepTextIndefinitely, forKey: .keepTextIndefinitely)
+            try c.encodeIfPresent(correctedText, forKey: .correctedText)
+            try c.encodeIfPresent(sourceMessages, forKey: .sourceMessages)
+            try c.encodeIfPresent(importMetadata, forKey: .importMetadata)
+            try c.encodeIfPresent(meetingSessionID, forKey: .meetingSessionID)
+            try c.encodeIfPresent(recognition, forKey: .recognition)
+            try c.encode(hasRecognition, forKey: .hasRecognition)
+            try c.encodeIfPresent(understanding, forKey: .understanding)
+            try c.encodeIfPresent(userNote, forKey: .userNote)
+            try c.encodeIfPresent(pageURL, forKey: .pageURL)
+        }
+
+        static func == (lhs: Storage, rhs: Storage) -> Bool {
+            lhs.id == rhs.id
+                && lhs.eventTemplate == rhs.eventTemplate
+                && lhs.createdAt == rhs.createdAt
+                && lhs.isRedacted == rhs.isRedacted
+                && lhs.hasRecognition == rhs.hasRecognition
+                && lhs.textOrigin == rhs.textOrigin
+                && lhs.isMemoryEvidenceArchive == rhs.isMemoryEvidenceArchive
+                && lhs.keepTextIndefinitely == rhs.keepTextIndefinitely
+                && lhs.contentHash == rhs.contentHash
+                && lhs.sourceAppName == rhs.sourceAppName
+                && lhs.sourceBundleIdentifier == rhs.sourceBundleIdentifier
+                && lhs.windowTitle == rhs.windowTitle
+                && lhs.imageRelativePath == rhs.imageRelativePath
+                && lhs.ocrText == rhs.ocrText
+                && lhs.summary == rhs.summary
+                && lhs.tags == rhs.tags
+                && lhs.manualMatter == rhs.manualMatter
+                && lhs.memoryDirective == rhs.memoryDirective
+                && lhs.correctedText == rhs.correctedText
+                && lhs.sourceMessages == rhs.sourceMessages
+                && lhs.importMetadata == rhs.importMetadata
+                && lhs.meetingSessionID == rhs.meetingSessionID
+                && lhs.recognition == rhs.recognition
+                && lhs.understanding == rhs.understanding
+                && lhs.userNote == rhs.userNote
+                && lhs.pageURL == rhs.pageURL
+        }
+
+        func hash(into hasher: inout Hasher) {
+            hasher.combine(id)
+            hasher.combine(eventTemplate)
+            hasher.combine(createdAt)
+            hasher.combine(sourceAppName)
+            hasher.combine(sourceBundleIdentifier)
+            hasher.combine(windowTitle)
+            hasher.combine(imageRelativePath)
+            hasher.combine(contentHash)
+            hasher.combine(isRedacted)
+            hasher.combine(ocrText)
+            hasher.combine(summary)
+            hasher.combine(tags)
+            hasher.combine(textOrigin)
+            hasher.combine(manualMatter)
+            hasher.combine(memoryDirective)
+            hasher.combine(isMemoryEvidenceArchive)
+            hasher.combine(keepTextIndefinitely)
+            hasher.combine(correctedText)
+            hasher.combine(sourceMessages)
+            hasher.combine(importMetadata)
+            hasher.combine(meetingSessionID)
+            hasher.combine(recognition)
+            hasher.combine(hasRecognition)
+            hasher.combine(understanding)
+            hasher.combine(userNote)
+            hasher.combine(pageURL)
+        }
+    }
+
+    private var storage: Storage
+
+    private mutating func ensureUnique(bumpsRawSource: Bool) -> Storage {
+        let nextGen = Self.nextGeneration()
+        if isKnownUniquelyReferenced(&storage) {
+            storage.contentGeneration = nextGen
+            if bumpsRawSource {
+                storage.rawSourceGeneration = nextGen
+            }
+            return storage
+        }
+        let copy = Storage(
+            copying: storage,
+            contentGeneration: nextGen,
+            rawSourceGeneration: bumpsRawSource ? nextGen : storage.rawSourceGeneration
+        )
+        storage = copy
+        return copy
+    }
+
+    var _contentGeneration: UInt64 { storage.contentGeneration }
+    var _rawSourceGeneration: UInt64 { storage.rawSourceGeneration }
+
+    public var id: UUID {
+        get { storage.id }
+        set { if storage.id != newValue { ensureUnique(bumpsRawSource: true).id = newValue } }
+    }
+    public var eventTemplate: CaptureEventTemplate {
+        get { storage.eventTemplate }
+        set { if storage.eventTemplate != newValue { ensureUnique(bumpsRawSource: true).eventTemplate = newValue } }
+    }
+    public var createdAt: Date {
+        get { storage.createdAt }
+        set { if storage.createdAt != newValue { ensureUnique(bumpsRawSource: true).createdAt = newValue } }
+    }
+    public var sourceAppName: String? {
+        get { storage.sourceAppName }
+        set { if storage.sourceAppName != newValue { ensureUnique(bumpsRawSource: true).sourceAppName = newValue } }
+    }
+    public var sourceBundleIdentifier: String? {
+        get { storage.sourceBundleIdentifier }
+        set { if storage.sourceBundleIdentifier != newValue { ensureUnique(bumpsRawSource: true).sourceBundleIdentifier = newValue } }
+    }
+    public var windowTitle: String? {
+        get { storage.windowTitle }
+        set { if storage.windowTitle != newValue { ensureUnique(bumpsRawSource: true).windowTitle = newValue } }
+    }
+    public var imageRelativePath: String? {
+        get { storage.imageRelativePath }
+        set { if storage.imageRelativePath != newValue { ensureUnique(bumpsRawSource: false).imageRelativePath = newValue } }
+    }
+    public var contentHash: String {
+        get { storage.contentHash }
+        set { if storage.contentHash != newValue { ensureUnique(bumpsRawSource: true).contentHash = newValue } }
+    }
+    public var isRedacted: Bool {
+        get { storage.isRedacted }
+        set { if storage.isRedacted != newValue { ensureUnique(bumpsRawSource: false).isRedacted = newValue } }
+    }
+    public var ocrText: String {
+        get { storage.ocrText }
+        set { if storage.ocrText != newValue { ensureUnique(bumpsRawSource: true).ocrText = newValue } }
+    }
+    public var summary: String? {
+        get { storage.summary }
+        set { if storage.summary != newValue { ensureUnique(bumpsRawSource: false).summary = newValue } }
+    }
+    public var tags: [String] {
+        get { storage.tags }
+        set { if storage.tags != newValue { ensureUnique(bumpsRawSource: false).tags = newValue } }
+    }
     /// 旧记录没有该字段时保持未知；手动触发截图不等于用户亲自写下文本。
-    public var textOrigin: CaptureTextOrigin?
+    public var textOrigin: CaptureTextOrigin? {
+        get { storage.textOrigin }
+        set { if storage.textOrigin != newValue { ensureUnique(bumpsRawSource: true).textOrigin = newValue } }
+    }
     /// Explicitly entered by the user; never populated from OCR or model output.
-    public var manualMatter: ManualMatterNote?
-    public var memoryDirective: MemoryDirective?
-    public var isMemoryEvidenceArchive: Bool?
-    public var keepTextIndefinitely: Bool? = nil
-    public var correctedText: String?
-    public var sourceMessages: [SourceMessage]? = nil
-    public var importMetadata: TextImportMetadata? = nil
-    public var meetingSessionID: UUID? = nil
-    public var recognition: CaptureRecognition?
+    public var manualMatter: ManualMatterNote? {
+        get { storage.manualMatter }
+        set { if storage.manualMatter != newValue { ensureUnique(bumpsRawSource: true).manualMatter = newValue } }
+    }
+    public var memoryDirective: MemoryDirective? {
+        get { storage.memoryDirective }
+        set { if storage.memoryDirective != newValue { ensureUnique(bumpsRawSource: true).memoryDirective = newValue } }
+    }
+    public var isMemoryEvidenceArchive: Bool? {
+        get { storage.isMemoryEvidenceArchive }
+        set { if storage.isMemoryEvidenceArchive != newValue { ensureUnique(bumpsRawSource: true).isMemoryEvidenceArchive = newValue } }
+    }
+    public var keepTextIndefinitely: Bool? {
+        get { storage.keepTextIndefinitely }
+        set { if storage.keepTextIndefinitely != newValue { ensureUnique(bumpsRawSource: false).keepTextIndefinitely = newValue } }
+    }
+    public var correctedText: String? {
+        get { storage.correctedText }
+        set { if storage.correctedText != newValue { ensureUnique(bumpsRawSource: true).correctedText = newValue } }
+    }
+    public var sourceMessages: [SourceMessage]? {
+        get { storage.sourceMessages }
+        set { if storage.sourceMessages != newValue { ensureUnique(bumpsRawSource: true).sourceMessages = newValue } }
+    }
+    public var importMetadata: TextImportMetadata? {
+        get { storage.importMetadata }
+        set { if storage.importMetadata != newValue { ensureUnique(bumpsRawSource: false).importMetadata = newValue } }
+    }
+    public var meetingSessionID: UUID? {
+        get { storage.meetingSessionID }
+        set { if storage.meetingSessionID != newValue { ensureUnique(bumpsRawSource: false).meetingSessionID = newValue } }
+    }
+    public var recognition: CaptureRecognition? {
+        get { storage.recognition }
+        set {
+            if storage.recognition == nil && newValue == nil { return }
+            if storage.recognition != newValue { ensureUnique(bumpsRawSource: false).recognition = newValue }
+        }
+    }
     /// O(1) metadata flag indicating whether cold `capture_recognitions` data exists in SQLite
     /// even when `recognition` is not loaded into memory.
-    public var hasRecognition: Bool = false
-    public var understanding: CaptureUnderstanding?
+    public var hasRecognition: Bool {
+        get { storage.hasRecognition }
+        set { if storage.hasRecognition != newValue { ensureUnique(bumpsRawSource: false).hasRecognition = newValue } }
+    }
+    public var understanding: CaptureUnderstanding? {
+        get { storage.understanding }
+        set {
+            if storage.understanding == nil && newValue == nil { return }
+            if storage.understanding != newValue { ensureUnique(bumpsRawSource: false).understanding = newValue }
+        }
+    }
     /// One line the user wrote about why this was worth keeping. Never populated from OCR or a model.
-    public var userNote: String? = nil
+    public var userNote: String? {
+        get { storage.userNote }
+        set { if storage.userNote != newValue { ensureUnique(bumpsRawSource: true).userNote = newValue } }
+    }
     /// Scheme, host and path of the browser page, only when the user enabled page addresses.
     /// Query strings and fragments are never stored.
-    public var pageURL: String? = nil
+    public var pageURL: String? {
+        get { storage.pageURL }
+        set { if storage.pageURL != newValue { ensureUnique(bumpsRawSource: true).pageURL = newValue } }
+    }
 
     public init(
         id: UUID = UUID(),
@@ -220,66 +580,47 @@ public struct CaptureRecord: Identifiable, Codable, Hashable, Sendable {
         hasRecognition: Bool? = nil,
         understanding: CaptureUnderstanding? = nil
     ) {
-        self.id = id
-        self.eventTemplate = eventTemplate
-        self.createdAt = createdAt
-        self.sourceAppName = sourceAppName
-        self.sourceBundleIdentifier = sourceBundleIdentifier
-        self.windowTitle = windowTitle
-        self.imageRelativePath = imageRelativePath
-        self.contentHash = contentHash
-        self.isRedacted = isRedacted
-        self.ocrText = ocrText
-        self.summary = summary
-        self.tags = tags
-        self.textOrigin = textOrigin
-        self.manualMatter = manualMatter
-        self.memoryDirective = memoryDirective
-        self.isMemoryEvidenceArchive = isMemoryEvidenceArchive
-        self.recognition = recognition
-        self.hasRecognition = hasRecognition ?? (recognition != nil)
-        self.understanding = understanding
-    }
-
-    private enum CodingKeys: String, CodingKey {
-        case id, eventTemplate, createdAt, sourceAppName, sourceBundleIdentifier, windowTitle
-        case imageRelativePath, contentHash, isRedacted, ocrText, summary, tags, textOrigin
-        case manualMatter, memoryDirective, isMemoryEvidenceArchive, keepTextIndefinitely
-        case correctedText, sourceMessages, importMetadata, meetingSessionID
-        case recognition, hasRecognition, understanding, userNote, pageURL
+        self.storage = Storage(
+            id: id,
+            eventTemplate: eventTemplate,
+            createdAt: createdAt,
+            sourceAppName: sourceAppName,
+            sourceBundleIdentifier: sourceBundleIdentifier,
+            windowTitle: windowTitle,
+            imageRelativePath: imageRelativePath,
+            contentHash: contentHash,
+            isRedacted: isRedacted,
+            ocrText: ocrText,
+            summary: summary,
+            tags: tags,
+            textOrigin: textOrigin,
+            manualMatter: manualMatter,
+            memoryDirective: memoryDirective,
+            isMemoryEvidenceArchive: isMemoryEvidenceArchive,
+            recognition: recognition,
+            hasRecognition: hasRecognition ?? (recognition != nil),
+            understanding: understanding
+        )
     }
 
     public init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        id = try c.decode(UUID.self, forKey: .id)
-        eventTemplate = try c.decode(CaptureEventTemplate.self, forKey: .eventTemplate)
-        createdAt = try c.decode(Date.self, forKey: .createdAt)
-        sourceAppName = try c.decodeIfPresent(String.self, forKey: .sourceAppName)
-        sourceBundleIdentifier = try c.decodeIfPresent(String.self, forKey: .sourceBundleIdentifier)
-        windowTitle = try c.decodeIfPresent(String.self, forKey: .windowTitle)
-        imageRelativePath = try c.decodeIfPresent(String.self, forKey: .imageRelativePath)
-        contentHash = try c.decode(String.self, forKey: .contentHash)
-        isRedacted = try c.decode(Bool.self, forKey: .isRedacted)
-        ocrText = try c.decode(String.self, forKey: .ocrText)
-        summary = try c.decodeIfPresent(String.self, forKey: .summary)
-        tags = try c.decodeIfPresent([String].self, forKey: .tags) ?? []
-        textOrigin = try c.decodeIfPresent(CaptureTextOrigin.self, forKey: .textOrigin)
-        manualMatter = try c.decodeIfPresent(ManualMatterNote.self, forKey: .manualMatter)
-        memoryDirective = try c.decodeIfPresent(MemoryDirective.self, forKey: .memoryDirective)
-        isMemoryEvidenceArchive = try c.decodeIfPresent(Bool.self, forKey: .isMemoryEvidenceArchive)
-        keepTextIndefinitely = try c.decodeIfPresent(Bool.self, forKey: .keepTextIndefinitely)
-        correctedText = try c.decodeIfPresent(String.self, forKey: .correctedText)
-        sourceMessages = try c.decodeIfPresent([SourceMessage].self, forKey: .sourceMessages)
-        importMetadata = try c.decodeIfPresent(TextImportMetadata.self, forKey: .importMetadata)
-        meetingSessionID = try c.decodeIfPresent(UUID.self, forKey: .meetingSessionID)
-        recognition = try c.decodeIfPresent(CaptureRecognition.self, forKey: .recognition)
-        hasRecognition = try c.decodeIfPresent(Bool.self, forKey: .hasRecognition) ?? (recognition != nil)
-        understanding = try c.decodeIfPresent(CaptureUnderstanding.self, forKey: .understanding)
-        userNote = try c.decodeIfPresent(String.self, forKey: .userNote)
-        pageURL = try c.decodeIfPresent(String.self, forKey: .pageURL)
+        self.storage = try Storage(from: decoder)
     }
 
-    public var hadRecognitionData: Bool { hasRecognition || recognition != nil }
+    public func encode(to encoder: Encoder) throws {
+        try storage.encode(to: encoder)
+    }
+
+    public static func == (lhs: CaptureRecord, rhs: CaptureRecord) -> Bool {
+        if lhs.storage === rhs.storage { return true }
+        return lhs.storage == rhs.storage
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        storage.hash(into: &hasher)
+    }
+
+    public var hadRecognitionData: Bool { storage.hasRecognition || storage.recognition != nil }
 }
 
 public extension CaptureRecord {

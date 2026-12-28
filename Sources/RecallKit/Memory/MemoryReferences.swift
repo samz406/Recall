@@ -1,18 +1,61 @@
 import Foundation
 import CryptoKit
+import os
 
 /// Saved subject matter can be useful without proving who acted or whether work finished.
 /// This lane never creates personal preferences, commitments, or completed experiences.
 public struct MemoryReferenceEngine: Sendable {
+    private struct ParagraphSlice: Sendable {
+        let text: String
+        let ordinal: Int
+        let keyHash: String
+    }
+
+    private struct ParagraphCacheStore {
+        var current: [UInt64: [ParagraphSlice]] = [:]
+        var backup: [UInt64: [ParagraphSlice]] = [:]
+    }
+
+    private static let paragraphCache = OSAllocatedUnfairLock(initialState: ParagraphCacheStore())
+    private static let speakerPrefixRegex = try! NSRegularExpression(
+        pattern: #"^\[(?:聊天·(?:自己|对方|角色未知)|内容·(?:资料|附件)|频道·[^\]]*|发言者·[^\]]*)\]\s*"#
+    )
+    private static let codeOrUrlRegex = try! NSRegularExpression(
+        pattern: "^(?:https?://|www\\.|import |public |private |func |class |const |let )|[{}]|[\u{FFFD}]|(?:\\s[×x]\\s.*){2}"
+    )
+    private static let trailingTimeRegex = try! NSRegularExpression(
+        pattern: #"\s\d+\s*(?:分钟|小时|秒)(?:前)?$"#
+    )
+    private static let gluedFragmentRegex = try! NSRegularExpression(
+        pattern: "^(?:[a-z]{1,4}[\u{4e00}-\u{9fff}]|[a-z]+\\s|个[\u{4e00}-\u{9fff}])"
+    )
+    private static let paragraphChrome = ["通讯录", "工作台", "微盘", "智能助理", "新标签页", "所有书签", "消息 邮件 文档", "网络异常，请检查网络后再试"]
+    private static let systemBanners = [
+        "api error:", "safeguards flagged", "can't respond to this message",
+        "overloaded_error", "rate limit exceeded", "service unavailable"
+    ]
+    private static let genericWindowTitles: Set<String> = [
+        "google", "googlechrome", "chrome", "safari", "微信", "企业微信", "chatgpt", "claude", "flomo", "notion", "新标签页", "搜索"
+    ]
+
     public init() {}
     public func files(in state: RecallState, excluding ownedSources: Set<UUID> = []) -> [MatterFile] {
-        let safe = state.correctedForAnalysis()
+        files(in: state, excluding: ownedSources, alreadyCorrected: false)
+    }
+
+    func files(in state: RecallState, excluding ownedSources: Set<UUID> = [], alreadyCorrected: Bool) -> [MatterFile] {
+        let safe = alreadyCorrected ? state : state.correctedForAnalysis()
         let retired = Set(state.memoryKnowledge.claims.filter {
             $0.kind == .reference && !$0.usable()
         }.flatMap(\.sourceIDs))
         var names: [String: String] = [:]
         var events: [String: [UUID: MatterEvent]] = [:]
         let originals = Dictionary(uniqueKeysWithValues: state.captures.map { ($0.id, $0.createdAt) })
+        let eventDateCorrections = MemoryKnowledgeEngine.groupCorrectionsByCaptureID(
+            state.matterCorrections.filter { $0.kind == .eventDate }
+        )
+        let calendar = Calendar.current
+        let refNamespace = UUID(uuidString: "00000000-0000-0000-0000-000000000002")!
         for source in safe.captures {
             guard !retired.contains(source.id), source.memoryDirective == nil,
                   source.manualMatter == nil, source.eventTemplate != .dailyReview,
@@ -34,27 +77,28 @@ public struct MemoryReferenceEngine: Sendable {
                 continue
             }
             guard !ownedSources.contains(source.id) else { continue }
-            let paragraphs = Self.paragraphs(source.ocrText)
-            guard paragraphs.map({ $0.text.count }).reduce(0, +) >= 100 else { continue }
+            let paragraphs = Self.cachedParagraphs(for: source)
+            guard paragraphs.reduce(0, { $0 + $1.text.count }) >= 100 else { continue }
             let title = Self.title(source, paragraphs: paragraphs.map(\.text))
             let identity = (source.sourceBundleIdentifier ?? source.sourceAppName ?? "") + ":" + title
             let key = "reference:" + Self.hash(identity)
             names[key] = title
-            let day = Calendar.current.startOfDay(for: source.createdAt).timeIntervalSince1970
+            let day = calendar.startOfDay(for: source.createdAt).timeIntervalSince1970
+            let correctedEventAt = eventDateCorrections[source.id]?.last?.eventAt
             for paragraph in paragraphs {
-                let id = MatterEvidence.eventID(source: UUID(uuidString: "00000000-0000-0000-0000-000000000002")!,
-                    topic: key + ":" + String(day) + ":" + Self.hash(MatterEvidence.key(paragraph.text)), ordinal: 0)
+                let id = MatterEvidence.eventID(source: refNamespace,
+                    topic: key + ":" + String(day) + ":" + paragraph.keyHash, ordinal: 0)
                 if var previous = events[key]?[id] {
                     previous.evidenceIDs.append(source.id)
                     if source.createdAt < previous.date {
                         previous.recordedAt = originals[source.id] ?? source.createdAt
-                        previous.eventAt = state.matterCorrections.last { $0.kind == .eventDate && $0.evidenceIDs.contains(source.id) }?.eventAt
+                        previous.eventAt = correctedEventAt
                     }
                     events[key]?[id] = previous
                 } else {
                     var event = MatterEvent(id: id, title: title, detail: paragraph.text,
                         recordedAt: originals[source.id] ?? source.createdAt,
-                        eventAt: state.matterCorrections.last { $0.kind == .eventDate && $0.evidenceIDs.contains(source.id) }?.eventAt,
+                        eventAt: correctedEventAt,
                         status: .explored, evidenceIDs: [source.id])
                     event.sequence = paragraph.ordinal; event.isReference = true
                     events[key, default: [:]][id] = event
@@ -70,56 +114,76 @@ public struct MemoryReferenceEngine: Sendable {
         }.sorted { $0.latest.date > $1.latest.date }
     }
     private static func hash(_ text: String) -> String {
-        SHA256.hash(data: Data(text.utf8)).map { String(format: "%02x", $0) }.joined()
+        RecallHex.sha256(utf8: text)
     }
-    private static func paragraphs(_ raw: String) -> [(text: String, ordinal: Int)] {
-        var result: [(text: String, ordinal: Int)] = [], budget = 0
-        let chrome = ["通讯录", "工作台", "微盘", "智能助理", "新标签页", "所有书签", "消息 邮件 文档", "网络异常，请检查网络后再试"]
-        let systemBanners = [
-            "api error:", "safeguards flagged", "can't respond to this message",
-            "overloaded_error", "rate limit exceeded", "service unavailable"
-        ]
+    private static func cachedParagraphs(for source: CaptureRecord) -> [ParagraphSlice] {
+        let gen = source._contentGeneration
+        let hit: [ParagraphSlice]? = paragraphCache.withLock { store in
+            if let v = store.current[gen] { return v }
+            if let v = store.backup[gen] { store.current[gen] = v; return v }
+            return nil
+        }
+        if let hit { return hit }
+        let computed = paragraphs(source.ocrText)
+        paragraphCache.withLock { store in
+            if store.current.count >= 8_192 {
+                store.backup = store.current
+                store.current.removeAll(keepingCapacity: true)
+            }
+            store.current[gen] = computed
+        }
+        return computed
+    }
+    private static func paragraphs(_ raw: String) -> [ParagraphSlice] {
+        var result: [ParagraphSlice] = [], budget = 0
         for (index, line) in raw.components(separatedBy: .newlines).enumerated() {
             var text = line.trimmingCharacters(in: .whitespacesAndNewlines)
-            text = text.replacingOccurrences(of: #"^\[(?:聊天·(?:自己|对方|角色未知)|内容·(?:资料|附件)|频道·[^\]]*|发言者·[^\]]*)\]\s*"#,
-                with: "", options: .regularExpression)
-            let lower = text.lowercased()
+            guard !text.isEmpty else { continue }
+            text = speakerPrefixRegex.stringByReplacingMatches(
+                in: text,
+                range: NSRange(text.startIndex..., in: text),
+                withTemplate: ""
+            )
             guard !text.hasPrefix("[内容·系统]"), !text.hasPrefix("[内容·片段]"),
-                  (16...2200).contains(text.count), text.filter(\.isLetter).count >= 10,
+                  (16...2200).contains(text.count),
                   !text.hasSuffix("…"), !text.hasSuffix("..."), !text.hasSuffix(".."),
-                  (text.filter { $0.unicodeScalars.contains { (0x3400...0x9fff).contains($0.value) } }.count >= 10 || text.filter(\.isLetter).count >= 40),
-                  !chrome.contains(where: text.contains),
+                  !isLikelyTruncatedFragment(text) else { continue }
+            var letterCount = 0
+            var cjkCount = 0
+            for ch in text {
+                if ch.isLetter { letterCount += 1 }
+                if ch.unicodeScalars.contains(where: { (0x3400...0x9fff).contains($0.value) }) { cjkCount += 1 }
+            }
+            guard letterCount >= 10, (cjkCount >= 10 || letterCount >= 40) else { continue }
+            let lower = text.lowercased()
+            guard !paragraphChrome.contains(where: text.contains),
                   !systemBanners.contains(where: lower.contains),
-                  !isLikelyTruncatedFragment(text),
-                  text.range(of: #"^(?:https?://|www\.|import |public |private |func |class |const |let )|[{}]|[�]|(?:\s[×x]\s.*){2}"#, options: .regularExpression) == nil,
+                  codeOrUrlRegex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) == nil,
                   (text.count >= 24 || text.contains(where: { "，。；：,.;:!?！？".contains($0) })) else { continue }
             guard budget + text.count <= 6500 else { continue }
-            result.append((text, index)); budget += text.count
+            result.append(ParagraphSlice(text: text, ordinal: index, keyHash: hash(MatterEvidence.key(text)))); budget += text.count
             if result.count == 6 { break }
         }
         return result
     }
     private static func isLikelyTruncatedFragment(_ text: String) -> Bool {
         guard let last = text.last else { return true }
-        // Trailing chat relative timestamp noise (e.g. "... 3分钟").
-        if text.range(of: #"\s\d+\s*(?:分钟|小时|秒)(?:前)?$"#, options: .regularExpression) != nil {
-            return true
-        }
-        // Mid-word lowercase ASCII glued onto CJK (e.g. "nt能读到分组...") or lowercase English continuation ("happens with...").
-        if text.range(of: #"^(?:[a-z]{1,4}[\u{4e00}-\u{9fff}]|[a-z]+\s|个[\u{4e00}-\u{9fff}])"#, options: .regularExpression) != nil {
-            return true
-        }
-        // Require sentence-ending punctuation (or a trailing index/number after completed sentences) so mid-word OCR slices are dropped.
         let completeEnding = "。！？.!?”」』》）)".contains(last)
             || (last.isNumber && text.contains(where: { "。！？.!?".contains($0) }))
         if !completeEnding { return true }
+        let nsRange = NSRange(text.startIndex..., in: text)
+        if trailingTimeRegex.firstMatch(in: text, range: nsRange) != nil {
+            return true
+        }
+        if gluedFragmentRegex.firstMatch(in: text, range: nsRange) != nil {
+            return true
+        }
         return false
     }
     private static func title(_ source: CaptureRecord, paragraphs: [String]) -> String {
-        let generic: Set<String> = ["google", "googlechrome", "chrome", "safari", "微信", "企业微信", "chatgpt", "claude", "flomo", "notion", "新标签页", "搜索"]
         let window = (source.windowTitle ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         if (4...96).contains(window.count), window != source.sourceAppName,
-           !generic.contains(MatterEvidence.key(window)), !window.contains("…"), !window.contains(".."), !window.contains("|"), !window.contains("×") { return window }
+           !genericWindowTitles.contains(MatterEvidence.key(window)), !window.contains("…"), !window.contains(".."), !window.contains("|"), !window.contains("×") { return window }
         if let heading = paragraphs.first(where: { (12...70).contains($0.count) && !$0.contains("…") && !$0.contains("..") }) { return heading }
         // A neutral source label deliberately makes no claim about the user's actions.
         return "保存的内容 · " + (source.sourceAppName ?? "本地记录")

@@ -34,6 +34,7 @@ public struct MemoryReadTools: Sendable {
     public var excludedSourceIDs: Set<UUID> = []
     /// When true and no explicit category filter is chosen, prioritize work/agreement items over reading/reference notes.
     public var preferWorkOverReference: Bool = false
+    public var now: Date = .now
 
     public init(
         state: RecallState,
@@ -42,7 +43,8 @@ public struct MemoryReadTools: Sendable {
         calendar: Calendar = .current,
         deprioritizedSourceIDs: Set<UUID> = [],
         excludedSourceIDs: Set<UUID> = [],
-        preferWorkOverReference: Bool = false
+        preferWorkOverReference: Bool = false,
+        now: Date = .now
     ) {
         self.state = state
         self.scope = scope
@@ -51,6 +53,7 @@ public struct MemoryReadTools: Sendable {
         self.deprioritizedSourceIDs = deprioritizedSourceIDs
         self.excludedSourceIDs = excludedSourceIDs
         self.preferWorkOverReference = preferWorkOverReference
+        self.now = now
     }
 
     private func prioritizeWorkEntries(_ entries: [InterpretedEvidence.Entry], maxTrailingReferences: Int? = nil) -> [InterpretedEvidence.Entry] {
@@ -194,7 +197,7 @@ public struct MemoryReadTools: Sendable {
             combined.append(item)
         }
         for claim in state.memoryKnowledge.claims
-            where claim.usable() && !claim.sourceIDs.isEmpty && Set(claim.sourceIDs).isSubset(of: allowedIDs)
+            where claim.usable(at: now) && !claim.sourceIDs.isEmpty && Set(claim.sourceIDs).isSubset(of: allowedIDs)
                 && (claim.kind == .event || claim.kind == .action || claim.kind == .experience) {
             let mapped = entry(claim, label: "主题")
             if !combined.contains(where: { InterpretedEvidence.isDuplicate(mapped, of: $0) }) {
@@ -466,7 +469,7 @@ public struct MemoryReadTools: Sendable {
                 }
             }
         }
-        for claim in state.memoryKnowledge.claims where claim.usable() && !claim.sourceIDs.isEmpty && Set(claim.sourceIDs).isSubset(of: allowedIDs)
+        for claim in state.memoryKnowledge.claims where claim.usable(at: now) && !claim.sourceIDs.isEmpty && Set(claim.sourceIDs).isSubset(of: allowedIDs)
             && (claim.kind == .event || claim.kind == .action || claim.kind == .experience) {
             if let bounds, (claim.date < bounds.start || claim.date >= bounds.end) { continue }
             let s = score(claim.title + " " + claim.content)
@@ -515,7 +518,7 @@ public struct MemoryReadTools: Sendable {
             $0.name.localizedCaseInsensitiveContains(name) || $0.aliases.contains { $0.localizedCaseInsensitiveContains(name) }
         }.map(\.id))
         let claims = state.memoryKnowledge.claims.filter { claim in
-            claim.usable() && !claim.sourceIDs.isEmpty && Set(claim.sourceIDs).isSubset(of: allowedIDs)
+            claim.usable(at: now) && !claim.sourceIDs.isEmpty && Set(claim.sourceIDs).isSubset(of: allowedIDs)
                 && (claim.kind == .event || claim.kind == .action)
                 && (claim.title.localizedCaseInsensitiveContains(name) || entityIDs.contains(claim.subjectID))
         }.sorted { $0.date < $1.date }
@@ -532,10 +535,10 @@ public struct MemoryReadTools: Sendable {
         let allowedIDs = Set(allowedCaptures().map(\.id))
         let claims = state.memoryKnowledge.claims.filter { claim in
             MemoryLibraryCategory.all.includes(claim.kind) && state.memoryKnowledgeSettings.references(claim)
-                && claim.usable() && !claim.sourceIDs.isEmpty && Set(claim.sourceIDs).isSubset(of: allowedIDs)
+                && claim.usable(at: now) && !claim.sourceIDs.isEmpty && Set(claim.sourceIDs).isSubset(of: allowedIDs)
         }
         let inactivePersonalSources = Set(state.memoryKnowledge.claims.filter {
-            $0.kind.isPersonal && (!$0.usable() || !state.memoryKnowledgeSettings.references($0))
+            $0.kind.isPersonal && (!$0.usable(at: now) || !state.memoryKnowledgeSettings.references($0))
         }.flatMap(\.sourceIDs))
         let saved = state.userMemories.filter { memory in
             Set(memory.evidenceIDs).isDisjoint(with: inactivePersonalSources) && !memory.evidenceIDs.isEmpty && Set(memory.evidenceIDs).isSubset(of: allowedIDs)
@@ -683,7 +686,7 @@ public struct MemoryReadTools: Sendable {
         let allowedIDs = Set(allowedCaptures().map(\.id))
         let kindFilter = text(args, "kind").flatMap(CognitiveSignal.Kind.init(rawValue:))
         let rows = state.cognition.signals.filter { sig in
-            guard (sig.isVisible() || sig.state == .answered),
+            guard (sig.isVisible(at: now) || sig.state == .answered),
                   !sig.sourceIDs.isEmpty,
                   sourcesAllowed(sig.sourceIDs, allowedIDs: allowedIDs) else { return false }
             return kindFilter == nil || sig.kind == kindFilter

@@ -73,6 +73,8 @@ public final class SQLiteArchiveStore: @unchecked Sendable {
             if readOnly {
                 try executeUnlocked("PRAGMA busy_timeout = 5000;")
                 try executeUnlocked("PRAGMA query_only = ON;")
+                try executeUnlocked("PRAGMA cache_size = -4096;")
+                try executeUnlocked("PRAGMA mmap_size = 0;")
             } else {
                 try executeUnlocked("PRAGMA journal_mode = WAL;")
                 try executeUnlocked("PRAGMA synchronous = FULL;")
@@ -80,6 +82,9 @@ public final class SQLiteArchiveStore: @unchecked Sendable {
                 try executeUnlocked("PRAGMA secure_delete = ON;")
                 try executeUnlocked("PRAGMA busy_timeout = 5000;")
                 try executeUnlocked("PRAGMA journal_size_limit = 33554432;")
+                try executeUnlocked("PRAGMA cache_size = -8192;")
+                try executeUnlocked("PRAGMA mmap_size = 0;")
+                try executeUnlocked("PRAGMA temp_store = MEMORY;")
                 try createSchemaUnlocked()
                 try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: databaseURL.path)
             }
@@ -1336,7 +1341,7 @@ public final class SQLiteArchiveStore: @unchecked Sendable {
         if prev.reminderLearningProfile != next.reminderLearningProfile { try upsertKVUnlocked("reminder_learning_profile", value: next.reminderLearningProfile) }
         if prev.chatFeedbackProfile != next.chatFeedbackProfile { try upsertKVUnlocked("chat_feedback_profile", value: next.chatFeedbackProfile) }
         if prev.reminderDiscoveryCheckpoint != next.reminderDiscoveryCheckpoint { try upsertKVUnlocked("reminder_discovery_checkpoint", value: next.reminderDiscoveryCheckpoint) }
-        try upsertKVIfEncodedChangedUnlocked("topic_registry", prev: prev.topicRegistry, next: next.topicRegistry)
+        if prev.topicRegistry != next.topicRegistry { try upsertKVUnlocked("topic_registry", value: next.topicRegistry) }
 
         let prevMK = Self.memoryKnowledgeMeta(from: prev.memoryKnowledge)
         let nextMK = Self.memoryKnowledgeMeta(from: next.memoryKnowledge)
@@ -1370,6 +1375,16 @@ public final class SQLiteArchiveStore: @unchecked Sendable {
         recognitionUpserts: [UUID: CaptureRecognition],
         recognitionClears: Set<UUID>
     ) throws {
+        if recognitionUpserts.isEmpty && recognitionClears.isEmpty {
+            if previous == next { return }
+            if previous.count == next.count && zip(previous, next).allSatisfy({ $0.id == $1.id }) {
+                for (idx, cap) in next.enumerated() where previous[idx] != cap {
+                    let existingOrd = try querySingleIntUnlocked("SELECT ordinal FROM captures WHERE id = ?;", [.text(cap.id.uuidString)])
+                    try upsertCaptureUnlocked(cap, ordinal: Int(existingOrd ?? Int64(idx)), writeColdRecognition: nil)
+                }
+                return
+            }
+        }
         let prevMap = Dictionary(uniqueKeysWithValues: previous.map { ($0.id, $0) })
         let nextIDs = Set(next.map(\.id))
 
@@ -1719,6 +1734,13 @@ public final class SQLiteArchiveStore: @unchecked Sendable {
         idOf: (T) -> String,
         upsert: (T) throws -> Void
     ) throws {
+        if previous == next { return }
+        if previous.count == next.count && zip(previous, next).allSatisfy({ idOf($0) == idOf($1) }) {
+            for idx in next.indices where previous[idx] != next[idx] {
+                try upsert(next[idx])
+            }
+            return
+        }
         let prevMap = Dictionary(previous.map { (idOf($0), $0) }, uniquingKeysWith: { _, last in last })
         let nextKeys = Set(next.map(idOf))
         for (key, _) in prevMap where !nextKeys.contains(key) {
@@ -1739,6 +1761,7 @@ public final class SQLiteArchiveStore: @unchecked Sendable {
         idOf: (T) -> String,
         upsert: (T, Int) throws -> Void
     ) throws {
+        if previous == next { return }
         let prevMap = Dictionary(previous.enumerated().map { (idOf($0.element), ($0.offset, $0.element)) }, uniquingKeysWith: { _, last in last })
         let nextKeys = Set(next.map(idOf))
         for (key, _) in prevMap where !nextKeys.contains(key) {
@@ -1758,6 +1781,7 @@ public final class SQLiteArchiveStore: @unchecked Sendable {
         next: [T],
         idOf: (T) -> String
     ) throws {
+        if previous.isEmpty && next.isEmpty { return }
         let prevMap = Dictionary(previous.map { (idOf($0), $0) }, uniquingKeysWith: { _, last in last })
         let nextKeys = Set(next.map(idOf))
         for (key, _) in prevMap where !nextKeys.contains(key) {

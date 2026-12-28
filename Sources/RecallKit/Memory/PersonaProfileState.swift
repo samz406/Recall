@@ -44,8 +44,9 @@ public extension RecallState {
         let engine = PersonaInsightEngine()
         let fingerprints = Dictionary(uniqueKeysWithValues: summaries.map { ($0.id, engine.fingerprint(for: $0)) })
         let relevant = Set(fingerprints.values.flatMap(\.sourceIDs))
+        let correctionsByCapture = MemoryKnowledgeEngine.groupCorrectionsByCaptureID(matterCorrections)
         let sourceVersions = Dictionary(uniqueKeysWithValues: captures.filter { relevant.contains($0.id) }.map {
-            ($0.id, MemoryKnowledgeEngine.version(of: $0, corrections: matterCorrections))
+            ($0.id, MemoryKnowledgeEngine.version(of: $0, matchingCorrections: correctionsByCapture[$0.id] ?? []))
         })
         let versions = Dictionary(uniqueKeysWithValues: summaries.map { ($0.id, personaSourceVersion(fingerprints[$0.id]!, versions: sourceVersions)) })
         // One current review per day. Observations follow the day, so an unchanged regeneration keeps them.

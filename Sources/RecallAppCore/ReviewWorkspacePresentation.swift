@@ -102,11 +102,27 @@ package final class ReviewPresentationCache {
         package let relatedReviews: [PeriodReviewConnection]
     }
 
+    fileprivate struct WeeklyBodySnapshot {
+        let displayName: String
+        let glanceSentence: String?
+        let hasNoBody: Bool
+        let readingOverview: String
+        let readingRows: [ReviewDigestRow]
+        let rowsBySection: [ReviewSection: [ReviewDigestRow]]
+        let collapsedReferenceRows: [ReviewDigestRow]
+        let supplementaryCount: Int
+        let coveredDayCount: Int
+        let relatedReviews: [PeriodReviewConnection]
+    }
+
     fileprivate var dailyList: (key: StateKey, snapshot: DailyListSnapshot)?
     fileprivate var dailyDetailsKey: StateKey?
     fileprivate var dailyDetails: [UUID: DailyDetailSnapshot] = [:]
 
     fileprivate var weeklyList: (key: StateKey, snapshot: WeeklyListSnapshot)?
+    fileprivate var weeklyBodiesKey: StateKey?
+    fileprivate var weeklyBodies: [UUID: WeeklyBodySnapshot] = [:]
+    fileprivate var weeklyConnectionIndex: PeriodReviewConnection.Index?
     fileprivate var weeklyDetailsKey: MinuteStateKey?
     fileprivate var weeklyDetails: [UUID: WeeklyDetailSnapshot] = [:]
 }
@@ -341,61 +357,118 @@ extension RecallAppModel {
         return snapshot
     }
 
-    func weeklyReportDetailSnapshot(for report: WeeklyReport, now: Date = .now) -> ReviewPresentationCache.WeeklyDetailSnapshot {
-        let key = ReviewPresentationCache.MinuteStateKey(
+    package func weeklyReportDetailSnapshot(for report: WeeklyReport, now: Date = .now) -> ReviewPresentationCache.WeeklyDetailSnapshot {
+        let stateKey = ReviewPresentationCache.StateKey(
+            inputsRevision: todayInputsRevision,
+            language: currentLanguageKey
+        )
+        if reviewPresentationCache.weeklyBodiesKey != stateKey {
+            reviewPresentationCache.weeklyBodiesKey = stateKey
+            reviewPresentationCache.weeklyBodies.removeAll(keepingCapacity: true)
+            reviewPresentationCache.weeklyConnectionIndex = PeriodReviewConnection.Index(
+                reports: state.weeklyReports,
+                registry: state.topicRegistry
+            )
+        }
+
+        let minuteKey = ReviewPresentationCache.MinuteStateKey(
             inputsRevision: todayInputsRevision,
             minuteBucket: Int(now.timeIntervalSince1970 / 60),
             language: currentLanguageKey
         )
-        if reviewPresentationCache.weeklyDetailsKey != key {
-            reviewPresentationCache.weeklyDetailsKey = key
+        if reviewPresentationCache.weeklyDetailsKey != minuteKey {
+            reviewPresentationCache.weeklyDetailsKey = minuteKey
             reviewPresentationCache.weeklyDetails.removeAll(keepingCapacity: true)
         }
         if let cached = reviewPresentationCache.weeklyDetails[report.id] {
             return cached
         }
 
-        let refreshed = Self.refreshedPeriod(for: report, now: now)
-        let gaps = PeriodReviewFromDaily.gaps(in: state, period: refreshed, now: now)
-        let glanceSentence = LocalBriefing.glance(report.period, in: state)?.sentence
+        let body: ReviewPresentationCache.WeeklyBodySnapshot
+        if let cachedBody = reviewPresentationCache.weeklyBodies[report.id] {
+            body = cachedBody
+        } else {
+            let glanceSentence = LocalBriefing.glance(report.period, in: state)?.sentence
+            let digest = report.digestRows
+            let separatesSupplementary = report.separatesSupplementaryRecords
+            let readingRows = digest.filter { $0.item.interpretation?.role != .routine && (!separatesSupplementary || !$0.isSupplement) }
+            let supplementaryCount = digest.count - readingRows.count
+            let hasNoBody = report.isReadable && report.editedMarkdown == nil && readingRows.isEmpty
 
-        let digest = report.digestRows
-        let separatesSupplementary = report.separatesSupplementaryRecords
-        let readingRows = digest.filter { $0.item.interpretation?.role != .routine && (!separatesSupplementary || !$0.isSupplement) }
-        let supplementaryCount = digest.count - readingRows.count
-        let hasNoBody = report.isReadable && report.editedMarkdown == nil && readingRows.isEmpty
-
-        let readingOverview = report.readingOverview
-        let hasCustomNotesHeading = report.template.headings[ReviewSection.notes.rawValue]?
-            .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
-        let primaryRows = readingRows.filter { !($0.item.section == .notes && $0.isSourceOnly) }
-        let shouldCollapseReferences = !separatesSupplementary && !hasCustomNotesHeading && !primaryRows.isEmpty
-        let collapsedReferenceRows = shouldCollapseReferences
-            ? readingRows.filter { $0.item.section == .notes && $0.isSourceOnly }
-            : []
-        let mainRows = shouldCollapseReferences ? primaryRows : readingRows
-
-        var rowsBySection: [ReviewSection: [ReviewDigestRow]] = [:]
-        for section in report.template.sections {
-            let items = mainRows.filter { $0.item.section == section }
-            if !items.isEmpty {
-                rowsBySection[section] = items
+            let readingOverview: String
+            if !report.isReadable {
+                readingOverview = ""
+            } else if supplementaryCount == 0 {
+                readingOverview = DailySummaryContentFormatter.cleanDisplayText(report.overview)
+            } else if readingRows.isEmpty {
+                readingOverview = ""
+            } else {
+                let suppRows = digest.filter { $0.item.interpretation?.role == .routine || (separatesSupplementary && $0.isSupplement) }
+                if let modelText = report.modelOverview?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !modelText.isEmpty,
+                   !suppRows.contains(where: { !$0.item.title.isEmpty && modelText.contains($0.item.title) }) {
+                    readingOverview = DailySummaryContentFormatter.cleanDisplayText(modelText)
+                } else {
+                    readingOverview = PeriodReviewFromDaily.naturalOverview(Array(readingRows.prefix(3).map(\.title)))
+                }
             }
+
+            let hasCustomNotesHeading = report.template.headings[ReviewSection.notes.rawValue]?
+                .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+            let primaryRows = readingRows.filter { !($0.item.section == .notes && $0.isSourceOnly) }
+            let shouldCollapseReferences = !separatesSupplementary && !hasCustomNotesHeading && !primaryRows.isEmpty
+            let collapsedReferenceRows = shouldCollapseReferences
+                ? readingRows.filter { $0.item.section == .notes && $0.isSourceOnly }
+                : []
+            let mainRows = shouldCollapseReferences ? primaryRows : readingRows
+
+            var rowsBySection: [ReviewSection: [ReviewDigestRow]] = [:]
+            for section in report.template.sections {
+                let items = mainRows.filter { $0.item.section == section }
+                if !items.isEmpty {
+                    rowsBySection[section] = items
+                }
+            }
+
+            if reviewPresentationCache.weeklyConnectionIndex == nil {
+                reviewPresentationCache.weeklyConnectionIndex = PeriodReviewConnection.Index(
+                    reports: state.weeklyReports,
+                    registry: state.topicRegistry
+                )
+            }
+            let related = reviewPresentationCache.weeklyConnectionIndex!.find(for: report)
+            let builtBody = ReviewPresentationCache.WeeklyBodySnapshot(
+                displayName: report.displayName,
+                glanceSentence: glanceSentence,
+                hasNoBody: hasNoBody,
+                readingOverview: readingOverview,
+                readingRows: readingRows,
+                rowsBySection: rowsBySection,
+                collapsedReferenceRows: collapsedReferenceRows,
+                supplementaryCount: supplementaryCount,
+                coveredDayCount: report.coveredDayCount,
+                relatedReviews: related
+            )
+            reviewPresentationCache.weeklyBodies[report.id] = builtBody
+            body = builtBody
         }
 
+        let refreshed = Self.refreshedPeriod(for: report, now: now)
+        let gaps = PeriodReviewFromDaily.gaps(in: state, period: refreshed, now: now)
+
         let detail = ReviewPresentationCache.WeeklyDetailSnapshot(
-            displayName: report.displayName,
-            glanceSentence: glanceSentence,
+            displayName: body.displayName,
+            glanceSentence: body.glanceSentence,
             refreshedPeriod: refreshed,
             gaps: gaps,
-            hasNoBody: hasNoBody,
-            readingOverview: readingOverview,
-            readingRows: readingRows,
-            rowsBySection: rowsBySection,
-            collapsedReferenceRows: collapsedReferenceRows,
-            supplementaryCount: supplementaryCount,
-            coveredDayCount: report.coveredDayCount,
-            relatedReviews: PeriodReviewConnection.find(for: report, among: state.weeklyReports, registry: state.topicRegistry)
+            hasNoBody: body.hasNoBody,
+            readingOverview: body.readingOverview,
+            readingRows: body.readingRows,
+            rowsBySection: body.rowsBySection,
+            collapsedReferenceRows: body.collapsedReferenceRows,
+            supplementaryCount: body.supplementaryCount,
+            coveredDayCount: body.coveredDayCount,
+            relatedReviews: body.relatedReviews
         )
         reviewPresentationCache.weeklyDetails[report.id] = detail
         return detail

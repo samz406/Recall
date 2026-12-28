@@ -2,7 +2,7 @@ import Foundation
 
 extension UnderstoodFact {
     var eventID: UUID {
-        MatterEvidence.eventID(source: UUID(uuidString: "00000000-0000-0000-0000-000000000003")!, topic: id, ordinal: 0)
+        MatterEvidence.cachedFactEventID(for: id)
     }
     var isPersonalEvent: Bool { actor == .user && speaker == .user && kind != .reference && kind != .request }
     var eventStatus: WorkEpisodeStatus {

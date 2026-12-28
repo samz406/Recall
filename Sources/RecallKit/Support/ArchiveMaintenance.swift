@@ -26,13 +26,16 @@ extension RecallState {
         if cancellable { try Task.checkCancellation() }
         reconcileCaptureUnderstanding()
         self.topicGroups.removeAll { group in group.sourceIDs.map { Set($0).isDisjoint(with: liveIDs) } ?? false }
-        let knowledge = allowNew ? MemoryKnowledgeEngine().reconcile(self, force: force, now: now) : nil
+        let reconciledKnowledge = MemoryKnowledgeEngine().reconcile(self, force: force, now: now, allowNew: allowNew)
         if cancellable { try Task.checkCancellation() }
-        invalidateWeeklyReports(knowledge: knowledge)
-        let topicState = self
-        self.topicReviews.removeAll { !$0.sourcesUnchanged(in: topicState) }
+        let reportsNeedLegacyKnowledge = self.weeklyReports.contains { $0.isReadable && $0.dailySynthesisVersion == nil }
+        invalidateWeeklyReports(knowledge: allowNew || reportsNeedLegacyKnowledge ? reconciledKnowledge : nil)
+        if !self.topicReviews.isEmpty {
+            let topicState = self
+            self.topicReviews.removeAll { !$0.sourcesUnchanged(in: topicState) }
+        }
         if cancellable { try Task.checkCancellation() }
-        applyReconciledKnowledge(knowledge ?? MemoryKnowledgeEngine().reconcile(self, force: force, now: now, allowNew: allowNew))
+        applyReconciledKnowledge(reconciledKnowledge)
         if cancellable { try Task.checkCancellation() }
         self.memoryKnowledge.dependencies = MemoryKnowledgeEngine().dependencies(in: self, claims: self.memoryKnowledge.claims)
     }
@@ -42,22 +45,45 @@ extension RecallState {
         // Checking a report only needs the current ledger with stale evidence removed. Deriving new claims here
         // took ~16 s on a 3,000-record archive, ran on every save, and its result was discarded, so the next save
         // found the ledger "changed" again. New claims come from the background organize step.
+        let hasReadable = self.weeklyReports.contains(where: \.isReadable)
+        let hasDeletedReports = self.recentlyDeletedMemories.contains { ($0.weeklyReports ?? []).contains(where: \.isReadable) }
+        guard hasReadable || hasDeletedReports else { return }
+
         let knowledge = supplied ?? (self.weeklyReports.contains { $0.isReadable && $0.dailySynthesisVersion == nil }
             ? MemoryKnowledgeEngine().reconcile(self, allowNew: false) : nil)
+        let usabilityIndex = knowledge.map { MemoryKnowledgeEngine.SourceUsabilityIndex(knowledge: $0) }
+        let capturesByID = Dictionary(self.captures.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let correctionsByCapture = MemoryKnowledgeEngine.groupCorrectionsByCaptureID(self.matterCorrections)
+
         for i in self.weeklyReports.indices where self.weeklyReports[i].isReadable {
-            if !WeeklyReviewEngine.sourcesUnchanged(self.weeklyReports[i], in: self, knowledge: knowledge) { self.weeklyReports[i].invalidate() }
-            else {
+            if !WeeklyReviewEngine.sourcesUnchanged(
+                self.weeklyReports[i],
+                in: self,
+                knowledge: knowledge,
+                capturesByID: capturesByID,
+                correctionsByCapture: correctionsByCapture,
+                usabilityIndex: usabilityIndex
+            ) {
+                self.weeklyReports[i].invalidate()
+            } else {
                 let ids = self.weeklyReports[i].sourceIDs
-                self.weeklyReports[i].sourceVersions = Dictionary(uniqueKeysWithValues: ids.compactMap { id in
-                    WeeklyReviewEngine.sourceVersion(id: id, state: self).map { (id, $0) }
-                })
+                let currentVersions = self.weeklyReports[i].sourceVersions
+                let needsBackfill = currentVersions.count != ids.count
+                    || currentVersions.values.contains(where: { !$0.hasPrefix("memory2:") })
+                    || !ids.allSatisfy({ currentVersions[$0] != nil })
+                if needsBackfill {
+                    self.weeklyReports[i].sourceVersions = Dictionary(uniqueKeysWithValues: ids.compactMap { id in
+                        guard let source = capturesByID[id] else { return nil }
+                        return (id, WeeklyReviewEngine.sourceVersion(source, state: self, matchingCorrections: correctionsByCapture[id]))
+                    })
+                }
             }
         }
         for i in self.recentlyDeletedMemories.indices {
             guard var reports = self.recentlyDeletedMemories[i].weeklyReports else { continue }
             // A source in this same deletion transaction can be restored together with its report.
             var restorationState = self
-            let existing = Set(self.captures.map(\.id))
+            let existing = Set(capturesByID.keys)
             restorationState.captures += self.recentlyDeletedMemories[i].captures.filter { !existing.contains($0.id) }
             restorationState.matterCorrections += self.recentlyDeletedMemories[i].matterCorrections ?? []
             let restorationKnowledge = reports.contains { $0.isReadable } ? MemoryKnowledgeEngine().reconcile(restorationState, allowNew: false) : nil
@@ -117,21 +143,25 @@ extension RecallState {
     }
 
     mutating func reconcileCaptureUnderstanding() {
-        let live = Set(self.captures.filter { CaptureUnderstandingEngine.eligible($0, in: self) }.map(\.id))
-        let referenced = Set(self.understandingJobs.flatMap { $0.sourceVersions.keys })
-            .union(self.captures.compactMap(\.understanding).flatMap { $0.sourceVersions.keys })
-        let signatures = Dictionary(uniqueKeysWithValues: self.captures.filter { live.contains($0.id) && referenced.contains($0.id) }
-            .map { ($0.id, CaptureUnderstandingEngine.sourceVersion($0, in: self)) })
+        var validator = CaptureUnderstandingEngine.Validator(state: self)
+        var live = Set<UUID>()
+        live.reserveCapacity(self.captures.count)
+        for capture in self.captures where validator.isEligible(capture) {
+            live.insert(capture.id)
+        }
         var invalid: Set<UUID> = []
         for i in self.captures.indices {
-            if let result = self.captures[i].understanding, result.processorVersion != CaptureUnderstandingEngine.version || result.sourceVersions.isEmpty || !result.sourceVersions.allSatisfy({ signatures[$0.key] == $0.value }) {
-                invalid.insert(self.captures[i].id); self.captures[i].understanding = nil
+            if let result = self.captures[i].understanding {
+                if !validator.isCurrent(result) {
+                    invalid.insert(self.captures[i].id)
+                    self.captures[i].understanding = nil
+                }
             }
         }
         self.understandingJobs.removeAll { !live.contains($0.captureID) }
         for i in self.understandingJobs.indices {
             let job = self.understandingJobs[i]
-            if invalid.contains(job.captureID) || (!job.sourceVersions.isEmpty && !job.sourceVersions.allSatisfy({ signatures[$0.key] == $0.value })) {
+            if invalid.contains(job.captureID) || (!job.sourceVersions.isEmpty && !job.sourceVersions.allSatisfy({ validator.currentSourceVersion(for: $0.key) == $0.value })) {
                 self.understandingJobs[i] = CaptureUnderstandingJob(captureID: job.captureID)
             }
         }

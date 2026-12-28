@@ -210,10 +210,12 @@ public final class VisionTextRecognizer: TextRecognizing, @unchecked Sendable {
             request.recognitionLanguages = ["zh-Hans", "en-US"]
             let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
             DispatchQueue.global(qos: .userInitiated).async {
-                do {
-                    try handler.perform([request])
-                } catch {
-                    continuation.resume(throwing: error)
+                autoreleasepool {
+                    do {
+                        try handler.perform([request])
+                    } catch {
+                        continuation.resume(throwing: error)
+                    }
                 }
             }
         }

@@ -186,6 +186,58 @@ public struct RecallState: Codable, Sendable {
         allowsModelTextProcessing && llmConfiguration.hasCredential
     }
 
+    /// True when user-visible memory, review, reminder, or preference inputs changed.
+    /// Purely internal background worker queue / lease / checkpoint updates return `false`
+    /// so foreground presentation caches and async view tasks are not invalidated every 30 seconds.
+    package func hasVisibleMemoryInputsChanged(from old: RecallState) -> Bool {
+        if captures != old.captures { return true }
+        if dailySummaries != old.dailySummaries { return true }
+        if weeklyReports != old.weeklyReports { return true }
+        if reminders != old.reminders { return true }
+        if matterCorrections != old.matterCorrections { return true }
+        if summaryFeedback != old.summaryFeedback { return true }
+        if topicReviews != old.topicReviews { return true }
+        if topicRegistry != old.topicRegistry { return true }
+        if topicGroups != old.topicGroups { return true }
+        if topicAliases != old.topicAliases { return true }
+        if reviewCategories != old.reviewCategories { return true }
+        if reviewTemplates != old.reviewTemplates { return true }
+        if reviewSchedules != old.reviewSchedules { return true }
+        if privacy != old.privacy { return true }
+        if llmConfiguration != old.llmConfiguration { return true }
+        if rules != old.rules { return true }
+        if dailySummarySettings != old.dailySummarySettings { return true }
+        if todayDecisions != old.todayDecisions { return true }
+        if dismissedTodayHints != old.dismissedTodayHints { return true }
+        if dismissedExperienceIDs != old.dismissedExperienceIDs { return true }
+        if experienceHintsEnabled != old.experienceHintsEnabled { return true }
+        if memoryKnowledge.claims != old.memoryKnowledge.claims { return true }
+        if memoryKnowledge.entities != old.memoryKnowledge.entities { return true }
+        if memoryKnowledge.suppressedKeys != old.memoryKnowledge.suppressedKeys { return true }
+        if memoryKnowledgeSettings != old.memoryKnowledgeSettings { return true }
+        if userMemories != old.userMemories { return true }
+        if insights != old.insights { return true }
+        if insightFeedback != old.insightFeedback { return true }
+        if learnedRoutines != old.learnedRoutines { return true }
+        if episodes != old.episodes { return true }
+        if projects != old.projects { return true }
+        if recentlyDeletedMemories.count != old.recentlyDeletedMemories.count
+            || zip(recentlyDeletedMemories, old.recentlyDeletedMemories).contains(where: { $0.id != $1.id }) {
+            return true
+        }
+        if memorySuppressionRules != old.memorySuppressionRules { return true }
+        if personaTraits != old.personaTraits { return true }
+        if personaTraitObservations != old.personaTraitObservations { return true }
+        if dismissedPersonaDimensions != old.dismissedPersonaDimensions { return true }
+        if personaProfileSettings != old.personaProfileSettings { return true }
+        if cognition.signals != old.cognition.signals { return true }
+        if cognition.threads != old.cognition.threads { return true }
+        if cognition.stances != old.cognition.stances { return true }
+        if cognition.settings != old.cognition.settings { return true }
+        if workflow != old.workflow { return true }
+        return false
+    }
+
     public init(
         rules: [EventRule] = EventRule.defaults(),
         captures: [CaptureRecord] = [],
@@ -427,6 +479,7 @@ public actor FileMemoryStore {
     private var captureContentRev: UInt64 = 0
 
     public func captureContentRevision() -> UInt64 { captureContentRev }
+    package func currentArchiveRevision() -> UInt64 { archiveRevision }
 
     private static func computeCaptureDigest(_ captures: [CaptureRecord]) -> Int {
         var hasher = Hasher()
@@ -438,6 +491,9 @@ public actor FileMemoryStore {
     }
 
     private func refreshCaptureRevision() -> Bool {
+        if let committed = committedState, state.captures == committed.captures {
+            return false
+        }
         let digest = Self.computeCaptureDigest(state.captures)
         if digest != captureDigest {
             captureDigest = digest
@@ -1133,15 +1189,27 @@ public actor FileMemoryStore {
         }
         try Task.checkCancellation()
         guard archiveRevision == revision else { return false }
-        guard let prepared else { return true }
+        guard let prepared else {
+            if !indexNeedsRebuild { lastMaintenanceRevision = archiveRevision }
+            return false
+        }
+        let stateMutated = migrating
+            || Self.stateNeedsStartupCommit(from: baseline, to: prepared)
+            || baseline.pendingDailyReviewMaintenance != prepared.pendingDailyReviewMaintenance
+            || baseline.memoryKnowledge.pendingScreenshotDeletions != prepared.memoryKnowledge.pendingScreenshotDeletions
+            || baseline.pendingRecoveryCleanup != prepared.pendingRecoveryCleanup
         state = prepared
-        do { try persistReviewState(indexChanged: true); markStartupMaintenanceComplete() }
-        catch { state = baseline; throw error }
+        if stateMutated {
+            do { try persistReviewState(indexChanged: true); markStartupMaintenanceComplete() }
+            catch { state = baseline; throw error }
+        } else {
+            markStartupMaintenanceComplete()
+        }
         let indexedState = state, indexedRevision = archiveRevision, index = intelligenceIndex
         do {
             try await LocalOperation.run(stage: "更新本地索引", timeout: nil) {
                 try Task.checkCancellation()
-                try index?.replace(with: indexedState)
+                try index?.synchronize(with: indexedState, force: force)
                 try Task.checkCancellation()
             }
             indexNeedsRebuild = archiveRevision != indexedRevision || index == nil
@@ -1150,7 +1218,7 @@ public actor FileMemoryStore {
             indexNeedsRebuild = true
             if ModelCallCancellation.isCancellation(error) { throw CancellationError() }
         }
-        return true
+        return stateMutated || force
     }
 
     func markStartupMaintenanceComplete() { startupMaintenancePending = false }

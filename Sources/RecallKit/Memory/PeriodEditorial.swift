@@ -440,7 +440,7 @@ extension PeriodReviewFromDaily {
     }
 }
 
-extension PeriodReviewFromDaily {
+public extension PeriodReviewFromDaily {
     static func naturalOverview(_ titles: [String]) -> String {
         let sentences = titles.map { $0.trimmingCharacters(in: CharacterSet(charactersIn: "。；. \n")) }.filter { !$0.isEmpty }
         return sentences.joined(separator: RecallLocalization.both("。", ". ")) + (sentences.isEmpty ? "" : RecallLocalization.both("。", "."))

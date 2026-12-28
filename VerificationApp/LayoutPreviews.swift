@@ -70,6 +70,11 @@ enum RecallLayoutPreviews {
     }
     static func run() async throws {
         let args = CommandLine.arguments
+        if args.suffix(2).elementsEqual(["--only", "app-efficiency"]) {
+            NSApp.setActivationPolicy(.prohibited)
+            try await verifyAppStateEfficiency()
+            return
+        }
         if args.suffix(2).elementsEqual(["--only", "period-review"]) {
             NSApp.setActivationPolicy(.regular)
             NSApp.activate(ignoringOtherApps: true)
@@ -121,6 +126,7 @@ enum RecallLayoutPreviews {
             try await verifyMemoryReliabilityEntries()
             try await verifyReviewSwitchPerformance()
             try await verifyWeeklyReviewScrollStability()
+            try await verifyAppStateEfficiency()
         }
         let model = try RecallAppModel(previewState: try await fixture())
         defer { try? FileManager.default.removeItem(at: model.storage.rootURL) }

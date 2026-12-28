@@ -201,23 +201,26 @@ public struct DailyKnowledgeEngine: Sendable {
         }
     }
 
+    private static let metaActivityExact: Set<String> = [
+        "当日工作学习记录", "当天工作学习记录", "今日工作学习记录", "每日工作学习记录", "日常工作学习记录",
+        "当日工作与学习记录", "当天工作与学习记录", "今日工作与学习记录", "每日工作与学习记录",
+        "工作学习记录", "工作与学习记录", "当日工作记录", "当天工作记录", "今日工作记录", "每日工作记录", "日常工作记录",
+        "当日学习记录", "当天学习记录", "今日学习记录", "每日学习记录", "日常学习记录",
+        "工作日志记录", "日常日志记录", "每日笔记整理", "当日笔记整理", "今日笔记整理", "笔记记录", "随手记录", "零散记录",
+        "网页浏览", "日常浏览", "网页搜索", "随手浏览"
+    ]
+    private static let metaActivityRegex = try! NSRegularExpression(
+        pattern: #"^(?:当日|当天|今日|今天|每日|每天|日常)(?:工作|学习|生活|个人|待办|事项|笔记|日志|记录|内容|工作与学习|工作学习)+(?:记录|日志|笔记|整理|清单|条目|汇总)$"#
+    )
+
     /// 容器型/元活动主题（如“当日工作学习记录”“每日笔记整理”）：
     /// 记录动作本身不是一条业务主题，除非用户手动固定，否则不应占领顶层主题列表。
     public static func isMetaActivityTopic(_ title: String) -> Bool {
         let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return false }
         let normalized = topicKey(trimmed)
-        let exact: Set<String> = [
-            "当日工作学习记录", "当天工作学习记录", "今日工作学习记录", "每日工作学习记录", "日常工作学习记录",
-            "当日工作与学习记录", "当天工作与学习记录", "今日工作与学习记录", "每日工作与学习记录",
-            "工作学习记录", "工作与学习记录", "当日工作记录", "当天工作记录", "今日工作记录", "每日工作记录", "日常工作记录",
-            "当日学习记录", "当天学习记录", "今日学习记录", "每日学习记录", "日常学习记录",
-            "工作日志记录", "日常日志记录", "每日笔记整理", "当日笔记整理", "今日笔记整理", "笔记记录", "随手记录", "零散记录",
-            "网页浏览", "日常浏览", "网页搜索", "随手浏览"
-        ]
-        if exact.contains(normalized) { return true }
-        let pattern = #"^(?:当日|当天|今日|今天|每日|每天|日常)(?:工作|学习|生活|个人|待办|事项|笔记|日志|记录|内容|工作与学习|工作学习)+(?:记录|日志|笔记|整理|清单|条目|汇总)$"#
-        return normalized.range(of: pattern, options: .regularExpression) != nil
+        if metaActivityExact.contains(normalized) { return true }
+        return metaActivityRegex.firstMatch(in: normalized, range: NSRange(normalized.startIndex..., in: normalized)) != nil
     }
 
     /// 识别单日单次“纯浏览未果 / 随手试玩 / 无后续查资料”类噪音，避免将路过式浏览拔高成正式主题。

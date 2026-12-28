@@ -1,6 +1,7 @@
 import Foundation
 import CryptoKit
 import Darwin
+import os
 
 public enum ArchiveReliabilityError: LocalizedError {
     case busy, changedExternally, invalidBackup, invalidArchive, missingPrimary, unsupportedVersion
@@ -28,7 +29,33 @@ public struct ArchiveBackup: Identifiable, Sendable, Equatable {
 /// One verified mirror, not an accumulating history of deleted personal data.
 /// Primary writes remain atomic. A failed mirror never turns a committed record into a failed save.
 public enum ArchiveReliability {
-    public static func digest(_ data: Data) -> String { SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined() }
+    private struct VerifiedMirrorStamp: Equatable, Sendable {
+        let fileName: String
+        let fileSize: Int
+        let modTime: Date
+    }
+
+    private static let verifiedMirrorCache = OSAllocatedUnfairLock<[String: VerifiedMirrorStamp]>(initialState: [:])
+
+    public static func digest(_ data: Data) -> String { RecallHex.encode(SHA256.hash(data: data)) }
+
+    private static func digestFile(at url: URL) throws -> String {
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        var hasher = SHA256()
+        while true {
+            var eof = false
+            try autoreleasepool {
+                if let chunk = try handle.read(upToCount: 131_072), !chunk.isEmpty {
+                    hasher.update(data: chunk)
+                } else {
+                    eof = true
+                }
+            }
+            if eof { break }
+        }
+        return RecallHex.encode(hasher.finalize())
+    }
     private struct Skipped: Decodable { init(from decoder: Decoder) throws {} }
     private struct Header: Decodable {
         var schemaVersion: Int?
@@ -106,12 +133,27 @@ public enum ArchiveReliability {
 
     static func hasValidSQLiteMirror(_ storage: RecallStorage) -> Bool {
         guard let mirrors = try? managedMirrors(storage) else { return false }
-        return mirrors.contains { $0.pathExtension == "sqlite" && (try? checkedSQLiteBackup($0)) != nil }
+        return mirrors.contains { url in
+            guard url.pathExtension == "sqlite" else { return false }
+            if let vals = try? url.resourceValues(forKeys: [.isSymbolicLinkKey, .fileSizeKey, .contentModificationDateKey]),
+               vals.isSymbolicLink != true,
+               let size = vals.fileSize,
+               let mtime = vals.contentModificationDate {
+                let stamp = VerifiedMirrorStamp(fileName: url.lastPathComponent, fileSize: size, modTime: mtime)
+                let cached = verifiedMirrorCache.withLock { $0[url.path] == stamp }
+                if cached { return true }
+            }
+            return (try? checkedSQLiteBackup(url)) != nil
+        }
     }
 
     /// Removes all managed mirrors (both `.sqlite` and legacy `.json`) inside `Recovery/`.
     static func removeAllMirrors(_ storage: RecallStorage) throws {
-        for url in try managedMirrors(storage) {
+        let mirrors = try managedMirrors(storage)
+        verifiedMirrorCache.withLock { cache in
+            for url in mirrors { cache.removeValue(forKey: url.path) }
+        }
+        for url in mirrors {
             try FileManager.default.removeItem(at: url)
         }
     }
@@ -129,13 +171,18 @@ public enum ArchiveReliability {
         }
         do {
             try store.backup(to: tempURL)
-            let data = try Data(contentsOf: tempURL)
-            let hash = digest(data)
+            let hash = try digestFile(at: tempURL)
             let targetURL = folder.appendingPathComponent("latest-\(hash).sqlite")
             try removeAllMirrors(storage)
             if fm.fileExists(atPath: targetURL.path) { try fm.removeItem(at: targetURL) }
             try fm.moveItem(at: tempURL, to: targetURL)
             try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: targetURL.path)
+            if let vals = try? targetURL.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey]),
+               let size = vals.fileSize,
+               let mtime = vals.contentModificationDate {
+                let stamp = VerifiedMirrorStamp(fileName: targetURL.lastPathComponent, fileSize: size, modTime: mtime)
+                verifiedMirrorCache.withLock { $0[targetURL.path] = stamp }
+            }
             return true
         } catch {
             return false
@@ -177,11 +224,25 @@ public enum ArchiveReliability {
     }
 
     private static func checkedSQLiteBackup(_ url: URL) throws -> SQLiteArchiveValidation {
-        guard try url.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink != true else { throw ArchiveReliabilityError.invalidBackup }
-        let data = try Data(contentsOf: url)
-        guard url.lastPathComponent == "latest-" + digest(data) + ".sqlite" else { throw ArchiveReliabilityError.invalidBackup }
+        let vals = try url.resourceValues(forKeys: [.isSymbolicLinkKey, .fileSizeKey, .contentModificationDateKey])
+        guard vals.isSymbolicLink != true else {
+            verifiedMirrorCache.withLock { _ = $0.removeValue(forKey: url.path) }
+            throw ArchiveReliabilityError.invalidBackup
+        }
+        let hash = try digestFile(at: url)
+        guard url.lastPathComponent == "latest-" + hash + ".sqlite" else {
+            verifiedMirrorCache.withLock { _ = $0.removeValue(forKey: url.path) }
+            throw ArchiveReliabilityError.invalidBackup
+        }
         let validation = try SQLiteArchiveStore.validateDatabase(at: url)
-        guard !validation.hasNonEmptyAPIKey, validation.migrationCompleted else { throw ArchiveReliabilityError.invalidBackup }
+        guard !validation.hasNonEmptyAPIKey, validation.migrationCompleted else {
+            verifiedMirrorCache.withLock { _ = $0.removeValue(forKey: url.path) }
+            throw ArchiveReliabilityError.invalidBackup
+        }
+        if let size = vals.fileSize, let mtime = vals.contentModificationDate {
+            let stamp = VerifiedMirrorStamp(fileName: url.lastPathComponent, fileSize: size, modTime: mtime)
+            verifiedMirrorCache.withLock { $0[url.path] = stamp }
+        }
         return validation
     }
 

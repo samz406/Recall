@@ -26,6 +26,7 @@ package final class MaintenanceAndCaptureCoordinator {
     @ObservationIgnored var recentlyDeletedRetryAfter: Date?
     @ObservationIgnored var isPurgingRecentlyDeleted = false
     @ObservationIgnored var captureUnderstandingTask: Task<Void, Never>?
+    @ObservationIgnored var lastIdleUnderstandingRevision: UInt64?
     @ObservationIgnored var summaryFeedbackTask: Task<Void, Never>?
     @ObservationIgnored var personaProfileTask: Task<Void, Never>?
     @ObservationIgnored var resignActiveObserver: NSObjectProtocol?
@@ -44,21 +45,30 @@ extension RecallAppModel {
         memoryMaintenanceTask = Task(priority: .utility) { [weak self] in
             guard let self else { return }
             defer { self.memoryMaintenanceTask = nil }
-            await self.maintainMemory()
+            let didMutate = await self.maintainMemoryWithResult()
             guard !Task.isCancelled else { return }
-            self.rebuildMatterFiles()
+            if didMutate {
+                self.rebuildMatterFiles()
+            }
         }
     }
 
     func maintainMemory(force: Bool = false) async {
-        guard !isOrganizingMemory, force || Date.now >= memoryMaintenanceAfter else { return }
+        _ = await maintainMemoryWithResult(force: force)
+    }
+
+    @discardableResult
+    private func maintainMemoryWithResult(force: Bool = false) async -> Bool {
+        guard !isOrganizingMemory, force || Date.now >= memoryMaintenanceAfter else { return false }
         isOrganizingMemory = true
         defer { isOrganizingMemory = false }
         memoryMaintenanceAfter = Date.now.addingTimeInterval(5 * 60)
         do {
+            let revBefore = await store.currentArchiveRevision()
             let before = await store.snapshot()
-            guard try await store.organizeMemoryInBackground(force: force, pruningExpired: true) else { return }
+            let didOrganize = try await store.organizeMemoryInBackground(force: force, pruningExpired: true)
             try Task.checkCancellation()
+            guard didOrganize else { return false }
             let paths = (await store.snapshot()).memoryKnowledge.pendingScreenshotDeletions
             _ = try await store.queueOrphanScreenshots()
             _ = try await store.retryPendingFileCleanup()
@@ -69,8 +79,11 @@ extension RecallAppModel {
                 catch { failed = true; recordError(error, source: "Memory", message: "到期截图清理失败，将重试") }
             }
             if !cleaned.isEmpty { try await store.finishScreenshotCleanup(paths: cleaned) }
+            let revAfter = await store.currentArchiveRevision()
             let after = await store.snapshot()
-            state = after
+            if revAfter != revBefore || force {
+                state = after
+            }
             if await store.memoryIndexNeedsRebuild() {
                 recordDiagnostic(.warning, source: "Memory", message: "本地索引暂不可用，已回退内存检索，将重建索引")
                 memoryMaintenanceAfter = Date.now.addingTimeInterval(60)
@@ -83,13 +96,16 @@ extension RecallAppModel {
                     MemoryOrganizationSummary(state: after).message
                 }.value
             }
+            return revAfter != revBefore || force
         } catch let error where ModelCallCancellation.isCancellation(error) {
             // Foreground reviews preempt optional local organization; the next idle cycle resumes it.
             memoryMaintenanceAfter = Date.now.addingTimeInterval(60)
+            return false
         } catch {
             memoryMaintenanceAfter = Date.now.addingTimeInterval(60)
             recordError(error, source: "Memory", message: "记忆整理或到期清理失败，将重试")
             memoryMaintenanceMessage = "暂未完成整理，稍后会自动重试。"
+            return false
         }
     }
 
@@ -98,7 +114,7 @@ extension RecallAppModel {
     func armRecentlyDeletedTimer() {
         maintenanceCoordinator.scheduler.cancel(id: .recentlyDeleted)
         let expiry = state.recentlyDeletedMemories.map(\.expiresAt).min()
-        let pending = !(state.pendingFileDeletions ?? []).isEmpty || state.pendingRecoveryCleanup == true || archiveBackupPending
+        let pending = !(state.pendingFileDeletions ?? []).isEmpty || state.pendingRecoveryCleanup == true
         let deadline = pending ? min(expiry ?? Date.now, Date.now) : expiry
         guard let expiry = deadline else { return }
         let now = Date.now
@@ -116,6 +132,7 @@ extension RecallAppModel {
             armRecentlyDeletedTimer()
         }
         do {
+            let revBefore = await store.currentArchiveRevision()
             _ = try await store.queueOrphanScreenshots()
             if await store.backupPending { try await store.retryArchiveBackup() }
             let count = try await store.purgeExpiredRecentlyDeleted()
@@ -126,11 +143,13 @@ extension RecallAppModel {
                 recordDiagnostic(.warning, source: "MemoryGovernance", message: "文件清理未完成，将自动重试", metadata: ["pendingCount": String(cleanup.pendingCount)])
             }
             archiveBackupPending = await store.backupPending
-            state = await store.snapshot()
+            let revAfter = await store.currentArchiveRevision()
+            if revAfter != revBefore || count > 0 {
+                state = await store.snapshot()
+            }
             if cleanup.pendingCount == 0 && !archiveBackupPending { recentlyDeletedRetryAfter = nil }
             else if archiveBackupPending { recentlyDeletedRetryAfter = Date.now.addingTimeInterval(60) }
             if count > 0 {
-                state = await store.snapshot()
                 if let undo = deletionUndoNotice, undo.expiresAt <= .now { deletionUndoNotice = nil }
                 recordDiagnostic(.info, source: "MemoryGovernance", message: "到期内容已永久清理", metadata: ["count": String(count)])
             }

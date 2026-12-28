@@ -85,12 +85,20 @@ package final class RecallAppModel: ObservableObject {
 
     @Published package var state = RecallState() {
         didSet {
+            let capturesChanged = oldValue.captures != state.captures
             timelineWorkspace.update(captures: state.captures)
             chatSources.update(state)
             globalSearch.update(state, matters: matterFiles)
-            todayInputsRevision &+= 1
-            cachedCapturesByID = nil
-            cachedDossier = nil
+            if state.hasVisibleMemoryInputsChanged(from: oldValue) {
+                todayInputsRevision &+= 1
+                cachedDossier = nil
+            }
+            if capturesChanged {
+                cachedCapturesByID = nil
+                if let source = sourceToOpen, !state.captures.contains(where: { $0.id == source.id }) {
+                    sourceToOpen = nil
+                }
+            }
             if oldValue.topicReviews != state.topicReviews || oldValue.topicRegistry != state.topicRegistry
                 || oldValue.topicGroups != state.topicGroups {
                 mattersRevision &+= 1
@@ -98,10 +106,10 @@ package final class RecallAppModel: ObservableObject {
                 cachedTopicReviewsByID = nil
                 cachedMatterLookup = nil
             }
-            if let source = sourceToOpen, !state.captures.contains(where: { $0.id == source.id }) {
-                sourceToOpen = nil
-            }
-            if let echo = activeCognitionEcho {
+            if let echo = activeCognitionEcho,
+               (capturesChanged || oldValue.privacy != state.privacy
+                || oldValue.matterCorrections != state.matterCorrections
+                || oldValue.cognition.settings != state.cognition.settings) {
                 let allowedIDs = Set(EvidenceAccess.records(state).map(\.id))
                 if !state.cognition.settings.isRunningAllowed || !Set(echo.sourceIDs).isSubset(of: allowedIDs) {
                     activeCognitionEcho = nil
@@ -119,7 +127,7 @@ package final class RecallAppModel: ObservableObject {
         }
     }
 
-    private(set) var todayInputsRevision: UInt64 = 0
+    package private(set) var todayInputsRevision: UInt64 = 0
     private(set) var mattersRevision: UInt64 = 0
     private var cachedTodayOverview: (key: TodayOverviewCacheKey, snapshot: TodayOverviewSnapshot)?
     let reviewPresentationCache = ReviewPresentationCache()
@@ -128,6 +136,7 @@ package final class RecallAppModel: ObservableObject {
     private var cachedMatterLookup: [String: MatterFile]?
     private var cachedCapturesByID: [UUID: CaptureRecord]?
     private var lastActiveRefreshAt: Date?
+    private var lastRefreshedArchiveRevision: UInt64?
 
     let isPreview: Bool
     let globalShortcuts = GlobalShortcutService()
@@ -652,13 +661,23 @@ package final class RecallAppModel: ObservableObject {
         catch { recordError(error, source: "Reminders", message: "从每日回顾更新提醒失败，将重试") }
         do { try await store.maintainReminders() }
         catch { recordError(error, source: "Reminders", message: "整理提醒历史失败，将重试") }
-        state = await store.snapshot()
-        chatSessions = await store.conversationSessions()
+        let storeRev = await store.currentArchiveRevision()
+        let storeChanged = lastRefreshedArchiveRevision != storeRev
+        if storeChanged {
+            state = await store.snapshot()
+            lastRefreshedArchiveRevision = storeRev
+        }
+        let latestSessions = await store.conversationSessions()
+        if chatSessions != latestSessions {
+            chatSessions = latestSessions
+        }
         archiveBackupPending = await store.backupPending
         pendingFileCleanupCount = (state.pendingFileDeletions ?? []).count + (state.pendingRecoveryCleanup == true ? 1 : 0)
         guard !isFinishingStartup else { return }
         automaticTopicSummaryBudget = 3
-        rebuildMatterFiles()
+        if storeChanged || memoryWorkspace == nil {
+            rebuildMatterFiles()
+        }
         if let topicID = chatScope.topicID, chatScope.topicEvidenceIDs == nil,
            let matched = matterFiles.first(where: { $0.id == topicID }) {
             chatScope = MemoryQueryScope(topicID: topicID, topicEvidenceIDs: Set(matched.evidenceIDs))

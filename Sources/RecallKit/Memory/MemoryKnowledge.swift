@@ -1,5 +1,32 @@
 import Foundation
 import CryptoKit
+import os
+
+enum RecallHex {
+    private static let digits: [UInt8] = Array("0123456789abcdef".utf8)
+
+    static func encode(_ digest: SHA256Digest) -> String {
+        String(unsafeUninitializedCapacity: 64) { buffer in
+            var offset = 0
+            for byte in digest {
+                buffer[offset] = digits[Int(byte >> 4)]
+                buffer[offset + 1] = digits[Int(byte & 0x0F)]
+                offset += 2
+            }
+            return 64
+        }
+    }
+
+    static func sha256(utf8 text: String) -> String {
+        var copy = text
+        let digest = copy.withUTF8 { buf in
+            var hasher = SHA256()
+            hasher.update(bufferPointer: UnsafeRawBufferPointer(buf))
+            return hasher.finalize()
+        }
+        return encode(digest)
+    }
+}
 
 public enum MemoryScope: String, Codable, CaseIterable, Sendable {
     case global, work, personal, learning, project, conversation
@@ -144,20 +171,20 @@ public struct MemoryDirective: Codable, Hashable, Sendable {
         }
         return directive
     }
+    private static let excludedPersonNames: Set<String> = ["我", "本人", "我们", "用户", "大家", "团队", "公司", "项目", "系统", "记录"]
+    private static let personNameRegexes: [NSRegularExpression] = [
+        try! NSRegularExpression(pattern: #"(?:我的)?(?:女儿|儿子|妻子|爱人|丈夫|同事|朋友|上级|搭档|导师)(?:叫|是)[：:]?([\p{Han}A-Za-z]{2,16})"#),
+        try! NSRegularExpression(pattern: #"^([\p{Han}A-Za-z]{2,16}?)(?:的生日是|生日是|是我的(?:女儿|儿子|妻子|爱人|丈夫|同事|朋友|搭档))"#),
+        try! NSRegularExpression(pattern: #"^([\p{Han}A-Za-z]{2,12}?)(?:主要负责|平时负责|目前负责|负责|分管|主抓|主要盯|对接)"#)
+    ]
     static func normalized(_ text: String) -> String { text.lowercased().filter { $0.isLetter || $0.isNumber } }
     public static func personName(in text: String) -> String? {
-        let excluded: Set<String> = ["我", "本人", "我们", "用户", "大家", "团队", "公司", "项目", "系统", "记录"]
-        let patterns = [
-            #"(?:我的)?(?:女儿|儿子|妻子|爱人|丈夫|同事|朋友|上级|搭档|导师)(?:叫|是)[：:]?([\p{Han}A-Za-z]{2,16})"#,
-            #"^([\p{Han}A-Za-z]{2,16}?)(?:的生日是|生日是|是我的(?:女儿|儿子|妻子|爱人|丈夫|同事|朋友|搭档))"#,
-            #"^([\p{Han}A-Za-z]{2,12}?)(?:主要负责|平时负责|目前负责|负责|分管|主抓|主要盯|对接)"#
-        ]
-        for pattern in patterns {
-            guard let regex = try? NSRegularExpression(pattern: pattern),
-                  let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+        let nsRange = NSRange(text.startIndex..., in: text)
+        for regex in personNameRegexes {
+            guard let match = regex.firstMatch(in: text, range: nsRange),
                   let range = Range(match.range(at: 1), in: text) else { continue }
             let candidate = String(text[range])
-            if !excluded.contains(candidate), !candidate.hasPrefix("在我的"), !candidate.hasPrefix("我的") {
+            if !excludedPersonNames.contains(candidate), !candidate.hasPrefix("在我的"), !candidate.hasPrefix("我的") {
                 return candidate
             }
         }
@@ -273,11 +300,10 @@ public struct MemoryKnowledgeEngine: Sendable {
         for claim in previous.claims where claim.state == .active && !claim.kind.isPersonal {
             let state = states[claim.id]
             guard state != .active else { continue }
-            all.formUnion(claim.sourceIDs)
-            // Inferred events and references can acquire new IDs when a structured daily review
-            // replaces raw records. Explicit withdrawals must still clear dependent reports.
-            if claim.explicit || suppressed.contains(claim.key) || state == .retracted || state == .expired {
-                mandatory.formUnion(claim.sourceIDs)
+            let mustInvalidate = claim.explicit || suppressed.contains(claim.key) || state == .retracted || state == .expired
+            for ev in claim.evidence {
+                all.insert(ev.captureID)
+                if mustInvalidate { mandatory.insert(ev.captureID) }
             }
         }
         return (all, mandatory)
@@ -347,13 +373,97 @@ public struct MemoryKnowledgeEngine: Sendable {
         result.briefing.insights.removeAll { !Set($0.evidenceIDs).isDisjoint(with: understoodIDs) }
         return result
     }
-    public static func version(of capture: CaptureRecord, corrections: [MatterCorrection] = []) -> String {
+    private struct VersionMemoKey: Hashable {
+        let generation: UInt64
+        let hasUnderstanding: Bool
+        let correctionsDigest: UInt64
+    }
+
+    private struct VersionMemoStore {
+        var entries: [VersionMemoKey: String] = [:]
+        var backup: [VersionMemoKey: String] = [:]
+    }
+
+    private static let versionMemo = OSAllocatedUnfairLock(initialState: VersionMemoStore())
+    private static let snapshotEncoderLock = OSAllocatedUnfairLock<JSONEncoder>(uncheckedState: {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         encoder.dateEncodingStrategy = .iso8601
-        let source = (try? encoder.encode(sourceSnapshot(capture))) ?? Data(capture.ocrText.utf8)
-        let changes = (try? encoder.encode(corrections.filter { $0.evidenceIDs.contains(capture.id) })) ?? Data()
-        return SHA256.hash(data: source + changes).map { String(format: "%02x", $0) }.joined()
+        return encoder
+    }())
+
+    private static func hashCorrectionsDigest(_ data: Data) -> UInt64 {
+        var h: UInt64 = 14_695_981_039_346_656_037
+        for byte in data {
+            h ^= UInt64(byte)
+            h &*= 1_099_511_628_211
+        }
+        return h == 0 ? 1 : h
+    }
+
+    public static func version(of capture: CaptureRecord, corrections: [MatterCorrection] = []) -> String {
+        if corrections.isEmpty {
+            return version(of: capture, matchingCorrections: [])
+        }
+        var matching: [MatterCorrection] = []
+        let targetID = capture.id
+        for item in corrections where item.evidenceIDs.contains(targetID) {
+            matching.append(item)
+        }
+        return version(of: capture, matchingCorrections: matching)
+    }
+
+    static func version(of capture: CaptureRecord, matchingCorrections: [MatterCorrection]) -> String {
+        let hasUnderstanding = capture.understanding != nil
+        let encodedChanges: Data
+        let corrDigest: UInt64
+        if matchingCorrections.isEmpty {
+            encodedChanges = Data("[]".utf8)
+            corrDigest = 0
+        } else {
+            encodedChanges = snapshotEncoderLock.withLock { (try? $0.encode(matchingCorrections)) ?? Data() }
+            corrDigest = hashCorrectionsDigest(encodedChanges)
+        }
+        let key = VersionMemoKey(
+            generation: hasUnderstanding ? capture._contentGeneration : capture._rawSourceGeneration,
+            hasUnderstanding: hasUnderstanding,
+            correctionsDigest: corrDigest
+        )
+        let cached: String? = versionMemo.withLock { store in
+            if let hit = store.entries[key] { return hit }
+            if let hit = store.backup[key] {
+                store.entries[key] = hit
+                return hit
+            }
+            return nil
+        }
+        if let cached { return cached }
+
+        let snapshot = sourceSnapshot(capture)
+        let source = snapshotEncoderLock.withLock { (try? $0.encode(snapshot)) ?? Data(capture.ocrText.utf8) }
+        var hasher = SHA256()
+        hasher.update(data: source)
+        hasher.update(data: encodedChanges)
+        let computed = RecallHex.encode(hasher.finalize())
+        versionMemo.withLock { store in
+            if store.entries.count >= 8_192 {
+                store.backup = store.entries
+                store.entries.removeAll(keepingCapacity: true)
+            }
+            store.entries[key] = computed
+        }
+        return computed
+    }
+
+    static func groupCorrectionsByCaptureID(_ corrections: [MatterCorrection]) -> [UUID: [MatterCorrection]] {
+        guard !corrections.isEmpty else { return [:] }
+        var grouped: [UUID: [MatterCorrection]] = [:]
+        for item in corrections {
+            for id in item.evidenceIDs {
+                grouped[id, default: []].append(item)
+            }
+        }
+        return grouped
     }
 
     private static func sourceSnapshot(_ capture: CaptureRecord) -> SourceSnapshot {
@@ -377,17 +487,56 @@ public struct MemoryKnowledgeEngine: Sendable {
     /// Daily-derived reports already have authoritative, quoted daily facts. Validate withdrawal
     /// and live evidence only for their dependencies; do not discover/rebuild the entire ledger
     /// merely to save or open one report. Legacy reports keep the full reconciliation path.
-    func dailyReviewSourcesUsable(_ ids: Set<UUID>, in state: RecallState, knowledge: MemoryKnowledge? = nil) -> Bool {
-        let sources = Dictionary(uniqueKeysWithValues: state.captures.filter { ids.contains($0.id) }.map { ($0.id, $0) })
+    struct SourceUsabilityIndex {
+        let retiredReferences: Set<UUID>
+        let active: Set<UUID>
+
+        init(knowledge: MemoryKnowledge, now: Date = .now) {
+            var retired = Set<UUID>()
+            var act = Set<UUID>()
+            for claim in knowledge.claims {
+                if claim.usable(at: now) {
+                    for ev in claim.evidence { act.insert(ev.captureID) }
+                } else if claim.kind == .reference {
+                    for ev in claim.evidence { retired.insert(ev.captureID) }
+                }
+            }
+            self.retiredReferences = retired
+            self.active = act
+        }
+    }
+
+    func dailyReviewSourcesUsable(
+        _ ids: Set<UUID>,
+        in state: RecallState,
+        knowledge: MemoryKnowledge? = nil,
+        capturesByID: [UUID: CaptureRecord]? = nil,
+        usabilityIndex: SourceUsabilityIndex? = nil
+    ) -> Bool {
+        let sources: [UUID: CaptureRecord]
+        if let capturesByID {
+            var matched: [UUID: CaptureRecord] = [:]
+            matched.reserveCapacity(ids.count)
+            for id in ids {
+                if let record = capturesByID[id] { matched[id] = record }
+            }
+            sources = matched
+        } else {
+            sources = Dictionary(uniqueKeysWithValues: state.captures.filter { ids.contains($0.id) }.map { ($0.id, $0) })
+        }
         let invalid = Set(state.matterCorrections.filter { $0.kind == .notMine || $0.kind == .inaccurate }.flatMap(\.evidenceIDs))
         guard sources.count == ids.count, ids.isDisjoint(with: invalid),
               sources.values.allSatisfy({ !state.privacy.excludedBundleIdentifiers.contains($0.sourceBundleIdentifier ?? "") }) else { return false }
         let suppressed = Set(state.memoryKnowledge.suppressedKeys)
+        if let usabilityIndex {
+            guard ids.isDisjoint(with: usabilityIndex.retiredReferences) else { return false }
+            return sourcesUsable(ids, in: state, knowledge: knowledge ?? state.memoryKnowledge, capturesByID: capturesByID, usabilityIndex: usabilityIndex)
+        }
         let withdrawn = state.memoryKnowledge.claims.filter {
             $0.kind == .reference && ($0.state == .retracted || suppressed.contains($0.key))
         }.flatMap { $0.evidence.map(\.captureID) }
         guard ids.isDisjoint(with: withdrawn) else { return false }
-        if let knowledge { return sourcesUsable(ids, in: state, knowledge: knowledge) }
+        if let knowledge { return sourcesUsable(ids, in: state, knowledge: knowledge, capturesByID: capturesByID, usabilityIndex: nil) }
         let directives = Set(sources.values.filter { $0.memoryDirective != nil }.map(\.id))
         let relevant = state.memoryKnowledge.claims.filter { claim in
             (claim.kind == .reference || claim.evidence.contains { directives.contains($0.captureID) })
@@ -395,13 +544,16 @@ public struct MemoryKnowledgeEngine: Sendable {
         }
         if relevant.isEmpty { return directives.isEmpty }
         let analysis = state.analysisCaptures(for: ids)
+        let correctionsByCapture = Self.groupCorrectionsByCaptureID(state.matterCorrections)
         var versions: [UUID: String] = [:], active = Set<UUID>(), retired = Set<UUID>()
         for claim in relevant {
             let usable = claim.usable() && !suppressed.contains(claim.key)
             for evidence in claim.evidence where ids.contains(evidence.captureID) {
                 let id = evidence.captureID
                 guard let source = analysis[id] else { continue }
-                if versions[id] == nil { versions[id] = Self.version(of: source, corrections: state.matterCorrections) }
+                if versions[id] == nil {
+                    versions[id] = Self.version(of: source, matchingCorrections: correctionsByCapture[id] ?? [])
+                }
                 guard evidence.sourceVersion == versions[id] else { continue }
                 if usable { active.insert(id) }
                 else if claim.kind == .reference { retired.insert(id) }
@@ -413,12 +565,21 @@ public struct MemoryKnowledgeEngine: Sendable {
     /// `knowledge` must be `reconcile(state)` for this exact state; callers checking several
     /// reports against one state compute it once because reconciling scans the whole archive.
     public func sourcesUsable(_ ids: Set<UUID>, in state: RecallState, knowledge: MemoryKnowledge) -> Bool {
-        let sources = Dictionary(uniqueKeysWithValues: state.captures.map { ($0.id, $0) })
-        let active = Set(knowledge.claims.filter { $0.usable() }.flatMap(\.sourceIDs))
-        let retiredReferences = Set(knowledge.claims.filter { $0.kind == .reference && !$0.usable() }.flatMap(\.sourceIDs))
+        sourcesUsable(ids, in: state, knowledge: knowledge, capturesByID: nil, usabilityIndex: nil)
+    }
+
+    func sourcesUsable(
+        _ ids: Set<UUID>,
+        in state: RecallState,
+        knowledge: MemoryKnowledge,
+        capturesByID: [UUID: CaptureRecord]?,
+        usabilityIndex: SourceUsabilityIndex? = nil
+    ) -> Bool {
+        let sources = capturesByID ?? Dictionary(state.captures.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let idx = usabilityIndex ?? SourceUsabilityIndex(knowledge: knowledge)
         return ids.allSatisfy { id in
-            guard let record = sources[id], !retiredReferences.contains(id) else { return false }
-            return record.memoryDirective == nil || active.contains(id)
+            guard let record = sources[id], !idx.retiredReferences.contains(id) else { return false }
+            return record.memoryDirective == nil || idx.active.contains(id)
         }
     }
     public func cloudEligibleClaims(in state: RecallState) -> [MemoryClaim] {
@@ -429,19 +590,59 @@ public struct MemoryKnowledgeEngine: Sendable {
         guard knowledge.organizationVersion == Self.organizationVersion else { return [] }
         return knowledge.claims.filter { $0.usable() && !$0.sourceIDs.isEmpty && Set($0.sourceIDs).isSubset(of: allowed) }
     }
-    static func id(_ text: String) -> UUID { MatterEvidence.eventID(source: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!, topic: text, ordinal: 0) }
+    private struct ClaimIDCacheStore {
+        var current: [String: UUID] = [:]
+        var backup: [String: UUID] = [:]
+    }
+
+    private static let claimIDCache = OSAllocatedUnfairLock(initialState: ClaimIDCacheStore())
+    private static let claimNamespace = UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
+
+    static func id(_ text: String) -> UUID {
+        let hit: UUID? = claimIDCache.withLock { store in
+            if let v = store.current[text] { return v }
+            if let v = store.backup[text] { store.current[text] = v; return v }
+            return nil
+        }
+        if let hit { return hit }
+        let computed = MatterEvidence.eventID(source: claimNamespace, topic: text, ordinal: 0)
+        claimIDCache.withLock { store in
+            if store.current.count >= 16_384 {
+                store.backup = store.current
+                store.current.removeAll(keepingCapacity: true)
+            }
+            store.current[text] = computed
+        }
+        return computed
+    }
 
     /// One source ledger for reviews, chat, and the topic browser. Explicit deletion is reconciled even while paused.
     public func reconcile(_ state: RecallState, force: Bool = false, now: Date = .now, allowNew: Bool = true) -> MemoryKnowledge {
         let stamp = Self.inputStamp(for: state)
         var result = state.memoryKnowledge
+        let outdated = result.organizationVersion != Self.organizationVersion
+        if !force, !outdated, let storedStamp = result.ledgerInputStamp, !storedStamp.isEmpty, storedStamp == stamp {
+            var didExpire = false
+            for i in result.claims.indices {
+                if let until = result.claims[i].validUntil, until <= now, result.claims[i].state != .expired {
+                    result.claims[i].state = .expired
+                    didExpire = true
+                }
+            }
+            if didExpire {
+                result.dependencies = dependencies(in: state, claims: result.claims)
+            }
+            return result
+        }
         let daily = DailyKnowledgeEngine()
         var safe = state.correctedForAnalysis()
         safe.captures.removeAll { state.privacy.excludedBundleIdentifiers.contains($0.sourceBundleIdentifier ?? "") }
         let sources = Dictionary(uniqueKeysWithValues: safe.captures.map { ($0.id, $0) })
         let originals = Dictionary(uniqueKeysWithValues: state.captures.map { ($0.id, $0.createdAt) })
-        let versions = Dictionary(uniqueKeysWithValues: safe.captures.map { ($0.id.uuidString, Self.version(of: $0, corrections: state.matterCorrections)) })
-        let outdated = result.organizationVersion != Self.organizationVersion
+        let correctionsByCapture = Self.groupCorrectionsByCaptureID(state.matterCorrections)
+        let versions = Dictionary(uniqueKeysWithValues: safe.captures.map {
+            ($0.id.uuidString, Self.version(of: $0, matchingCorrections: correctionsByCapture[$0.id] ?? []))
+        })
         // A new or regenerated structured daily review changes what the ledger derives without touching any screenshot.
         let dailyFingerprint = daily.fingerprint(in: safe)
         let changed = outdated || versions != result.sourceVersions || dailyFingerprint != result.dailyFingerprint
@@ -465,12 +666,14 @@ public struct MemoryKnowledgeEngine: Sendable {
             return result
         }
         var candidates: [MemoryClaim] = []
+        let hasAppliedFeedback = state.summaryFeedback.contains { $0.state == .applied }
         func proof(_ record: CaptureRecord, quote: String, ordinal: Int, speaker: String, eventAt: Date? = nil) -> MemoryEvidence {
             let recorded = originals[record.id] ?? record.createdAt
+            let correctedID = hasAppliedFeedback ? SummaryFeedbackLearning.correctionID(for: record.id, quote: quote, in: state) : nil
             return MemoryEvidence(captureID: record.id, fragment: ordinal, quote: quote, speaker: speaker,
                 sourceVersion: versions[record.id.uuidString] ?? "", recordedAt: recorded, eventAt: eventAt,
                 sourceApp: record.sourceAppName, sourceBundle: record.sourceBundleIdentifier,
-                correctedBy: SummaryFeedbackLearning.correctionID(for: record.id, quote: quote, in: state))
+                correctedBy: correctedID)
         }
         func claim(key: String, subject: String, title: String, content: String, kind: MemoryClaimKind,
                    scope: MemoryScope = .global, scopeID: String? = nil, evidence: [MemoryEvidence],
@@ -483,14 +686,36 @@ public struct MemoryKnowledgeEngine: Sendable {
                 status: status, resultStatus: resultStatus, nextAction: nextAction, headline: headline, validFrom: first,
                 validUntil: nil, updatedAt: evidence.map(\.recordedAt).max() ?? now, explicit: explicit)
         }
-        let understoodFacts = Dictionary(safe.captures.compactMap(\.understanding).flatMap(\.facts).map { ($0.eventID, $0) }, uniquingKeysWith: { first, next in
-            var merged = first; merged.evidence = Array(Set(first.evidence + next.evidence)).sorted { $0.blockID == $1.blockID ? $0.quote < $1.quote : $0.blockID < $1.blockID }; return merged
-        })
-        let structuredDays = daily.structuredDays(in: safe)
-        let files = MatterMemoryEngine().sourceFiles(in: safe)
-        let references = MatterMemoryEngine().sourceReferences(in: safe)
+        var factAccum: [UUID: UnderstoodFact] = [:]
+        var collidedFactIDs = Set<UUID>()
+        for capture in safe.captures {
+            guard let und = capture.understanding else { continue }
+            for fact in und.facts {
+                let eid = fact.eventID
+                if factAccum[eid] != nil {
+                    factAccum[eid]!.evidence.append(contentsOf: fact.evidence)
+                    collidedFactIDs.insert(eid)
+                } else {
+                    factAccum[eid] = fact
+                }
+            }
+        }
+        for eid in collidedFactIDs {
+            if var merged = factAccum[eid] {
+                merged.evidence = Array(Set(merged.evidence)).sorted {
+                    $0.blockID == $1.blockID ? $0.quote < $1.quote : $0.blockID < $1.blockID
+                }
+                factAccum[eid] = merged
+            }
+        }
+        let understoodFacts = factAccum
+        let calendar = Calendar.current
+        let structuredDays = daily.structuredDays(in: safe, calendar: calendar)
+        let files = MatterMemoryEngine().sourceFiles(in: safe, calendar: calendar, alreadyCorrected: true)
+        let references = MatterMemoryEngine().sourceReferences(in: safe, calendar: calendar, alreadyCorrected: true)
+        let oldAliasesByEntityID = Dictionary(result.entities.map { ($0.id, $0.aliases) }, uniquingKeysWith: { first, _ in first })
         let contextEntities = (files + references).map { file in
-            MemoryEntity(id: file.id, name: file.title, aliases: result.entities.first { $0.id == file.id }?.aliases ?? [], kind: "topic", sourceIDs: file.evidenceIDs)
+            MemoryEntity(id: file.id, name: file.title, aliases: oldAliasesByEntityID[file.id] ?? [], kind: "topic", sourceIDs: file.evidenceIDs)
         } + result.entities.filter { $0.id.hasPrefix("context:") }
         var namedContexts: [String: (name: String, sources: Set<UUID>)] = [:]
         func rememberContext(_ target: (id: String, name: String)?, sourceID: UUID) {
@@ -498,15 +723,31 @@ public struct MemoryKnowledgeEngine: Sendable {
             var value = namedContexts[target.id] ?? (target.name, Set<UUID>())
             value.sources.insert(sourceID); namedContexts[target.id] = value
         }
+        var topicCompletionsByTopic: [String: [MatterCorrection]] = [:]
+        var completedSourceCorrectionByCapture: [UUID: MatterCorrection] = [:]
+        for corr in state.matterCorrections {
+            if corr.isTopicCompletion {
+                let canon = state.canonicalTopicID(corr.topicID ?? "")
+                topicCompletionsByTopic[canon, default: []].append(corr)
+            } else if corr.kind == .completed {
+                for id in corr.evidenceIDs {
+                    completedSourceCorrectionByCapture[id] = corr
+                }
+            }
+        }
         for file in files {
+            let fileEvidenceSet = Set(file.evidenceIDs)
+            let topicCompletions = topicCompletionsByTopic[file.id] ?? []
             for event in file.events {
+                let isLatestCompleted = event.id == file.latest.id && event.status == .completed
                 let evidence = event.evidenceIDs.compactMap { sourceID -> MemoryEvidence? in
                     guard let source = sources[sourceID] else { return nil }
-                    if let correction = state.matterCorrections.last(where: {
-                        $0.isTopicCompletion && state.canonicalTopicID($0.topicID ?? "") == file.id && $0.evidenceIDs.contains(sourceID)
-                            && event.id == file.latest.id && event.status == .completed
-                            && Set(file.evidenceIDs).isSubset(of: Set($0.evidenceIDs)) && event.recordedAt <= $0.createdAt
-                    }) {
+                    if isLatestCompleted,
+                       let correction = topicCompletions.last(where: {
+                           $0.evidenceIDs.contains(sourceID)
+                               && fileEvidenceSet.isSubset(of: Set($0.evidenceIDs))
+                               && event.recordedAt <= $0.createdAt
+                       }) {
                         var evidence = proof(source, quote: "用户已标记完成：" + correction.text, ordinal: event.sequence, speaker: "用户更正", eventAt: event.eventAt)
                         evidence.correctedBy = correction.id
                         return evidence
@@ -515,7 +756,7 @@ public struct MemoryKnowledgeEngine: Sendable {
                         let quote = event.quotes.first { source.ocrText.contains($0) } ?? event.quotes[0]
                         return proof(source, quote: quote, ordinal: event.sequence, speaker: "每日回顾（本人事项）", eventAt: event.eventAt)
                     }
-                    if structuredDays.contains(Calendar.current.startOfDay(for: event.date)) {
+                    if structuredDays.contains(calendar.startOfDay(for: event.date)) {
                         return proof(source, quote: event.detail, ordinal: event.sequence, speaker: "每日回顾（本人事项）", eventAt: event.eventAt)
                     }
                     if let fact = understoodFacts[event.id],
@@ -525,7 +766,7 @@ public struct MemoryKnowledgeEngine: Sendable {
                     }
                     let ordinal = RecordedText.segments(in: source).first { $0.text == event.detail }?.ordinal ?? event.sequence
                     var evidence = proof(source, quote: event.detail, ordinal: ordinal, speaker: "自己", eventAt: event.eventAt)
-                    if let correction = state.matterCorrections.last(where: { $0.kind == .completed && !$0.isTopicCompletion && $0.evidenceIDs.contains(sourceID) }) {
+                    if let correction = completedSourceCorrectionByCapture[sourceID] {
                         evidence.correctedBy = correction.id
                         evidence.speaker = "用户更正"
                         evidence.quote = correction.text.isEmpty ? "用户已标记完成" : correction.text
@@ -546,7 +787,7 @@ public struct MemoryKnowledgeEngine: Sendable {
                         let quote = event.quotes.first { source.ocrText.contains($0) } ?? event.quotes[0]
                         return proof(source, quote: quote, ordinal: event.sequence, speaker: "每日回顾（资料，非本人事项）", eventAt: nil)
                     }
-                    if structuredDays.contains(Calendar.current.startOfDay(for: event.date)) {
+                    if structuredDays.contains(calendar.startOfDay(for: event.date)) {
                         return proof(source, quote: event.detail, ordinal: event.sequence, speaker: "每日回顾（资料，非本人事项）", eventAt: nil)
                     }
                     if let fact = understoodFacts[event.id],
@@ -583,27 +824,21 @@ public struct MemoryKnowledgeEngine: Sendable {
                 else if directive.kind == .person { candidates[candidates.count - 1].subjectID = "person-record:" + source.id.uuidString }
                 continue
             }
-            for segment in RecordedText.segments(in: source) where segment.speaker == .user && !structuredDays.contains(Calendar.current.startOfDay(for: source.createdAt)) {
-                if let normalized = source.understanding,
-                   !normalized.facts.contains(where: { $0.isPersonalEvent && $0.evidence.contains(where: { $0.quote.contains(segment.text) }) }) { continue }
-                let text = segment.text
-                guard (5...220).contains(text.count), !MemoryPersonalization.isTemporary(text),
-                      !["如果", "例如", "比如", "他说", "她说", "文章", "？", "?", "吗"].contains(where: text.contains) else { continue }
-                let kind: MemoryClaimKind?
-                if MemoryDirective.personName(in: text) != nil { kind = .person }
-                else { kind = cueKinds.first { $0.1.contains(where: text.contains) }?.0 }
-                guard let kind else { continue }
-                let target = MemoryPersonalization.context(text, entities: contextEntities)
+            guard !structuredDays.contains(calendar.startOfDay(for: source.createdAt)) else { continue }
+            for hit in Self.cachedPersonalCueHits(in: source, cueKinds: cueKinds) {
+                let target = MemoryPersonalization.context(hit.text, entities: contextEntities)
                 rememberContext(target, sourceID: source.id)
-                let scope = target == nil ? MemoryPersonalization.inferredScope(text) : .project
-                let key = "personal:observed:\(scope.rawValue):\(target?.id ?? ""):\(kind.rawValue):\(MemoryDirective.normalized(text))"
-                candidates.append(claim(key: key, subject: "user", title: text, content: text, kind: kind,
+                let scope = target == nil ? MemoryPersonalization.inferredScope(hit.text) : .project
+                let key = "personal:observed:\(scope.rawValue):\(target?.id ?? ""):\(hit.kind.rawValue):\(MemoryDirective.normalized(hit.text))"
+                candidates.append(claim(key: key, subject: "user", title: hit.text, content: hit.text, kind: hit.kind,
                     scope: scope, scopeID: target?.id,
-                    evidence: [proof(source, quote: text, ordinal: segment.ordinal, speaker: "自己")]))
-                if let name = MemoryDirective.personName(in: text) { candidates[candidates.count - 1].subjectID = "person:" + MemoryDirective.normalized(name) }
+                    evidence: [proof(source, quote: hit.text, ordinal: hit.ordinal, speaker: "自己")]))
+                if let name = hit.personName { candidates[candidates.count - 1].subjectID = "person:" + MemoryDirective.normalized(name) }
             }
         }
         if !structuredDays.isEmpty { candidates += daily.personalClaims(in: safe, now: now) }
+        let oldClaimsByID = Dictionary(result.claims.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let retractedClaims = result.claims.filter { $0.state == .retracted }
         // Repeated observations are one assertion with more sources, never independent confirmations.
         let grouped = Dictionary(grouping: candidates, by: \.key)
         var merged: [MemoryClaim] = grouped.values.compactMap { values in
@@ -614,7 +849,7 @@ public struct MemoryKnowledgeEngine: Sendable {
             first.validFrom = first.evidence.map(\.recordedAt).min() ?? first.validFrom
             if first.kind.isPersonal && !first.explicit {
                 // Repeated captures in one day do not provide long-term corroboration.
-                let days = Set(first.evidence.map { Calendar.current.startOfDay(for: $0.recordedAt) })
+                let days = Set(first.evidence.map { calendar.startOfDay(for: $0.recordedAt) })
                 let contexts = Set(first.evidence.compactMap { evidence -> String? in
                     guard let source = sources[evidence.captureID], let title = source.windowTitle, !title.isEmpty else { return nil }
                     return (source.sourceBundleIdentifier ?? "") + ":" + title
@@ -628,11 +863,11 @@ public struct MemoryKnowledgeEngine: Sendable {
                 let durable = MemoryPersonalization.durableCue(text)
                 let active = handwritten || (days.count >= 2 && contexts.count >= 2) || (durable && spoken && days.count >= 1 && contexts.count >= 1)
                 first.state = active ? .active : .tentative
-                first.validUntil = Calendar.current.date(byAdding: .day, value: first.kind == .goal ? 30 : 180, to: first.updatedAt)
+                first.validUntil = calendar.date(byAdding: .day, value: first.kind == .goal ? 30 : 180, to: first.updatedAt)
             }
             if let until = first.validUntil, until <= now { first.state = .expired }
-            let old = result.claims.first { $0.id == first.id } ?? result.claims.first {
-                $0.state == .retracted && $0.kind == first.kind && $0.content == first.content && !Set($0.sourceIDs).isDisjoint(with: first.sourceIDs)
+            let old = oldClaimsByID[first.id] ?? retractedClaims.first {
+                $0.kind == first.kind && $0.content == first.content && !Set($0.sourceIDs).isDisjoint(with: first.sourceIDs)
             }
             if let old, old.state == .retracted || (first.explicit && old.state == .expired) {
                 first.state = old.state; first.validUntil = old.validUntil
@@ -722,31 +957,137 @@ public struct MemoryKnowledgeEngine: Sendable {
         return result
     }
 
+    private struct PersonalCueHit: Sendable {
+        let text: String
+        let ordinal: Int
+        let kind: MemoryClaimKind
+        let personName: String?
+    }
+
+    private struct PersonalCueCacheStore {
+        var current: [UInt64: [PersonalCueHit]] = [:]
+        var backup: [UInt64: [PersonalCueHit]] = [:]
+    }
+
+    private static let personalCueCache = OSAllocatedUnfairLock(initialState: PersonalCueCacheStore())
+    private static let personalCueRejectTokens = ["如果", "例如", "比如", "他说", "她说", "文章", "？", "?", "吗"]
+
+    private static func cachedPersonalCueHits(in source: CaptureRecord, cueKinds: [(MemoryClaimKind, [String])]) -> [PersonalCueHit] {
+        let gen = source._contentGeneration
+        let hit: [PersonalCueHit]? = personalCueCache.withLock { store in
+            if let v = store.current[gen] { return v }
+            if let v = store.backup[gen] { store.current[gen] = v; return v }
+            return nil
+        }
+        if let hit { return hit }
+        var hits: [PersonalCueHit] = []
+        for segment in RecordedText.segments(in: source) where segment.speaker == .user {
+            if let normalized = source.understanding,
+               !normalized.facts.contains(where: { $0.isPersonalEvent && $0.evidence.contains(where: { $0.quote.contains(segment.text) }) }) { continue }
+            let text = segment.text
+            guard (5...220).contains(text.count), !MemoryPersonalization.isTemporary(text),
+                  !personalCueRejectTokens.contains(where: text.contains) else { continue }
+            let person = MemoryDirective.personName(in: text)
+            let kind: MemoryClaimKind? = person != nil ? .person : cueKinds.first { $0.1.contains(where: text.contains) }?.0
+            guard let kind else { continue }
+            hits.append(PersonalCueHit(text: text, ordinal: segment.ordinal, kind: kind, personName: person))
+        }
+        let computedHits = hits
+        personalCueCache.withLock { store in
+            if store.current.count >= 8_192 {
+                store.backup = store.current
+                store.current.removeAll(keepingCapacity: true)
+            }
+            store.current[gen] = computedHits
+        }
+        return computedHits
+    }
+
+    private struct CaptureStampEntry: Sendable {
+        let idString: String
+        let bytes: [UInt8]
+    }
+
+    private struct CaptureStampCacheStore {
+        var current: [UInt64: CaptureStampEntry] = [:]
+        var backup: [UInt64: CaptureStampEntry] = [:]
+    }
+
+    private static let captureStampCache = OSAllocatedUnfairLock(initialState: CaptureStampCacheStore())
+
+    private static func serializedStampEntry(for capture: CaptureRecord) -> CaptureStampEntry {
+        let gen = capture._contentGeneration
+        let hit: CaptureStampEntry? = captureStampCache.withLock { store in
+            if let v = store.current[gen] { return v }
+            if let v = store.backup[gen] { store.current[gen] = v; return v }
+            return nil
+        }
+        if let hit { return hit }
+        var bytes: [UInt8] = []
+        bytes.reserveCapacity(192)
+        func appendField(_ text: String) {
+            bytes.append(contentsOf: text.utf8)
+            bytes.append(0x1F)
+        }
+        let idStr = capture.id.uuidString
+        appendField(idStr)
+        appendField(capture.contentHash)
+        appendField(String(capture.ocrText.utf8.count))
+        appendField(String(capture.createdAt.timeIntervalSince1970))
+        appendField(capture.windowTitle ?? "")
+        appendField(capture.textOrigin?.rawValue ?? "")
+        appendField(capture.sourceBundleIdentifier ?? "")
+        appendField(capture.correctedText ?? "")
+        appendField(capture.isMemoryEvidenceArchive == true ? "1" : "0")
+        if let note = capture.manualMatter {
+            appendField(note.title); appendField(note.detail); appendField(note.status.rawValue); appendField(String(note.eventAt.timeIntervalSince1970))
+        }
+        if let directive = capture.memoryDirective {
+            appendField(directive.content); appendField(directive.key); appendField(directive.scope.rawValue); appendField(directive.scopeID ?? "")
+        }
+        if let understanding = capture.understanding {
+            appendField(String(understanding.processorVersion))
+            for fact in understanding.facts {
+                appendField(fact.id); appendField(fact.subject); appendField(fact.detail); appendField(fact.status.rawValue); appendField(fact.speaker.rawValue)
+            }
+        }
+        for message in capture.sourceMessages ?? [] {
+            appendField(message.speaker.rawValue); appendField(String(message.text.utf8.count))
+        }
+        let entry = CaptureStampEntry(idString: idStr, bytes: bytes)
+        captureStampCache.withLock { store in
+            if store.current.count >= 8_192 {
+                store.backup = store.current
+                store.current.removeAll(keepingCapacity: true)
+            }
+            store.current[gen] = entry
+        }
+        return entry
+    }
+
     /// Identity of the inputs `reconcile` reads. Hashes the short fields already stored on each capture
     /// (content hash, corrections, understanding facts, daily-review text) and does not re-encode screenshot OCR.
     public static func inputStamp(for state: RecallState) -> String {
         var hasher = SHA256()
-        func feed(_ text: String) { hasher.update(data: Data(text.utf8)); hasher.update(data: Data([0x1F])) }
+        let sep: [UInt8] = [0x1F]
+        func feed(_ text: String) {
+            var copy = text
+            copy.withUTF8 { buf in
+                hasher.update(bufferPointer: UnsafeRawBufferPointer(buf))
+            }
+            sep.withUnsafeBytes { hasher.update(bufferPointer: $0) }
+        }
         feed(String(organizationVersion))
         feed(state.memoryKnowledgeSettings.automaticOrganization ? "1" : "0")
         feed(state.privacy.excludedBundleIdentifiers.sorted().joined(separator: "\u{1}"))
-        for capture in state.captures.sorted(by: { $0.id.uuidString < $1.id.uuidString }) {
-            feed(capture.id.uuidString)
-            feed(capture.contentHash)
-            feed(String(capture.ocrText.utf8.count))
-            feed(String(capture.createdAt.timeIntervalSince1970))
-            feed(capture.windowTitle ?? "")
-            feed(capture.textOrigin?.rawValue ?? "")
-            feed(capture.sourceBundleIdentifier ?? "")
-            feed(capture.correctedText ?? "")
-            feed(capture.isMemoryEvidenceArchive == true ? "1" : "0")
-            if let note = capture.manualMatter { feed(note.title); feed(note.detail); feed(note.status.rawValue); feed(String(note.eventAt.timeIntervalSince1970)) }
-            if let directive = capture.memoryDirective { feed(directive.content); feed(directive.key); feed(directive.scope.rawValue); feed(directive.scopeID ?? "") }
-            if let understanding = capture.understanding {
-                feed(String(understanding.processorVersion))
-                for fact in understanding.facts { feed(fact.id); feed(fact.subject); feed(fact.detail); feed(fact.status.rawValue); feed(fact.speaker.rawValue) }
-            }
-            for message in capture.sourceMessages ?? [] { feed(message.speaker.rawValue); feed(String(message.text.utf8.count)) }
+        var entries: [CaptureStampEntry] = []
+        entries.reserveCapacity(state.captures.count)
+        for capture in state.captures {
+            entries.append(serializedStampEntry(for: capture))
+        }
+        entries.sort { $0.idString < $1.idString }
+        for entry in entries {
+            entry.bytes.withUnsafeBytes { hasher.update(bufferPointer: $0) }
         }
         for correction in state.matterCorrections.sorted(by: { $0.id.uuidString < $1.id.uuidString }) {
             feed(correction.id.uuidString); feed(correction.kind.rawValue); feed(correction.text)
@@ -769,14 +1110,17 @@ public struct MemoryKnowledgeEngine: Sendable {
                 feed(row.title); feed(row.detail); feed(row.topic ?? ""); feed(row.quotes.map(\.text).joined(separator: "\n"))
             }
         }
-        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+        return RecallHex.encode(hasher.finalize())
     }
 
     public func dependencies(in state: RecallState, claims: [MemoryClaim]) -> [MemoryDependency] {
         // Source → claim positions, so each output looks up its claims instead of scanning every claim.
         var claimsBySource: [UUID: [Int]] = [:]
         for (index, claim) in claims.enumerated() {
-            for source in Set(claim.sourceIDs) { claimsBySource[source, default: []].append(index) }
+            var seenSources = Set<UUID>()
+            for ev in claim.evidence where seenSources.insert(ev.captureID).inserted {
+                claimsBySource[ev.captureID, default: []].append(index)
+            }
         }
         func link(_ id: UUID, _ kind: String, _ sources: [UUID]) -> MemoryDependency {
             let positions = Set(sources.flatMap { claimsBySource[$0] ?? [] }).sorted()

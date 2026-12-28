@@ -49,10 +49,22 @@ extension RecallAppModel {
         // A question in progress goes first: this worker saves the whole archive after each page.
         guard captureUnderstandingTask == nil, !isThinking, !isGeneratingDailySummary, !isGeneratingWeeklyReview, topicReviewTask == nil,
               state.understandingSettings.enabled, state.understandingSettings.automatic == true else { return }
+        let now = Date.now
+        let hasReadyLocalJob = state.understandingJobs.contains { job in
+            if job.isReviewPreparation == true { return false }
+            if job.state == .queued { return true }
+            if job.state == .retrying, (job.retryAt ?? .distantPast) <= now { return true }
+            if job.state == .processing, now.timeIntervalSince(job.updatedAt) > 600 { return true }
+            return false
+        }
         captureUnderstandingTask = Task { [weak self] in
             guard let self else { return }
             defer { self.captureUnderstandingTask = nil }
             do {
+                let currentRev = await self.store.currentArchiveRevision()
+                if !hasReadyLocalJob, self.maintenanceCoordinator.lastIdleUnderstandingRevision == currentRev {
+                    return
+                }
                 _ = try await store.enqueueCaptureUnderstanding()
                 // Drain a small serial burst when new records arrive; keep backoff and
                 // yield to explicit reviews between pages, without waiting 30s per page.
@@ -64,6 +76,7 @@ extension RecallAppModel {
                         if latest.understandingJobs != self.state.understandingJobs {
                             self.state = latest
                         }
+                        self.maintenanceCoordinator.lastIdleUnderstandingRevision = await self.store.currentArchiveRevision()
                         return
                     }
                     let snapshot = await store.snapshot()

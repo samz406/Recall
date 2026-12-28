@@ -747,34 +747,55 @@ public struct WeeklyReviewEngine: Sendable {
         return sourceVersion(source, state: state)
     }
 
-    static func sourceVersion(_ source: CaptureRecord, state: RecallState) -> String {
-        return "memory2:" + MemoryKnowledgeEngine.version(of: SummaryFeedbackLearning.adjusted(source, in: state), corrections: state.matterCorrections)
+    static func sourceVersion(_ source: CaptureRecord, state: RecallState, matchingCorrections: [MatterCorrection]? = nil) -> String {
+        let adjusted = SummaryFeedbackLearning.adjusted(source, in: state)
+        if let matchingCorrections {
+            return "memory2:" + MemoryKnowledgeEngine.version(of: adjusted, matchingCorrections: matchingCorrections)
+        }
+        return "memory2:" + MemoryKnowledgeEngine.version(of: adjusted, corrections: state.matterCorrections)
     }
 
-    private static func legacySourceVersion(id: UUID, state: RecallState) -> String? {
-        guard let source = state.captures.first(where: { $0.id == id }) else { return nil }
+    private static func legacySourceVersion(id: UUID, state: RecallState, capturesByID: [UUID: CaptureRecord]? = nil) -> String? {
+        guard let source = capturesByID?[id] ?? state.captures.first(where: { $0.id == id }) else { return nil }
         let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys]; encoder.dateEncodingStrategy = .iso8601
         let data = (try? encoder.encode(source)) ?? Data()
         let corrections = (try? encoder.encode(state.matterCorrections.filter { $0.evidenceIDs.contains(id) })) ?? Data()
-        return SHA256.hash(data: data + corrections).map { String(format: "%02x", $0) }.joined()
+        return RecallHex.encode(SHA256.hash(data: data + corrections))
     }
 
     public static func sourcesUnchanged(_ report: WeeklyReport, in state: RecallState, knowledge: MemoryKnowledge? = nil) -> Bool {
+        sourcesUnchanged(report, in: state, knowledge: knowledge, capturesByID: nil, correctionsByCapture: nil, usabilityIndex: nil)
+    }
+
+    static func sourcesUnchanged(
+        _ report: WeeklyReport,
+        in state: RecallState,
+        knowledge: MemoryKnowledge?,
+        capturesByID: [UUID: CaptureRecord]?,
+        correctionsByCapture: [UUID: [MatterCorrection]]?,
+        usabilityIndex: MemoryKnowledgeEngine.SourceUsabilityIndex? = nil
+    ) -> Bool {
         if report.dailySynthesisVersion != nil, report.sourceVersions.values.allSatisfy({ $0.hasPrefix("memory2:") }) {
             let ids = report.sourceIDs
-            let sources = Dictionary(uniqueKeysWithValues: state.captures.filter { ids.contains($0.id) }.map { ($0.id, $0) })
+            let lookup = capturesByID ?? Dictionary(uniqueKeysWithValues: state.captures.filter { ids.contains($0.id) }.map { ($0.id, $0) })
             guard report.sourceVersions.allSatisfy({ id, version in
-                sources[id].map { sourceVersion($0, state: state) == version } == true
+                guard let source = lookup[id] else { return false }
+                return sourceVersion(source, state: state, matchingCorrections: correctionsByCapture?[id]) == version
             }) else { return false }
-            return MemoryKnowledgeEngine().dailyReviewSourcesUsable(ids, in: state, knowledge: knowledge)
+            return MemoryKnowledgeEngine().dailyReviewSourcesUsable(ids, in: state, knowledge: knowledge, capturesByID: capturesByID, usabilityIndex: usabilityIndex)
         }
         let groupingMatches: Bool = {
             guard let saved = report.topicGrouping else { return true }
             return relevantTopicGroups(saved, for: report) == relevantTopicGroups(state.topicGroups, for: report)
         }()
+        let lookup = capturesByID ?? Dictionary(state.captures.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         return groupingMatches && report.sourceVersions.allSatisfy { id, version in
-            version.hasPrefix("memory2:") ? sourceVersion(id: id, state: state) == version : legacySourceVersion(id: id, state: state) == version
-        } && (knowledge.map { MemoryKnowledgeEngine().sourcesUsable(report.sourceIDs, in: state, knowledge: $0) }
+            if version.hasPrefix("memory2:") {
+                guard let source = lookup[id] else { return false }
+                return sourceVersion(source, state: state, matchingCorrections: correctionsByCapture?[id]) == version
+            }
+            return legacySourceVersion(id: id, state: state, capturesByID: lookup) == version
+        } && (knowledge.map { MemoryKnowledgeEngine().sourcesUsable(report.sourceIDs, in: state, knowledge: $0, capturesByID: lookup, usabilityIndex: usabilityIndex) }
             ?? MemoryKnowledgeEngine().sourcesUsable(report.sourceIDs, in: state))
     }
 
@@ -801,14 +822,14 @@ public struct WeeklyReviewEngine: Sendable {
         DailySummaryContentFormatter.cleanDisplayText(text)
             .trimmingCharacters(in: .whitespacesAndNewlines)
     }
+    private static let personalSubjectRegexes: [(NSRegularExpression, String, ReviewCategory)] = [
+        (try! NSRegularExpression(pattern: #"^(?:我|今天我|本周我|今天|昨天)(?:读完|阅读了|学习了|练习了)(.{3,65}?)(?=[，。；！]|$)"#), "学习", .learning),
+        (try! NSRegularExpression(pattern: #"^(?:我|今天我|本周我|今天|昨天)(?:陪|参加了|去了|跑完了|记录了)(.{3,65}?)(?=[，。；！]|$)"#), "经历", .personal)
+    ]
     private func personalSubject(_ text: String) -> (String, ReviewCategory)? {
-        let patterns: [(String, String, ReviewCategory)] = [
-            (#"^(?:我|今天我|本周我|今天|昨天)(?:读完|阅读了|学习了|练习了)(.{3,65}?)(?=[，。；！]|$)"#, "学习", .learning),
-            (#"^(?:我|今天我|本周我|今天|昨天)(?:陪|参加了|去了|跑完了|记录了)(.{3,65}?)(?=[，。；！]|$)"#, "经历", .personal)
-        ]
-        for (pattern, prefix, category) in patterns {
-            guard let regex = try? NSRegularExpression(pattern: pattern),
-                  let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+        let nsRange = NSRange(text.startIndex..., in: text)
+        for (regex, prefix, category) in Self.personalSubjectRegexes {
+            guard let match = regex.firstMatch(in: text, range: nsRange),
                   let range = Range(match.range(at: 1), in: text) else { continue }
             return (prefix + " · " + text[range], category)
         }

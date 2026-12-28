@@ -204,7 +204,7 @@ public struct ExperienceHint: Identifiable, Sendable {
     /// Dismiss the historical result, not just its pairing with one current topic.
     public var id: String {
         let text = past.detail.split(whereSeparator: \.isWhitespace).joined(separator: " ")
-        return "experience:" + SHA256.hash(data: Data(text.utf8)).map { String(format: "%02x", $0) }.joined()
+        return "experience:" + RecallHex.sha256(utf8: text)
     }
     public var currentID: String
     public var past: MatterEvent
@@ -230,10 +230,11 @@ public struct MatterMemoryEngine: Sendable {
 
     /// Structured days contribute review matters. Days without a review keep observed evidence.
     /// A handwritten note is included on every day, and the same topic is not counted twice on one day.
-    func sourceFiles(in state: RecallState, calendar: Calendar = .current) -> [MatterFile] {
+    func sourceFiles(in state: RecallState, calendar: Calendar = .current, alreadyCorrected: Bool = false) -> [MatterFile] {
         let daily = DailyKnowledgeEngine()
         let structured = daily.structuredDays(in: state, calendar: calendar)
         let captures = Dictionary(uniqueKeysWithValues: state.captures.map { ($0.id, $0) })
+        let aliases = state.topicAliases
         func manual(_ event: MatterEvent) -> Bool {
             event.evidenceIDs.contains { id in captures[id]?.textOrigin == .userInput && captures[id]?.manualMatter != nil }
         }
@@ -247,7 +248,7 @@ public struct MatterMemoryEngine: Sendable {
             }
         }
         // 分桶用规范键（含别名映射）；主题 ID 优先取登记表里的稳定 ID。
-        func bucketKey(_ title: String) -> String { DailyKnowledgeEngine.canonicalKey(title, aliases: state.topicAliases) }
+        func bucketKey(_ title: String) -> String { DailyKnowledgeEngine.canonicalKey(title, aliases: aliases) }
         func fileID(_ key: String, title: String) -> String {
             state.topicRegistry.topic(forName: title).map { "topic:" + $0.id.uuidString } ?? "topic:" + key
         }
@@ -286,7 +287,7 @@ public struct MatterMemoryEngine: Sendable {
             if !bucket.events.isEmpty { buckets[key] = bucket }
         }
         for file in daily.matterFiles(in: state) { add(file, fromReview: true) }
-        for file in observedFiles(in: state, calendar: calendar) { add(file, fromReview: false) }
+        for file in observedFiles(in: state, calendar: calendar, alreadyCorrected: alreadyCorrected) { add(file, fromReview: false) }
         return buckets.map { key, value in
             let ordered = value.events.sorted {
                 if $0.date != $1.date { return $0.date < $1.date }
@@ -297,11 +298,11 @@ public struct MatterMemoryEngine: Sendable {
         }.sorted { $0.latest.date == $1.latest.date ? $0.id < $1.id : $0.latest.date > $1.latest.date }
     }
 
-    func sourceReferences(in state: RecallState, calendar: Calendar = .current) -> [MatterFile] {
+    func sourceReferences(in state: RecallState, calendar: Calendar = .current, alreadyCorrected: Bool = false) -> [MatterFile] {
         let daily = DailyKnowledgeEngine()
         let structured = daily.structuredDays(in: state, calendar: calendar)
         let fromReview = daily.referenceFiles(in: state)
-        let legacy = MemoryReferenceEngine().files(in: state, excluding: Set(fromReview.flatMap(\.evidenceIDs)))
+        let legacy = MemoryReferenceEngine().files(in: state, excluding: Set(fromReview.flatMap(\.evidenceIDs)), alreadyCorrected: alreadyCorrected)
         let older = legacy.compactMap { file -> MatterFile? in
             let events = file.events.filter { !structured.contains(calendar.startOfDay(for: $0.date)) }
             guard !events.isEmpty else { return nil }
@@ -310,8 +311,16 @@ public struct MatterMemoryEngine: Sendable {
         return fromReview + older
     }
 
-    func observedFiles(in state: RecallState, calendar: Calendar = .current) -> [MatterFile] {
-        let safe = state.correctedForAnalysis()
+    private struct ObservedEventDedupKey: Hashable {
+        let status: WorkEpisodeStatus
+        let resultStatus: WorkEpisodeStatus?
+        let detailKey: String
+        let nextActionKey: String
+        let eventAt: Date?
+    }
+
+    func observedFiles(in state: RecallState, calendar: Calendar = .current, alreadyCorrected: Bool = false) -> [MatterFile] {
+        let safe = alreadyCorrected ? state : state.correctedForAnalysis()
         let captured = Dictionary(uniqueKeysWithValues: state.captures.map { ($0.id, $0) })
         var correctionsByCapture: [UUID: [MatterCorrection]] = [:]
         for correction in state.matterCorrections where !correction.isTopicCompletion {
@@ -326,6 +335,7 @@ public struct MatterMemoryEngine: Sendable {
             }
         }
         var groups: [String: [MatterEvent]] = [:]
+        var precomputedKeys: [UUID: (detailKey: String, nextActionKey: String)] = [:]
         var names: [String: String] = [:]
         var seen: Set<String> = []
         // Manual updates use the user's explicit subject and status, not action-word guesses.
@@ -374,17 +384,24 @@ public struct MatterMemoryEngine: Sendable {
                 }
                 for entry in MatterEvidence.entries(in: record,
                     proposedTitle: separated?.text ?? proposed, userNamed: separated != nil) {
-                    let key = (separated == nil ? "topic:" : "user:") + MatterEvidence.key(entry.title)
+                    let tKey = entry.titleKey.isEmpty ? MatterEvidence.key(entry.title) : entry.titleKey
+                    let key = (separated == nil ? "topic:" : "user:") + tKey
                     guard seen.insert(key + ":" + id.uuidString + ":" + String(entry.ordinal)).inserted else { continue }
                     let eventDate = corrections.last(where: { $0.kind == .eventDate })?.eventAt
                     let recordedAt = captured[id]?.createdAt ?? record.createdAt
                     let completed = corrections.contains { $0.kind == .completed }
-                    var event = MatterEvent(id: MatterEvidence.eventID(source: id, topic: key, ordinal: entry.ordinal), title: entry.title,
-                        detail: completed ? "用户已标记完成：\(entry.title)" : entry.detail,
+                    let evID = entry.defaultEventID ?? MatterEvidence.eventID(source: id, topic: key, ordinal: entry.ordinal)
+                    let detailText = completed ? "用户已标记完成：\(entry.title)" : entry.detail
+                    let nextText = completed ? nil : entry.nextAction
+                    var event = MatterEvent(id: evID, title: entry.title,
+                        detail: detailText,
                         recordedAt: recordedAt, eventAt: eventDate,
                         status: completed ? .completed : entry.status, evidenceIDs: [id],
-                        nextAction: completed ? nil : entry.nextAction)
+                        nextAction: nextText)
                     event.sequence = entry.ordinal; event.resultStatus = entry.resultStatus
+                    if !completed && !entry.detailKey.isEmpty {
+                        precomputedKeys[evID] = (entry.detailKey, entry.nextActionKey)
+                    }
                     groups[key, default: []].append(event)
                     names[key] = entry.title
                 }
@@ -396,19 +413,29 @@ public struct MatterMemoryEngine: Sendable {
                 return $0.sequence == $1.sequence ? $0.id.uuidString < $1.id.uuidString : $0.sequence < $1.sequence
             }
             var changes: [MatterEvent] = []
+            var changeIndexByKey: [ObservedEventDedupKey: Int] = [:]
             for event in ordered {
                 // Repeated screenshots add sources, not progress. Preserve the first occurrence
                 // so rereading an old result doesn't manufacture a change in this week's review.
-                if !event.evidenceIDs.contains(where: { captured[$0]?.manualMatter != nil }),
-                   let index = changes.firstIndex(where: {
-                       $0.status == event.status && $0.resultStatus == event.resultStatus
-                           && MatterEvidence.key($0.detail) == MatterEvidence.key(event.detail)
-                           && MatterEvidence.key($0.nextAction ?? "") == MatterEvidence.key(event.nextAction ?? "")
-                           && $0.eventAt == event.eventAt
-                   }) {
-                    changes[index].evidenceIDs = Array(Set(changes[index].evidenceIDs + event.evidenceIDs))
-                        .sorted { $0.uuidString < $1.uuidString }
-                } else { changes.append(event) }
+                if !event.evidenceIDs.contains(where: { captured[$0]?.manualMatter != nil }) {
+                    let cachedKeys = precomputedKeys[event.id]
+                    let dedupKey = ObservedEventDedupKey(
+                        status: event.status,
+                        resultStatus: event.resultStatus,
+                        detailKey: cachedKeys?.detailKey ?? MatterEvidence.key(event.detail),
+                        nextActionKey: cachedKeys?.nextActionKey ?? MatterEvidence.key(event.nextAction ?? ""),
+                        eventAt: event.eventAt
+                    )
+                    if let index = changeIndexByKey[dedupKey] {
+                        changes[index].evidenceIDs = Array(Set(changes[index].evidenceIDs + event.evidenceIDs))
+                            .sorted { $0.uuidString < $1.uuidString }
+                        continue
+                    }
+                    changeIndexByKey[dedupKey] = changes.count
+                    changes.append(event)
+                } else {
+                    changes.append(event)
+                }
             }
             return MatterFile(id: key, title: names[key] ?? key, events: changes)
         }.sorted { $0.latest.date == $1.latest.date ? $0.id < $1.id : $0.latest.date > $1.latest.date }
@@ -484,42 +511,58 @@ public extension RecallState {
     func correctedForAnalysis() -> RecallState {
         var result = self
         let sourceCorrections = matterCorrections.filter { !$0.isTopicCompletion }
+        let correctionsByCapture = MemoryKnowledgeEngine.groupCorrectionsByCaptureID(sourceCorrections)
         let invalid = Set(matterCorrections.filter { $0.kind == .notMine || $0.kind == .inaccurate }.flatMap(\.evidenceIDs))
-        let usable = Set(captures.filter { !privacy.excludedBundleIdentifiers.contains($0.sourceBundleIdentifier ?? "") }.map(\.id)).subtracting(invalid)
-        result.captures = captures.map { applyingAnalysisEdits($0, usable: usable) }
-        let touched = Set(sourceCorrections.flatMap(\.evidenceIDs))
+        let excluded = privacy.excludedBundleIdentifiers
+        var usable = Set<UUID>()
+        usable.reserveCapacity(captures.count)
+        for capture in captures where !invalid.contains(capture.id) && !excluded.contains(capture.sourceBundleIdentifier ?? "") {
+            usable.insert(capture.id)
+        }
+        var projectedCaptures: [CaptureRecord] = []
+        projectedCaptures.reserveCapacity(captures.count)
+        for capture in captures where !invalid.contains(capture.id) {
+            projectedCaptures.append(applyingAnalysisEdits(capture, usable: usable, matchingCorrections: correctionsByCapture[capture.id] ?? []))
+        }
+        result.captures = projectedCaptures
+        let touched = Set(correctionsByCapture.keys)
         if !matterCorrections.isEmpty {
             let cutoff = matterCorrections.map(\.createdAt).max() ?? .distantPast
             result.messages.removeAll { $0.createdAt <= cutoff }
             let removedCount = messages.count - result.messages.count
             result.conversationSummaryCoveredMessageCount = max(0, (conversationSummaryCoveredMessageCount ?? 0) - removedCount)
         }
-        result.captures.removeAll { invalid.contains($0.id) }
-        result.episodes.removeAll { !Set($0.evidenceIDs).isDisjoint(with: invalid) }
-        result.projects.removeAll { !Set($0.evidenceIDs).isDisjoint(with: touched) }
-        result.userMemories.removeAll { !Set($0.evidenceIDs).isDisjoint(with: touched) }
-        result.insights.removeAll { !Set($0.evidenceIDs).isDisjoint(with: touched) }
-        result.dailySummaries.removeAll { summary in
-            sourceCorrections.contains { correction in
-                correction.createdAt >= summary.createdAt && !Set(summary.sourceCaptureIDs).isDisjoint(with: correction.evidenceIDs)
-            }
+        if !invalid.isEmpty {
+            result.episodes.removeAll { $0.evidenceIDs.contains(where: invalid.contains) }
         }
-        for i in result.episodes.indices {
-            let corrections = sourceCorrections.filter { !Set($0.evidenceIDs).isDisjoint(with: result.episodes[i].evidenceIDs) }
-            if let eventDate = corrections.last(where: { $0.kind == .eventDate })?.eventAt {
-                result.episodes[i].startedAt = eventDate
-                result.episodes[i].endedAt = eventDate
-                result.episodes[i].day = Calendar.current.startOfDay(for: eventDate)
+        if !touched.isEmpty {
+            result.projects.removeAll { $0.evidenceIDs.contains(where: touched.contains) }
+            result.userMemories.removeAll { $0.evidenceIDs.contains(where: touched.contains) }
+            result.insights.removeAll { $0.evidenceIDs.contains(where: touched.contains) }
+            result.dailySummaries.removeAll { summary in
+                summary.sourceCaptureIDs.contains { cid in
+                    (correctionsByCapture[cid] ?? []).contains { $0.createdAt >= summary.createdAt }
+                }
             }
-            if let separated = corrections.last(where: { $0.kind == .separate }), !separated.text.isEmpty {
-                result.episodes[i].projectKey = "user:" + separated.text.lowercased().filter { $0.isLetter || $0.isNumber }
-                result.episodes[i].projectName = separated.text
-                result.episodes[i].title = separated.text
-            }
-            if corrections.contains(where: { $0.kind == .completed }) {
-                result.episodes[i].status = .completed
-                result.episodes[i].nextAction = nil
-                result.episodes[i].outcome = "用户已标记完成：" + result.episodes[i].projectName
+            for i in result.episodes.indices {
+                guard result.episodes[i].evidenceIDs.contains(where: touched.contains) else { continue }
+                let evSet = Set(result.episodes[i].evidenceIDs)
+                let corrections = sourceCorrections.filter { $0.evidenceIDs.contains(where: evSet.contains) }
+                if let eventDate = corrections.last(where: { $0.kind == .eventDate })?.eventAt {
+                    result.episodes[i].startedAt = eventDate
+                    result.episodes[i].endedAt = eventDate
+                    result.episodes[i].day = Calendar.current.startOfDay(for: eventDate)
+                }
+                if let separated = corrections.last(where: { $0.kind == .separate }), !separated.text.isEmpty {
+                    result.episodes[i].projectKey = "user:" + separated.text.lowercased().filter { $0.isLetter || $0.isNumber }
+                    result.episodes[i].projectName = separated.text
+                    result.episodes[i].title = separated.text
+                }
+                if corrections.contains(where: { $0.kind == .completed }) {
+                    result.episodes[i].status = .completed
+                    result.episodes[i].nextAction = nil
+                    result.episodes[i].outcome = "用户已标记完成：" + result.episodes[i].projectName
+                }
             }
         }
         return result
@@ -528,18 +571,26 @@ public extension RecallState {
     /// The same per-record overlay `correctedForAnalysis` applies, for the few captures a question actually used.
     func analysisCaptures(for ids: Set<UUID>) -> [UUID: CaptureRecord] {
         guard !ids.isEmpty else { return [:] }
+        let sourceCorrections = matterCorrections.filter { !$0.isTopicCompletion }
+        let correctionsByCapture = MemoryKnowledgeEngine.groupCorrectionsByCaptureID(sourceCorrections)
         let invalid = Set(matterCorrections.filter { $0.kind == .notMine || $0.kind == .inaccurate }.flatMap(\.evidenceIDs))
-        let usable = Set(captures.filter { !privacy.excludedBundleIdentifiers.contains($0.sourceBundleIdentifier ?? "") }.map(\.id)).subtracting(invalid)
+        let excluded = privacy.excludedBundleIdentifiers
+        var usable = Set<UUID>()
+        usable.reserveCapacity(captures.count)
+        for capture in captures where !invalid.contains(capture.id) && !excluded.contains(capture.sourceBundleIdentifier ?? "") {
+            usable.insert(capture.id)
+        }
         var prepared: [UUID: CaptureRecord] = [:]
+        prepared.reserveCapacity(ids.count)
         for capture in captures where ids.contains(capture.id) && !invalid.contains(capture.id) {
-            prepared[capture.id] = applyingAnalysisEdits(capture, usable: usable)
+            prepared[capture.id] = applyingAnalysisEdits(capture, usable: usable, matchingCorrections: correctionsByCapture[capture.id] ?? [])
         }
         return prepared
     }
 
-    private func applyingAnalysisEdits(_ capture: CaptureRecord, usable: Set<UUID>) -> CaptureRecord {
+    private func applyingAnalysisEdits(_ capture: CaptureRecord, usable: Set<UUID>, matchingCorrections corrections: [MatterCorrection]) -> CaptureRecord {
         var result = SummaryFeedbackLearning.adjusted(capture, in: self).scopingUnderstanding(to: usable)
-        let corrections = matterCorrections.filter { !$0.isTopicCompletion && $0.evidenceIDs.contains(capture.id) }
+        guard !corrections.isEmpty else { return result }
         if let eventDate = corrections.last(where: { $0.kind == .eventDate })?.eventAt {
             result.createdAt = eventDate
         }

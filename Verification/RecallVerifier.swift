@@ -8,6 +8,10 @@ struct RecallVerifier {
         UserDefaults.standard.set("zh-Hans", forKey: RecallLocalization.languageKey)
 
         do {
+            if CommandLine.arguments.suffix(2).elementsEqual(["--only", "runtime-efficiency"]) {
+                try await RuntimeEfficiencyVerification.run()
+                return
+            }
             if CommandLine.arguments.suffix(2).elementsEqual(["--only", "ask"]) {
                 try await ChatFeedbackLearningVerification.run()
                 try await AskAgentVerification.run()
@@ -88,6 +92,7 @@ struct RecallVerifier {
             try await ReviewFlowVerification.run()
             try await RecordCoverageVerification.run()
             try await ReviewPerformanceVerification.run()
+            try await RuntimeEfficiencyVerification.run()
             try await ProductExperienceVerification.run()
             try verifyMatterFilesAndReview()
             try verifyMatterEvidenceQuality()

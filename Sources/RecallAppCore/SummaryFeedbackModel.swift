@@ -20,7 +20,8 @@ extension RecallAppModel {
                 self?.startSummaryFeedbackWorker()
             }
         }
-        guard summaryFeedbackTask == nil, !isThinking else { return }
+        guard summaryFeedbackTask == nil, !isThinking,
+              state.summaryFeedback.contains(where: { [.queued, .processing, .retrying].contains($0.state) }) else { return }
         summaryFeedbackTask = Task { [weak self] in
             guard let self else { return }
             defer { self.summaryFeedbackTask = nil }

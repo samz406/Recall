@@ -43,6 +43,15 @@ public final class SQLiteIntelligenceIndex: @unchecked Sendable {
     private var termDigests: [String: String] = [:]
     /// Digest of each concept's descriptor + sources already embedded into `concept_vectors`.
     private var conceptVectorDigests: [String: String] = [:]
+    private var lastSyncedCaptures: [CaptureRecord]?
+    private var lastSyncedEpisodes: [WorkEpisode]?
+    private var lastSyncedProjects: [ProjectState]?
+    private var lastSyncedUserMemories: [UserMemory]?
+    private var lastSyncedInsights: [PersonalInsight]?
+    private var lastSyncedInsightFeedback: [InsightFeedback]?
+    private var lastSyncedLearnedRoutines: [LearnedRoutine]?
+    private var lastSyncedConcepts: [ConceptNode]?
+    private var lastSyncedCognitionEnabled: Bool?
 
     public init(databaseURL: URL) throws {
         encoder = JSONEncoder()
@@ -62,6 +71,9 @@ public final class SQLiteIntelligenceIndex: @unchecked Sendable {
             try execute("PRAGMA secure_delete=ON;")
             // Cap WAL so reads stay in cache and deleted text does not linger.
             try execute("PRAGMA journal_size_limit=33554432;")
+            try execute("PRAGMA cache_size=-8192;")
+            try execute("PRAGMA mmap_size=0;")
+            try execute("PRAGMA temp_store=MEMORY;")
             try? execute("PRAGMA wal_checkpoint(TRUNCATE);")
             try execute("PRAGMA foreign_keys=ON;")
             try createSchema()
@@ -167,168 +179,215 @@ public final class SQLiteIntelligenceIndex: @unchecked Sendable {
                 indexedRows = [:]
                 needsLegacyDigestMigration = false
                 didDeleteContent = true
+                lastSyncedCaptures = nil
+                lastSyncedEpisodes = nil
+                lastSyncedProjects = nil
+                lastSyncedUserMemories = nil
+                lastSyncedInsights = nil
+                lastSyncedInsightFeedback = nil
+                lastSyncedLearnedRoutines = nil
+                lastSyncedConcepts = nil
+                lastSyncedCognitionEnabled = nil
             }
 
-            let captureIDs = Set(state.captures.map { $0.id.uuidString })
-            let removedTermIDs = Set(termDigests.keys).subtracting(captureIDs)
-            if !removedTermIDs.isEmpty {
-                try ensureTransaction()
-                for id in removedTermIDs {
-                    try insert("DELETE FROM capture_terms WHERE capture_id = ?;", [.text(id)])
-                    try insert("DELETE FROM capture_term_state WHERE capture_id = ?;", [.text(id)])
-                    termDigests.removeValue(forKey: id)
-                    metrics.deletedRows += 1
-                    didDeleteContent = true
-                }
-            }
-
-            try removeMissing("captures_fts", column: "capture_id", ids: captureIDs)
-            try removeMissing("episodes", column: "id", ids: Set(state.episodes.map { $0.id.uuidString }))
-            try removeMissing("project_states", column: "project_key", ids: Set(state.projects.map(\.projectKey)))
-            try removeMissing("user_memories", column: "id", ids: Set(state.userMemories.map { $0.id.uuidString }))
-            try removeMissing("insights", column: "id", ids: Set(state.insights.map { $0.id.uuidString }))
-            try removeMissing("insight_feedback", column: "id", ids: Set(state.insightFeedback.map { $0.id.uuidString }))
-            try removeMissing("learned_routines", column: "id", ids: Set(state.learnedRoutines.map { $0.id.uuidString }))
-
-            for capture in state.captures {
-                try Task.checkCancellation()
-                let id = capture.id.uuidString
-                if try changed("captures_fts", column: "capture_id", id: id, digest: captureDigest(capture)) {
-                    try insert(
-                        "INSERT INTO captures_fts(capture_id, content, app_name, window_title, tags) VALUES (?, ?, ?, ?, ?);",
-                        [.text(id), .text(capture.searchableText), .text(capture.sourceAppName ?? ""), .text(capture.windowTitle ?? ""), .text(capture.tags.joined(separator: " "))]
-                    )
-                    metrics.insertedRows += 1
-                    if try writeTerms(for: capture, ensureTransaction: ensureTransaction) {
-                        metrics.insertedRows += 1
-                    }
-                } else if termDigests[id] == nil {
-                    if try writeTerms(for: capture, ensureTransaction: ensureTransaction) {
-                        metrics.insertedRows += 1
-                    }
-                }
-            }
-            for episode in state.episodes {
-                try Task.checkCancellation()
-                let encoded = json(episode)
-                guard try changed("episodes", column: "id", id: episode.id.uuidString, digest: CaptureUnderstandingEngine.digest(encoded)) else { continue }
-                try insert("DELETE FROM episodes_fts WHERE episode_id = ?;", [.text(episode.id.uuidString)])
-                try insert(
-                    "INSERT INTO episodes(id, day, started_at, ended_at, project_key, project_name, title, intent, action, outcome, next_action, status, importance, confidence, evidence_ids) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);",
-                    [
-                        .text(episode.id.uuidString), .double(episode.day.timeIntervalSince1970), .double(episode.startedAt.timeIntervalSince1970),
-                        .double(episode.endedAt.timeIntervalSince1970), .text(episode.projectKey), .text(episode.projectName), .text(episode.title),
-                        .text(episode.intent), .text(episode.action), .text(episode.outcome ?? ""), .text(episode.nextAction ?? ""),
-                        .text(episode.status.rawValue), .double(episode.importance), .double(episode.confidence), .text(json(episode.evidenceIDs))
-                    ]
-                )
-                try insert(
-                    "INSERT INTO episodes_fts(episode_id, project_name, title, content) VALUES (?, ?, ?, ?);",
-                    [.text(episode.id.uuidString), .text(episode.projectName), .text(episode.title), .text([episode.intent, episode.action, episode.outcome ?? "", episode.nextAction ?? ""].joined(separator: " "))]
-                )
-                metrics.insertedRows += 1
-            }
-            for project in state.projects {
-                let encoded = json(project)
-                guard try changed("project_states", column: "project_key", id: project.projectKey, digest: CaptureUnderstandingEngine.digest(encoded)) else { continue }
-                try insert(
-                    "INSERT INTO project_states(project_key, payload, updated_at) VALUES (?, ?, ?);",
-                    [.text(project.projectKey), .text(encoded), .double(project.updatedAt.timeIntervalSince1970)]
-                )
-                metrics.insertedRows += 1
-            }
-            for memory in state.userMemories {
-                let encoded = json(memory)
-                guard try changed("user_memories", column: "id", id: memory.id.uuidString, digest: CaptureUnderstandingEngine.digest(encoded)) else { continue }
-                try insert(
-                    "INSERT INTO user_memories(id, memory_key, kind, status, content, confidence, payload, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?);",
-                    [.text(memory.id.uuidString), .text(memory.key), .text(memory.kind.rawValue), .text(memory.status.rawValue), .text(memory.content), .double(memory.confidence), .text(encoded), .double(memory.updatedAt.timeIntervalSince1970)]
-                )
-                metrics.insertedRows += 1
-            }
-            for insight in state.insights {
-                let encoded = json(insight)
-                guard try changed("insights", column: "id", id: insight.id.uuidString, digest: CaptureUnderstandingEngine.digest(encoded)) else { continue }
-                try insert(
-                    "INSERT INTO insights(id, day, kind, title, detail, confidence, score, payload) VALUES (?, ?, ?, ?, ?, ?, ?, ?);",
-                    [.text(insight.id.uuidString), .double(insight.day.timeIntervalSince1970), .text(insight.kind.rawValue), .text(insight.title), .text(insight.detail), .double(insight.confidence), .double(insight.interventionScore), .text(encoded)]
-                )
-                metrics.insertedRows += 1
-            }
-            for item in state.insightFeedback {
-                let encoded = json(item)
-                guard try changed("insight_feedback", column: "id", id: item.id.uuidString, digest: CaptureUnderstandingEngine.digest(encoded)) else { continue }
-                try insert(
-                    "INSERT INTO insight_feedback(id, insight_id, kind, rating, created_at) VALUES (?, ?, ?, ?, ?);",
-                    [.text(item.id.uuidString), .text(item.insightID.uuidString), .text(item.insightKind.rawValue), .text(item.rating.rawValue), .double(item.createdAt.timeIntervalSince1970)]
-                )
-                metrics.insertedRows += 1
-            }
-            for routine in state.learnedRoutines {
-                let encoded = json(routine)
-                guard try changed("learned_routines", column: "id", id: routine.id.uuidString, digest: CaptureUnderstandingEngine.digest(encoded)) else { continue }
-                try insert(
-                    "INSERT INTO learned_routines(id, routine_key, status, title, payload, updated_at) VALUES (?, ?, ?, ?, ?, ?);",
-                    [.text(routine.id.uuidString), .text(routine.key), .text(routine.status.rawValue), .text(routine.title), .text(encoded), .double(routine.updatedAt.timeIntervalSince1970)]
-                )
-                metrics.insertedRows += 1
-            }
-            if !state.cognition.settings.enabled || state.cognition.concepts.isEmpty {
-                if !conceptVectorDigests.isEmpty || !(indexedRows["concept_vectors"] ?? [:]).isEmpty {
+            let capturesUnchanged = !effectiveForce && lastSyncedCaptures == state.captures
+            if !capturesUnchanged {
+                let captureIDs = Set(state.captures.map { $0.id.uuidString })
+                let removedTermIDs = Set(termDigests.keys).subtracting(captureIDs)
+                if !removedTermIDs.isEmpty {
                     try ensureTransaction()
-                    try executeUnlocked("DELETE FROM concept_vectors;")
-                    try executeUnlocked("DELETE FROM concept_vector_state;")
-                    metrics.deletedRows += max(conceptVectorDigests.count, 1)
-                    indexedRows["concept_vectors"] = [:]
-                    conceptVectorDigests = [:]
-                    didDeleteContent = true
-                }
-            } else {
-                let liveConceptIDs = Set(state.cognition.concepts.map(\.id))
-                let removedConceptIDs = Set(conceptVectorDigests.keys).subtracting(liveConceptIDs)
-                if !removedConceptIDs.isEmpty {
-                    try ensureTransaction()
-                    for removedID in removedConceptIDs {
-                        try insert("DELETE FROM concept_vectors WHERE concept_id = ?;", [.text(removedID)])
-                        try insert("DELETE FROM concept_vector_state WHERE concept_id = ?;", [.text(removedID)])
-                        conceptVectorDigests.removeValue(forKey: removedID)
-                        indexedRows["concept_vectors"]?.removeValue(forKey: removedID)
+                    for id in removedTermIDs {
+                        try insert("DELETE FROM capture_terms WHERE capture_id = ?;", [.text(id)])
+                        try insert("DELETE FROM capture_term_state WHERE capture_id = ?;", [.text(id)])
+                        termDigests.removeValue(forKey: id)
                         metrics.deletedRows += 1
                         didDeleteContent = true
                     }
                 }
-                var changedConcepts: [(concept: ConceptNode, digest: String)] = []
-                for concept in state.cognition.concepts {
-                    let digest = ConceptEmbeddingEngine.vectorDigest(for: concept)
-                    if conceptVectorDigests[concept.id] != digest {
-                        changedConcepts.append((concept, digest))
+                try removeMissing("captures_fts", column: "capture_id", ids: captureIDs)
+
+                let candidateCaptures: [CaptureRecord]
+                if !effectiveForce,
+                   let prev = lastSyncedCaptures,
+                   prev.count == state.captures.count,
+                   zip(prev, state.captures).allSatisfy({ $0.id == $1.id }) {
+                    candidateCaptures = zip(prev, state.captures).compactMap { old, cur in
+                        (old == cur && termDigests[cur.id.uuidString] != nil) ? nil : cur
+                    }
+                } else {
+                    candidateCaptures = state.captures
+                }
+
+                for capture in candidateCaptures {
+                    try Task.checkCancellation()
+                    let id = capture.id.uuidString
+                    if try changed("captures_fts", column: "capture_id", id: id, digest: captureDigest(capture)) {
+                        try insert(
+                            "INSERT INTO captures_fts(capture_id, content, app_name, window_title, tags) VALUES (?, ?, ?, ?, ?);",
+                            [.text(id), .text(capture.searchableText), .text(capture.sourceAppName ?? ""), .text(capture.windowTitle ?? ""), .text(capture.tags.joined(separator: " "))]
+                        )
+                        metrics.insertedRows += 1
+                        if try writeTerms(for: capture, ensureTransaction: ensureTransaction) {
+                            metrics.insertedRows += 1
+                        }
+                    } else if termDigests[id] == nil {
+                        if try writeTerms(for: capture, ensureTransaction: ensureTransaction) {
+                            metrics.insertedRows += 1
+                        }
                     }
                 }
-                if !changedConcepts.isEmpty {
-                    try ensureTransaction()
-                    let built = ConceptEmbeddingEngine.shared.buildRawVectors(for: changedConcepts.map(\.concept))
-                    let byID = Dictionary(uniqueKeysWithValues: built.map { ($0.conceptID, $0) })
-                    for (concept, digest) in changedConcepts {
-                        guard let record = byID[concept.id] else { continue }
-                        let blob = record.vector.withUnsafeBufferPointer { Data(buffer: $0) }
-                        try insert(
-                            "INSERT OR REPLACE INTO concept_vectors(concept_id, source_ids, provider, dimension, vector_blob, updated_at) VALUES (?, ?, ?, ?, ?, ?);",
-                            [
-                                .text(concept.id),
-                                .text(json(record.sourceIDs)),
-                                .text(record.provider),
-                                .int(Int64(record.vector.count)),
-                                .blob(blob),
-                                .double(record.updatedAt.timeIntervalSince1970)
-                            ]
-                        )
-                        try insert(
-                            "INSERT OR REPLACE INTO concept_vector_state(concept_id, digest) VALUES (?, ?);",
-                            [.text(concept.id), .text(digest)]
-                        )
-                        conceptVectorDigests[concept.id] = digest
-                        indexedRows["concept_vectors", default: [:]][concept.id] = digest
-                        metrics.insertedRows += 1
+            }
+
+            if effectiveForce || lastSyncedEpisodes != state.episodes {
+                try removeMissing("episodes", column: "id", ids: Set(state.episodes.map { $0.id.uuidString }))
+                for episode in state.episodes {
+                    try Task.checkCancellation()
+                    let encoded = json(episode)
+                    guard try changed("episodes", column: "id", id: episode.id.uuidString, digest: CaptureUnderstandingEngine.digest(encoded)) else { continue }
+                    try insert("DELETE FROM episodes_fts WHERE episode_id = ?;", [.text(episode.id.uuidString)])
+                    try insert(
+                        "INSERT INTO episodes(id, day, started_at, ended_at, project_key, project_name, title, intent, action, outcome, next_action, status, importance, confidence, evidence_ids) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);",
+                        [
+                            .text(episode.id.uuidString), .double(episode.day.timeIntervalSince1970), .double(episode.startedAt.timeIntervalSince1970),
+                            .double(episode.endedAt.timeIntervalSince1970), .text(episode.projectKey), .text(episode.projectName), .text(episode.title),
+                            .text(episode.intent), .text(episode.action), .text(episode.outcome ?? ""), .text(episode.nextAction ?? ""),
+                            .text(episode.status.rawValue), .double(episode.importance), .double(episode.confidence), .text(json(episode.evidenceIDs))
+                        ]
+                    )
+                    try insert(
+                        "INSERT INTO episodes_fts(episode_id, project_name, title, content) VALUES (?, ?, ?, ?);",
+                        [.text(episode.id.uuidString), .text(episode.projectName), .text(episode.title), .text([episode.intent, episode.action, episode.outcome ?? "", episode.nextAction ?? ""].joined(separator: " "))]
+                    )
+                    metrics.insertedRows += 1
+                }
+            }
+
+            if effectiveForce || lastSyncedProjects != state.projects {
+                try removeMissing("project_states", column: "project_key", ids: Set(state.projects.map(\.projectKey)))
+                for project in state.projects {
+                    let encoded = json(project)
+                    guard try changed("project_states", column: "project_key", id: project.projectKey, digest: CaptureUnderstandingEngine.digest(encoded)) else { continue }
+                    try insert(
+                        "INSERT INTO project_states(project_key, payload, updated_at) VALUES (?, ?, ?);",
+                        [.text(project.projectKey), .text(encoded), .double(project.updatedAt.timeIntervalSince1970)]
+                    )
+                    metrics.insertedRows += 1
+                }
+            }
+
+            if effectiveForce || lastSyncedUserMemories != state.userMemories {
+                try removeMissing("user_memories", column: "id", ids: Set(state.userMemories.map { $0.id.uuidString }))
+                for memory in state.userMemories {
+                    let encoded = json(memory)
+                    guard try changed("user_memories", column: "id", id: memory.id.uuidString, digest: CaptureUnderstandingEngine.digest(encoded)) else { continue }
+                    try insert(
+                        "INSERT INTO user_memories(id, memory_key, kind, status, content, confidence, payload, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?);",
+                        [.text(memory.id.uuidString), .text(memory.key), .text(memory.kind.rawValue), .text(memory.status.rawValue), .text(memory.content), .double(memory.confidence), .text(encoded), .double(memory.updatedAt.timeIntervalSince1970)]
+                    )
+                    metrics.insertedRows += 1
+                }
+            }
+
+            if effectiveForce || lastSyncedInsights != state.insights {
+                try removeMissing("insights", column: "id", ids: Set(state.insights.map { $0.id.uuidString }))
+                for insight in state.insights {
+                    let encoded = json(insight)
+                    guard try changed("insights", column: "id", id: insight.id.uuidString, digest: CaptureUnderstandingEngine.digest(encoded)) else { continue }
+                    try insert(
+                        "INSERT INTO insights(id, day, kind, title, detail, confidence, score, payload) VALUES (?, ?, ?, ?, ?, ?, ?, ?);",
+                        [.text(insight.id.uuidString), .double(insight.day.timeIntervalSince1970), .text(insight.kind.rawValue), .text(insight.title), .text(insight.detail), .double(insight.confidence), .double(insight.interventionScore), .text(encoded)]
+                    )
+                    metrics.insertedRows += 1
+                }
+            }
+
+            if effectiveForce || lastSyncedInsightFeedback != state.insightFeedback {
+                try removeMissing("insight_feedback", column: "id", ids: Set(state.insightFeedback.map { $0.id.uuidString }))
+                for item in state.insightFeedback {
+                    let encoded = json(item)
+                    guard try changed("insight_feedback", column: "id", id: item.id.uuidString, digest: CaptureUnderstandingEngine.digest(encoded)) else { continue }
+                    try insert(
+                        "INSERT INTO insight_feedback(id, insight_id, kind, rating, created_at) VALUES (?, ?, ?, ?, ?);",
+                        [.text(item.id.uuidString), .text(item.insightID.uuidString), .text(item.insightKind.rawValue), .text(item.rating.rawValue), .double(item.createdAt.timeIntervalSince1970)]
+                    )
+                    metrics.insertedRows += 1
+                }
+            }
+
+            if effectiveForce || lastSyncedLearnedRoutines != state.learnedRoutines {
+                try removeMissing("learned_routines", column: "id", ids: Set(state.learnedRoutines.map { $0.id.uuidString }))
+                for routine in state.learnedRoutines {
+                    let encoded = json(routine)
+                    guard try changed("learned_routines", column: "id", id: routine.id.uuidString, digest: CaptureUnderstandingEngine.digest(encoded)) else { continue }
+                    try insert(
+                        "INSERT INTO learned_routines(id, routine_key, status, title, payload, updated_at) VALUES (?, ?, ?, ?, ?, ?);",
+                        [.text(routine.id.uuidString), .text(routine.key), .text(routine.status.rawValue), .text(routine.title), .text(encoded), .double(routine.updatedAt.timeIntervalSince1970)]
+                    )
+                    metrics.insertedRows += 1
+                }
+            }
+
+            let cognitionUnchanged = !effectiveForce
+                && lastSyncedCognitionEnabled == state.cognition.settings.enabled
+                && lastSyncedConcepts == state.cognition.concepts
+            if !cognitionUnchanged {
+                if !state.cognition.settings.enabled || state.cognition.concepts.isEmpty {
+                    if !conceptVectorDigests.isEmpty || !(indexedRows["concept_vectors"] ?? [:]).isEmpty {
+                        try ensureTransaction()
+                        try executeUnlocked("DELETE FROM concept_vectors;")
+                        try executeUnlocked("DELETE FROM concept_vector_state;")
+                        metrics.deletedRows += max(conceptVectorDigests.count, 1)
+                        indexedRows["concept_vectors"] = [:]
+                        conceptVectorDigests = [:]
+                        didDeleteContent = true
+                    }
+                } else {
+                    let liveConceptIDs = Set(state.cognition.concepts.map(\.id))
+                    let removedConceptIDs = Set(conceptVectorDigests.keys).subtracting(liveConceptIDs)
+                    if !removedConceptIDs.isEmpty {
+                        try ensureTransaction()
+                        for removedID in removedConceptIDs {
+                            try insert("DELETE FROM concept_vectors WHERE concept_id = ?;", [.text(removedID)])
+                            try insert("DELETE FROM concept_vector_state WHERE concept_id = ?;", [.text(removedID)])
+                            conceptVectorDigests.removeValue(forKey: removedID)
+                            indexedRows["concept_vectors"]?.removeValue(forKey: removedID)
+                            metrics.deletedRows += 1
+                            didDeleteContent = true
+                        }
+                    }
+                    var changedConcepts: [(concept: ConceptNode, digest: String)] = []
+                    for concept in state.cognition.concepts {
+                        let digest = ConceptEmbeddingEngine.vectorDigest(for: concept)
+                        if conceptVectorDigests[concept.id] != digest {
+                            changedConcepts.append((concept, digest))
+                        }
+                    }
+                    if !changedConcepts.isEmpty {
+                        try ensureTransaction()
+                        let built = ConceptEmbeddingEngine.shared.buildRawVectors(for: changedConcepts.map(\.concept))
+                        let byID = Dictionary(uniqueKeysWithValues: built.map { ($0.conceptID, $0) })
+                        for (concept, digest) in changedConcepts {
+                            guard let record = byID[concept.id] else { continue }
+                            let blob = record.vector.withUnsafeBufferPointer { Data(buffer: $0) }
+                            try insert(
+                                "INSERT OR REPLACE INTO concept_vectors(concept_id, source_ids, provider, dimension, vector_blob, updated_at) VALUES (?, ?, ?, ?, ?, ?);",
+                                [
+                                    .text(concept.id),
+                                    .text(json(record.sourceIDs)),
+                                    .text(record.provider),
+                                    .int(Int64(record.vector.count)),
+                                    .blob(blob),
+                                    .double(record.updatedAt.timeIntervalSince1970)
+                                ]
+                            )
+                            try insert(
+                                "INSERT OR REPLACE INTO concept_vector_state(concept_id, digest) VALUES (?, ?);",
+                                [.text(concept.id), .text(digest)]
+                            )
+                            conceptVectorDigests[concept.id] = digest
+                            indexedRows["concept_vectors", default: [:]][concept.id] = digest
+                            metrics.insertedRows += 1
+                        }
                     }
                 }
             }
@@ -350,6 +409,15 @@ public final class SQLiteIntelligenceIndex: @unchecked Sendable {
                 try executeUnlocked("PRAGMA wal_checkpoint(TRUNCATE);")
                 metrics.truncatedWAL = true
             }
+            lastSyncedCaptures = state.captures
+            lastSyncedEpisodes = state.episodes
+            lastSyncedProjects = state.projects
+            lastSyncedUserMemories = state.userMemories
+            lastSyncedInsights = state.insights
+            lastSyncedInsightFeedback = state.insightFeedback
+            lastSyncedLearnedRoutines = state.learnedRoutines
+            lastSyncedConcepts = state.cognition.concepts
+            lastSyncedCognitionEnabled = state.cognition.settings.enabled
             return metrics
         } catch {
             if inTransaction {
@@ -658,6 +726,8 @@ extension SQLiteIntelligenceIndex {
         try executeUnlocked("DELETE FROM concept_vector_state;")
         indexedRows["concept_vectors"] = [:]
         conceptVectorDigests = [:]
+        lastSyncedConcepts = nil
+        lastSyncedCognitionEnabled = nil
     }
 
     private func execute(_ sql: String) throws {
