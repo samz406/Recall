@@ -279,9 +279,12 @@ struct TopicArchiveView: View {
     private var stanceCount: Int {
         guard model.state.cognition.settings.enabled, !model.state.cognition.stances.isEmpty else { return 0 }
         let normTitle = DailyKnowledgeEngine.topicKey(file.title)
+        let allowedIDs = Set(EvidenceAccess.records(model.state).map(\.id))
         return model.state.cognition.stances.filter { stance in
-            if let topicUUID, stance.topicID == topicUUID { return true }
-            return DailyKnowledgeEngine.topicKey(stance.subjectLabel) == normTitle
+            let matchesTopic = (topicUUID != nil && stance.topicID == topicUUID)
+                || DailyKnowledgeEngine.topicKey(stance.subjectLabel) == normTitle
+            guard matchesTopic else { return false }
+            return Set(stance.sourceIDs).isSubset(of: allowedIDs) && ThinkingEvidence.isDisplayableStance(stance)
         }.count
     }
 
@@ -290,11 +293,11 @@ struct TopicArchiveView: View {
         let hint = TopicMatch.recommended(for: file, links: links, state: model.state, excluding: model.dismissingExperienceIDs)
         let otherLinks = links.filter { $0.file.latest.id != hint?.past.id }
         let linkedMaterials = dossier.materials.filter { $0.url != nil }
-        let hasDrawerContent = dossier.items.count > 1
-            || !dossier.decisions.isEmpty
+        let stances = stanceCount
+        let hasDrawerContent = !dossier.decisions.isEmpty
             || !linkedMaterials.isEmpty
             || !otherLinks.isEmpty
-            || stanceCount > 0
+            || stances > 0
 
         VStack(alignment: .leading, spacing: 12) {
             if let retrospective = dossier.retrospective {
@@ -306,41 +309,45 @@ struct TopicArchiveView: View {
             }
 
             if hasDrawerContent {
-                moreContextDrawer(linkedMaterials: linkedMaterials, otherLinks: otherLinks)
+                moreContextDrawer(linkedMaterials: linkedMaterials, otherLinks: otherLinks, stancesCount: stances)
             }
         }
         .font(.callout)
         .tint(RecallPalette.accent)
     }
 
-    private func moreContextDrawer(linkedMaterials: [TopicDossier.Material], otherLinks: [TopicMatch.Link]) -> some View {
-        DisclosureGroup(isExpanded: $showsDetailsDrawer) {
-            VStack(alignment: .leading, spacing: 10) {
-                if !dossier.decisions.isEmpty {
-                    decisionsDisclosure
+    private func moreContextDrawer(linkedMaterials: [TopicDossier.Material], otherLinks: [TopicMatch.Link], stancesCount: Int) -> some View {
+        let hasDecisions = !dossier.decisions.isEmpty
+        let hasStances = stancesCount > 0
+        let hasMaterials = !linkedMaterials.isEmpty
+        let hasRelated = !otherLinks.isEmpty
+
+        return DisclosureGroup(isExpanded: $showsDetailsDrawer) {
+            VStack(alignment: .leading, spacing: 12) {
+                if hasDecisions {
+                    decisionsSection
                 }
-                if stanceCount > 0 {
+                if hasStances {
+                    if hasDecisions { Divider() }
                     TopicStanceTimelineCard(topicUUID: topicUUID, topicTitle: file.title)
                 }
-                if !linkedMaterials.isEmpty {
-                    materialsDisclosure(linkedMaterials)
+                if hasMaterials {
+                    if hasDecisions || hasStances { Divider() }
+                    materialsSection(linkedMaterials)
                 }
-                if dossier.items.count > 1 {
-                    subthreadsDisclosure
-                }
-                if !otherLinks.isEmpty {
-                    relatedTopicsDisclosure(otherLinks)
+                if hasRelated {
+                    if hasDecisions || hasStances || hasMaterials { Divider() }
+                    relatedTopicsSection(otherLinks)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.top, 8)
-            .padding(.leading, 8)
+            .padding(.top, 10)
         } label: {
             HStack(spacing: 6) {
                 Text(RecallLocalization.both("更多脉络与关联", "More context & links"))
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(RecallPalette.text)
-                Text(drawerSummary(decisions: dossier.decisions.count, stances: stanceCount, materials: linkedMaterials.count, related: otherLinks.count))
+                Text(drawerSummary(decisions: dossier.decisions.count, stances: stancesCount, materials: linkedMaterials.count, related: otherLinks.count))
                     .font(.caption)
                     .foregroundStyle(RecallPalette.secondary)
                     .lineLimit(1)
@@ -349,95 +356,57 @@ struct TopicArchiveView: View {
         .recallSurface(padding: 14)
     }
 
-    private var decisionsDisclosure: some View {
-        DisclosureGroup {
-            VStack(alignment: .leading, spacing: 4) {
-                ForEach(dossier.decisions) { event in
-                    sourceRow(event, text: event.decisionSentence ?? event.detail)
-                }
-            }
-            .padding(.leading, 12)
-        } label: {
+    private var decisionsSection: some View {
+        VStack(alignment: .leading, spacing: 6) {
             Text(RecallLocalization.both("关键决策与原因 · \(dossier.decisions.count)", "Key decisions · \(dossier.decisions.count)"))
-                .font(.subheadline.weight(.medium))
-                .foregroundStyle(RecallPalette.text)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(RecallPalette.secondary)
+            ForEach(dossier.decisions) { event in
+                sourceRow(event, text: event.decisionSentence ?? event.detail)
+            }
         }
     }
 
-    private func materialsDisclosure(_ linkedMaterials: [TopicDossier.Material]) -> some View {
-        DisclosureGroup {
-            VStack(alignment: .leading, spacing: 4) {
-                ForEach(linkedMaterials) { item in
-                    HStack {
-                        sourceRow(item.event, text: item.title)
-                        if let url = item.url {
-                            Link(RecallLocalization.both("打开网页", "Open"), destination: url)
-                                .font(.caption)
-                                .help(url.absoluteString)
-                        }
-                    }
-                }
-            }
-            .padding(.leading, 12)
-        } label: {
+    private func materialsSection(_ linkedMaterials: [TopicDossier.Material]) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
             Text(RecallLocalization.both("关联资料与链接 · \(linkedMaterials.count)", "Linked materials · \(linkedMaterials.count)"))
-                .font(.subheadline.weight(.medium))
-                .foregroundStyle(RecallPalette.text)
-        }
-    }
-
-    private var subthreadsDisclosure: some View {
-        DisclosureGroup {
-            VStack(alignment: .leading, spacing: 6) {
-                ForEach(dossier.items) { item in
-                    DisclosureGroup {
-                        VStack(alignment: .leading, spacing: 4) {
-                            ForEach(item.events.reversed()) { event in
-                                sourceRow(event, text: event.detail)
-                            }
-                        }
-                        .padding(.leading, 12)
-                    } label: {
-                        Text(item.title + (item.events.last?.topicStage.isEmpty == false ? " · " + (item.events.last?.topicStage ?? "") : ""))
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(RecallPalette.text)
-                    }
-                }
-            }
-            .padding(.leading, 12)
-        } label: {
-            Text(RecallLocalization.both("子事项脉络 · \(dossier.items.count)", "Sub-threads · \(dossier.items.count)"))
-                .font(.subheadline.weight(.medium))
-                .foregroundStyle(RecallPalette.text)
-        }
-    }
-
-    private func relatedTopicsDisclosure(_ otherLinks: [TopicMatch.Link]) -> some View {
-        DisclosureGroup {
-            VStack(alignment: .leading, spacing: 4) {
-                ForEach(otherLinks) { link in
-                    HStack(spacing: 8) {
-                        Button(link.file.title) { model.openTopicInWorkspace(link.id) }
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(RecallPalette.text)
-                        Text(link.reason)
-                            .font(.caption)
-                            .foregroundStyle(RecallPalette.secondary)
-                            .lineLimit(1)
-                        Spacer()
-                        Button(RecallLocalization.both("不相关", "Unrelated")) { reject(link.id) }
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(RecallPalette.secondary)
+            ForEach(linkedMaterials) { item in
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    sourceRow(item.event, text: item.title)
+                    if let url = item.url {
+                        Link(RecallLocalization.both("打开网页", "Open"), destination: url)
                             .font(.caption2)
-                            .foregroundStyle(RecallPalette.secondary)
+                            .help(url.absoluteString)
                     }
-                    .buttonStyle(.plain)
-                    .padding(.vertical, 3)
                 }
             }
-            .padding(.leading, 12)
-        } label: {
+        }
+    }
+
+    private func relatedTopicsSection(_ otherLinks: [TopicMatch.Link]) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
             Text(RecallLocalization.both("相关主题 · \(otherLinks.count)", "Related topics · \(otherLinks.count)"))
-                .font(.subheadline.weight(.medium))
-                .foregroundStyle(RecallPalette.text)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(RecallPalette.secondary)
+            ForEach(otherLinks) { link in
+                HStack(spacing: 8) {
+                    Button(link.file.title) { model.openTopicInWorkspace(link.id) }
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(RecallPalette.text)
+                    Text(link.reason)
+                        .font(.caption)
+                        .foregroundStyle(RecallPalette.secondary)
+                        .lineLimit(1)
+                    Spacer()
+                    Button(RecallLocalization.both("不相关", "Unrelated")) { reject(link.id) }
+                        .font(.caption2)
+                        .foregroundStyle(RecallPalette.secondary)
+                }
+                .buttonStyle(.plain)
+                .padding(.vertical, 2)
+            }
         }
     }
 
@@ -495,10 +464,15 @@ struct TopicArchiveView: View {
         Task { await model.editTopics(.dismiss(key)) }
     }
 
+    private static func isoDateText(_ date: Date) -> String {
+        let c = Calendar.current.dateComponents([.year, .month, .day], from: date)
+        return String(format: "%04d-%02d-%02d", c.year ?? 0, c.month ?? 0, c.day ?? 0)
+    }
+
     private func sourceRow(_ event: MatterEvent, text: String) -> some View {
         Button { inspect(event) } label: {
-            HStack(alignment: .firstTextBaseline, spacing: 6) {
-                Text(event.date.formatted(date: .numeric, time: .omitted))
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text(verbatim: Self.isoDateText(event.date))
                     .font(.caption2.monospacedDigit())
                     .foregroundStyle(RecallPalette.secondary)
                 Text(text)
@@ -507,12 +481,14 @@ struct TopicArchiveView: View {
                     .multilineTextAlignment(.leading)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 Image(systemName: "arrow.up.right")
-                    .font(.system(size: 9, weight: .semibold))
+                    .font(.system(size: 10, weight: .semibold))
                     .foregroundStyle(RecallPalette.accent)
             }
-            .padding(.vertical, 3)
+            .padding(.vertical, 2)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .help(RecallLocalization.both("查看来源", "View source"))
     }
 
     private func save(_ edit: TopicEdit) {

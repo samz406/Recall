@@ -46,6 +46,7 @@ package struct RecallDiagnosticEntry: Identifiable, Codable, Equatable {
 package final class RecallDiagnosticLogStore {
     private static let maximumEntryCount = 200
     private static let maximumChatEntryCount = 60
+    private static let protectedReviewSources: Set<String> = ["DailySummary", "WeeklyReview"]
 
     private let fileURL: URL
     private let encoder: JSONEncoder
@@ -93,7 +94,10 @@ package final class RecallDiagnosticLogStore {
                let index = entries.lastIndex(where: { $0.source == "Chat" }) {
                 entries.remove(at: index)
                 chatCount -= 1
-            } else if let index = entries.lastIndex(where: { $0.source != "Chat" }) {
+            } else if let index = entries.lastIndex(where: { $0.source != "Chat" && !Self.protectedReviewSources.contains($0.source) }) {
+                entries.remove(at: index)
+            } else if let index = entries.lastIndex(where: { !Self.protectedReviewSources.contains($0.source) }) {
+                if entries[index].source == "Chat" { chatCount -= 1 }
                 entries.remove(at: index)
             } else {
                 entries.removeLast()

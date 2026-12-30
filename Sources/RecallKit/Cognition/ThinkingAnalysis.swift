@@ -90,14 +90,31 @@ extension ThinkingEvidence {
         return s.range(of: pattern, options: [.regularExpression, .caseInsensitive]) != nil
     }
 
-    static func plausibleView(_ text: String) -> Bool {
+    public static func plausibleView(_ text: String) -> Bool {
         let s = display(text)
         guard acceptable(s), !editorialActivity(s) else { return false }
+        let metaPromptPattern = #"(?:你要|请你|麻烦你|帮我|给我|让你|用你).{0,16}(?:批评|优化|改好|改掉|重构|审查|评审|分析|看看|修一下|写一下|发挥|能力)"#
+        if s.range(of: metaPromptPattern, options: [.regularExpression, .caseInsensitive]) != nil {
+            return false
+        }
+        let danglingTargetPattern = #"(?:砍掉|删掉|去掉|改掉|留着|保留|优化|调整)(?:这个|那个|这块|它)(?:吧|了|就行|就可以)?[。！!]*$"#
+        if s.count <= 48, s.range(of: danglingTargetPattern, options: [.regularExpression, .caseInsensitive]) != nil {
+            return false
+        }
         if s.hasPrefix("假设"), let clause = s.split(separator: "，").first, clause.count >= 8,
            !clause.contains("？"), !clause.contains("?") { return true }
         guard validDecision(s) else { return false }
         let pattern = #"(?:还是|或者|以及|然后|由于|因为|但是|另一种|和|或|instead of|whether| or)[。.]?$|(?:是不是|要不要|能不能|可不可以|是否可以|做什么|[？?])|^\d+[.、)]\s*|^[a-zA-Z]+_[a-zA-Z_]+ |(?:应该|大概|可能)(?:就)?是\s*\d{1,2}\s*(?:点|:)|(?:去掉|改掉|改成|删掉).{0,10}(?:就行|就可以)|(?:不要|别).{0,6}(?:展示|显示|改动).{0,4}(?:吧|了)"#
         return s.range(of: pattern, options: [.regularExpression, .caseInsensitive]) == nil
+    }
+
+    /// True when a stored stance snapshot should be surfaced in topic context or timelines.
+    /// Manual entries always pass; auto-extracted entries must pass the same quality gate as extraction.
+    public static func isDisplayableStance(_ stance: StanceSnapshot) -> Bool {
+        let statement = display(stance.statement)
+        guard !statement.isEmpty else { return false }
+        guard !stance.originSummaryIDs.isEmpty || stance.reviewSourceID != nil else { return true }
+        return stance.kind == .principle || plausibleView(statement)
     }
 
     static func hasPosition(_ text: String) -> Bool {
