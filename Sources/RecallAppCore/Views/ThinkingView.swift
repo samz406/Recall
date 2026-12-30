@@ -1320,19 +1320,24 @@ struct TopicStanceTimelineCard: View {
         guard !matching.isEmpty else { return [] }
         let allowedIDs = Set(EvidenceAccess.records(model.state).map(\.id))
         return matching.filter { stance in
-            Set(stance.sourceIDs).isSubset(of: allowedIDs)
+            Set(stance.sourceIDs).isSubset(of: allowedIDs) && ThinkingEvidence.isDisplayableStance(stance)
         }.sorted { $0.day.sortKey == $1.day.sortKey ? $0.createdAt > $1.createdAt : $0.day.sortKey > $1.day.sortKey }
     }
 
     var body: some View {
         let items = stances
         if !items.isEmpty {
-            DisclosureGroup {
+            VStack(alignment: .leading, spacing: 8) {
+                Text(items.count == 1
+                     ? t("观点记录 · 1", "Key judgment · 1")
+                     : t("观点演进 · \(items.count)", "Viewpoint evolution · \(items.count)"))
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(RecallPalette.secondary)
                 ForEach(items.prefix(8)) { stance in
                     VStack(alignment: .leading, spacing: 4) {
-                        HStack(spacing: 8) {
+                        HStack(alignment: .firstTextBaseline, spacing: 8) {
                             Text(verbatim: String(format: "%04d-%02d-%02d", stance.day.year, stance.day.month, stance.day.day))
-                                .font(.caption.monospacedDigit())
+                                .font(.caption2.monospacedDigit())
                                 .foregroundStyle(RecallPalette.secondary)
                             Text(stance.kind.title)
                                 .font(.caption2.weight(.medium))
@@ -1347,29 +1352,31 @@ struct TopicStanceTimelineCard: View {
                             }
                             Spacer()
                             if let cid = stance.evidence.first?.captureID {
-                                Button(t("查看来源", "Source")) {
+                                Button {
                                     model.openEvidenceRecord(id: cid)
+                                } label: {
+                                    Image(systemName: "arrow.up.right")
+                                        .font(.system(size: 10, weight: .semibold))
+                                        .foregroundStyle(RecallPalette.accent)
                                 }
                                 .buttonStyle(.plain)
-                                .font(.caption2)
-                                .foregroundStyle(RecallPalette.secondary)
+                                .help(t("查看来源", "View source"))
+                                .accessibilityLabel(t("查看来源", "View source"))
                             }
                         }
                         Text(stance.statement)
-                            .font(.subheadline)
+                            .font(.caption)
                             .foregroundStyle(stance.supersededBy == nil ? RecallPalette.text : RecallPalette.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
                         if let reason = stance.changeReason, !reason.isEmpty {
                             Text(t("改变原因：", "Why it changed: ") + reason)
-                                .font(.caption)
+                                .font(.caption2)
                                 .foregroundStyle(RecallPalette.accent)
+                                .fixedSize(horizontal: false, vertical: true)
                         }
                     }
-                    .padding(.vertical, 4)
+                    .padding(.vertical, 2)
                 }
-            } label: {
-                Label(t("观点演进 · \(items.count)", "Decision log · \(items.count)"), systemImage: "arrow.left.arrow.right")
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(RecallPalette.text)
             }
             .id(topicUUID?.uuidString ?? topicTitle)
         }

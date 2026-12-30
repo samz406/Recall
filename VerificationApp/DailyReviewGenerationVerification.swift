@@ -326,8 +326,9 @@ extension RecallLayoutPreviews {
         }
         let preservedChat = log.entries.filter { $0.source == "Chat" }.count
         let preservedNonChat = log.entries.filter { $0.source != "Chat" }.count
-        guard log.entries.count == 200, preservedChat == 60, preservedNonChat == 140 else {
-            throw DailyGenerationFailure.failed("诊断日志配额控制不符合预期：chat=\(preservedChat), nonChat=\(preservedNonChat)")
+        let preservedDaily = log.entries.filter { $0.source == "DailySummary" }.count
+        guard log.entries.count == 200, preservedChat == 60, preservedNonChat == 140, preservedDaily == 25 else {
+            throw DailyGenerationFailure.failed("诊断日志配额控制不符合预期：chat=\(preservedChat), nonChat=\(preservedNonChat), daily=\(preservedDaily)")
         }
     }
 

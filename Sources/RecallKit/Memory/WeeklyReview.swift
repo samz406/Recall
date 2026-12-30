@@ -749,10 +749,34 @@ public struct WeeklyReviewEngine: Sendable {
 
     static func sourceVersion(_ source: CaptureRecord, state: RecallState, matchingCorrections: [MatterCorrection]? = nil) -> String {
         let adjusted = SummaryFeedbackLearning.adjusted(source, in: state)
+        // Status-only completion marks (topic/item marked done later) are current lifecycle overlays,
+        // not retroactive edits to historical evidence; exclude them so completing a topic never wipes past weekly reports.
+        let evidenceCorrections: [MatterCorrection]
+        if let matchingCorrections {
+            evidenceCorrections = matchingCorrections.filter { $0.kind != .completed }
+        } else {
+            evidenceCorrections = state.matterCorrections.filter { $0.kind != .completed && $0.evidenceIDs.contains(source.id) }
+        }
+        return "memory2:" + MemoryKnowledgeEngine.version(of: adjusted, matchingCorrections: evidenceCorrections)
+    }
+
+    /// Legacy compatibility matcher for already-saved reports whose `sourceVersions` included a pre-existing `.completed` mark.
+    private static func legacyCompletedInclusiveSourceVersion(_ source: CaptureRecord, state: RecallState, matchingCorrections: [MatterCorrection]? = nil) -> String {
+        let adjusted = SummaryFeedbackLearning.adjusted(source, in: state)
         if let matchingCorrections {
             return "memory2:" + MemoryKnowledgeEngine.version(of: adjusted, matchingCorrections: matchingCorrections)
         }
         return "memory2:" + MemoryKnowledgeEngine.version(of: adjusted, corrections: state.matterCorrections)
+    }
+
+    private static func matchesSourceVersion(_ storedVersion: String, source: CaptureRecord, state: RecallState, matchingCorrections: [MatterCorrection]? = nil) -> Bool {
+        if sourceVersion(source, state: state, matchingCorrections: matchingCorrections) == storedVersion {
+            return true
+        }
+        let hasCompletion = matchingCorrections?.contains(where: { $0.kind == .completed })
+            ?? state.matterCorrections.contains(where: { $0.kind == .completed && $0.evidenceIDs.contains(source.id) })
+        guard hasCompletion else { return false }
+        return legacyCompletedInclusiveSourceVersion(source, state: state, matchingCorrections: matchingCorrections) == storedVersion
     }
 
     private static func legacySourceVersion(id: UUID, state: RecallState, capturesByID: [UUID: CaptureRecord]? = nil) -> String? {
@@ -780,7 +804,7 @@ public struct WeeklyReviewEngine: Sendable {
             let lookup = capturesByID ?? Dictionary(uniqueKeysWithValues: state.captures.filter { ids.contains($0.id) }.map { ($0.id, $0) })
             guard report.sourceVersions.allSatisfy({ id, version in
                 guard let source = lookup[id] else { return false }
-                return sourceVersion(source, state: state, matchingCorrections: correctionsByCapture?[id]) == version
+                return matchesSourceVersion(version, source: source, state: state, matchingCorrections: correctionsByCapture?[id])
             }) else { return false }
             return MemoryKnowledgeEngine().dailyReviewSourcesUsable(ids, in: state, knowledge: knowledge, capturesByID: capturesByID, usabilityIndex: usabilityIndex)
         }
@@ -792,7 +816,7 @@ public struct WeeklyReviewEngine: Sendable {
         return groupingMatches && report.sourceVersions.allSatisfy { id, version in
             if version.hasPrefix("memory2:") {
                 guard let source = lookup[id] else { return false }
-                return sourceVersion(source, state: state, matchingCorrections: correctionsByCapture?[id]) == version
+                return matchesSourceVersion(version, source: source, state: state, matchingCorrections: correctionsByCapture?[id])
             }
             return legacySourceVersion(id: id, state: state, capturesByID: lookup) == version
         } && (knowledge.map { MemoryKnowledgeEngine().sourcesUsable(report.sourceIDs, in: state, knowledge: $0, capturesByID: lookup, usabilityIndex: usabilityIndex) }

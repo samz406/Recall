@@ -50,13 +50,19 @@ struct DailyReviewDocument: Sendable {
     var wire: Wire {
         Wire(id: id, basis: basis, text: text, firstSeen: firstSeen, lastSeen: lastSeen,
              quotes: basis == "raw" ? nil : proofs.map(\.text), meta: meta,
-             roles: basis == "raw" ? proofs.enumerated().map { Wire.Role(block: $0.offset + 1, speaker: $0.element.speaker, reference: $0.element.isReference) } : nil)
+             roles: basis == "raw" ? proofs.enumerated().map {
+                 Wire.Role(block: $0.offset + 1, speaker: $0.element.speaker, reference: $0.element.isReference,
+                           actionAllowed: $0.element.actionAllowed == false ? false : nil)
+             } : nil)
     }
     struct Wire: Codable, Sendable {
         var id: String; var basis: String; var text: String; var firstSeen: Date; var lastSeen: Date
         var quotes: [String]?
         var meta: String? = nil
-        struct Role: Codable, Sendable { var block: Int; var speaker: UnderstandingSpeaker; var reference: Bool }
+        struct Role: Codable, Sendable {
+            var block: Int; var speaker: UnderstandingSpeaker; var reference: Bool
+            var actionAllowed: Bool? = nil
+        }
         var roles: [Role]? = nil
     }
 }
@@ -174,8 +180,9 @@ struct DailyReviewInput: Sendable {
                         proofs.append(DailyReviewProof(text: evidence.quote, sourceIDs: [id], speaker: fact.speaker, actor: fact.actor,
                             status: fact.status, actionAllowed: fact.isUserAction, isReference: fact.kind == .reference, condition: fact.condition))
                     }
+                    let actionTag = fact.isUserAction ? "" : ",actionAllowed=false"
                     append(basis: "understood", text: fact.statement, date: source.createdAt, proofs: proofs, app: scope,
-                           meta: sourceMeta + ",speaker=\(fact.speaker.rawValue),actor=\(fact.actor.rawValue),kind=\(fact.kind.rawValue)")
+                           meta: sourceMeta + ",speaker=\(fact.speaker.rawValue),actor=\(fact.actor.rawValue),kind=\(fact.kind.rawValue),status=\(fact.status.rawValue)\(actionTag)")
                 }
                 continue
             }
@@ -265,7 +272,7 @@ struct DailyReviewInput: Sendable {
         return []
     }
     static func configurationVersion(_ config: LLMConfiguration) -> String {
-        CaptureUnderstandingEngine.digest("source-role-metadata-v4" + ((try? directReviewJSON(config)) ?? "") + RecallLocalization.outputCode)
+        CaptureUnderstandingEngine.digest("source-role-metadata-v5" + ((try? directReviewJSON(config)) ?? "") + RecallLocalization.outputCode)
     }
 }
 
@@ -339,7 +346,7 @@ public struct DirectDailyReviewEngine: Sendable {
         按事项盘点结果、决策、进展和限制。progress 写清对象、实际变化；只有未完成环节会改变结论时（例如已提交但未上线）才写明，不要给每条进展都附上“待验收”之类的尾巴。明确受阻或失败放 progress 且 status=blocked 并写明原因；研究、待核实、未开始或确认提示勿标 blocked。区分代码提交、发布、初步验证和验收，不能把一项的完成状态套给另一项。
         分类：progress=实际进展、结果或有价值的已发起事项；actions=我明确接下、尚未完成且无前置条件的具体待办；insights=有价值的新结论。无则省略。给 AI、工具或他人的指令、提问、委托不是我的待办；零碎指令归 background。文章、错误提示、日期、提交编号和菜单不算待办。同句另有我接下的工作，单独引用该分句。阅读不等于实践，单次跑通不等于长期稳定。
         标题3–32字简明写对象和状态，matter/reference省略“我”，阅读写“阅读+主题”，委托写发起或等待，actions写动词+对象，勿以我承诺、我将、我计划开头。detail 8–300字，不重复或截取标题；overview ≤160字。用自然主动句，仅 owner=user 时区分角色用“我”，owner≠user 禁用“我”作动作主语，不自称本人或用户。偏好和原则保留“我”，人物写清主语。只改表达，不补执行人或结论；易误解时简述未完成环节，未见结果不等于未完成，勿追加“现有证据只有”“不能证明”等套话。每项1–8条最短充分连续原文，quote逐字取自原文/quotes，4–180字。不要输出 Markdown、引用数字、置信度、行为模式等术语。
-        owner=user/other/unknown。仅发起或回复收到用 status=unknown，实际执行或明确开工才用 inProgress；blocked/completed/cancelled须有对应证据。仅actions用 owner=user,status=pending,explicitCommitment=true,condition=null，须引用我明确接下该动作的原话，保留主语。其余explicitCommitment=false，条件放condition，未明示为null，不编造日期。
+        owner=user/other/unknown。仅发起或回复收到用 status=unknown，实际执行或明确开工才用 inProgress；blocked/completed/cancelled须有对应证据。仅actions用 owner=user,status=pending,explicitCommitment=true,condition=null，须引我明确接下的原话（actionAllowed=false/completed/cancelled禁写actions）。其余explicitCommitment=false，条件放condition，未明示为null，不编造日期。
         每个输入 id 必须恰好返回一条 coverage，disposition=used/background/uncertain。items 或 ledger 引用了该材料就标 used。原文缺上下文用 uncertain，重复材料、界面噪声或无新增价值用 background。
         每项还要给出：topic=这件事所属持续性主题或功能模块的稳定名称（4–30字，具体到业务对象或模块，如“发布流程页面改版”；单个 PR、小修复或单步操作写在 title 里，topic 优先归入所属模块或已有项目主线，不要按单个 PR 号拆成碎主题；不要用应用名、日期、“工作/学习”泛称，也不要把“当日工作学习记录”“每日笔记整理”这类记笔记动作本身当作 topic，笔记里记下的具体事项按各自事项分别命名；同一件事在不同日子用同一个名字）；kind=matter（我有实际推进、产出、决策、阻塞或明确后续行动的事项；具体需求、接口、字段、定时任务或缺陷修复里的业务规则与技术结论一律归为 matter，不得标为 preference 或 agreement）、preference（我明确表达的跨事项长期个人工作或沟通偏好）、agreement（我明确提出的跨项目长期个人原则或边界红线，不含单个需求的业务逻辑）、person（我记录中提及的人物身份、关系或专属术语解释）、reference（读到的资料、文章、他人内容，以及单纯浏览商品搜索页未下单、随手看行情资讯、一次性试玩网页且无我产出或后续承诺的记录，不要强行标为 matter）。资料类 topic 可以为 null。preference/agreement/person 只在原文由我明确说出且跨单次任务长期有效时才用，其 title 必须写成脱离原对话仍主语清晰、独立完整的陈述句（禁止“所以…”等残句）。category=这件事的类别：work（工作、项目、代码、交付、客户）、personal（家庭、生活、健康、运动、出行、娱乐）、learning（学习、阅读、课程、练习）；拿不准为 null，不要硬猜。
         输出：{"overview":"概括","items":[{"section":"progress","title":"具体事情","detail":"完整摘要","topic":"所属主题","kind":"matter","category":"work","owner":"unknown","status":"unknown","explicitCommitment":false,"condition":null,"reminderID":null,"evidence":[{"id":"输入id","quote":"逐字原文"}]}],"ledger":[{"section":"progress","title":"具体事情","detail":"完整摘要","topic":"所属主题","kind":"matter","category":"work","owner":"unknown","status":"unknown","explicitCommitment":false,"condition":null,"evidence":[{"id":"输入id","quote":"逐字原文"}]}],"coverage":[{"id":"输入id","disposition":"used"}]}。
@@ -424,6 +431,7 @@ public struct DirectDailyReviewEngine: Sendable {
         for attempt in 0..<2 {
             try Task.checkCancellation(); try await beforeCall()
             await onProgress?(ReviewGenerationProgress(.generating, detail: final ? "正在生成完整每日回顾；返回后直接做本地校验并保存。" : "正在整理超量材料，已完成的组会保存供重试复用。"))
+            var lastDraft: DailyReviewDraft?
             do {
                 let summaryRule = documents.contains(where: { $0.basis == "summary" })
                     ? "\n当前材料含分组小结（basis=summary）：其 text 仅为前序摘要而非原文，evidence.quote 必须逐字取自该材料的 quotes 数组，不得从 text 截取；不同主题的已核实进展请至少保留在 items 或 ledger 一处。"
@@ -435,6 +443,7 @@ public struct DirectDailyReviewEngine: Sendable {
                 guard let start = answer.content.firstIndex(of: "{"), let end = answer.content.lastIndex(of: "}"), start <= end,
                       var draft = try? JSONDecoder().decode(DailyReviewDraft.self, from: Data(answer.content[start...end].utf8)) else { throw ModelReviewError.validation(.format) }
                 draft = try sanitized(draft, documents: documents, final: final, demoteOwnership: attempt > 0)
+                lastDraft = draft
                 try validate(draft, documents: documents, final: final)
                 try Task.checkCancellation(); try await beforeCall()
                 if !final {
@@ -446,7 +455,18 @@ public struct DirectDailyReviewEngine: Sendable {
                 return draft
             } catch let error as ModelReviewError {
                 guard attempt == 0, case .validation(let issue) = error else { throw error }
-                repair = "\n本地校验发现：\(issue.explanation)。\(issue.repairInstruction) 仅修正该问题，返回完整 JSON。"
+                var detail = ""
+                if issue == .actionState, let failedDraft = lastDraft {
+                    let byID = Dictionary(uniqueKeysWithValues: documents.map { ($0.id, $0) })
+                    let specifics = failedDraft.allItems.compactMap { item -> String? in
+                        guard let reason = actionStateViolation(item, proofs: matched(item, documents: byID)) else { return nil }
+                        return "「\(String(item.title.prefix(24)))」(\(reason))"
+                    }.prefix(3)
+                    if !specifics.isEmpty {
+                        detail = " 具体违规条目：" + specifics.joined(separator: "；") + "。请将这些条目改为 progress 或移除。"
+                    }
+                }
+                repair = "\n本地校验发现：\(issue.explanation)。\(issue.repairInstruction)\(detail) 仅修正该问题，返回完整 JSON。"
             } catch let error as LLMResponseFailure {
                 if [.contextLimit, .truncated, .reasoningOnly].contains(error.reason), documents.count > 1, round < 8 {
                     // Capacity fallback is bounded by strictly smaller input groups.
@@ -532,6 +552,7 @@ public struct DirectDailyReviewEngine: Sendable {
             }
             return []
         }
+        var droppedForActionState = false
         func cleaned(_ original: DailyReviewDraft.Item) -> DailyReviewDraft.Item? {
             var item = original
             item.title = clean(item.title)
@@ -541,15 +562,42 @@ public struct DirectDailyReviewEngine: Sendable {
             item.evidence = Array(item.evidence.flatMap(resolve).filter { seen.insert($0).inserted }.prefix(8))
             // Leave an unresolved highlight for the first validation pass so it gets a repair.
             if demoteOwnership, item.evidence.isEmpty { return nil }
-            let hasUserProof = Self.isOwnedByUser(.user, proofs: matched(item, documents: byID))
+            let proofs = matched(item, documents: byID)
+            let hasUserProof = Self.isOwnedByUser(.user, proofs: proofs)
             let allowDemote = demoteOwnership || (summaryOnly && item.section != "actions" && !item.evidence.isEmpty)
             if allowDemote, item.owner == .user, !hasUserProof {
-                if item.section == "actions" { return nil }
+                if item.section == "actions" { droppedForActionState = true; return nil }
                 item.owner = .unknown
                 item.explicitCommitment = false
                 item.kind = Self.cleanKind(item.kind, owned: false)
             }
             item = normalized(item, documents: byID)
+            if demoteOwnership, item.section == "actions" {
+                let postProofs = matched(item, documents: byID)
+                if actionStateViolation(item, proofs: postProofs) != nil {
+                    // Completed/cancelled proofs must never become actions; drop this row so other valid
+                    // day highlights survive, while a draft with only invalid actions still fails `.actionState`.
+                    if postProofs.contains(where: { $0.status == .completed || $0.status == .cancelled }) {
+                        droppedForActionState = true
+                        return nil
+                    }
+                    // Screen OCR (`actionAllowed == false`), conditional clauses, or non-pending action drafts
+                    // are demoted to progress on the repair pass rather than failing the entire day.
+                    item.section = "progress"
+                    item.explicitCommitment = false
+                    item.reminderID = nil
+                    if item.status == .pending { item.status = .unknown }
+                    if !hasUserProof {
+                        item.owner = .unknown
+                        item.kind = Self.cleanKind(item.kind, owned: false)
+                    }
+                    item = normalized(item, documents: byID)
+                    if (try? validateItem(item, documents: byID)) == nil {
+                        droppedForActionState = true
+                        return nil
+                    }
+                }
+            }
             if allowDemote, !hasUserProof,
                Self.claimsFirstPersonAction(item.title) || Self.claimsFirstPersonAction(item.detail) {
                 return nil
@@ -564,7 +612,9 @@ public struct DirectDailyReviewEngine: Sendable {
         result.items = Array(highlights.prefix(limit))
         result.ledger = ledger.isEmpty ? nil : ledger
         if final { try promoteProgress(in: &result, documents: byID) }
-        if result.items.isEmpty, !draft.items.isEmpty { throw ModelReviewError.validation(.evidence) }
+        if result.items.isEmpty, !draft.items.isEmpty {
+            throw ModelReviewError.validation(droppedForActionState ? .actionState : .evidence)
+        }
         let hasNarrative = result.items.contains { $0.section != "actions" }
         result.overview = Self.fittedOverview(clean(draft.overview), final: final && hasNarrative)
 
@@ -756,13 +806,33 @@ public struct DirectDailyReviewEngine: Sendable {
         if !hasUserProof && (Self.claimsFirstPersonAction(item.title) || Self.claimsFirstPersonAction(item.detail)) {
             throw ModelReviewError.validation(.attribution)
         }
-        if item.section == "actions" {
-            guard (item.kind == nil || item.kind == "matter"), item.owner == .user, item.status == .pending, item.explicitCommitment, item.condition?.isEmpty ?? true,
-                  proofs.contains(where: { !$0.isReference && $0.speaker == .user && $0.actor != .other
-                      && $0.actionAllowed != false && !$0.delegated && !ReviewRequest.acknowledgement($0.text)
-                      && ($0.condition?.isEmpty ?? true) }),
-                  !proofs.contains(where: { $0.status == .completed || $0.status == .cancelled }) else { throw ModelReviewError.validation(.actionState) }
+        if actionStateViolation(item, proofs: proofs) != nil {
+            throw ModelReviewError.validation(.actionState)
         }
+    }
+
+    private func actionStateViolation(_ item: DailyReviewDraft.Item, proofs: [DailyReviewProof]) -> String? {
+        guard item.section == "actions" else { return nil }
+        if !(item.kind == nil || item.kind == "matter") { return "kind=\(item.kind ?? "") 不可作为 actions" }
+        if item.owner != .user { return "owner=\(item.owner.rawValue) 非本人" }
+        if item.status != .pending { return "status=\(item.status.rawValue) 非 pending" }
+        if !item.explicitCommitment { return "缺少明确承诺（explicitCommitment=false）" }
+        if !(item.condition?.isEmpty ?? true) { return "含前置条件（condition 非空）" }
+        if proofs.contains(where: { $0.status == .completed || $0.status == .cancelled }) {
+            return "引用了已完成或已取消记录"
+        }
+        let hasActionableProof = proofs.contains(where: {
+            !$0.isReference && $0.speaker == .user && $0.actor != .other
+                && $0.actionAllowed != false && !$0.delegated && !ReviewRequest.acknowledgement($0.text)
+                && ($0.condition?.isEmpty ?? true)
+        })
+        if !hasActionableProof {
+            if !proofs.isEmpty && proofs.allSatisfy({ $0.actionAllowed == false }) {
+                return "引用的屏幕/回执材料禁止生成待办（actionAllowed=false）"
+            }
+            return "缺少允许生成待办的本人无条件原话"
+        }
+        return nil
     }
     private func reduced(_ draft: DailyReviewDraft, documents: [DailyReviewDocument], prefix: String) -> [DailyReviewDocument] {
         let byID = Dictionary(uniqueKeysWithValues: documents.map { ($0.id, $0) })
@@ -1061,7 +1131,8 @@ public struct DirectDailyReviewEngine: Sendable {
            let parsedKind = StanceSnapshot.Kind(rawValue: rawKind),
            [.judgment, .assumption, .decision].contains(parsedKind),
            let rawStmt = draft.statement,
-           let cleanStmt = CognitionExtractor.sanitizedText(rawStmt, maxLength: 220, minLength: 6) {
+           let cleanStmt = CognitionExtractor.sanitizedText(rawStmt, maxLength: 220, minLength: 6),
+           ThinkingEvidence.plausibleView(cleanStmt) {
             stanceKind = parsedKind
             stanceStatement = cleanStmt
             mentionedAlternatives = draft.mentionedAlternatives

@@ -215,8 +215,21 @@ struct DailySummariesView: View {
         .sheet(item: $managing) { DailySummaryManagementSheet(summary: $0).environmentObject(model) }
     }
 
+    private func recentMissingDays(in snapshot: ReviewPresentationCache.DailyListSnapshot) -> [Date] {
+        let calendar = Calendar.current
+        let today = calendar.startOfDay(for: .now)
+        let savedStarts = Set(snapshot.reviewDays.map { calendar.startOfDay(for: $0) })
+        return (1...DailySummarySettings.automaticLookbackDays).compactMap { offset -> Date? in
+            guard let day = calendar.date(byAdding: .day, value: -offset, to: today) else { return nil }
+            let start = calendar.startOfDay(for: day)
+            guard !savedStarts.contains(start), (snapshot.recordCountsByDay[start] ?? 0) > 0 else { return nil }
+            return start
+        }
+    }
+
     private func dateList(snapshot: ReviewPresentationCache.DailyListSnapshot, selectedID: UUID?) -> some View {
         let summaries = snapshot.summaries
+        let missingDays = recentMissingDays(in: snapshot)
         // The list still scrolls, but only the reading pane shows a scroll bar. Two bars side by side
         // read as a rendering glitch.
         return ScrollView(showsIndicators: false) {
@@ -225,6 +238,56 @@ struct DailySummariesView: View {
                     .font(RecallTypography.annotation)
                     .foregroundStyle(RecallPalette.secondary.opacity(0.85))
                     .padding(.bottom, 4)
+                if !missingDays.isEmpty {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 6) {
+                            Image(systemName: "exclamationmark.circle")
+                                .font(.caption)
+                                .foregroundStyle(RecallPalette.warning)
+                            Text(RecallLocalization.both("近 \(DailySummarySettings.automaticLookbackDays) 天有 \(missingDays.count) 天未生成", "\(missingDays.count) recent day(s) missing"))
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(RecallPalette.text)
+                        }
+                        ForEach(missingDays, id: \.self) { day in
+                            let count = snapshot.recordCountsByDay[day] ?? 0
+                            let isSelected = selectedID == nil && Calendar.current.isDate(selectedDateBinding.wrappedValue, inSameDayAs: day)
+                            Button {
+                                hasInitializedBinding.wrappedValue = true
+                                selectedIDBinding.wrappedValue = nil
+                                selectedDateBinding.wrappedValue = day
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Text(day.formatted(.dateTime.month().day()))
+                                        .font(.caption.weight(isSelected ? .semibold : .medium))
+                                        .foregroundStyle(isSelected ? RecallPalette.accent : RecallPalette.text)
+                                    Text(RecallLocalization.both("\(count) 条记录", "\(count) records"))
+                                        .font(.caption2)
+                                        .foregroundStyle(RecallPalette.secondary)
+                                    Spacer(minLength: 0)
+                                }
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 3)
+                                .background(isSelected ? RecallPalette.selected : Color.clear, in: RoundedRectangle(cornerRadius: 5))
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        if model.isDailyReviewModelAvailable {
+                            Button(RecallLocalization.both("一键补齐", "Generate all")) {
+                                model.generateMissingDailyReviews(on: missingDays)
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .disabled(model.isGeneratingDailySummary)
+                            .padding(.top, 2)
+                        }
+                    }
+                    .padding(10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(RecallPalette.surface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(RecallPalette.warning.opacity(0.35), lineWidth: 1))
+                    .padding(.bottom, 4)
+                }
                 ForEach(summaries.prefix(visibleCount)) { summary in
                     let meta = snapshot.rowMeta[summary.id]
                     RecallListChoice(
