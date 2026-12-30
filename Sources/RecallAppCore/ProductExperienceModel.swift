@@ -77,13 +77,13 @@ package extension RecallAppModel {
             let name = fallbackTitle ?? matterFiles.first(where: { state.canonicalTopicID($0.id) == state.canonicalTopicID(id) })?.title ?? ""
             if lifecycle == .dormant {
                 topicActionUndo = TopicActionUndo(
-                    label: RecallLocalization.both("已先放下：\(name)", "Paused for today: \(name)"),
+                    label: RecallLocalization.both("已暂停跟进：\(name)", "Paused: \(name)"),
                     topicID: id,
                     fallbackTitle: fallbackTitle,
                     correctionID: nil,
                     previousLifecycle: previous
                 )
-                noticeMessage = RecallLocalization.both("今天已先放下，可在“记忆 → 已搁置”随时恢复。", "Paused for today. Resume anytime under Memory → Shelved.")
+                noticeMessage = RecallLocalization.both("已暂停跟进，可在“记忆 → 已暂停”随时恢复。", "Paused. Resume anytime under Memory → Paused.")
             } else if lifecycle == .active || lifecycle == nil {
                 topicActionUndo = TopicActionUndo(
                     label: RecallLocalization.both("已恢复跟进：\(name)", "Resumed: \(name)"),

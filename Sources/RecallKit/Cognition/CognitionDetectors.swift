@@ -1787,7 +1787,7 @@ public enum CognitionDetectors {
                 switch topic.lifecycle {
                 case .done: return RecallLocalization.both("已做完", "Done")
                 case .archived: return RecallLocalization.both("已归档", "Archived")
-                case .dormant: return RecallLocalization.both("已搁置", "Dormant")
+                case .dormant: return RecallLocalization.both("已暂停", "Paused")
                 case .active:
                     let st = latestRow?.status.lowercased() ?? ""
                     if ["blocked", "受阻", "卡住"].contains(st) { return RecallLocalization.both("卡住了", "Blocked") }
