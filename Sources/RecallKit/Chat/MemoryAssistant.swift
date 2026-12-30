@@ -494,7 +494,11 @@ public final class MemoryAssistant: Sendable {
         if scope.isRestricted && citations.isEmpty && localMissingReviewDays.isEmpty {
             assistantMessage.suggestsBroadeningScope = true
         }
-        if !skipPersonalContext, response.content != AnswerGrounding.noEvidence, !citations.isEmpty {
+        if !skipPersonalContext,
+           response.content != AnswerGrounding.noEvidence,
+           !AnswerGrounding.isNoEvidenceReply(response.content),
+           !AnswerGrounding.isFallbackReply(response.content),
+           !citations.isEmpty {
             if !fallbackPersonal.claimIDs.isEmpty { assistantMessage.appliedMemoryClaimIDs = fallbackPersonal.claimIDs }
             if !fallbackPersonal.personaDimensions.isEmpty { assistantMessage.appliedPersonaDimensions = fallbackPersonal.personaDimensions }
             if !fallbackPersonal.appliedStyleBadges.isEmpty { assistantMessage.appliedStyleBadges = fallbackPersonal.appliedStyleBadges }

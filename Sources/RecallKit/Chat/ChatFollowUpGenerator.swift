@@ -28,6 +28,8 @@ public enum ChatFollowUpGenerator {
               lastAnswer.role == .assistant,
               lastAnswer.helpful != false,
               !lastAnswer.citations.isEmpty,
+              !AnswerGrounding.isFallbackReply(lastAnswer.content),
+              !AnswerGrounding.isNoEvidenceReply(lastAnswer.content),
               !lastAnswer.content.hasPrefix("已记住："),
               !lastAnswer.content.hasPrefix("Remembered:") else {
             return []
@@ -249,6 +251,8 @@ public enum ChatActionableExtractor {
               message.helpful != false,
               message.reminderAttachment == nil,
               !message.citations.isEmpty,
+              !AnswerGrounding.isFallbackReply(message.content),
+              !AnswerGrounding.isNoEvidenceReply(message.content),
               !message.content.hasPrefix("已记住："),
               !message.content.hasPrefix("Remembered:") else {
             return []

@@ -16,12 +16,13 @@ struct ChatAnswerSources: View {
     @State private var showsPersonalContext = false
 
     private var liveAppliedClaims: [MemoryClaim] {
-        guard model.state.memoryKnowledgeSettings.referencesEnabled else { return [] }
+        guard model.state.memoryKnowledgeSettings.referencesEnabled, !appliedClaimIDs.isEmpty else { return [] }
         let explicitIDs = Set(appliedClaimIDs)
-        let citationSet = Set(workspace.availableIDs(citations))
         return model.state.memoryKnowledge.claims.filter { claim in
-            guard claim.kind.isPersonal, claim.usable(), model.state.memoryKnowledgeSettings.references(claim) else { return false }
-            return explicitIDs.contains(claim.id) || (!citationSet.isEmpty && claim.sourceIDs.contains(where: citationSet.contains))
+            claim.kind.isPersonal
+                && claim.usable()
+                && model.state.memoryKnowledgeSettings.references(claim)
+                && explicitIDs.contains(claim.id)
         }
     }
 

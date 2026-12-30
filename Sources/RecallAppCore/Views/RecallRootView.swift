@@ -1794,10 +1794,18 @@ private struct ChatView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
+    private var latestAssistantCoversTodayMissingReview: Bool {
+        guard let lastAssistant = visibleMessages.last(where: { $0.role == .assistant }) else { return false }
+        let today = Calendar.current.startOfDay(for: .now)
+        let liveMissing = ChatMissingReviewPresentation.liveMissingDays(from: lastAssistant.missingReviewDays, in: model.state)
+        return liveMissing.contains(today)
+    }
+
     @ViewBuilder
     private var unorganizedStatusBanner: some View {
         let pendingCount = unorganizedRecentScreenCount
         if pendingCount > 0 {
+            let coveredByInlineAction = latestAssistantCoversTodayMissingReview
             ChatReadingColumn {
                 HStack(spacing: 8) {
                     if model.isOrganizingMemory || model.isGeneratingDailySummary {
@@ -1813,16 +1821,21 @@ private struct ChatView: View {
                                 "后台正在整理 \(pendingCount) 条近期屏幕记录，完成后重答即可纳入最新内容",
                                 "Organizing \(pendingCount) recent screen capture\(pendingCount == 1 ? "" : "s") in the background; retry once ready to include them"
                             )
-                            : RecallLocalization.both(
-                                "有 \(pendingCount) 条近 24 小时屏幕记录尚未整理，暂未纳入当前回答",
-                                "\(pendingCount) recent screen capture\(pendingCount == 1 ? "" : "s") not yet organized and excluded from this answer"
-                            )
+                            : coveredByInlineAction
+                                ? RecallLocalization.both(
+                                    "近 24 小时另有 \(pendingCount) 条屏幕记录尚未整理，点击上方补生成回顾即可一并纳入",
+                                    "\(pendingCount) recent screen capture\(pendingCount == 1 ? "" : "s") not yet organized; use the review action above to include them"
+                                )
+                                : RecallLocalization.both(
+                                    "有 \(pendingCount) 条近 24 小时屏幕记录尚未整理，暂未纳入当前回答",
+                                    "\(pendingCount) recent screen capture\(pendingCount == 1 ? "" : "s") not yet organized and excluded from this answer"
+                                )
                     )
                     .font(.caption)
                     .foregroundStyle(RecallPalette.secondary)
                     .lineLimit(1)
                     Spacer(minLength: 4)
-                    if model.state.allowsModelTextProcessing && !model.isGeneratingDailySummary {
+                    if !coveredByInlineAction && model.state.allowsModelTextProcessing && !model.isGeneratingDailySummary {
                         Button(RecallLocalization.both("立即整理今天", "Organize today")) {
                             model.backfillDailyReviews([Calendar.current.startOfDay(for: .now)])
                         }
@@ -1896,6 +1909,12 @@ private struct ChatView: View {
                                 ) {
                                     if isAtLatestMessage { scrollToLatest(using: proxy, animated: false) }
                                 }
+                            } else if let failedTurn = model.chatController.failedAskTurn {
+                                ChatFailedTurnCard(
+                                    turn: failedTurn,
+                                    onRetry: { model.retryFailedChatTurn() },
+                                    onDismiss: { model.dismissFailedChatTurn() }
+                                )
                             }
                             Color.clear
                                 .frame(height: 1)
@@ -2654,9 +2673,15 @@ private struct RecallMessageCard: View {
     private var assistantMessageView: some View {
         let showsActions = isLatestAssistant || isHovered || copiedFeedback || message.helpful != nil || message.versionCount > 1
         let actionableItems = isLatestAssistant ? ChatActionableExtractor.extract(from: message, limit: 2) : []
+        let liveMissingDays = ChatMissingReviewPresentation.liveMissingDays(from: message.missingReviewDays, in: model.state)
+        let syncedContent = ChatMissingReviewPresentation.synchronizedContent(
+            message.content,
+            originalDays: message.missingReviewDays,
+            liveDays: liveMissingDays
+        )
         return VStack(alignment: .leading, spacing: 12) {
             MarkdownParagraphText(
-                markdown: ChatResponseFormatter().format(message.content),
+                markdown: ChatResponseFormatter().format(syncedContent),
                 citations: message.citations
             )
             .environment(\.openURL, OpenURLAction { url in
@@ -2751,7 +2776,8 @@ private struct RecallMessageCard: View {
                 .padding(.vertical, 6)
                 .background(RecallPalette.surface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                 .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(RecallPalette.border.opacity(0.6), lineWidth: 1))
-            } else if let days = message.missingReviewDays?.filter({ model.state.dailyReview(on: $0) == nil }), !days.isEmpty {
+            } else if !liveMissingDays.isEmpty {
+                let days = liveMissingDays
                 HStack(spacing: 8) {
                     Button(RecallLocalization.both(
                         days.count == 1 ? "生成这天的回顾并继续回答" : "生成这 \(days.count) 天的回顾并继续回答",
@@ -3132,43 +3158,44 @@ private struct ThinkingCard: View {
                 Spacer(minLength: 0)
             }
             if !streamState.evidencePreviews.isEmpty {
-                let visible = Array(streamState.evidencePreviews.prefix(4))
+                let visible = Array(streamState.evidencePreviews.prefix(3))
                 let overflow = max(0, streamState.evidencePreviews.count - visible.count)
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 6) {
-                        ForEach(visible) { item in
-                            Button {
-                                if let firstID = item.sourceIDs.first {
-                                    onOpenSource?(firstID)
-                                }
-                            } label: {
-                                HStack(spacing: 5) {
-                                    Text(Self.previewDayText(item.day))
-                                        .font(.caption2.weight(.medium))
-                                        .foregroundStyle(RecallPalette.accent)
-                                    Text(item.title)
-                                        .font(.caption)
-                                        .foregroundStyle(RecallPalette.secondary)
-                                        .lineLimit(1)
-                                }
-                                .padding(.horizontal, 9)
-                                .padding(.vertical, 4)
-                                .background(RecallPalette.surface, in: Capsule())
-                                .overlay(Capsule().strokeBorder(RecallPalette.border.opacity(0.65), lineWidth: 1))
+                SettingsChipFlow(spacing: 6) {
+                    ForEach(visible) { item in
+                        Button {
+                            if let firstID = item.sourceIDs.first {
+                                onOpenSource?(firstID)
                             }
-                            .buttonStyle(.plain)
-                            .disabled(onOpenSource == nil || item.sourceIDs.isEmpty)
-                            .help(item.label)
+                        } label: {
+                            HStack(spacing: 5) {
+                                Text(Self.previewDayText(item.day))
+                                    .font(.caption2.weight(.medium))
+                                    .foregroundStyle(RecallPalette.accent)
+                                    .fixedSize()
+                                Text(item.title)
+                                    .font(.caption)
+                                    .foregroundStyle(RecallPalette.secondary)
+                                    .lineLimit(1)
+                                    .truncationMode(.tail)
+                            }
+                            .frame(maxWidth: 230, alignment: .leading)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 4)
+                            .background(RecallPalette.surface, in: Capsule())
+                            .overlay(Capsule().strokeBorder(RecallPalette.border.opacity(0.65), lineWidth: 1))
                         }
-                        if overflow > 0 {
-                            Text("+\(overflow)")
-                                .font(.caption2.weight(.medium))
-                                .foregroundStyle(RecallPalette.secondary)
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 4)
-                                .background(RecallPalette.surface, in: Capsule())
-                                .overlay(Capsule().strokeBorder(RecallPalette.border.opacity(0.5), lineWidth: 1))
-                        }
+                        .buttonStyle(.plain)
+                        .disabled(onOpenSource == nil || item.sourceIDs.isEmpty)
+                        .help(item.label)
+                    }
+                    if overflow > 0 {
+                        Text("+\(overflow)")
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(RecallPalette.secondary)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(RecallPalette.surface, in: Capsule())
+                            .overlay(Capsule().strokeBorder(RecallPalette.border.opacity(0.5), lineWidth: 1))
                     }
                 }
             }
@@ -3184,6 +3211,49 @@ private struct ThinkingCard: View {
         .onChange(of: streamState.evidencePreviews) { _, _ in
             onStreamUpdate()
         }
+    }
+}
+
+private struct ChatFailedTurnCard: View {
+    let turn: FailedChatTurn
+    let onRetry: () -> Void
+    let onDismiss: () -> Void
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 10) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(RecallPalette.warning)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(RecallLocalization.both("本次回答未能完成", "Could not finish this reply"))
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(RecallPalette.text)
+                Text(turn.reason)
+                    .font(.caption)
+                    .foregroundStyle(RecallPalette.secondary)
+                    .lineLimit(2)
+            }
+            Spacer(minLength: 8)
+            Button(RecallLocalization.both("重试", "Retry"), action: onRetry)
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+            Button(action: onDismiss) {
+                Image(systemName: "xmark")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(RecallPalette.secondary)
+                    .frame(width: 22, height: 22)
+            }
+            .buttonStyle(.plain)
+            .help(RecallLocalization.both("关闭提示", "Dismiss"))
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .background(RecallPalette.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(RecallPalette.warning.opacity(0.38), lineWidth: 1)
+        )
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 

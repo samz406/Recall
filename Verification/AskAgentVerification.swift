@@ -39,7 +39,8 @@ enum AskAgentVerification {
         try await streamingProgressAndAuditStatusWithoutPartialLeak()
         try await longSpanOverviewWeeklyReportAndBroadenScope()
         try await universalGeneralChatOnEmptyAndPopulatedArchives()
-        print("PASS: 29 ask-agent scenarios (stream, direct answer, tools, refusal, budget, fallback, deletion, cancellation, greeting, reply, status, synthesis, topic scope, grounding, midday refresh, multi-turn meta follow-up, inline reminders, composite-number/quote/heading grounding, streaming/audit status, 90-day weekly-report overview & broaden scope, universal general chat)")
+        try await askExperienceQualityImprovements()
+        print("PASS: 30 ask-agent scenarios (stream, direct answer, tools, refusal, budget, fallback, deletion, cancellation, greeting, reply, status, synthesis, topic scope, grounding, midday refresh, multi-turn meta follow-up, inline reminders, composite-number/quote/heading grounding, streaming/audit status, 90-day weekly-report overview & broaden scope, universal general chat, experience quality hardening)")
     }
 
     private static func streamLines() throws {
@@ -1172,6 +1173,228 @@ enum AskAgentVerification {
         let blocked = try await MemoryAssistant(store: emptyStore).ask("帮我随便说句话", model: rogueGeneral)
         try expect(blocked.content == AnswerGrounding.noEvidence && blocked.citations.isEmpty,
                    "通用通道伪造本地记录归属或 [1] 引用时未被安全护栏拦截：\(blocked.content)")
+    }
+
+    /// 端到端回归：无匹配查询诚实拒答、降级页禁挂偏好与追问、「关于我」精准注入、长文本不捞泛词噪音、
+    /// 纯指代追问继承最新用户输入不被旧记录覆盖、纯通用对话实时流式、缺失回顾正文与按钮天数同步。
+    private static func askExperienceQualityImprovements() async throws {
+        // 1. Clean title/detail composition & boundary-aware clipping.
+        let deduped = InterpretedEvidence.composeTitleAndDetail(
+            title: "AI 时代应持续培养创造价值的能力",
+            detail: "AI 时代应持续培养创造价值的能力"
+        )
+        try expect(deduped == "AI 时代应持续培养创造价值的能力", "相同标题与正文未去重：\(deduped)")
+        let clipped = InterpretedEvidence.cleanClip("已完成双人玩法开发并验证，包含共享阳光与种子卡独立冷却。接下来准备联调发布。", limit: 34)
+        try expect(clipped.hasSuffix("。") || clipped.hasSuffix("…"), "截断未在自然边界收尾：\(clipped)")
+
+        // 2. Unmatched gibberish query must NOT dump unrelated items, attach About-Me badges, or generate follow-ups/reminders.
+        let (storage, store, placeholder) = try await fixture("placeholder")
+        defer { try? FileManager.default.removeItem(at: storage.rootURL) }
+        _ = try await store.deleteCapture(id: placeholder.id)
+
+        let cal = Calendar.current
+        let today = cal.startOfDay(for: .now)
+        let d1 = cal.date(byAdding: .day, value: -1, to: today)!.addingTimeInterval(3_600)
+        let d2 = cal.date(byAdding: .day, value: -2, to: today)!.addingTimeInterval(3_600)
+        let d3 = cal.date(byAdding: .day, value: -3, to: today)!.addingTimeInterval(3_600)
+
+        let capEssay = CaptureRecord(
+            eventTemplate: .manualMoment,
+            createdAt: d2,
+            sourceAppName: "合成笔记",
+            sourceBundleIdentifier: "example.notes",
+            contentHash: "essay-noise",
+            ocrText: "产品第一原理文章重写：分析模式、区分机制与提示规则",
+            textOrigin: .userInput
+        )
+        let capPvzOld = CaptureRecord(
+            eventTemplate: .manualMoment,
+            createdAt: d1,
+            sourceAppName: "Google Chrome",
+            sourceBundleIdentifier: "example.chrome",
+            contentHash: "pvz-old",
+            ocrText: "经典植物大战僵尸验证情况：主菜单和单人对局可用，现有记录明确双人先不做。",
+            textOrigin: .userInput
+        )
+        let capPrinciple = CaptureRecord(
+            eventTemplate: .manualMoment,
+            createdAt: d3,
+            sourceAppName: "合成笔记",
+            sourceBundleIdentifier: "example.notes",
+            contentHash: "principle-auto",
+            ocrText: "AI 时代应持续培养创造价值的能力",
+            textOrigin: .userInput
+        )
+        for cap in [capEssay, capPvzOld, capPrinciple] { try await store.addCapture(cap) }
+
+        let review1 = DailySummary(
+            day: d1,
+            content: "",
+            sourceCaptureIDs: [capPvzOld.id],
+            todos: [],
+            generationKind: .cloud,
+            items: [
+                DailySummaryItem(
+                    section: .progress,
+                    title: "经典植物大战僵尸单人模式验证",
+                    detail: "主菜单和单人对局可用，现有记录明确双人先不做。",
+                    evidenceIDs: [capPvzOld.id],
+                    knowledge: DailyItemKnowledge(topic: "经典植物大战僵尸", kind: .matter, status: "inProgress", ownedByUser: true, quotes: ["双人先不做"])
+                )
+            ]
+        )
+        let review2 = DailySummary(
+            day: d2,
+            content: "",
+            sourceCaptureIDs: [capEssay.id],
+            todos: [],
+            generationKind: .cloud,
+            items: [
+                DailySummaryItem(
+                    section: .progress,
+                    title: "产品第一原理文章重写",
+                    detail: "讨论系统模式、区分提示与规则设计",
+                    evidenceIDs: [capEssay.id],
+                    knowledge: DailyItemKnowledge(topic: "产品第一原理文章重写", kind: .reference, status: "inProgress", ownedByUser: true, quotes: ["模式"])
+                )
+            ]
+        )
+        try await store.upsertDailySummary(review1)
+        try await store.upsertDailySummary(review2)
+
+        let dayFormatter = DateFormatter()
+        dayFormatter.calendar = cal
+        dayFormatter.locale = Locale(identifier: "en_US_POSIX")
+        dayFormatter.dateFormat = "yyyy-MM-dd"
+        let d2Str = dayFormatter.string(from: d2)
+        let d1Str = dayFormatter.string(from: d1)
+
+        // Add an explicit global non-style constraint (like "AI 时代应持续培养创造价值的能力") and verify it doesn't pollute "221".
+        _ = try await store.remember(
+            MemoryDirective(content: "AI 时代应持续培养创造价值的能力", key: "principle:ai-value", kind: .constraint, scope: .global),
+            now: d3
+        )
+        let snapForPersonal = await store.snapshot()
+        let narrowLookupPersonal = PersonalMemoryContext.resolve(in: snapForPersonal, question: "221")
+        try expect(narrowLookupPersonal.claimIDs.isEmpty, "无关短查询「221」不应强行注入非风格类全局原则：\(narrowLookupPersonal.text)")
+        let topicalPersonal = PersonalMemoryContext.resolve(in: snapForPersonal, question: "AI 时代应该重点培养什么能力")
+        try expect(!topicalPersonal.claimIDs.isEmpty, "话题匹配时应正常命中对应「关于我」原则")
+
+        // Unmatched query: even if planner pulls unrelated records and model writes a natural refusal echoing "3323",
+        // AnswerGrounding must keep the clean refusal (0 citations, 0 personal badges) instead of dumping unrelated items.
+        let refusalModel = ScriptedAskModel { request in
+            if request.purpose == .chatPlanning, !request.question.contains("已读取的工具结果") {
+                return LLMAnswer(content: json(["calls": [["tool": "get_overview", "args": ["from": d2Str, "to": d1Str]]]]), citedCaptureIDs: [])
+            }
+            return LLMAnswer(content: "当前记录中没有找到与 3323 认为惹王楚然 相关的内容，无法确认。", citedCaptureIDs: [])
+        }
+        let refusalAnswer = try await MemoryAssistant(store: store).ask("3323 认为惹王楚然", model: refusalModel)
+        try expect(refusalAnswer.citations.isEmpty && !AnswerGrounding.isFallbackReply(refusalAnswer.content),
+                   "无匹配查询不应退化为倾倒无关事项：\(refusalAnswer.content)")
+        try expect((refusalAnswer.appliedMemoryClaimIDs ?? []).isEmpty, "无匹配查询不应附带「关于我」徽章")
+
+        // Even if the model hallucinates an unsupported claim on an unmatched query and triggers fallback,
+        // fallback must filter by topical overlap and return `noEvidence` instead of dumping unrelated history.
+        let hallucinatingUnmatched = ScriptedAskModel { request in
+            if request.purpose == .chatPlanning, !request.question.contains("已读取的工具结果") {
+                return LLMAnswer(content: json(["calls": [["tool": "get_overview", "args": ["from": d2Str, "to": d1Str]]]]), citedCaptureIDs: [])
+            }
+            return LLMAnswer(content: "王楚然在 2099 年已上线 999 个项目。[1]", citedCaptureIDs: [])
+        }
+        let unmatchedFallback = try await MemoryAssistant(store: store).ask("3323 认为惹王楚然", model: hallucinatingUnmatched)
+        try expect(unmatchedFallback.content == AnswerGrounding.noEvidence && unmatchedFallback.citations.isEmpty,
+                   "无匹配查询触发降级时不得倾倒无关事项：\(unmatchedFallback.content)")
+
+        // Fallback messages must produce zero actionable reminders and zero follow-up chips.
+        let fakeFallbackMsg = ConversationMessage(
+            role: .assistant,
+            content: "没能整理成完整回答，下面是相关的已整理事项：\n\n**12月19日**\n- 某任务待验收 [1]",
+            citations: [capPvzOld.id]
+        )
+        let currentSnap = await store.snapshot()
+        try expect(ChatActionableExtractor.extract(from: fakeFallbackMsg).isEmpty, "降级列表不应生成「设为提醒」按钮")
+        try expect(ChatFollowUpGenerator.suggestions(lastQuestion: "3323", lastAnswer: fakeFallbackMsg, scope: .all, matterFiles: [], state: currentSnap).isEmpty,
+                   "降级列表不应生成推荐追问")
+
+        // 3. Long pasted spec must not pull unrelated essay notes into preliminary candidates via generic words like "模式"/"区分".
+        let pastedCoopSpec = """
+        双人合作玩法
+        同一片草坪、同一批僵尸和波次，一起赢或一起输。
+        共享阳光池：两人花的是同一个阳光数，谁点阳光都算收入。
+        上方左边是 P1 的 5 张种子卡，右边是 P2 的 5 张种子卡；各自选卡、各自冷却，不会互相卡冷却。
+        选中和种植的区分：P1 高亮蓝色、P2 高亮橙色；如果两人同时选着植物，点屏幕左半边归 P1、右半边归 P2。
+        新加的文字（按钮、P1/P2、共享阳光等）都已接入中英文案表。
+        """
+        let tools = MemoryReadTools(state: currentSnap, scope: .all)
+        let prelim = tools.preliminary(question: pastedCoopSpec, limit: 6)
+        try expect(!prelim.contains(where: { $0.text.contains("产品第一原理") }),
+                   "长文本粘贴不应因泛词（模式/区分/提示）捞出无关笔记进预览胶囊：\(prelim.map(\.text))")
+
+        // 4. Pure continuation follow-up ("继续啊") inherits the pasted user spec without 360-char truncation
+        //    and allows grounding to acknowledge user-supplied numbers ("5 张种子卡") alongside dated old records.
+        _ = try await store.startNewConversation(topicID: nil, recentDays: nil)
+        try await store.addMessage(ConversationMessage(role: .user, content: pastedCoopSpec))
+        let continuationModel = ScriptedAskModel { request in
+            if request.purpose == .chatPlanning, !request.question.contains("已读取的工具结果") {
+                return LLMAnswer(content: json(["calls": [["tool": "search_records", "args": ["query": "植物大战僵尸"]]]]), citedCaptureIDs: [])
+            }
+            let replyText = "你刚刚补充的双人合作玩法已明确 P1/P2 各自 5 张种子卡并已接入中英文案表。此前旧记录中曾定为“双人先不做”，目前口径已更新。[1]"
+            if request.purpose == .chatPlanning {
+                return LLMAnswer(content: json(["answer": replyText]), citedCaptureIDs: [])
+            }
+            return LLMAnswer(content: replyText, citedCaptureIDs: [])
+        }
+        let contAnswer = try await MemoryAssistant(store: store).ask("继续啊", model: continuationModel)
+        let contRequests = await continuationModel.recorded()
+        let firstContQuestion = contRequests.first?.question ?? ""
+        try expect(firstContQuestion.contains("都已接入中英文案表"), "追问上下文被 360 字截断，丢失了用户刚贴的关键结尾")
+        try expect(contAnswer.content.contains("5 张种子卡") && contAnswer.content.contains("双人先不做") && contAnswer.citations == [capPvzOld.id],
+                   "追问回答未能同时承接用户最新输入与历史记录对比：\(contAnswer.content)")
+
+        // 5. General (non-memory) chat streams visible text via onPartial while stripping <think>.
+        actor GeneralStreamStub: LLMResponding {
+            func answer(to request: LLMRequest) async throws -> LLMAnswer {
+                LLMAnswer(content: #"{"mode":"general"}"#, citedCaptureIDs: [])
+            }
+            func answerStream(to request: LLMRequest, onText: @escaping @Sendable (String) async -> Void) async throws -> LLMAnswer {
+                await onText("<think>构思中</think>这是实时流式正文第一段。")
+                let full = "<think>构思中</think>这是实时流式正文第一段。第二段已完成。"
+                await onText(full)
+                return LLMAnswer(content: full, citedCaptureIDs: [])
+            }
+        }
+        var generalPartials: [String] = []
+        let generalStreamReply = try await MemoryAssistant(store: store).ask(
+            "帮我润色一段欢迎语",
+            model: GeneralStreamStub(),
+            onPartial: { generalPartials.append($0) }
+        )
+        try expect(!generalPartials.isEmpty && generalPartials.allSatisfy { !$0.contains("构思中") },
+                   "纯通用流式对话应实时推送剥离 think 后的正文：\(generalPartials)")
+        try expect(generalStreamReply.content.contains("实时流式正文第一段"), "通用流式最终内容异常")
+
+        // 6. Missing review footer text stays strictly in sync with live missing days (fixing "4 days in text vs 3 days on button").
+        let dayA = cal.date(from: DateComponents(year: 2026, month: 12, day: 18))!
+        let dayB = cal.date(from: DateComponents(year: 2026, month: 12, day: 28))!
+        let dayC = cal.date(from: DateComponents(year: 2026, month: 12, day: 29))!
+        let dayD = cal.date(from: DateComponents(year: 2026, month: 12, day: 30))!
+        let staleBody = "Gmaker 进展如下。\n\n12月18日、12月28日、12月29日、12月30日 还没有每日回顾，这几天的内容没有计入。"
+        let synced3 = ChatMissingReviewPresentation.synchronizedContent(
+            staleBody,
+            originalDays: [dayA, dayB, dayC, dayD],
+            liveDays: [dayB, dayC, dayD],
+            calendar: cal
+        )
+        try expect(!synced3.contains("12月18日") && synced3.contains("12月28日、12月29日、12月30日 还没有每日回顾"),
+                   "补齐 1 天后正文仍显示旧的 4 天列表：\(synced3)")
+        let synced0 = ChatMissingReviewPresentation.synchronizedContent(
+            staleBody,
+            originalDays: [dayA, dayB, dayC, dayD],
+            liveDays: [],
+            calendar: cal
+        )
+        try expect(!synced0.contains("还没有每日回顾") && synced0.contains("已补齐"),
+                   "全部补齐后正文未更新状态：\(synced0)")
     }
 
     static func fixture(_ text: String) async throws -> (RecallStorage, FileMemoryStore, CaptureRecord) {

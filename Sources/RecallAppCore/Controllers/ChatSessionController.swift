@@ -17,6 +17,36 @@ package final class ChatStreamState {
     package init() {}
 }
 
+/// Captures a failed in-flight chat turn so the conversation timeline always renders an inline
+/// recovery card with a one-click retry button instead of silently vanishing into blank space.
+package struct FailedChatTurn: Equatable, Identifiable, Sendable {
+    package var id: UUID
+    package var userMessageID: UUID
+    package var question: String
+    package var reason: String
+    package var skipPersonalContext: Bool
+    package var retryFeedback: ChatRetryFeedback?
+    package var priorRevisions: [ConversationMessageRevision]
+
+    package init(
+        id: UUID = UUID(),
+        userMessageID: UUID,
+        question: String,
+        reason: String,
+        skipPersonalContext: Bool = false,
+        retryFeedback: ChatRetryFeedback? = nil,
+        priorRevisions: [ConversationMessageRevision] = []
+    ) {
+        self.id = id
+        self.userMessageID = userMessageID
+        self.question = question
+        self.reason = reason
+        self.skipPersonalContext = skipPersonalContext
+        self.retryFeedback = retryFeedback
+        self.priorRevisions = priorRevisions
+    }
+}
+
 /// Owns conversation session state, chat scope, streaming output, and chat-continuation queues.
 @Observable
 @MainActor
@@ -28,6 +58,7 @@ package final class ChatSessionController {
     var chatEvidenceCount: Int?
     var deletedConversationUndo: DeletedConversationUndoSnapshot?
     var pendingChatContinuation: RecallAppModel.PendingChatContinuation?
+    var failedAskTurn: FailedChatTurn?
 
     @ObservationIgnored var chatTask: Task<Void, Never>?
     @ObservationIgnored var chatRequestID = UUID()
@@ -87,6 +118,7 @@ extension RecallAppModel {
 
     func startNewChat() {
         pendingChatContinuation = nil
+        chatController.failedAskTurn = nil
         chatTask?.cancel()
         chatTask = nil
         chatRequestID = UUID()
@@ -113,6 +145,7 @@ extension RecallAppModel {
     func selectChatSession(_ session: ConversationSessionSummary) {
         guard !isThinking else { return }
         pendingChatContinuation = nil
+        chatController.failedAskTurn = nil
         Task {
             do {
                 let restored = try await store.selectConversationSession(id: session.id)
@@ -133,6 +166,7 @@ extension RecallAppModel {
     func deleteChatSession(_ session: ConversationSessionSummary) {
         guard !isThinking else { return }
         pendingChatContinuation = nil
+        chatController.failedAskTurn = nil
         Task {
             do {
                 let undoSnapshot = try await store.deleteConversationCapturingUndo(id: session.id)
@@ -317,6 +351,7 @@ extension RecallAppModel {
         let isCompact = ChatCommand.compactFocus(question) != nil
         guard isClear || !isThinking else { return }
         chatTask?.cancel()
+        chatController.failedAskTurn = nil
         let requestID = UUID()
         chatRequestID = requestID
         typingMessageContent = ""
@@ -437,12 +472,77 @@ extension RecallAppModel {
                 chatController.streamState.evidencePreviews = []
                 chatTask = nil
                 recordDiagnostic(.error, source: "Chat", message: "问一问请求失败", metadata: ["error": recallSafeErrorCode(error)])
-                noticeMessage = "未能完成回答，请检查模型连接或重试。"
+                let readableReason = Self.userFacingAskFailureReason(error)
+                noticeMessage = readableReason
                 if isSystemCommand {
                     state.messages.append(ConversationMessage(role: .system, content: "命令执行失败，请重试。"))
+                } else {
+                    chatController.failedAskTurn = FailedChatTurn(
+                        userMessageID: userMessage.id,
+                        question: question,
+                        reason: readableReason,
+                        skipPersonalContext: skipPersonalContext,
+                        retryFeedback: retryFeedback,
+                        priorRevisions: priorRevisions
+                    )
                 }
             }
         }
+    }
+
+    func retryFailedChatTurn() {
+        guard !isThinking, let failed = chatController.failedAskTurn else { return }
+        chatController.failedAskTurn = nil
+        Task {
+            do {
+                _ = try await store.prepareEditResend(fromUserMessageID: failed.userMessageID)
+                state = await store.snapshot()
+                chatSessions = await store.conversationSessions()
+            } catch {
+                // Even if the message was not yet persisted, fall back cleanly to resending.
+                state.messages.removeAll { $0.id == failed.userMessageID }
+            }
+            ask(
+                failed.question,
+                skipPersonalContext: failed.skipPersonalContext,
+                retryFeedback: failed.retryFeedback,
+                priorRevisions: failed.priorRevisions
+            )
+        }
+    }
+
+    func dismissFailedChatTurn() {
+        chatController.failedAskTurn = nil
+    }
+
+    private static func userFacingAskFailureReason(_ error: Error) -> String {
+        if let llmError = error as? LLMError {
+            switch llmError {
+            case let .serviceError(message):
+                let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty { return String(trimmed.prefix(120)) }
+            case .missingAPIKey:
+                return RecallLocalization.both("尚未配置模型 API Key，请在设置中配置后重试。", "Model API key is not configured. Add it in Settings and retry.")
+            case .invalidBaseURL:
+                return RecallLocalization.both("模型地址无效，请在设置中检查模型连接后重试。", "Invalid model endpoint. Check model settings and retry.")
+            case .invalidResponse:
+                return RecallLocalization.both("模型返回格式异常，请稍后重试。", "Unexpected response format from the model. Please retry.")
+            }
+        }
+        if error is CredentialError {
+            return RecallLocalization.both("模型凭据不可用，请在设置中检查 API Key 后重试。", "Model credentials unavailable. Check your API key in Settings and retry.")
+        }
+        if let urlError = error as? URLError {
+            switch urlError.code {
+            case .timedOut:
+                return RecallLocalization.both("模型响应超时，请点击重试。", "Model request timed out. Tap Retry to try again.")
+            case .notConnectedToInternet, .networkConnectionLost, .cannotConnectToHost, .cannotFindHost:
+                return RecallLocalization.both("无法连接到模型服务，请检查网络或本机模型服务后重试。", "Could not connect to the model service. Check your network or local server and retry.")
+            default:
+                break
+            }
+        }
+        return RecallLocalization.both("未能完成本次回答，请检查模型连接或点击重试。", "Couldn't complete this answer. Check your model connection or retry.")
     }
 
     func scheduleReminderFromChat(_ reminder: ReminderCandidate) async -> String? {
@@ -555,6 +655,7 @@ extension RecallAppModel {
 
     package func stopChat() {
         pendingChatContinuation = nil
+        chatController.failedAskTurn = nil
         let partial = typingMessageContent.trimmingCharacters(in: .whitespacesAndNewlines)
         let lastUser = state.messages.last(where: { $0.role == .user })
         chatRequestID = UUID()
