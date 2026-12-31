@@ -1205,18 +1205,82 @@ public actor FileMemoryStore {
         } else {
             markStartupMaintenanceComplete()
         }
-        let indexedState = state, indexedRevision = archiveRevision, index = intelligenceIndex
+        let indexedState = state, indexedRevision = archiveRevision
+        let needsFullReplace = indexNeedsRebuild || intelligenceIndex == nil
         do {
+            if intelligenceIndex == nil {
+                do {
+                    intelligenceIndex = try SQLiteIntelligenceIndex(databaseURL: storage.intelligenceDatabaseURL)
+                } catch {
+                    // Derived SQLite index failed to open (corrupted header/schema/FTS5). Unlink and recreate cleanly.
+                    Self.removeSQLiteFiles(at: storage.intelligenceDatabaseURL)
+                    intelligenceIndex = try? SQLiteIntelligenceIndex(databaseURL: storage.intelligenceDatabaseURL)
+                }
+            }
+            guard let index = intelligenceIndex else {
+                indexNeedsRebuild = true
+                return stateMutated || force
+            }
             try await LocalOperation.run(stage: "更新本地索引", timeout: nil) {
                 try Task.checkCancellation()
-                try index?.synchronize(with: indexedState, force: force)
+                if needsFullReplace {
+                    try index.replace(with: indexedState)
+                } else {
+                    try index.synchronize(with: indexedState, force: force)
+                }
                 try Task.checkCancellation()
             }
-            indexNeedsRebuild = archiveRevision != indexedRevision || index == nil
-            if !indexNeedsRebuild { lastMaintenanceRevision = archiveRevision }
+            // If a new capture arrived while updating the index, catch up incrementally before flagging rebuild.
+            if archiveRevision != indexedRevision {
+                let latestState = state, latestRevision = archiveRevision
+                if (try? index.synchronize(with: latestState, force: false)) != nil, archiveRevision == latestRevision {
+                    indexNeedsRebuild = false
+                    lastMaintenanceRevision = archiveRevision
+                } else {
+                    indexNeedsRebuild = true
+                }
+            } else {
+                indexNeedsRebuild = false
+                lastMaintenanceRevision = archiveRevision
+            }
         } catch {
-            indexNeedsRebuild = true
-            if ModelCallCancellation.isCancellation(error) { throw CancellationError() }
+            if ModelCallCancellation.isCancellation(error) {
+                indexNeedsRebuild = true
+                throw CancellationError()
+            }
+            // Derived SQLite index corruption (e.g. malformed FTS5 inverted index) cannot heal via
+            // in-place DELETE. Close, unlink the rebuildable index files, and rebuild cleanly once.
+            intelligenceIndex?.close()
+            intelligenceIndex = nil
+            Self.removeSQLiteFiles(at: storage.intelligenceDatabaseURL)
+            if let recreated = try? SQLiteIntelligenceIndex(databaseURL: storage.intelligenceDatabaseURL) {
+                intelligenceIndex = recreated
+                do {
+                    let rebuildState = state, rebuildRevision = archiveRevision
+                    try await LocalOperation.run(stage: "重建本地索引", timeout: nil) {
+                        try Task.checkCancellation()
+                        try recreated.replace(with: rebuildState)
+                        try Task.checkCancellation()
+                    }
+                    if archiveRevision != rebuildRevision {
+                        let latestState = state, latestRevision = archiveRevision
+                        if (try? recreated.synchronize(with: latestState, force: false)) != nil, archiveRevision == latestRevision {
+                            indexNeedsRebuild = false
+                            lastMaintenanceRevision = archiveRevision
+                        } else {
+                            indexNeedsRebuild = true
+                        }
+                    } else {
+                        indexNeedsRebuild = false
+                        lastMaintenanceRevision = archiveRevision
+                    }
+                } catch {
+                    indexNeedsRebuild = true
+                    if ModelCallCancellation.isCancellation(error) { throw CancellationError() }
+                }
+            } else {
+                indexNeedsRebuild = true
+            }
         }
         return stateMutated || force
     }
@@ -1248,8 +1312,9 @@ public actor FileMemoryStore {
     }
 
     public func indexedCaptureIDs(matching query: String, limit: Int = 12) -> [UUID] {
-        guard !indexNeedsRebuild else { return [] }
-        return (try? intelligenceIndex?.searchCaptureIDs(matching: query, limit: limit)) ?? []
+        guard !indexNeedsRebuild, let intelligenceIndex else { return [] }
+        do { return try intelligenceIndex.searchCaptureIDs(matching: query, limit: limit) }
+        catch { indexNeedsRebuild = true; return [] }
     }
 
     /// Term index written when the screenshot text was saved. Nil when that index cannot be used yet.

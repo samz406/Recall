@@ -32,8 +32,9 @@ enum StartupLoadingVerification {
         try await idleRecoveryDoesNotRewriteArchive()
         try await startupWithdrawsKnownUnusableReports()
         try await maintenanceRunsAfterSnapshot()
+        try await corruptedIntelligenceIndexSelfHeals()
         try await inflightRecoveryKeepsProgress()
-        print("PASS: 5 startup-loading scenarios (saved reports first, no idle rewrites, source safety, deferred indexing and recovery)")
+        print("PASS: 6 startup-loading scenarios (saved reports first, no idle rewrites, source safety, deferred indexing, corrupt-index self-healing and recovery)")
     }
     static func firstSnapshotSkipsMaintenance() async throws {
         let f = try fixture(count: 1_200)
@@ -87,6 +88,21 @@ enum StartupLoadingVerification {
         let indexed = await store.indexedCaptureIDs(matching: "Atlas")
         try expect(!dirty && Set(indexed) == Set(f.state.captures.map(\.id))
             && before.dailySummaries.map(\.content) == after.dailySummaries.map(\.content), "延后维护没有完成索引，或改写已保存回顾")
+    }
+    static func corruptedIntelligenceIndexSelfHeals() async throws {
+        let f = try fixture()
+        defer { try? FileManager.default.removeItem(at: f.storage.rootURL) }
+        // First build a valid primary archive + derived index, then corrupt the derived index file on disk.
+        let initial = try verificationStore(storage: f.storage, deferMaintenance: true)
+        _ = try await initial.organizeMemoryInBackground(force: true)
+        try Data("not-a-valid-sqlite-fts5-database-corrupted-bytes".utf8)
+            .write(to: f.storage.intelligenceDatabaseURL, options: .atomic)
+        let reopened = try verificationStore(storage: f.storage, deferMaintenance: true)
+        _ = try await reopened.organizeMemoryInBackground(force: true)
+        let dirty = await reopened.memoryIndexNeedsRebuild()
+        let indexed = await reopened.indexedCaptureIDs(matching: "Atlas")
+        try expect(!dirty && Set(indexed) == Set(f.state.captures.map(\.id)),
+            "损坏的派生 SQLite 索引未自动删除并重建恢复")
     }
     static func inflightRecoveryKeepsProgress() async throws {
         var f = try fixture()

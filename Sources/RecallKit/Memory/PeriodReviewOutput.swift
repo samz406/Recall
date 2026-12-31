@@ -18,34 +18,7 @@ extension PeriodReviewFromDaily {
     /// Recover transport/presentation differences, never missing facts, quotes or closing braces.
     /// A second plausible report is ambiguous rather than an invitation to silently select one.
     func decodeOutput(_ text: String) throws -> Draft {
-        let bytes = Array(text.utf8)
-        var ranges: [Range<Int>] = [], start: Int?, depth = 0, quoted = false, escaped = false
-        for (i, byte) in bytes.enumerated() {
-            if depth > 0 && quoted {
-                if escaped { escaped = false }
-                else if byte == 92 { escaped = true }
-                else if byte == 34 { quoted = false }
-                continue
-            }
-            if depth > 0 && byte == 34 { quoted = true; continue }
-            if byte == 123 || byte == 91 {
-                if depth == 0 { start = i }
-                depth += 1
-            } else if byte == 125 || byte == 93, depth > 0 {
-                depth -= 1
-                if depth == 0, let begin = start { ranges.append(begin..<(i + 1)) }
-            }
-        }
-        // A JSON-encoded string is another common gateway wrapper. Decode it before scanning.
-        if let value = try? JSONSerialization.jsonObject(with: Data(bytes), options: .fragmentsAllowed),
-           let nested = value as? String, nested != text { return try decodeOutput(nested) }
-        var objects: [[String: Any]] = []
-        for range in ranges {
-            let data = Data(bytes[range])
-            let value = (try? JSONSerialization.jsonObject(with: data))
-                ?? (try? JSONSerialization.jsonObject(with: removingTrailingCommas(data)))
-            if let object = reviewObject(value) { objects.append(object) }
-        }
+        let objects = ReviewJSONSupport.extractObjects(from: text) { reviewObject($0) }
         guard objects.count == 1 else {
             throw PeriodReviewOutputFailure(reason: objects.count > 1 ? .ambiguous : .syntax, field: "root")
         }
@@ -91,23 +64,5 @@ extension PeriodReviewFromDaily {
         }
         if let list = value as? [[String: Any]], list.count == 1 { return reviewObject(list[0]) }
         return nil
-    }
-
-    private func removingTrailingCommas(_ data: Data) -> Data {
-        let bytes = Array(data)
-        var result: [UInt8] = [], quoted = false, escaped = false
-        for (i, byte) in bytes.enumerated() {
-            if quoted {
-                if escaped { escaped = false }
-                else if byte == 92 { escaped = true }
-                else if byte == 34 { quoted = false }
-            } else if byte == 34 { quoted = true }
-            else if byte == 44 {
-                let next = bytes[(i + 1)...].first { ![9, 10, 13, 32].contains($0) }
-                if next == 93 || next == 125 { continue }
-            }
-            result.append(byte)
-        }
-        return Data(result)
     }
 }

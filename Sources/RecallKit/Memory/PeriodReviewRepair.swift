@@ -127,7 +127,7 @@ extension PeriodReviewFromDaily {
             do {
                 decoded = try decodeOutput(text)
                 assessment = try assessEvidence(decoded, prepared: subset, itemLimit: max(batch.count, 6),
-                    detailLimit: detailLimit, template: template, complete: true)
+                    detailLimit: detailLimit, template: template, complete: true, allowLengthFitting: true)
             } catch is PeriodReviewOutputFailure {
                 unresolved.formUnion(wanted); lastIssue = .format; continue
             } catch ModelReviewError.validation(let issue) {
@@ -182,7 +182,8 @@ extension PeriodReviewFromDaily {
             }
             do {
                 patch = try validate(patch, prepared: subset, itemLimit: max(batch.count, 6),
-                                     detailLimit: detailLimit, template: template, complete: true, checkCoverage: false)
+                                     detailLimit: detailLimit, template: template, complete: true, checkCoverage: false,
+                                     allowLengthFitting: true)
             } catch ModelReviewError.validation(let issue) {
                 unresolved.formUnion(wanted); lastIssue = issue; continue
             }

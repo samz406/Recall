@@ -46,6 +46,8 @@ package struct RecallDiagnosticEntry: Identifiable, Codable, Equatable {
 package final class RecallDiagnosticLogStore {
     private static let maximumEntryCount = 200
     private static let maximumChatEntryCount = 60
+    private static let protectedReviewMinimumCount = 40
+    private static let reviewSources: Set<String> = ["DailySummary", "WeeklyReview", "Understanding", "TopicReview"]
 
     private let fileURL: URL
     private let encoder: JSONEncoder
@@ -88,13 +90,22 @@ package final class RecallDiagnosticLogStore {
 
     private func trimEntries() {
         var chatCount = entries.reduce(0) { $0 + ($1.source == "Chat" ? 1 : 0) }
+        var reviewCount = entries.reduce(0) { $0 + (Self.reviewSources.contains($1.source) ? 1 : 0) }
         while entries.count > Self.maximumEntryCount {
             if chatCount > Self.maximumChatEntryCount,
                let index = entries.lastIndex(where: { $0.source == "Chat" }) {
                 entries.remove(at: index)
                 chatCount -= 1
-            } else if let index = entries.lastIndex(where: { $0.source != "Chat" }) {
+            } else if let index = entries.lastIndex(where: { $0.source != "Chat" && !Self.reviewSources.contains($0.source) }) {
+                // Evict noisy background logs (e.g. Memory / GlobalEnter) before dropping review diagnostics.
                 entries.remove(at: index)
+            } else if reviewCount > Self.protectedReviewMinimumCount,
+                      let index = entries.lastIndex(where: { Self.reviewSources.contains($0.source) }) {
+                entries.remove(at: index)
+                reviewCount -= 1
+            } else if let index = entries.lastIndex(where: { $0.source == "Chat" }) {
+                entries.remove(at: index)
+                chatCount -= 1
             } else {
                 entries.removeLast()
             }

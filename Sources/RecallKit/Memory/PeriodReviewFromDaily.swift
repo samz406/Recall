@@ -429,20 +429,31 @@ public struct PeriodReviewFromDaily: Sendable {
     }
 
     func validate(_ draft: Draft, prepared: Prepared, itemLimit: Int, detailLimit: Int, template: ReviewTemplate?, complete: Bool,
-                  checkCoverage: Bool = true) throws -> Draft {
+                  checkCoverage: Bool = true, allowLengthFitting: Bool = false) throws -> Draft {
         var result = draft
         result.overview = DirectDailyReviewEngine.fittedOverview(
             DailySummaryContentFormatter.cleanDisplayText(draft.overview),
             final: true
         )
         var demotedOwnershipItems: [Draft.Item] = []
-        guard result.overview.count <= 160, draft.items.count <= itemLimit else { throw ModelReviewError.validation(.structure) }
+        if result.items.count > itemLimit {
+            result.items = Array(result.items.prefix(itemLimit))
+        }
+        guard result.overview.count <= 160 else { throw ModelReviewError.validation(.structure) }
         let allowed = Set((template?.sections ?? ReviewSection.allCases).map(\.rawValue))
         let rowByID = Dictionary(prepared.rows.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         for i in result.items.indices {
             var item = result.items[i]
             item.title = DailySummaryContentFormatter.cleanDisplayText(item.title).trimmingCharacters(in: .whitespacesAndNewlines)
             item.detail = DailySummaryContentFormatter.cleanDisplayText(item.detail).trimmingCharacters(in: .whitespacesAndNewlines)
+            if allowLengthFitting {
+                if item.title.count > 70 {
+                    item.title = DirectDailyReviewEngine.fittedText(item.title, maxLength: 70, allowEllipsis: false)
+                }
+                if item.detail.count > detailLimit {
+                    item.detail = DirectDailyReviewEngine.fittedText(item.detail, maxLength: detailLimit, allowEllipsis: false)
+                }
+            }
             guard allowed.contains(item.section), ReviewDigest.meaningfulTitle(item.title), (12...detailLimit).contains(item.detail.count),
                   ReviewDigest.readable(item.detail),
                   item.title != item.detail else { throw ModelReviewError.validation(.narrative) }

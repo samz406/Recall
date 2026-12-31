@@ -219,7 +219,8 @@ extension PeriodReviewFromDaily {
                 detailLimit: detailLimit,
                 template: template,
                 complete: true,
-                checkCoverage: checkCoverage
+                checkCoverage: checkCoverage,
+                allowLengthFitting: true
             )
         } catch {
             return draft

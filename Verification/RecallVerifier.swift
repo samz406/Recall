@@ -29,6 +29,11 @@ struct RecallVerifier {
                 try ProductExperienceVerification.todayOverviewAndCardSummaryPerformance()
                 return
             }
+            if CommandLine.arguments.suffix(2).elementsEqual(["--only", "direct-daily"]) {
+                try await DirectDailyReviewVerification.run()
+                try await StartupLoadingVerification.run()
+                return
+            }
             if CommandLine.arguments.suffix(2).elementsEqual(["--only", "period-review"]) {
                 try await PeriodIntelligenceVerification.run()
                 try await PeriodReviewEditorialVerification.run()

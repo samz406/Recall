@@ -964,10 +964,13 @@ public enum LocalBriefing {
     }
 
     private static func missingReviewDay(in state: RecallState, usableRecords: [CaptureRecord], today: Date, calendar: Calendar) -> Date? {
-        guard let last = usableRecords.filter({ $0.createdAt < today }).max(by: { $0.createdAt < $1.createdAt }) else { return nil }
-        let day = calendar.startOfDay(for: last.createdAt)
-        guard day >= (calendar.date(byAdding: .day, value: -3, to: today) ?? today), state.dailyReview(on: day, calendar: calendar) == nil else { return nil }
-        return day
+        let earliest = calendar.date(byAdding: .day, value: -3, to: today) ?? today
+        let recordedDays = Set(usableRecords.compactMap { record -> Date? in
+            guard record.createdAt < today else { return nil }
+            let day = calendar.startOfDay(for: record.createdAt)
+            return day >= earliest ? day : nil
+        })
+        return recordedDays.sorted(by: >).first { state.dailyReview(on: $0, calendar: calendar) == nil }
     }
 
     private static let completedOutcomeHeadlineRegex = try? NSRegularExpression(

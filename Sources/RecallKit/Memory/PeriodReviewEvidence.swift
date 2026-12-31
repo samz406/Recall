@@ -99,22 +99,24 @@ extension PeriodReviewFromDaily {
     /// Preserve complete valid conclusions, and queue *whole* rejected conclusions for scoped
     /// model repair. Partial content is never published and local code never invents a narrative.
     func assessEvidence(_ original: Draft, prepared: Prepared, itemLimit: Int, detailLimit: Int,
-                        template: ReviewTemplate?, complete: Bool) throws -> EvidenceAssessment {
+                        template: ReviewTemplate?, complete: Bool, allowLengthFitting: Bool = false) throws -> EvidenceAssessment {
         var cleaned = original
         cleaned.overview = DirectDailyReviewEngine.fittedOverview(
             DailySummaryContentFormatter.cleanDisplayText(original.overview),
             final: true
         )
-        guard cleaned.overview.count <= 160, original.items.count <= itemLimit else { throw ModelReviewError.validation(.structure) }
+        guard cleaned.overview.count <= 160 else { throw ModelReviewError.validation(.structure) }
+        let candidateItems = original.items.count > itemLimit ? Array(original.items.prefix(itemLimit)) : original.items
         let allowed = Set((template?.sections ?? ReviewSection.allCases).map(\.rawValue))
         let rows = Dictionary(uniqueKeysWithValues: prepared.rows.map { ($0.id, $0) })
         var invalid: Set<String> = [], kept: [Draft.Item] = [], rejected = 0
         var demotedOwnershipItems: [Draft.Item] = []
         var firstIssue: ModelValidationIssue?, rejections: [Rejection] = []
-        for item in original.items {
+        for item in candidateItems {
             do {
                 let single = try validate(Draft(overview: "", items: [item]), prepared: prepared, itemLimit: itemLimit,
-                    detailLimit: detailLimit, template: template, complete: complete, checkCoverage: false)
+                    detailLimit: detailLimit, template: template, complete: complete, checkCoverage: false,
+                    allowLengthFitting: allowLengthFitting)
                 kept += single.items
                 let isUnownedReference = single.items[0].evidence.allSatisfy { evidence in
                     guard let entry = prepared.entries[evidence.id] else { return true }

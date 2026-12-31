@@ -147,6 +147,32 @@ enum PeriodReviewEvidenceVerification {
         let filtered = try await engine.generate(in: fixture(personal: true), period: period, template: template, responder: exclusion)
         let exclusions = await exclusion.log()
         try expect(exclusions.count == 1 && filtered.draft.items.count == 4, "模型的范围排除位置引用没有被验证")
+
+        // Stubborn overlong detail after repair is cleanly trimmed at sentence boundary without trailing ellipsis
+        // instead of dropping the item into unverifiedItemCount; extra items beyond itemLimit do not fail `.structure`.
+        actor OverlongRepairModel: LLMResponding {
+            var calls = 0
+            func count() -> Int { calls }
+            func answer(to request: LLMRequest) async throws -> LLMAnswer {
+                calls += 1
+                let rows = try JSONSerialization.jsonObject(with: Data(request.context[0].ocrText.utf8)) as! [[String: Any]]
+                let overlong = String(repeating: "Atlas 1号接口核对仍未上线，校验值为 1.25，已确认边界条件并记录后续验证方案。", count: 9)
+                let items = rows.map { row -> [String: Any] in
+                    ["section": "progress", "title": row["title"]!, "detail": overlong,
+                     "evidence": [["id": row["id"]!, "quoteRef": "q1"]]]
+                }
+                let coverage = rows.map { ["id": $0["id"]!, "disposition": "used", "category": "work"] as [String: Any] }
+                let out: [String: Any] = ["overview": calls == 1 ? "各接口核对结果已整理。" : "", "items": items, "coverage": coverage]
+                return LLMAnswer(content: String(decoding: try JSONSerialization.data(withJSONObject: out), as: UTF8.self), citedCaptureIDs: [])
+            }
+        }
+        let overlongModel = OverlongRepairModel()
+        let overlongRes = try await engine.generate(in: fixture(count: 2), period: period, template: template, responder: overlongModel)
+        let overlongCalls = await overlongModel.count()
+        try expect(overlongCalls == 2 && overlongRes.draft.items.count == 2
+            && overlongRes.draft.coverage.unverifiedItemCount == nil
+            && overlongRes.draft.items.allSatisfy { $0.detail.count <= 240 && !$0.detail.hasSuffix("…") },
+            "周期回顾修复后仍略超字数的条目未被句界裁剪保留，或残留省略号")
         print("PASS: period citation references and legacy typography recover in one call; changed numbers/negation/word boundaries/exponents and mixed-source conclusions repair only affected rows; unknown IDs use bounded batches; persistent invalid evidence is withheld with an explicit partial count and the repair names the failed conclusion; retries reuse the verified synthesis in memory; exclusions remain model-classified")
     }
 }

@@ -90,6 +90,10 @@ enum DirectDailyReviewVerification {
         try await othersAndReferencesAreNotMyActions()
         try await unknownSpeakerCannotClaimFirstPersonNarrative()
         try await knownCompletionCannotBecomeAction()
+        try await unmarkedScreenActionStateRecoversWithoutDroppingDay()
+        try await overlongOrMalformedNarrativeRecoversWithoutDroppingDay()
+        try await forgivingDraftDecodeAndMissingReviewScan()
+        try await summaryQuoteRefAndPartialRepair()
         try await targetedRepairs()
         try await ledgerProgressReachesTheReview()
         try await knownTopicsReachTheNextReview()
@@ -1061,6 +1065,515 @@ enum DirectDailyReviewVerification {
         } catch let error as ModelReviewError {
             guard case .validation = error else { throw error }
         }
+    }
+
+    private actor UnmarkedScreenActionModel: LLMResponding {
+        enum Mode { case rawUnmarkedStubborn, multiBatchSummaryStubborn, conditionalActionStubborn }
+        let mode: Mode
+        var requests: [LLMRequest] = []
+        init(_ mode: Mode) { self.mode = mode }
+        func log() -> [LLMRequest] { requests }
+        func answer(to request: LLMRequest) async throws -> LLMAnswer {
+            requests.append(request)
+            let docs = try JSONSerialization.jsonObject(with: Data(request.context[0].ocrText.utf8)) as! [[String: Any]]
+            let isSummaryRound = docs.allSatisfy { ($0["basis"] as? String) == "summary" }
+            let final = request.question.contains("生成最终回顾，")
+            switch mode {
+            case .rawUnmarkedStubborn:
+                let noteDoc = docs.first { ($0["text"] as! String).contains("下午核对配置参数") }!
+                let chatDoc = docs.first { ($0["text"] as! String).contains("本地联调") }!
+                let items: [[String: Any]] = [
+                    ["section": "actions", "title": "核对 Atlas 导出配置参数",
+                     "detail": "记录在备忘录中的待跟进事项，下午需要核对配置参数。",
+                     "topic": "Atlas 导出配置", "kind": "matter", "owner": "user", "status": "pending",
+                     "explicitCommitment": true, "condition": NSNull(),
+                     "evidence": [["id": noteDoc["id"]!, "quote": "Atlas 导出任务待跟进，下午核对配置参数。"]]],
+                    ["section": "progress", "title": "Atlas 导出接口完成本地联调",
+                     "detail": "已完成 Atlas 导出接口的本地联调验证。",
+                     "topic": "Atlas 导出接口", "kind": "matter", "owner": "user", "status": "completed",
+                     "explicitCommitment": false, "condition": NSNull(),
+                     "evidence": [["id": chatDoc["id"]!, "quote": "Atlas 导出接口已完成本地联调。"]]]
+                ]
+                let coverage = docs.map { ["id": $0["id"]!, "disposition": "used"] as [String: Any] }
+                let draft: [String: Any] = ["overview": "Atlas 导出接口已完成本地联调，配置参数待核对。", "items": items, "coverage": coverage]
+                return LLMAnswer(content: try ReviewRecoveryVerification.json(draft), citedCaptureIDs: [])
+
+            case .multiBatchSummaryStubborn:
+                if !isSummaryRound {
+                    var items: [[String: Any]] = []
+                    for doc in docs {
+                        let id = doc["id"] as! String
+                        let text = doc["text"] as! String
+                        if text.contains("核对配置参数") {
+                            items.append(["section": "progress", "title": "Atlas 导出配置待核对",
+                                "detail": "备忘录记录了 Atlas 导出任务待跟进，下午需核对配置参数。",
+                                "topic": "Atlas 导出配置", "kind": "matter", "owner": "user", "status": "inProgress",
+                                "explicitCommitment": false, "condition": NSNull(),
+                                "evidence": [["id": id, "quote": "Atlas 导出任务待跟进，下午核对配置参数。"]]])
+                        }
+                        if text.contains("菜单发布完成") {
+                            items.append(["section": "progress", "title": "Cedar 菜单发布完成",
+                                "detail": "Cedar 菜单变更已完成发布并确认生效。",
+                                "topic": "Cedar 菜单发布", "kind": "matter", "owner": "user", "status": "completed",
+                                "explicitCommitment": false, "condition": NSNull(),
+                                "evidence": [["id": id, "quote": "Cedar 菜单发布完成并确认生效。"]]])
+                        }
+                    }
+                    let coverage = docs.map { ["id": $0["id"]!, "disposition": "used"] as [String: Any] }
+                    let draft: [String: Any] = ["overview": "", "items": items, "coverage": coverage]
+                    return LLMAnswer(content: try ReviewRecoveryVerification.json(draft), citedCaptureIDs: [])
+                }
+                let noteDoc = docs.first { ($0["text"] as! String).contains("Atlas 导出配置") }!
+                let cedarDoc = docs.first { ($0["text"] as! String).contains("Cedar 菜单发布") }!
+                let items: [[String: Any]] = [
+                    ["section": "actions", "title": "核对 Atlas 导出配置参数",
+                     "detail": "备忘录记录下午需要核对 Atlas 导出配置参数。",
+                     "topic": "Atlas 导出配置", "kind": "matter", "owner": "user", "status": "pending",
+                     "explicitCommitment": true, "condition": NSNull(),
+                     "evidence": [["id": noteDoc["id"]!, "quote": "Atlas 导出任务待跟进，下午核对配置参数。"]]],
+                    ["section": "progress", "title": "Cedar 菜单发布完成",
+                     "detail": "Cedar 菜单变更已完成发布并确认生效。",
+                     "topic": "Cedar 菜单发布", "kind": "matter", "owner": "user", "status": "completed",
+                     "explicitCommitment": false, "condition": NSNull(),
+                     "evidence": [["id": cedarDoc["id"]!, "quote": "Cedar 菜单发布完成并确认生效。"]]]
+                ]
+                let coverage = docs.map { ["id": $0["id"]!, "disposition": "used"] as [String: Any] }
+                let draft: [String: Any] = ["overview": final ? "完成 Cedar 菜单发布，Atlas 导出配置待核对。" : "", "items": items, "coverage": coverage]
+                return LLMAnswer(content: try ReviewRecoveryVerification.json(draft), citedCaptureIDs: [])
+
+            case .conditionalActionStubborn:
+                let doc = docs[0], id = doc["id"] as! String
+                let items: [[String: Any]] = [
+                    ["section": "actions", "title": "提交 Atlas 导出配置变更",
+                     "detail": "如果验证通过后再提交 Atlas 导出配置变更。",
+                     "topic": "Atlas 导出配置", "kind": "matter", "owner": "user", "status": "pending",
+                     "explicitCommitment": true, "condition": "如果验证通过",
+                     "evidence": [["id": id, "quote": "如果验证通过我就提交 Atlas 导出配置变更。"]]]
+                ]
+                let coverage = docs.map { ["id": $0["id"]!, "disposition": "used"] as [String: Any] }
+                let draft: [String: Any] = ["overview": "Atlas 导出配置变更待验证通过后提交。", "items": items, "coverage": coverage]
+                return LLMAnswer(content: try ReviewRecoveryVerification.json(draft), citedCaptureIDs: [])
+            }
+        }
+    }
+
+    private static func screenFixture(texts: [String], app: String = "备忘录", bundle: String = "com.apple.Notes") async throws -> ModelReviewVerification.Fixture {
+        let storage = try RecallStorage(rootURL: FileManager.default.temporaryDirectory.appendingPathComponent("recall-screen-daily-" + UUID().uuidString))
+        let store = try verificationStore(storage: storage)
+        let now = Date.now
+        var records: [CaptureRecord] = []
+        for (i, text) in texts.enumerated() {
+            let date = now.addingTimeInterval(-Double(texts.count - i) * 3)
+            let source = CaptureRecord(
+                eventTemplate: .enterKeyTrigger,
+                createdAt: date,
+                sourceAppName: app,
+                sourceBundleIdentifier: bundle,
+                contentHash: UUID().uuidString,
+                ocrText: text,
+                textOrigin: .screenOCR
+            )
+            try await store.addCapture(source)
+            records.append(source)
+        }
+        try await store.updatePrivacy(PrivacySettings(cloudUseEnabled: true))
+        try await store.updateLLMConfiguration(LLMConfiguration(provider: .openAICompatible, model: "synthetic", apiKey: "verification-placeholder"))
+        return ModelReviewVerification.Fixture(
+            storage: storage,
+            store: store,
+            period: ReviewPeriod(start: now.addingTimeInterval(-Double(texts.count) * 4 - 10), end: now),
+            records: records
+        )
+    }
+
+    static func unmarkedScreenActionStateRecoversWithoutDroppingDay() async throws {
+        // 1. Single-batch unmarked screen OCR (`actionAllowed == false`) wrongly placed in `actions`:
+        // wire metadata must expose `actionAllowed: false`, repair must name the offending item,
+        // and even a stubborn second attempt must demote it to `progress` rather than failing the whole day.
+        let rawFixture = try await screenFixture(texts: [
+            "Atlas 导出任务待跟进，下午核对配置参数。",
+            "[聊天·自己] Atlas 导出接口已完成本地联调。"
+        ])
+        defer { try? FileManager.default.removeItem(at: rawFixture.storage.rootURL) }
+        let rawModel = UnmarkedScreenActionModel(.rawUnmarkedStubborn)
+        let rawOutcome = try await rawFixture.store.generateDirectDailyReview(
+            day: rawFixture.records[0].createdAt, period: rawFixture.period, responder: rawModel
+        )
+        let rawCalls = await rawModel.log()
+        try expect(rawCalls.count == 2, "屏幕文本误放 actions 应先触发一次定向修正再降级")
+        try expect(rawCalls[0].context[0].ocrText.contains("\"actionAllowed\":false"), "raw 输入未向模型暴露 actionAllowed=false")
+        try expect(rawCalls[1].question.contains("核对 Atlas 导出配置参数"), "actionState 修正提示未指明具体违规条目")
+        try expect(rawOutcome.summary.todos.isEmpty && rawOutcome.summary.items.count == 2
+            && rawOutcome.summary.items.allSatisfy { $0.section == .progress },
+            "重试后未将 actionAllowed=false 的屏幕条目安全降级为 progress，或错误生成了待办")
+
+        // 2. Multi-batch final consolidation (`basis == "summary"`) promoting an unmarked-screen summary
+        // item into `actions` must expose `actionAllowed=false` on the summary wire and recover cleanly.
+        let fillerA = String(repeating: "第一组备忘录工作记录背景材料。", count: 100) + "\n"
+        let fillerB = String(repeating: "第二组发布确认工作记录背景材料。", count: 100) + "\n"
+        let multiFixture = try await screenFixture(texts: [
+            fillerA + "Atlas 导出任务待跟进，下午核对配置参数。",
+            fillerB + "Cedar 菜单发布完成并确认生效。"
+        ])
+        defer { try? FileManager.default.removeItem(at: multiFixture.storage.rootURL) }
+        let multiModel = UnmarkedScreenActionModel(.multiBatchSummaryStubborn)
+        let multiOutcome = try await multiFixture.store.generateDirectDailyReview(
+            day: multiFixture.records[0].createdAt, period: multiFixture.period, responder: multiModel,
+            limits: DailyReviewLimits(inputBytes: 11_000, concurrency: 2)
+        )
+        let multiCalls = await multiModel.log()
+        let summaryCalls = multiCalls.filter { $0.question.contains("分组小结（basis=summary）") }
+        try expect(summaryCalls.count == 2 && summaryCalls[0].context[0].ocrText.contains("actionAllowed=false"),
+            "分组小结未暴露 actionAllowed=false，或未进行定向修正")
+        try expect(multiOutcome.summary.todos.isEmpty && multiOutcome.summary.items.count == 2
+            && multiOutcome.summary.items.allSatisfy { $0.section == .progress },
+            "分组汇总阶段误把 actionAllowed=false 条目写成 actions 时，未安全降级导致整天失败")
+
+        // 3. Conditional user `actions` item stubbornly kept in `actions` on repair demotes to `progress`
+        // while keeping the condition instead of dropping the whole day.
+        let condFixture = try await ModelReviewVerification.fixture(raw: true, text: "[聊天·自己] 如果验证通过我就提交 Atlas 导出配置变更。")
+        defer { try? FileManager.default.removeItem(at: condFixture.storage.rootURL) }
+        let condModel = UnmarkedScreenActionModel(.conditionalActionStubborn)
+        let condOutcome = try await condFixture.store.generateDirectDailyReview(
+            day: condFixture.records[0].createdAt, period: condFixture.period, responder: condModel
+        )
+        let condCalls = await condModel.log()
+        try expect(condCalls.count == 2 && condOutcome.summary.todos.isEmpty
+            && condOutcome.summary.items.first?.section == .progress
+            && condOutcome.summary.items.first?.knowledge?.condition == "如果验证通过",
+            "带前置条件的待办在修正后未安全降级为 progress 或丢失条件")
+    }
+
+    private actor NarrativeEdgeModel: LLMResponding {
+        enum Mode { case overlongDetailAndTitle, oneDuplicateNarrativeStubborn, allBrokenNarrativeStubborn }
+        let mode: Mode
+        var requests: [LLMRequest] = []
+        init(_ mode: Mode) { self.mode = mode }
+        func log() -> [LLMRequest] { requests }
+        func answer(to request: LLMRequest) async throws -> LLMAnswer {
+            requests.append(request)
+            let docs = try JSONSerialization.jsonObject(with: Data(request.context[0].ocrText.utf8)) as! [[String: Any]]
+            let doc0 = docs[0]["id"] as! String
+            let doc1 = (docs.count > 1 ? docs[1] : docs[0])["id"] as! String
+            let items: [[String: Any]]
+            switch mode {
+            case .overlongDetailAndTitle:
+                let longDetail = String(repeating: "完成 Atlas 网关域名切换与配置中心地址更新，预发及业务服务均已重启核验通过。", count: 9) + "后续继续跟踪剩余依赖服务。"
+                let longTitle = "完成 Atlas 网关域名切换、配置中心地址更新、认证授权验证与多套环境业务服务重启后的全面链路核验与回归确认记录"
+                items = [[
+                    "section": "open",
+                    "title": longTitle,
+                    "detail": longDetail,
+                    "topic": "Atlas 网关域名切换", "kind": "matter", "owner": "user", "status": "inProgress",
+                    "explicitCommitment": false, "condition": NSNull(),
+                    "evidence": [["id": doc0, "quote": "Atlas 网关域名切换配置中心地址已更新并重启验证。"]]
+                ]]
+            case .oneDuplicateNarrativeStubborn:
+                items = [
+                    ["section": "progress", "title": "Atlas 网关域名切换完成配置核验",
+                     "detail": "已完成配置中心地址更新并重启业务服务验证通过。",
+                     "topic": "Atlas 网关域名切换", "kind": "matter", "owner": "user", "status": "completed",
+                     "explicitCommitment": false, "condition": NSNull(),
+                     "evidence": [["id": doc0, "quote": "Atlas 网关域名切换配置中心地址已更新并重启验证。"]]],
+                    ["section": "progress", "title": "Nova 配置字段缺失待前端补齐",
+                     "detail": "Nova 配置字段缺失待前端补齐",
+                     "topic": "Nova 配置需求", "kind": "matter", "owner": "user", "status": "blocked",
+                     "explicitCommitment": false, "condition": NSNull(),
+                     "evidence": [["id": doc1, "quote": "Nova 配置字段缺失导致联调阻塞。"]]]
+                ]
+            case .allBrokenNarrativeStubborn:
+                items = [[
+                    "section": "progress", "title": "Nova 配置字段缺失待前端补齐",
+                    "detail": "Nova 配置字段缺失待前端补齐",
+                    "topic": "Nova 配置需求", "kind": "matter", "owner": "user", "status": "blocked",
+                    "explicitCommitment": false, "condition": NSNull(),
+                    "evidence": [["id": doc0, "quote": "Atlas 网关域名切换配置中心地址已更新并重启验证。"]]
+                ]]
+            }
+            let coverage = docs.map { ["id": $0["id"]!, "disposition": "used"] as [String: Any] }
+            let draft: [String: Any] = ["overview": "完成 Atlas 网关域名切换并跟进 Nova 配置联调。", "items": items, "coverage": coverage]
+            return LLMAnswer(content: try ReviewRecoveryVerification.json(draft), citedCaptureIDs: [])
+        }
+    }
+
+    static func overlongOrMalformedNarrativeRecoversWithoutDroppingDay() async throws {
+        // 1. Overlong detail (>300 chars), overlong title (>70 chars), and alias section ("open")
+        // are cleanly trimmed/normalized in 1 call without failing the whole day.
+        let longFixture = try await screenFixture(texts: ["[聊天·自己] Atlas 网关域名切换配置中心地址已更新并重启验证。"])
+        defer { try? FileManager.default.removeItem(at: longFixture.storage.rootURL) }
+        let longModel = NarrativeEdgeModel(.overlongDetailAndTitle)
+        let longOutcome = try await longFixture.store.generateDirectDailyReview(
+            day: longFixture.records[0].createdAt, period: longFixture.period, responder: longModel
+        )
+        let longCalls = await longModel.log()
+        try expect(longCalls.count == 1 && longOutcome.summary.items.count == 1,
+            "超长正文/标题或别名 section 不应触发重试或导致整天失败")
+        let savedItem = longOutcome.summary.items[0]
+        try expect(savedItem.section == .progress && (3...70).contains(savedItem.title.count)
+            && (8...300).contains(savedItem.detail.count) && savedItem.detail.hasSuffix("。"),
+            "超长正文/标题未在句界内安全裁剪: title=\(savedItem.title.count), detail=\(savedItem.detail.count)")
+
+        // 2. When 1 highlight stubbornly repeats title == detail alongside another valid highlight,
+        // attempt 0 sends a targeted narrative repair hint, and attempt 1 drops only the broken highlight.
+        let mixedFixture = try await screenFixture(texts: [
+            "[聊天·自己] Atlas 网关域名切换配置中心地址已更新并重启验证。",
+            "[聊天·自己] Nova 配置字段缺失导致联调阻塞。"
+        ])
+        defer { try? FileManager.default.removeItem(at: mixedFixture.storage.rootURL) }
+        let mixedModel = NarrativeEdgeModel(.oneDuplicateNarrativeStubborn)
+        let mixedOutcome = try await mixedFixture.store.generateDirectDailyReview(
+            day: mixedFixture.records[0].createdAt, period: mixedFixture.period, responder: mixedModel
+        )
+        let mixedCalls = await mixedModel.log()
+        try expect(mixedCalls.count == 2 && mixedCalls[1].question.contains("Nova 配置字段缺失待前端补齐"),
+            "narrative 修正提示未指明具体重复/残缺条目")
+        try expect(mixedOutcome.summary.items.count == 1 && mixedOutcome.summary.items[0].title == "Atlas 网关域名切换完成配置核验",
+            "单条标题正文重复在修正后未隔离丢弃，导致整天失败")
+
+        // 3. If every highlight has broken narrative after repair, still fail with .narrative rather than saving empty review.
+        let allBrokenFixture = try await screenFixture(texts: ["[聊天·自己] Atlas 网关域名切换配置中心地址已更新并重启验证。"])
+        defer { try? FileManager.default.removeItem(at: allBrokenFixture.storage.rootURL) }
+        let allBrokenModel = NarrativeEdgeModel(.allBrokenNarrativeStubborn)
+        do {
+            _ = try await allBrokenFixture.store.generateDirectDailyReview(
+                day: allBrokenFixture.records[0].createdAt, period: allBrokenFixture.period, responder: allBrokenModel
+            )
+            throw ModelReviewVerification.Failure(message: "全部条目 narrative 均损坏时不应保存空回顾")
+        } catch let error as ModelReviewError {
+            guard case .validation(.narrative) = error else { throw error }
+        }
+    }
+
+    private actor ForgivingDecodeModel: LLMResponding {
+        enum Mode { case quirksSuccess, missingTitleOnce }
+        let mode: Mode
+        var requests: [LLMRequest] = []
+        init(_ mode: Mode) { self.mode = mode }
+        func log() -> [LLMRequest] { requests }
+        func answer(to request: LLMRequest) async throws -> LLMAnswer {
+            requests.append(request)
+            let docs = try JSONSerialization.jsonObject(with: Data(request.context[0].ocrText.utf8)) as! [[String: Any]]
+            let id = docs[0]["id"] as! String
+            switch mode {
+            case .quirksSuccess:
+                // Deliberate transport & optional-field quirks: trailing commas, null overview/coverage,
+                // malformed topicID/reminderID, snake_case status, missing explicitCommitment, and a bad ledger entry.
+                let json = """
+                ```json
+                {
+                  "overview": null,
+                  "items": [
+                    {
+                      "section": "progress",
+                      "title": "Atlas 网关配置已更新并重启",
+                      "detail": "已完成 Atlas 网关配置中心地址更新并重启业务服务核验通过。",
+                      "topic": "Atlas 网关域名切换",
+                      "topicID": "not-a-valid-uuid",
+                      "reminderID": "",
+                      "kind": "matter",
+                      "category": "work",
+                      "owner": "user",
+                      "status": "in_progress",
+                      "evidence": {"id": "\(id)", "quote": "Atlas 网关域名切换配置中心地址已更新并重启验证。"},
+                    },
+                  ],
+                  "ledger": [
+                    {"section": "progress", "detail": "缺少 title 的损坏账本条目"},
+                  ],
+                  "coverage": null,
+                }
+                ```
+                """
+                return LLMAnswer(content: json, citedCaptureIDs: [])
+            case .missingTitleOnce:
+                if requests.count == 1 {
+                    let broken = """
+                    {"overview":"概要","items":[{"section":"progress","detail":"已完成 Atlas 网关配置中心地址更新。","owner":"user","status":"completed","evidence":[{"id":"\(id)","quote":"Atlas 网关域名切换配置中心地址已更新并重启验证。"}]}],"coverage":[]}
+                    """
+                    return LLMAnswer(content: broken, citedCaptureIDs: [])
+                }
+                let fixed = """
+                {"overview":"Atlas 网关配置更新完成。","items":[{"section":"progress","title":"Atlas 网关配置完成更新","detail":"已完成 Atlas 网关配置中心地址更新并重启验证。","owner":"user","status":"completed","explicitCommitment":false,"evidence":[{"id":"\(id)","quote":"Atlas 网关域名切换配置中心地址已更新并重启验证。"}]}],"coverage":[{"id":"\(id)","disposition":"used"}]}
+                """
+                return LLMAnswer(content: fixed, citedCaptureIDs: [])
+            }
+        }
+    }
+
+    static func forgivingDraftDecodeAndMissingReviewScan() async throws {
+        // 1. Harmless JSON quirks (trailing commas, null overview/coverage, bad optional UUIDs, status aliases, bad ledger row)
+        // recover in a single call without failing `.format`.
+        let f1 = try await screenFixture(texts: ["[聊天·自己] Atlas 网关域名切换配置中心地址已更新并重启验证。"])
+        defer { try? FileManager.default.removeItem(at: f1.storage.rootURL) }
+        let m1 = ForgivingDecodeModel(.quirksSuccess)
+        let o1 = try await f1.store.generateDirectDailyReview(day: f1.records[0].createdAt, period: f1.period, responder: m1)
+        let calls1 = await m1.log()
+        try expect(calls1.count == 1 && o1.summary.items.count == 1
+            && o1.summary.items[0].knowledge?.status == "inProgress"
+            && o1.summary.items[0].knowledge?.topicID == nil
+            && o1.summary.items[0].knowledge?.reminderID == nil,
+            "宽容解码未能吸收尾随逗号、非法可选 UUID、状态别名或坏 ledger 条目")
+
+        // 2. Missing required field on `items` reports exact field path in the `.format` repair prompt and recovers.
+        let f2 = try await screenFixture(texts: ["[聊天·自己] Atlas 网关域名切换配置中心地址已更新并重启验证。"])
+        defer { try? FileManager.default.removeItem(at: f2.storage.rootURL) }
+        let m2 = ForgivingDecodeModel(.missingTitleOnce)
+        let o2 = try await f2.store.generateDirectDailyReview(day: f2.records[0].createdAt, period: f2.period, responder: m2)
+        let calls2 = await m2.log()
+        try expect(calls2.count == 2 && calls2[1].question.contains("title") && o2.summary.items.count == 1,
+            "必填字段缺失时未在 format 修正提示中指出具体字段或未成功恢复")
+
+        // 3. LocalBriefing.missingReview surfaces an earlier missing day (within 3 days) even when yesterday already has a review.
+        let cal = Calendar.current
+        let today = cal.startOfDay(for: .now)
+        let yesterday = cal.date(byAdding: .day, value: -1, to: today)!
+        let twoDaysAgo = cal.date(byAdding: .day, value: -2, to: today)!
+        let capYesterday = CaptureRecord(eventTemplate: .enterKeyTrigger, createdAt: yesterday.addingTimeInterval(36_000),
+            sourceAppName: "Synthetic", contentHash: "y-cap", ocrText: "昨天的记录正文", textOrigin: .screenOCR)
+        let capTwoDaysAgo = CaptureRecord(eventTemplate: .enterKeyTrigger, createdAt: twoDaysAgo.addingTimeInterval(36_000),
+            sourceAppName: "Synthetic", contentHash: "t2-cap", ocrText: "前天的记录正文", textOrigin: .screenOCR)
+        var state = RecallState(captures: [capTwoDaysAgo, capYesterday])
+        state.dailySummaries = [
+            DailySummary(day: yesterday, content: "昨日回顾", sourceCaptureIDs: [capYesterday.id], todos: [], generationKind: .cloud)
+        ]
+        let brief = LocalBriefing.todayBrief(in: state, matters: [], now: today.addingTimeInterval(40_000))
+        try expect(brief.missingReview.map { cal.isDate($0.day, inSameDayAs: twoDaysAgo) } == true,
+            "昨天已有回顾时，前天缺失的每日回顾未在今天概览中被检出")
+    }
+
+    private actor PartialAndQuoteRefModel: LLMResponding {
+        enum Mode { case summaryQuoteRef, partialRepair8Docs }
+        let mode: Mode
+        var requests: [LLMRequest] = []
+        init(_ mode: Mode) { self.mode = mode }
+        func log() -> [LLMRequest] { requests }
+        func answer(to request: LLMRequest) async throws -> LLMAnswer {
+            requests.append(request)
+            let docs = try JSONSerialization.jsonObject(with: Data(request.context[0].ocrText.utf8)) as! [[String: Any]]
+            let isSummaryRound = docs.allSatisfy { ($0["basis"] as? String) == "summary" }
+            let final = request.question.contains("生成最终回顾，")
+            switch mode {
+            case .summaryQuoteRef:
+                if !isSummaryRound {
+                    let items: [[String: Any]] = docs.compactMap { doc in
+                        let id = doc["id"] as! String, text = doc["text"] as! String
+                        if text.contains("域名切换完成") {
+                            return ["section": "progress", "title": "Atlas 域名切换完成", "detail": "Atlas 域名切换已完成并重启服务。",
+                                "topic": "Atlas 域名切换", "kind": "matter", "owner": "user", "status": "completed",
+                                "explicitCommitment": false, "condition": NSNull(),
+                                "evidence": [["id": id, "quote": "Atlas 域名切换完成并验证通过。"]]]
+                        }
+                        if text.contains("索引重构通过") {
+                            return ["section": "progress", "title": "Nova 索引重构通过", "detail": "Nova 索引重构已通过本地回归测试。",
+                                "topic": "Nova 索引重构", "kind": "matter", "owner": "user", "status": "completed",
+                                "explicitCommitment": false, "condition": NSNull(),
+                                "evidence": [["id": id, "quote": "Nova 索引重构通过全部本地回归。"]]]
+                        }
+                        return nil
+                    }
+                    let coverage = docs.map { ["id": $0["id"]!, "disposition": "used"] as [String: Any] }
+                    return LLMAnswer(content: try ReviewRecoveryVerification.json(["overview": "", "items": items, "coverage": coverage]), citedCaptureIDs: [])
+                }
+                // Final round cites ONLY `quoteRef: "q1"` (no copied quote string!).
+                let items: [[String: Any]] = docs.map { doc in
+                    let id = doc["id"] as! String, text = doc["text"] as! String
+                    let isAtlas = text.contains("Atlas 域名切换")
+                    return ["section": "progress",
+                            "title": isAtlas ? "Atlas 域名切换完成验证" : "Nova 索引重构完成验证",
+                            "detail": isAtlas ? "已完成 Atlas 域名切换并重启核验通过。" : "已完成 Nova 索引重构并通过全部本地回归。",
+                            "topic": isAtlas ? "Atlas 域名切换" : "Nova 索引重构",
+                            "kind": "matter", "owner": "user", "status": "completed",
+                            "explicitCommitment": false, "condition": NSNull(),
+                            "evidence": [["id": id, "quoteRef": "q1"]]]
+                }
+                let coverage = docs.map { ["id": $0["id"]!, "disposition": "used"] as [String: Any] }
+                let out: [String: Any] = ["overview": final ? "完成 Atlas 域名切换与 Nova 索引重构验证。" : "", "items": items, "coverage": coverage]
+                return LLMAnswer(content: try ReviewRecoveryVerification.json(out), citedCaptureIDs: [])
+
+            case .partialRepair8Docs:
+                if requests.count == 1 {
+                    // 6 valid progress items + 1 unmarked-screen item wrongly placed in `actions`.
+                    var items: [[String: Any]] = []
+                    for doc in docs {
+                        let id = doc["id"] as! String, text = doc["text"] as! String
+                        if text.contains("屏幕待核对配置") {
+                            items.append(["section": "actions", "title": "核对屏幕配置参数",
+                                "detail": "备忘录记录了下午需要核对屏幕配置参数。",
+                                "topic": "配置参数核对", "kind": "matter", "owner": "user", "status": "pending",
+                                "explicitCommitment": true, "condition": NSNull(),
+                                "evidence": [["id": id, "quote": "屏幕待核对配置参数需要下午确认。"]]])
+                        } else if text.contains("背景日志") {
+                            continue
+                        } else {
+                            let line = text.components(separatedBy: "\n").last ?? text
+                            let cleanQuote = line.replacingOccurrences(of: "[聊天·自己] ", with: "")
+                            items.append(["section": "progress", "title": String(cleanQuote.prefix(16)),
+                                "detail": cleanQuote + "结果已记录。",
+                                "topic": String(cleanQuote.prefix(10)), "kind": "matter", "owner": "user", "status": "completed",
+                                "explicitCommitment": false, "condition": NSNull(),
+                                "evidence": [["id": id, "quote": cleanQuote]]])
+                        }
+                    }
+                    let coverage = docs.map { ["id": $0["id"]!, "disposition": ($0["text"] as! String).contains("背景日志") ? "background" : "used"] as [String: Any] }
+                    let out: [String: Any] = ["overview": "完成六项核心模块验证，另有一项配置待核对。", "items": items, "coverage": coverage]
+                    return LLMAnswer(content: try ReviewRecoveryVerification.json(out), citedCaptureIDs: [])
+                }
+                // Scoped repair call: returns ONLY the 1 repaired item for the 1 affected doc.
+                let doc = docs[0], id = doc["id"] as! String
+                let fixed: [String: Any] = [
+                    "overview": "",
+                    "items": [[
+                        "section": "progress", "title": "屏幕配置参数待下午确认",
+                        "detail": "备忘录中记录屏幕待核对配置参数需要下午确认。",
+                        "topic": "配置参数核对", "kind": "matter", "owner": "user", "status": "unknown",
+                        "explicitCommitment": false, "condition": NSNull(),
+                        "evidence": [["id": id, "quote": "屏幕待核对配置参数需要下午确认。"]]
+                    ]],
+                    "coverage": [["id": id, "disposition": "used"]]
+                ]
+                return LLMAnswer(content: try ReviewRecoveryVerification.json(fixed), citedCaptureIDs: [])
+            }
+        }
+    }
+
+    static func summaryQuoteRefAndPartialRepair() async throws {
+        // 1. Multi-batch `basis == "summary"` supports `quoteRef: "q1"` without copying quote text, resolving verbatim in 1 summary call.
+        let fillerA = String(repeating: "第一组网关变更记录背景材料。", count: 100) + "\n"
+        let fillerB = String(repeating: "第二组索引重构记录背景材料。", count: 100) + "\n"
+        let qf = try await screenFixture(texts: [
+            fillerA + "[聊天·自己] Atlas 域名切换完成并验证通过。",
+            fillerB + "[聊天·自己] Nova 索引重构通过全部本地回归。"
+        ])
+        defer { try? FileManager.default.removeItem(at: qf.storage.rootURL) }
+        let qm = PartialAndQuoteRefModel(.summaryQuoteRef)
+        let qo = try await qf.store.generateDirectDailyReview(
+            day: qf.records[0].createdAt, period: qf.period, responder: qm,
+            limits: DailyReviewLimits(inputBytes: 11_000, concurrency: 2)
+        )
+        let qCalls = await qm.log()
+        let qSummaryCalls = qCalls.filter { $0.question.contains("quoteRef=") }
+        try expect(qSummaryCalls.count == 1 && qo.summary.items.count == 2
+            && qo.summary.items.allSatisfy { ($0.knowledge?.quotes.isEmpty == false) },
+            "分组汇总未支持 quoteRef 无抄写还原逐字引文，或触发了多余重试")
+
+        // 2. Partial item-level repair on an 8-document day sends ONLY the 1 affected document with bounded token budget,
+        // and merges the repaired item back with all 6 pre-validated highlights untouched.
+        let texts = (1...6).map { "[聊天·自己] 模块\($0)核心链路升级已完成并验证通过。" } + [
+            "屏幕待核对配置参数需要下午确认。",
+            "无关的背景日志输出行。"
+        ]
+        let pf = try await screenFixture(texts: texts)
+        defer { try? FileManager.default.removeItem(at: pf.storage.rootURL) }
+        let pm = PartialAndQuoteRefModel(.partialRepair8Docs)
+        let po = try await pf.store.generateDirectDailyReview(day: pf.records[0].createdAt, period: pf.period, responder: pm)
+        let pCalls = await pm.log()
+        try expect(pCalls.count == 2, "局部修复应仅发 1 次增量修复请求")
+        let repairDocs = try JSONSerialization.jsonObject(with: Data(pCalls[1].context[0].ocrText.utf8)) as! [[String: Any]]
+        try expect(repairDocs.count == 1 && (pCalls[1].outputTokenLimit ?? 99_999) <= 6_000,
+            "局部修复未收敛到受影响文档或未缩减输出预算：docs=\(repairDocs.count), limit=\(String(describing: pCalls[1].outputTokenLimit))")
+        try expect(po.summary.items.count == 7 && po.summary.todos.isEmpty
+            && po.summary.items.contains { $0.title == "屏幕配置参数待下午确认" },
+            "局部修复未保留已通过的 6 条重点或未合并修复后的条目")
     }
 }
 
