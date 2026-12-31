@@ -965,7 +965,8 @@ public enum CognitionDetectors {
         let (currentInterval, _) = rollingWindowIntervals(now: now, calendar: calendar)
         if let persistedCurrent = state.cognition.snapshots.first(where: { $0.monthKey == CognitiveSnapshot.rollingCurrentKey }),
            let persistedEnd = persistedCurrent.windowEnd,
-           calendar.isDate(persistedEnd, inSameDayAs: currentInterval.end) {
+           calendar.isDate(persistedEnd, inSameDayAs: currentInterval.end),
+           !Self.hasUnmergedVariantFocuses(in: persistedCurrent) {
             let persistedPrevious = state.cognition.snapshots.first(where: { $0.monthKey == CognitiveSnapshot.rollingPreviousKey })
             return CognitiveSnapshotDiff(current: persistedCurrent, previous: persistedPrevious)
         }
@@ -2009,11 +2010,50 @@ public enum CognitionDetectors {
         var isLeafClosed: Bool
     }
 
+    private static func hasUnmergedVariantFocuses(in snapshot: CognitiveSnapshot) -> Bool {
+        let tokens = snapshot.topDistributions.compactMap { FocusGroupResolver.projectPrefixToken(in: $0.title)?.lowercased() }
+        return Set(tokens).count < tokens.count
+    }
+
     private struct FocusGroupResolver {
         let state: RecallState
         let registeredProjects: [Topic]
         let inferredProjectPrefixes: Set<String>
         let prefixDisplayName: [String: String]
+
+        private static let standalonePrefixRegex = try! NSRegularExpression(
+            pattern: #"^[A-Za-z][A-Za-z0-9_-]{1,23}$"#
+        )
+        private static let genericStandaloneTokens: Set<String> = [
+            "life", "learning", "work", "personal", "todo", "note", "notes", "ai", "pr", "mr",
+            "http", "https", "api", "ui", "ux", "ios", "macos", "web", "app", "cli", "sdk",
+            "mcp", "ocr", "llm", "json", "sql", "git", "chrome", "safari", "slack", "wechat", "x"
+        ]
+
+        static func projectPrefixToken(in text: String) -> String? {
+            if let leading = PeriodReviewFromDaily.leadingProjectPrefix(in: text) {
+                return leading
+            }
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard trimmed.count >= 2, trimmed.count <= 24 else { return nil }
+            let range = NSRange(location: 0, length: (trimmed as NSString).length)
+            guard standalonePrefixRegex.firstMatch(in: trimmed, range: range) != nil else { return nil }
+            guard !genericStandaloneTokens.contains(trimmed.lowercased()) else { return nil }
+            return trimmed
+        }
+
+        private static func preferredDisplayName(existing: String?, candidate: String, isExactStandalone: Bool) -> String {
+            guard let existing else { return candidate }
+            let existingHasUpper = existing.contains(where: \.isUppercase)
+            let candidateHasUpper = candidate.contains(where: \.isUppercase)
+            if candidateHasUpper != existingHasUpper {
+                return candidateHasUpper ? candidate : existing
+            }
+            if isExactStandalone && existing.lowercased() == candidate.lowercased() {
+                return candidate
+            }
+            return existing
+        }
 
         init(state: RecallState, entriesIn60Days: [UserEntryRow]) {
             self.state = state
@@ -2024,19 +2064,28 @@ public enum CognitionDetectors {
             for row in entriesIn60Days {
                 let resolved = Self.resolveTopic(for: row, in: state)
                 let leafTitle = (resolved?.title ?? row.topicTitle ?? row.title).trimmingCharacters(in: .whitespacesAndNewlines)
-                guard let prefix = PeriodReviewFromDaily.leadingProjectPrefix(in: leafTitle) else { continue }
-                let lower = prefix.lowercased()
-                let signature: String
-                if let resolved {
-                    signature = "id:" + resolved.id.uuidString
-                } else {
-                    let canon = DailyKnowledgeEngine.canonicalKey(leafTitle, aliases: state.topicAliases)
-                    signature = canon.isEmpty ? DailyKnowledgeEngine.topicKey(row.title) : "key:" + canon
+                if let prefix = Self.projectPrefixToken(in: leafTitle) {
+                    let lower = prefix.lowercased()
+                    let signature: String
+                    if let resolved {
+                        signature = "id:" + resolved.id.uuidString
+                    } else {
+                        let canon = DailyKnowledgeEngine.canonicalKey(leafTitle, aliases: state.topicAliases)
+                        signature = canon.isEmpty ? DailyKnowledgeEngine.topicKey(row.title) : "key:" + canon
+                    }
+                    if !signature.isEmpty {
+                        topicsByPrefix[lower, default: []].insert(signature)
+                        let isExact = leafTitle.caseInsensitiveCompare(prefix) == .orderedSame
+                        displayNames[lower] = Self.preferredDisplayName(existing: displayNames[lower], candidate: prefix, isExactStandalone: isExact)
+                    }
                 }
-                guard !signature.isEmpty else { continue }
-                topicsByPrefix[lower, default: []].insert(signature)
-                if displayNames[lower] == nil {
-                    displayNames[lower] = prefix
+                if let parentID = resolved?.parentID,
+                   let parent = state.topicRegistry.topic(id: parentID),
+                   let parentPrefix = Self.projectPrefixToken(in: parent.title) {
+                    let lower = parentPrefix.lowercased()
+                    topicsByPrefix[lower, default: []].insert("id:" + parent.id.uuidString)
+                    let isExact = parent.title.trimmingCharacters(in: .whitespacesAndNewlines).caseInsensitiveCompare(parentPrefix) == .orderedSame
+                    displayNames[lower] = Self.preferredDisplayName(existing: displayNames[lower], candidate: parentPrefix, isExactStandalone: isExact)
                 }
             }
             self.inferredProjectPrefixes = Set(topicsByPrefix.compactMap { $0.value.count >= 2 ? $0.key : nil })
@@ -2047,21 +2096,67 @@ public enum CognitionDetectors {
             "优化", "迭代", "重构", "改版", "升级", "开发", "修复", "维护", "体验", "梳理", "推进"
         ]
 
+        private static func hasGenericSuffix(_ title: String, afterPrefix prefix: String) -> Bool {
+            let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+            let folded = trimmed.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
+            let foldedBase = prefix.trimmingCharacters(in: .whitespacesAndNewlines)
+                .folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
+            guard foldedBase.count >= 2, folded.count > foldedBase.count, folded.hasPrefix(foldedBase) else {
+                return false
+            }
+            let remainder = String(folded.dropFirst(foldedBase.count))
+                .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "·-_/:：")))
+            guard !remainder.isEmpty else { return true }
+            return genericProjectSuffixes.contains(where: { remainder == $0 || remainder.hasSuffix($0) })
+        }
+
         private static func canonicalProject(for topic: Topic, among projects: [Topic]) -> Topic {
             let trimmed = topic.title.trimmingCharacters(in: .whitespacesAndNewlines)
-            let folded = trimmed.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
             let candidates = projects.filter { candidate in
                 guard candidate.id != topic.id else { return false }
                 let base = candidate.title.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard base.count >= 2, base.count < trimmed.count else { return false }
-                let foldedBase = base.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
-                guard folded.hasPrefix(foldedBase) else { return false }
-                let remainder = String(folded.dropFirst(foldedBase.count))
-                    .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "·-_/:：")))
-                guard !remainder.isEmpty else { return true }
-                return genericProjectSuffixes.contains(where: { remainder == $0 || remainder.hasSuffix($0) })
+                return hasGenericSuffix(trimmed, afterPrefix: base)
             }
             return candidates.min(by: { $0.title.count < $1.title.count }) ?? topic
+        }
+
+        private func resolveProjectBucket(_ project: Topic, leafTopicID: String?, leafTitle: String, leafClosed: Bool) -> ResolvedFocusBucket {
+            let canonical = Self.canonicalProject(for: project, among: registeredProjects)
+            if let prefix = Self.projectPrefixToken(in: canonical.title)?.lowercased(),
+               inferredProjectPrefixes.contains(prefix),
+               Self.hasGenericSuffix(canonical.title, afterPrefix: prefix) {
+                if let matched = registeredProjects.first(where: {
+                    $0.title.trimmingCharacters(in: .whitespacesAndNewlines)
+                        .folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current) == prefix
+                }) {
+                    let base = Self.canonicalProject(for: matched, among: registeredProjects)
+                    return ResolvedFocusBucket(
+                        key: "project:\(base.id.uuidString)",
+                        title: base.title,
+                        isProjectGroup: true,
+                        leafTopicID: leafTopicID,
+                        leafTitle: leafTitle,
+                        isLeafClosed: leafClosed || CognitionDetectors.isTopicClosed(base)
+                    )
+                }
+                return ResolvedFocusBucket(
+                    key: "project-prefix:\(prefix)",
+                    title: prefixDisplayName[prefix] ?? prefix,
+                    isProjectGroup: true,
+                    leafTopicID: leafTopicID,
+                    leafTitle: leafTitle,
+                    isLeafClosed: leafClosed || CognitionDetectors.isTopicClosed(canonical)
+                )
+            }
+            return ResolvedFocusBucket(
+                key: "project:\(canonical.id.uuidString)",
+                title: canonical.title,
+                isProjectGroup: true,
+                leafTopicID: leafTopicID,
+                leafTitle: leafTitle,
+                isLeafClosed: leafClosed || CognitionDetectors.isTopicClosed(canonical)
+            )
         }
 
         private static func resolveTopic(for row: UserEntryRow, in state: RecallState) -> Topic? {
@@ -2095,26 +2190,10 @@ public enum CognitionDetectors {
 
             if let parentID = resolvedTopic?.parentID,
                let parent = state.topicRegistry.topic(id: parentID) {
-                let canonical = Self.canonicalProject(for: parent, among: registeredProjects)
-                return ResolvedFocusBucket(
-                    key: "project:\(canonical.id.uuidString)",
-                    title: canonical.title,
-                    isProjectGroup: true,
-                    leafTopicID: leafTopicID,
-                    leafTitle: leafTitle,
-                    isLeafClosed: leafClosed || CognitionDetectors.isTopicClosed(canonical)
-                )
+                return resolveProjectBucket(parent, leafTopicID: leafTopicID, leafTitle: leafTitle, leafClosed: leafClosed)
             }
             if let resolvedTopic, resolvedTopic.isProject {
-                let canonical = Self.canonicalProject(for: resolvedTopic, among: registeredProjects)
-                return ResolvedFocusBucket(
-                    key: "project:\(canonical.id.uuidString)",
-                    title: canonical.title,
-                    isProjectGroup: true,
-                    leafTopicID: leafTopicID,
-                    leafTitle: leafTitle,
-                    isLeafClosed: CognitionDetectors.isTopicClosed(canonical)
-                )
+                return resolveProjectBucket(resolvedTopic, leafTopicID: leafTopicID, leafTitle: leafTitle, leafClosed: false)
             }
 
             let folded = leafTitle.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
@@ -2132,17 +2211,10 @@ public enum CognitionDetectors {
                 uniquingKeysWith: { first, _ in first }
             ).values)
             if canonicalMatched.count == 1, let project = canonicalMatched.first {
-                return ResolvedFocusBucket(
-                    key: "project:\(project.id.uuidString)",
-                    title: project.title,
-                    isProjectGroup: true,
-                    leafTopicID: leafTopicID,
-                    leafTitle: leafTitle,
-                    isLeafClosed: leafClosed || CognitionDetectors.isTopicClosed(project)
-                )
+                return resolveProjectBucket(project, leafTopicID: leafTopicID, leafTitle: leafTitle, leafClosed: leafClosed)
             }
 
-            if let prefix = PeriodReviewFromDaily.leadingProjectPrefix(in: leafTitle)?.lowercased(),
+            if let prefix = Self.projectPrefixToken(in: leafTitle)?.lowercased(),
                inferredProjectPrefixes.contains(prefix) {
                 if let matched = registeredProjects.first(where: {
                     $0.title.trimmingCharacters(in: .whitespacesAndNewlines)

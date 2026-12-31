@@ -36,20 +36,34 @@ struct ThinkingView: View {
     }
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 20) {
-                if !settings.enabled {
-                    onboardingCard
-                } else {
-                    if settings.paused {
-                        pausedBanner
+        GeometryReader { proxy in
+            ScrollView {
+                VStack(alignment: .leading, spacing: 20) {
+                    if !settings.enabled {
+                        onboardingCard
+                    } else {
+                        if settings.paused {
+                            pausedBanner
+                        }
+                        activeWorkspace(viewportWidth: proxy.size.width)
                     }
-                    activeWorkspace
                 }
+                .padding(.horizontal, 24)
+                .padding(.top, 20)
+                .padding(.bottom, 28)
+                .frame(maxWidth: 980, alignment: .leading)
+                .frame(maxWidth: .infinity)
             }
-            .padding(24)
-            .frame(maxWidth: 940, alignment: .leading)
-            .frame(maxWidth: .infinity)
+            .clipped()
+            .overlay(alignment: .top) {
+                LinearGradient(
+                    colors: [RecallPalette.background, RecallPalette.background.opacity(0)],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+                .frame(height: 12)
+                .allowsHitTesting(false)
+            }
         }
         .sheet(item: $sheetContext) { ctx in
             ThoughtComposerSheet(context: ctx)
@@ -126,9 +140,13 @@ struct ThinkingView: View {
     }
 
     @ViewBuilder
-    private var activeWorkspace: some View {
+    private func activeWorkspace(viewportWidth: CGFloat) -> some View {
         let signals = ThinkingDigest.selection(in: model.state)
         let history = ThinkingHistory(in: model.state)
+        let historicalSignal = signals.isEmpty ? ThinkingDigest.selection(in: model.state, history: true).first : nil
+        let activeThread = (signals.isEmpty && historicalSignal == nil) ? history.questions.first(where: { $0.isActiveOpen() }) : nil
+        let featuredStance = (signals.isEmpty && historicalSignal == nil && activeThread == nil) ? heroJudgment(in: history) : nil
+
         HStack(alignment: .firstTextBaseline, spacing: 12) {
             Text(t("最近值得你思考的事", "Worth thinking about"))
                 .font(.title3.weight(.semibold))
@@ -149,7 +167,7 @@ struct ThinkingView: View {
         }
 
         if signals.isEmpty {
-            if let old = ThinkingDigest.selection(in: model.state, history: true).first {
+            if let old = historicalSignal {
                 VStack(alignment: .leading, spacing: 8) {
                     Text(t("回看之前的发现", "Revisit an earlier finding"))
                         .font(.caption.weight(.semibold))
@@ -158,9 +176,9 @@ struct ThinkingView: View {
                         sheetContext = ThinkingSheetContext(action: action, initialText: draft)
                     })
                 }
-            } else if let thread = history.questions.first(where: { $0.isActiveOpen() }) {
+            } else if let thread = activeThread {
                 revisit(thread, history: history)
-            } else if let stance = heroJudgment(in: history) {
+            } else if let stance = featuredStance {
                 revisitJudgment(stance, history: history)
             } else {
                 emptySignalsCard(readiness: CognitionDetectors.sparseDataReadiness(in: model.state))
@@ -172,7 +190,13 @@ struct ThinkingView: View {
                 })
             }
         }
-        ThinkingJournal(history: history) { action in sheetContext = ThinkingSheetContext(action: action) }
+        ThinkingJournal(
+            history: history,
+            featuredJudgmentID: featuredStance?.id,
+            useTwoColumnLayout: viewportWidth >= 840
+        ) { action in
+            sheetContext = ThinkingSheetContext(action: action)
+        }
     }
 
     private var composerEntryBar: some View {
@@ -1395,6 +1419,8 @@ struct RollingFocusShiftCard: View {
         if let diff = CognitionDetectors.snapshotDiff(in: model.state) {
             let items = diff.shareDeltas
             let maxShare = max(items.map(\.currentShare).max() ?? 0.01, 0.01)
+            let scaleCeiling = max(0.5, min(1.0, maxShare * 1.25))
+            let hasReliablePrevious = (diff.previous?.recordedDays ?? 0) >= 5 && (diff.previous?.totalEntryCount ?? 0) >= 15
             let visibleItems = showAll ? items : Array(items.prefix(3))
             let hasMore = items.count > 3 || !diff.current.droppedFocuses.isEmpty
             VStack(alignment: .leading, spacing: 12) {
@@ -1440,7 +1466,7 @@ struct RollingFocusShiftCard: View {
 
                 VStack(alignment: .leading, spacing: 10) {
                     ForEach(visibleItems) { item in
-                        focusRow(item, hasPrevious: diff.previous != nil, maxShare: maxShare, showsSubtopics: showAll)
+                        focusRow(item, hasPrevious: hasReliablePrevious, scaleCeiling: scaleCeiling, showsSubtopics: showAll)
                     }
                 }
 
@@ -1461,7 +1487,9 @@ struct RollingFocusShiftCard: View {
                     .opacity(0.6)
 
                 HStack(alignment: .center, spacing: 8) {
-                    Text(t("按记录条数统计，不代表工时", "By note count, not hours"))
+                    Text(hasReliablePrevious
+                         ? t("按记录条数统计，涨跌对比前 30 天", "By note count; changes vs. prior 30d")
+                         : t("按记录条数统计，不代表工时", "By note count, not hours"))
                         .font(.caption2)
                         .foregroundStyle(RecallPalette.secondary)
                         .lineLimit(1)
@@ -1534,7 +1562,7 @@ struct RollingFocusShiftCard: View {
     }
 
     @ViewBuilder
-    private func focusRow(_ item: CognitiveSnapshotDiff.ShareDelta, hasPrevious: Bool, maxShare: Double, showsSubtopics: Bool) -> some View {
+    private func focusRow(_ item: CognitiveSnapshotDiff.ShareDelta, hasPrevious: Bool, scaleCeiling: Double, showsSubtopics: Bool) -> some View {
         let content = VStack(alignment: .leading, spacing: 5) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 VStack(alignment: .leading, spacing: 2) {
@@ -1562,22 +1590,22 @@ struct RollingFocusShiftCard: View {
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(RecallPalette.secondary)
                     if hasPrevious {
-                        deltaBadge(for: item)
+                        deltaBadge(for: item, compact: showsSubtopics)
                     }
                 }
             }
 
             GeometryReader { geo in
-                let ratio = min(1, max(0.05, item.currentShare / maxShare))
+                let ratio = min(1, max(0.05, item.currentShare / scaleCeiling))
                 ZStack(alignment: .leading) {
                     Capsule()
-                        .fill(RecallPalette.border.opacity(0.45))
+                        .fill(RecallPalette.border.opacity(0.55))
                     Capsule()
-                        .fill(RecallPalette.accent.opacity(item.isNew ? 0.82 : 0.65))
+                        .fill(RecallPalette.accent.opacity(item.isNew ? 0.82 : 0.68))
                         .frame(width: geo.size.width * ratio)
                 }
             }
-            .frame(height: 4)
+            .frame(height: 5)
         }
         .contentShape(Rectangle())
 
@@ -1603,7 +1631,7 @@ struct RollingFocusShiftCard: View {
     }
 
     @ViewBuilder
-    private func deltaBadge(for item: CognitiveSnapshotDiff.ShareDelta) -> some View {
+    private func deltaBadge(for item: CognitiveSnapshotDiff.ShareDelta, compact: Bool) -> some View {
         if item.isNew {
             Text(t("新增", "New"))
                 .font(.caption2.weight(.medium))
@@ -1614,13 +1642,15 @@ struct RollingFocusShiftCard: View {
         } else {
             let deltaPP = Int((item.currentShare * 100).rounded()) - Int((item.previousShare * 100).rounded())
             if deltaPP > 0 {
-                Text("↑\(deltaPP)pp")
+                Text(compact ? "+\(deltaPP)%" : t("较前30天 +\(deltaPP)%", "+\(deltaPP)% vs 30d"))
                     .font(.caption2.monospacedDigit().weight(.medium))
                     .foregroundStyle(RecallPalette.accent)
+                    .help(t("较前 30 天记录占比上升 \(deltaPP) 个百分点", "Up \(deltaPP) percentage points vs. prior 30 days"))
             } else if deltaPP < 0 {
-                Text("↓\(abs(deltaPP))pp")
+                Text(compact ? "-\(abs(deltaPP))%" : t("较前30天 -\(abs(deltaPP))%", "-\(abs(deltaPP))% vs 30d"))
                     .font(.caption2.monospacedDigit().weight(.medium))
                     .foregroundStyle(RecallPalette.warning)
+                    .help(t("较前 30 天记录占比下降 \(abs(deltaPP)) 个百分点", "Down \(abs(deltaPP)) percentage points vs. prior 30 days"))
             } else {
                 Text(t("持平", "Flat"))
                     .font(.caption2)

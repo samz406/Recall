@@ -1510,6 +1510,60 @@ enum CognitionVerification {
                    "同前缀优化子项目应归并到主项目 AlphaHub，实际 \(mergeDiff.shareDeltas.map { "\($0.title):\($0.entryCount)" })")
         try expect(!mergeDiff.current.droppedFocuses.contains("桌面客户端切回刷新修复"),
                    "一次性修复类短词不应误报为较前 30 天降温")
+
+        // 9. Standalone non-project topic ("SynthCore") + variant ("synthcore 优化") rollup & stale persisted snapshot refresh
+        var variantState = RecallState()
+        variantState.cognition.settings.enabled = true
+        let standaloneBase = Topic(title: "SynthCore", isProject: false, createdAt: makeDay(20, from: now, calendar: cal))
+        let standaloneVariant = Topic(title: "synthcore 优化", isProject: false, createdAt: makeDay(12, from: now, calendar: cal))
+        variantState.topicRegistry = TopicRegistry(topics: [standaloneBase, standaloneVariant])
+        var variantDays: [Date: [(DailyMatterLedgerEntry, CaptureRecord)]] = [:]
+        func addVariantEntry(daysAgo: Int, topic: Topic, text: String) {
+            let day = makeDay(daysAgo, from: now, calendar: cal)
+            let cap = makeCapture(createdAt: day, text: text)
+            variantState.captures.append(cap)
+            let entry = DailyMatterLedgerEntry(
+                topic: topic.title,
+                topicID: topic.id,
+                kind: .matter,
+                status: "progressed",
+                section: "progress",
+                title: text,
+                detail: text,
+                ownedByUser: true,
+                quotes: [DailyLedgerQuote(text: text, sourceIDs: [cap.id], speaker: "user")],
+                evidenceIDs: [cap.id],
+                occurredAt: day,
+                category: "work"
+            )
+            variantDays[day, default: []].append((entry, cap))
+        }
+        for d in [14, 10, 6] { addVariantEntry(daysAgo: d, topic: standaloneBase, text: "推进 SynthCore 架构验证 \(d)") }
+        for d in [8, 3] { addVariantEntry(daysAgo: d, topic: standaloneVariant, text: "打磨 synthcore 优化细节 \(d)") }
+        for (day, pairs) in variantDays.sorted(by: { $0.key < $1.key }) {
+            variantState.dailySummaries.append(makeSummary(day: day, entries: pairs.map(\.0), captures: pairs.map(\.1)))
+        }
+        // Seed a stale same-day persisted snapshot with unmerged SynthCore + synthcore 优化 entries
+        variantState.cognition.snapshots = [
+            CognitiveSnapshot(
+                monthKey: CognitiveSnapshot.rollingCurrentKey,
+                topDistributions: [
+                    .init(key: "topic:base", title: "SynthCore", entryCount: 3, activeDays: 3, share: 0.6),
+                    .init(key: "topic:var", title: "synthcore 优化", entryCount: 2, activeDays: 2, share: 0.4)
+                ],
+                recordedDays: 5,
+                totalEntryCount: 5,
+                windowStart: makeDay(29, from: now, calendar: cal),
+                windowEnd: cal.date(byAdding: .day, value: 1, to: cal.startOfDay(for: now)),
+                windowDays: 30,
+                createdAt: now
+            )
+        ]
+        guard let variantDiff = CognitionDetectors.snapshotDiff(in: variantState, now: now, calendar: cal) else {
+            throw Failure(errorDescription: "同前缀独立主题归并快照不应为 nil")
+        }
+        try expect(variantDiff.shareDeltas.count == 1 && variantDiff.shareDeltas[0].title == "SynthCore" && variantDiff.shareDeltas[0].entryCount == 5,
+                   "非项目独立主题 SynthCore 与 synthcore 优化应自动归并并绕过陈旧未归并缓存，实际 \(variantDiff.shareDeltas.map { "\($0.title):\($0.entryCount)" })")
     }
 
     private static func thinkingDigestAndDecisionReview() async throws {
@@ -1760,6 +1814,47 @@ enum CognitionVerification {
                 evidence: [ev], originSummaryIDs: [UUID()]))
         }
         try expect(ThinkingHistory(in: legacy, now: now).judgments.isEmpty, "历史判断也要剔除流水账、编辑状态、技术片段和疑问句")
+
+        // Legacy snapshots with empty originSummaryIDs must still be vetted unless explicitly created as thinking entries.
+        let legacyNoiseTexts = [
+            "今天上午慢跑，应该就是7点20起来的，比较早",
+            "我觉得原始文本就不要展示了，要用整理后的内容吧。",
+            "本周思考的问题：到底是用独立进程还是统一入口协作。我觉得这个要分具体情况"
+        ]
+        let legacyValidText = "现在已有 120 份合成归档，我认为可以开始做第二层索引加工。"
+        let legacyNoiseCaps = legacyNoiseTexts.map { makeCapture(createdAt: makeDay(4, from: now), text: $0) }
+        let legacyValidCap = makeCapture(createdAt: makeDay(5, from: now), text: legacyValidText)
+        var emptyOriginState = RecallState(captures: legacyNoiseCaps + [legacyValidCap])
+        emptyOriginState.topicRegistry = TopicRegistry(topics: [topic])
+        emptyOriginState.cognition.settings.enabled = true
+        for cap in legacyNoiseCaps + [legacyValidCap] {
+            let ev = try makeEvidence(capture: cap, in: emptyOriginState)
+            emptyOriginState.cognition.stances.append(StanceSnapshot(
+                subjectKey: "topic:\(topic.id.uuidString)",
+                subjectLabel: topic.title,
+                topicID: topic.id,
+                statement: cap.ocrText,
+                kind: .judgment,
+                day: LocalDay(cap.createdAt),
+                evidence: [ev],
+                originSummaryIDs: []
+            ))
+        }
+        let vettedHistory = ThinkingHistory(in: emptyOriginState, now: now)
+        try expect(vettedHistory.judgments.count == 1 && vettedHistory.judgments[0].statement == legacyValidText,
+                   "无 originSummaryIDs 的旧快照也必须过滤流水账、琐碎展示指令与未决问题，实际保留 \(vettedHistory.judgments.map(\.statement))")
+        let auditRoot = FileManager.default.temporaryDirectory.appendingPathComponent("thinking-audit-" + UUID().uuidString)
+        let auditStorage = try RecallStorage(rootURL: auditRoot)
+        defer { try? FileManager.default.removeItem(at: auditRoot) }
+        try encoder.encode(emptyOriginState).write(to: auditStorage.stateURL)
+        let auditStore = try verificationStore(storage: auditStorage, deferMaintenance: true)
+        _ = try await auditStore.processCognition(responder: nil, now: now)
+        let audited = await auditStore.snapshot()
+        let auditedHistory = ThinkingHistory(in: audited, now: now)
+        try expect(auditedHistory.judgments.count == 1 && auditedHistory.questions.count == 1
+                   && auditedHistory.questions[0].question.contains("到底是用独立进程还是统一入口协作"),
+                   "审计应清理旧噪音判断并把「本周思考的问题：…」迁移到未决问题，实际 judgments=\(auditedHistory.judgments.count) questions=\(auditedHistory.questions.map(\.question))")
+
         try expect(ThinkingQuestionStyle("什么是留白？") == .explore && ThinkingQuestionStyle("如何选择方案？") == .decision
                    && ThinkingQuestionStyle("未来会怎样？") == .prediction && ThinkingQuestionStyle("怎样提高速度？") == .growth
                    && ThinkingQuestionStyle("为什么会停滞？") == .cognition, "不同问题须有不同的追问方式")

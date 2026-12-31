@@ -163,7 +163,7 @@ extension ThinkingEvidence {
         if signal.kind == .discovery && age > 14 { return false }
         if signal.kind != .principleCandidate && !signal.stanceIDs.isEmpty {
             for view in cognition.stances where signal.stanceIDs.contains(view.id) {
-                if !cognition.analysis.permits(view) { return false }
+                if !cognition.analysis.permits(view, records: records) { return false }
             }
         }
         for ev in signal.evidence where ev.speaker == "user" {
@@ -219,9 +219,29 @@ extension ThinkingEvidence {
             guard personal(ev, records: records, cognition: old), let source = records[ev.captureID] else { return false }
             return ev.sourceVersion == CaptureUnderstandingEngine.sourceVersion(source, in: snapshot)
         }
-        let discarded = Set(old.stances.filter {
-            !$0.evidence.allSatisfy(trusted) || (!$0.originSummaryIDs.isEmpty && !acceptable($0.statement))
-                || ($0.kind == .decision && !validDecision($0.statement))
+        var migratedQuestions: [(question: String, stance: StanceSnapshot, evidence: MemoryEvidence)] = []
+        let discarded = Set(old.stances.filter { stance in
+            let allTrusted = stance.evidence.allSatisfy(trusted)
+            if !allTrusted { return true }
+            let isExplicitOrReviewed = stance.reviewSourceID != nil || ThinkingAnalysis.isExplicitThinkingEntry(stance, records: records)
+            if !isExplicitOrReviewed && stance.kind != .principle {
+                if isExplicitReflectionQuestion(stance.statement),
+                   let primary = stance.evidence.first,
+                   let extracted = CognitionExtractor.extractQuestion(from: stance.statement, topicTitle: stance.subjectLabel) {
+                    migratedQuestions.append((extracted, stance, primary))
+                    return true
+                }
+                if !plausibleView(stance.statement) {
+                    return true
+                }
+            }
+            if !stance.originSummaryIDs.isEmpty && !acceptable(stance.statement) {
+                return true
+            }
+            if stance.kind == .decision && !validDecision(stance.statement) {
+                return true
+            }
+            return false
         }.map(\.id))
         var ignored = Set<UUID>()
         var retained: [CognitiveThread] = []
@@ -251,6 +271,22 @@ extension ThinkingEvidence {
         guard !discarded.isEmpty || !ignored.isEmpty else { return false }
         state.cognition.stances.removeAll { discarded.contains($0.id) }
         state.cognition.threads = retained
+        for item in migratedQuestions {
+            let sourceIDs = Set(item.stance.sourceIDs)
+            let alreadyTracked = state.cognition.threads.contains { !sourceIDs.isDisjoint(with: $0.sourceIDs) }
+            guard !alreadyTracked else { continue }
+            CognitionExtractor.mergeThread(
+                question: item.question,
+                origin: .userAdded,
+                blockerCategory: nil,
+                topicUUID: item.stance.topicID,
+                day: item.stance.day,
+                evidence: item.evidence,
+                summaryID: item.stance.originSummaryIDs.first,
+                now: item.stance.createdAt,
+                into: &state.cognition
+            )
+        }
         state.cognition.verifiedStanceRelations.removeAll { discarded.contains($0.oldStanceID) || discarded.contains($0.newStanceID) }
         for i in state.cognition.stances.indices {
             if let id = state.cognition.stances[i].supersededBy, discarded.contains(id) {
