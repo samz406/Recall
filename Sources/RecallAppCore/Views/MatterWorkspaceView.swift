@@ -956,6 +956,8 @@ private struct TopicListRowView: View {
     }
 
     var body: some View {
+        let showOverflowMenu = isHovered && !isSaving
+
         VStack(alignment: .leading, spacing: 5) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 if isPinned { Image(systemName: "pin.fill").font(.caption).foregroundStyle(RecallPalette.accent) }
@@ -965,23 +967,29 @@ private struct TopicListRowView: View {
                     .lineLimit(1)
                     .frame(maxWidth: .infinity, alignment: .leading)
 
-                if isHovered && !isSaving {
+                Group {
+                    if let quietLabel {
+                        Text(quietLabel)
+                            .font(.caption.monospacedDigit())
+                    } else {
+                        Text(TopicListPresentation.relativeTime(file.latest.date))
+                            .font(RecallTypography.annotation)
+                    }
+                }
+                .foregroundStyle(RecallPalette.secondary)
+                .fixedSize()
+                .frame(minWidth: 28, alignment: .trailing)
+                .opacity(showOverflowMenu ? 0 : 1)
+                .accessibilityHidden(showOverflowMenu)
+            }
+            .overlay(alignment: .trailing) {
+                if showOverflowMenu {
                     RecallOverflowMenu(
                         accessibilityLabel: t("更多主题操作", "More topic actions"),
                         helpText: t("更多操作", "More actions")
                     ) {
                         menuBuilder()
                     }
-                } else if let quietLabel {
-                    Text(quietLabel)
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(RecallPalette.secondary)
-                        .fixedSize()
-                } else {
-                    Text(TopicListPresentation.relativeTime(file.latest.date))
-                        .font(RecallTypography.annotation)
-                        .foregroundStyle(RecallPalette.secondary)
-                        .fixedSize()
                 }
             }
 
