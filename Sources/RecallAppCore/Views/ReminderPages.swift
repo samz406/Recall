@@ -144,7 +144,7 @@ struct RemindersView: View {
         .onChange(of: proposed.count) { _, count in proposedPage = clampedPage(proposedPage, itemCount: count) }
         .onChange(of: scheduled.count) { _, count in scheduledPage = clampedPage(scheduledPage, itemCount: count) }
         .confirmationDialog(
-            RecallLocalization.both("忽略全部待确认待办？", "Dismiss all suggested to-dos?"),
+            RecallLocalization.both("忽略全部 \(proposed.count) 条建议？", "Dismiss all \(proposed.count) suggestions?"),
             isPresented: $isConfirmingDismissAll,
             titleVisibility: .visible
         ) {
@@ -153,13 +153,13 @@ struct RemindersView: View {
             }
             Button(RecallLocalization.text("取消"), role: .cancel) {}
         } message: {
-            Text(RecallLocalization.both("这些候选会标记为已忽略，不会影响已确认的待办或已安排的系统通知。", "These suggestions will be marked dismissed without affecting confirmed to-dos or scheduled notifications."))
+            Text(RecallLocalization.both("包括尚未展开的建议。已加入待处理的事项和通知不受影响。", "Includes any suggestions not shown. Pending items and notifications stay unchanged."))
         }
-        .confirmationDialog(RecallLocalization.both("确认全部 \(proposed.count) 项为待办？", "Confirm all \(proposed.count) as to-dos?"), isPresented: $isConfirmingAddAll, titleVisibility: .visible) {
-            Button(RecallLocalization.both("全部确认（\(proposed.count)）", "Confirm all (\(proposed.count))")) { model.confirmAllProposedForToday() }
+        .confirmationDialog(RecallLocalization.both("将全部 \(proposed.count) 项加入待处理？", "Add all \(proposed.count) items to Pending?"), isPresented: $isConfirmingAddAll, titleVisibility: .visible) {
+            Button(RecallLocalization.both("全部加入", "Add all")) { model.confirmAllProposedForToday() }
             Button(RecallLocalization.text("取消"), role: .cancel) {}
         } message: {
-            Text(RecallLocalization.both("这些事项会进入「待处理」，不会弹出系统通知；需要时可随时开启定时提醒。", "They move to Pending without system notifications. Turn on a reminder time later if you want an alert."))
+            Text(RecallLocalization.both("包括尚未展开的建议。不会自动设置定时提醒。", "Includes any suggestions not shown. No alerts will be scheduled."))
         }
     }
 
@@ -251,9 +251,10 @@ struct RemindersView: View {
             newReminderButton(prominent: true)
             Menu {
                 Toggle(RecallLocalization.text("从每日回顾自动识别待办"), isOn: Binding(get: { model.state.reminderLearningProfile.reviewDiscoveryEnabled != false }, set: { value in model.setReviewReminderDiscovery(value) }))
-                Text(RecallLocalization.text("只复用已有回顾，确认后才会加入待处理；设了时间才会弹出通知。"))
+                Text(RecallLocalization.both("识别出的事项先放入「待确认」。", "Suggestions go to To confirm for review."))
             } label: { Image(systemName: "slider.horizontal.3").accessibilityLabel(RecallLocalization.text("待办发现设置")) }
             .menuStyle(.borderlessButton).fixedSize()
+            .help(RecallLocalization.text("待办发现设置"))
         }
         .controlSize(.regular)
     }
@@ -380,8 +381,9 @@ struct RemindersView: View {
                         reminderCard(reminder, deliveryState: model.reminderDeliveryStates[reminder.id], now: now)
                     }
                     if scheduled.count > scheduledLimit {
-                        Button(RecallLocalization.both("展开其余 \(scheduled.count - scheduledLimit) 条", "Show \(scheduled.count - scheduledLimit) more")) {
-                            scheduledLimit += 20
+                        let nextCount = min(pageSize, scheduled.count - scheduledLimit)
+                        Button(RecallLocalization.both("再显示 \(nextCount) 条", "Show \(nextCount) more")) {
+                            scheduledLimit += nextCount
                         }
                         .buttonStyle(.plain)
                         .font(.caption.weight(.medium))
@@ -408,15 +410,15 @@ struct RemindersView: View {
                                     .padding(.vertical, 3)
                                     .background(RecallPalette.selected, in: Capsule())
                             }
-                            Text(RecallLocalization.both("确认后进入「待处理」；需要到点通知可再点「定时提醒」。", "Confirmed items move to Pending. Set a reminder time only when you want an alert."))
+                            Text(RecallLocalization.both("加入待处理后不会自动提醒。需要通知时，选择「定时提醒」。", "Choose Set reminder to get an alert. Adding to Pending alone is silent."))
                                 .font(.caption)
                                 .foregroundStyle(RecallPalette.secondary)
                         }
                         Spacer()
                         if proposed.count >= 2 {
-                            Button(RecallLocalization.both("全部确认待办", "Confirm all")) { isConfirmingAddAll = true }
+                            Button(RecallLocalization.both("全部加入…", "Add all…")) { isConfirmingAddAll = true }
                                 .buttonStyle(.bordered)
-                            Button(RecallLocalization.text("全部忽略"), role: .destructive) {
+                            Button(RecallLocalization.both("全部忽略…", "Dismiss all…"), role: .destructive) {
                                 isConfirmingDismissAll = true
                             }
                             .buttonStyle(.bordered)
@@ -426,8 +428,9 @@ struct RemindersView: View {
                         reminderCard(reminder, deliveryState: nil, now: .now)
                     }
                     if proposed.count > proposedLimit {
-                        Button(RecallLocalization.both("展开其余 \(proposed.count - proposedLimit) 条", "Show \(proposed.count - proposedLimit) more")) {
-                            proposedLimit += 20
+                        let nextCount = min(pageSize, proposed.count - proposedLimit)
+                        Button(RecallLocalization.both("再显示 \(nextCount) 条", "Show \(nextCount) more")) {
+                            proposedLimit += nextCount
                         }
                         .buttonStyle(.plain)
                         .font(.caption.weight(.medium))
@@ -516,12 +519,32 @@ private struct ReminderPagination: View {
     }
 }
 
+private struct ReminderNotificationWarning: View {
+    let openSettings: () -> Void
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 12) {
+            Label(RecallLocalization.both("系统通知当前不可用。请允许 Recall 发送通知，并选择横幅或提醒。", "Alerts are off. Allow notifications for Recall and choose Banners or Alerts."), systemImage: "bell.slash")
+                .font(.callout)
+                .foregroundStyle(RecallPalette.warning)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 0)
+            Button(RecallLocalization.both("打开通知设置", "Notification Settings"), action: openSettings)
+                .fixedSize()
+        }
+        .padding(12)
+        .background(RecallPalette.warning.opacity(0.09), in: RoundedRectangle(cornerRadius: 10))
+    }
+}
+
 struct ReminderScheduleSheet: View {
+    @EnvironmentObject private var model: RecallAppModel
     @Environment(\.dismiss) private var dismiss
     let reminder: ReminderCandidate
     let preferredHour: Int
     let onConfirm: (Date, ReminderRecurrence) -> Void
     @State private var selectedDate: Date
+    @State private var timeExpired = false
     @State private var recurrence: ReminderRecurrence
 
     init(reminder: ReminderCandidate, preferredHour: Int, onConfirm: @escaping (Date, ReminderRecurrence) -> Void) {
@@ -532,7 +555,8 @@ struct ReminderScheduleSheet: View {
         let tomorrow = calendar.date(byAdding: .day, value: 1, to: .now) ?? .now.addingTimeInterval(24 * 60 * 60)
         let fallback = calendar.date(bySettingHour: preferredHour, minute: 0, second: 0, of: tomorrow) ?? tomorrow
         let earliest = Date.now.addingTimeInterval(60)
-        _selectedDate = State(initialValue: max(reminder.dueAt ?? fallback, earliest))
+        let suggested = ReminderTimeline.effectiveDueAt(reminder) ?? reminder.dueAt ?? fallback
+        _selectedDate = State(initialValue: max(suggested, earliest))
         _recurrence = State(initialValue: reminder.recurrence)
     }
 
@@ -546,31 +570,17 @@ struct ReminderScheduleSheet: View {
                     .foregroundStyle(RecallPalette.secondary)
                     .lineLimit(2)
                 if reminder.status == .scheduled || reminder.status == .snoozed, let currentDate = ReminderTimeline.effectiveDueAt(reminder) {
-                    Text("当前安排：\(currentDate.formatted(date: .abbreviated, time: .shortened))")
+                    Text(RecallLocalization.both("当前安排：\(currentDate.formatted(date: .abbreviated, time: .shortened))", "Current time: \(currentDate.formatted(date: .abbreviated, time: .shortened))"))
                         .font(.caption.weight(.medium))
                         .foregroundStyle(RecallPalette.accent)
-                } else if let suggestedDate = reminder.dueAt {
-                    Text(RecallLocalization.text("已根据记录中的时间线索预填建议时间，你可以直接修改。"))
-                        .font(.caption)
-                        .foregroundStyle(RecallPalette.secondary)
-                    Text("建议：\(suggestedDate.formatted(date: .abbreviated, time: .shortened))")
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(RecallPalette.accent)
-                } else if reminder.origin == .manual {
-                    Text(RecallLocalization.both(String(format: "已预填明天 %02d:00，可以改成你要的时间。", preferredHour),
-                                                 String(format: "Prefilled tomorrow at %02d:00. Change it if you want.", preferredHour)))
-                        .font(.caption)
-                        .foregroundStyle(RecallPalette.secondary)
-                } else {
-                    Text(RecallLocalization.both(String(format: "记录中没有明确时间；已预填明天 %02d:00，请按需要调整。", preferredHour),
-                                                 String(format: "No time was found in the record. Prefilled tomorrow at %02d:00; adjust as needed.", preferredHour)))
-                        .font(.caption)
-                        .foregroundStyle(RecallPalette.secondary)
+                } else if let suggestedDate = reminder.dueAt, suggestedDate <= .now {
+                    Text(RecallLocalization.both("原定时间已过，请确认新的提醒时间。", "The original time has passed. Check the new reminder time."))
+                        .font(.caption).foregroundStyle(RecallPalette.warning)
                 }
             }
 
             CalendarDateTimeField(title: RecallLocalization.text("提醒时间"), date: $selectedDate, earliestDay: .now, matchedControls: true)
-            if selectedDate <= .now {
+            if timeExpired || selectedDate <= .now {
                 Text(RecallLocalization.both("请选择未来的提醒时间。", "Choose a future reminder time."))
                     .font(.caption).foregroundStyle(RecallPalette.warning)
             }
@@ -582,19 +592,24 @@ struct ReminderScheduleSheet: View {
             }
             .pickerStyle(.segmented)
 
+            if model.reminderNotificationsAllowed == false {
+                ReminderNotificationWarning { model.openNotificationSettings() }
+            }
             HStack {
-                Text(RecallLocalization.both("安排之后可以修改或取消。", "You can edit or cancel it later."))
-                    .font(.caption)
-                    .foregroundStyle(RecallPalette.secondary)
                 Spacer()
                 Button(RecallLocalization.text("取消")) { dismiss() }
                     .keyboardShortcut(.cancelAction)
-                Button(reminder.status == .scheduled || reminder.status == .snoozed ? RecallLocalization.both("保存修改", "Save changes") : RecallLocalization.both("开启提醒", "Set reminder")) {
-                    onConfirm(selectedDate, recurrence)
+                Button(RecallLocalization.both("保存提醒时间", "Save reminder time")) {
+                    guard selectedDate > .now else {
+                    timeExpired = true
+                    return
+                }
+                onConfirm(selectedDate, recurrence)
                     dismiss()
                 }
                 .buttonStyle(ReminderProminentButtonStyle())
-                .disabled(selectedDate <= Date.now)
+                .disabled(timeExpired || selectedDate <= Date.now)
+                .onChange(of: selectedDate) { _, _ in timeExpired = false }
                 .keyboardShortcut(.defaultAction)
             }
         }
@@ -612,6 +627,7 @@ struct NewReminderSheet: View {
     @State private var title = ""
     @State private var detail = ""
     @State private var enablesTimedReminder = false
+    @State private var timeExpired = false
     @State private var dueAt: Date
     @State private var recurrence: ReminderRecurrence = .none
     @State private var isSaving = false
@@ -634,11 +650,7 @@ struct NewReminderSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            VStack(alignment: .leading, spacing: 5) {
-                Text(RecallLocalization.text("新建待办")).font(.title2.weight(.semibold))
-                Text(RecallLocalization.both("记下一件要处理的事，需要时可开启定时提醒", "Add something to handle, with an optional timed alert"))
-                    .font(.subheadline).foregroundStyle(RecallPalette.secondary)
-            }
+            Text(RecallLocalization.text("新建待办")).font(.title2.weight(.semibold))
             formRow(RecallLocalization.both("事项", "Item")) {
                 TextField(RecallLocalization.text("要处理什么"), text: $title)
                     .focused($focused, equals: .title)
@@ -653,22 +665,21 @@ struct NewReminderSheet: View {
             }
             formRow(RecallLocalization.text("定时提醒")) {
                 HStack(spacing: 10) {
-                    Toggle("", isOn: $enablesTimedReminder.animation(.snappy(duration: 0.18)))
+                    Toggle(RecallLocalization.text("定时提醒"), isOn: $enablesTimedReminder.animation(.snappy(duration: 0.18)))
                         .labelsHidden()
                         .toggleStyle(.switch)
-                    Text(enablesTimedReminder
-                         ? RecallLocalization.both("到点弹出系统通知", "Send a macOS notification at the chosen time")
-                         : RecallLocalization.both("不弹窗，直接加入「待处理」", "No alert — add straight to Pending"))
-                        .font(.caption)
-                        .foregroundStyle(RecallPalette.secondary)
+                    if !enablesTimedReminder {
+                        Text(RecallLocalization.both("仅加入「待处理」，不发送通知", "Add to Pending without an alert"))
+                            .font(.caption).foregroundStyle(RecallPalette.secondary)
+                    }
                 }
             }
             if enablesTimedReminder {
-                formRow(RecallLocalization.both("快捷", "Soon")) { quickTimes }
+                formRow(RecallLocalization.both("快捷时间", "Presets")) { quickTimes }
                 formRow(RecallLocalization.both("时间", "When")) {
                     CalendarDateTimeField(title: "", date: $dueAt, earliestDay: .now, matchedControls: true)
                 }
-                if dueAt <= .now {
+                if timeExpired || dueAt <= .now {
                     Text(RecallLocalization.both("请选择未来的提醒时间。", "Choose a future reminder time."))
                         .font(.caption).foregroundStyle(RecallPalette.warning)
                         .padding(.leading, 80)
@@ -681,6 +692,9 @@ struct NewReminderSheet: View {
                     }
                     .pickerStyle(.segmented)
                     .labelsHidden()
+                }
+                if notificationsAllowed == false {
+                    ReminderNotificationWarning(openSettings: openNotificationSettings)
                 }
             }
             if let saveError {
@@ -696,6 +710,7 @@ struct NewReminderSheet: View {
         .background(RecallPalette.surface)
         .tint(RecallPalette.accent)
         .onAppear { focused = .title }
+        .onChange(of: dueAt) { _, _ in timeExpired = false }
     }
 
     private var quickTimes: some View {
@@ -738,13 +753,6 @@ struct NewReminderSheet: View {
 
     private var footer: some View {
         HStack(alignment: .center, spacing: 12) {
-            if enablesTimedReminder && notificationsAllowed == false {
-                Text(RecallLocalization.both("通知未打开，保存后不会到点弹出。", "Notifications are off, so this will not pop up."))
-                    .font(.caption).foregroundStyle(RecallPalette.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                Button(RecallLocalization.both("去授权", "Allow")) { openNotificationSettings() }
-                    .buttonStyle(.bordered)
-            }
             Spacer(minLength: 8)
             Button(RecallLocalization.text("取消")) { dismiss() }
                 .keyboardShortcut(.cancelAction)
@@ -752,7 +760,7 @@ struct NewReminderSheet: View {
                 HStack(spacing: 6) {
                     if isSaving { ProgressView().controlSize(.small).tint(RecallPalette.onAccent) }
                     Text(enablesTimedReminder
-                         ? RecallLocalization.both(isSaving ? "正在保存" : "创建并提醒", isSaving ? "Saving" : "Create & remind")
+                         ? RecallLocalization.both(isSaving ? "正在保存" : "保存待办和时间", isSaving ? "Saving" : "Save to-do and time")
                          : RecallLocalization.both(isSaving ? "正在保存" : "添加待办", isSaving ? "Saving" : "Add to-do"))
                 }
             }
@@ -764,6 +772,10 @@ struct NewReminderSheet: View {
     }
 
     private func submit() {
+        if enablesTimedReminder && dueAt <= .now {
+            timeExpired = true
+            return
+        }
         guard canSave else { return }
         isSaving = true
         saveError = nil
@@ -1116,11 +1128,11 @@ private struct ReminderCandidateCard: View {
                     Divider()
                     Button(RecallLocalization.both("选择时间…", "Choose a time…"), action: schedule)
                 }
-                overflowMenu(includeSchedule: true, removeTitle: RecallLocalization.text("取消提醒"))
+                overflowMenu(includeSchedule: true, removeTitle: RecallLocalization.both("取消待办及提醒", "Cancel to-do and alert"))
             }
         case .proposed:
             HStack(spacing: 8) {
-                Button(RecallLocalization.text("确认待办")) { model.addActionToToday(reminder.id) }
+                Button(RecallLocalization.both("加入待处理", "Add to Pending")) { model.addActionToToday(reminder.id) }
                     .buttonStyle(.borderedProminent)
                 Button(RecallLocalization.text("定时提醒…"), action: schedule)
                     .buttonStyle(.bordered)
@@ -1148,6 +1160,7 @@ private struct ReminderCandidateCard: View {
         } label: { Image(systemName: "ellipsis").frame(width: 16) }
         .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
         .accessibilityLabel(RecallLocalization.text("更多待办操作"))
+        .help(RecallLocalization.text("更多待办操作"))
     }
 }
 

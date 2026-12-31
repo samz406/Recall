@@ -588,7 +588,7 @@ private struct DailySummaryManagementSheet: View {
     @EnvironmentObject private var model: RecallAppModel
     @Environment(\.dismiss) private var dismiss
     let summary: DailySummary
-    @State private var pendingForgetItem: DailySummaryItem?
+    @State private var pendingDeletion: CaptureDeletionRequest?
     @State private var isConfirmingSummaryDeletion = false
     @State private var sourceItem: DailySummaryItem?
 
@@ -597,6 +597,7 @@ private struct DailySummaryManagementSheet: View {
     }
 
     var body: some View {
+        let availableIDs = Set(model.state.captures.map(\.id))
         VStack(spacing: 0) {
             HStack(alignment: .top, spacing: 14) {
                 Image(systemName: "slider.horizontal.3")
@@ -627,13 +628,16 @@ private struct DailySummaryManagementSheet: View {
                                 Label(section.title, systemImage: section.systemImage)
                                     .font(.headline)
                                 ForEach(sectionItems) { item in
+                                    let sourceIDs = availableIDs.intersection(item.evidenceIDs)
                                     HStack(alignment: .top, spacing: 12) {
                                         VStack(alignment: .leading, spacing: 4) {
                                             Text(item.title).font(.system(size: 15, weight: .semibold))
                                             if !item.detail.isEmpty, item.detail != item.title {
                                                 Text(item.detail).font(.system(size: 14)).foregroundStyle(RecallPalette.secondary).lineLimit(3)
                                             }
-                                            Label("关联 \(item.evidenceIDs.count) 条原始记忆", systemImage: "link")
+                                            Label(sourceIDs.isEmpty
+                                                ? RecallLocalization.both("无可用的关联记录", "No linked records available")
+                                                : RecallLocalization.both("关联 \(sourceIDs.count) 条记录", "\(sourceIDs.count) linked record(s)"), systemImage: "link")
                                                 .font(.caption)
                                                 .foregroundStyle(RecallPalette.secondary)
                                         }
@@ -644,16 +648,21 @@ private struct DailySummaryManagementSheet: View {
                                             Label(RecallLocalization.text("来源"), systemImage: "link")
                                         }
                                         .buttonStyle(.borderless)
-                                        .disabled(item.evidenceIDs.isEmpty)
+                                        .disabled(sourceIDs.isEmpty)
                                         Menu {
-                                            Button(RecallLocalization.text("只删除这条总结内容")) {
+                                            Button(RecallLocalization.both("仅移除这条回顾内容", "Remove only this entry"), role: .destructive) {
                                                 model.removeSummaryItem(item, from: currentSummary, reason: .noLongerNeeded)
                                             }
-                                            Button(RecallLocalization.text("连同原始记录一起删除…"), role: .destructive) {
-                                                pendingForgetItem = item
+                                            if !sourceIDs.isEmpty {
+                                                Divider()
+                                                Button(RecallLocalization.both("连同 \(sourceIDs.count) 条关联记录一起删除…", "Also delete \(sourceIDs.count) linked record(s)…"), role: .destructive) {
+                                                    let records = model.state.captures.filter { sourceIDs.contains($0.id) }
+                                                    guard !records.isEmpty else { return }
+                                                    pendingDeletion = CaptureDeletionRequest(captures: records, impact: model.deletionImpact(for: records))
+                                                }
                                             }
                                         } label: {
-                                            Label(RecallLocalization.text("处理"), systemImage: "ellipsis.circle")
+                                            Label(RecallLocalization.both("移除", "Remove"), systemImage: "ellipsis.circle")
                                         }
                                         .menuStyle(.borderlessButton)
                                         .fixedSize()
@@ -668,12 +677,12 @@ private struct DailySummaryManagementSheet: View {
 
                     HStack {
                         VStack(alignment: .leading, spacing: 3) {
-                            Text(RecallLocalization.text("只删除这份总结")).font(.headline)
+                            Text(RecallLocalization.both("删除整份每日回顾", "Delete this daily review")).font(.headline)
                             Text(RecallLocalization.text("原始记录会保留，之后仍可重新生成。"))
                                 .font(.caption).foregroundStyle(RecallPalette.secondary)
                         }
                         Spacer()
-                        Button(RecallLocalization.text("删除总结"), role: .destructive) { isConfirmingSummaryDeletion = true }
+                        Button(RecallLocalization.both("删除回顾…", "Delete review…"), role: .destructive) { isConfirmingSummaryDeletion = true }
                             .buttonStyle(.bordered)
                     }
                     .padding(16)
@@ -695,89 +704,20 @@ private struct DailySummaryManagementSheet: View {
                 DispatchQueue.main.async { model.sourceToOpen = capture }
             }
         }
-        .sheet(item: $pendingForgetItem) { item in
-            SummarySourceDeletionSheet(
-                item: item,
-                sourceCount: item.evidenceIDs.isEmpty ? currentSummary.sourceCaptureIDs.count : item.evidenceIDs.count
-            ) { reason, suppressSimilar in
-                model.forgetSources(
-                    for: item,
-                    in: currentSummary,
-                    reason: reason,
-                    suppressSimilar: suppressSimilar
-                )
+        .sheet(item: $pendingDeletion) { request in
+            CaptureDeletionSheet(captures: request.captures, impact: request.impact) { reason, suppressSimilar in
+                model.deleteCaptures(request.captures, reason: reason, suppressSimilar: suppressSimilar)
             }
         }
-        .confirmationDialog("只删除这份总结？", isPresented: $isConfirmingSummaryDeletion) {
-            Button(RecallLocalization.text("删除总结"), role: .destructive) {
+        .confirmationDialog(RecallLocalization.both("删除整份每日回顾？", "Delete this entire daily review?"), isPresented: $isConfirmingSummaryDeletion, titleVisibility: .visible) {
+            Button(RecallLocalization.text("移到最近删除"), role: .destructive) {
                 model.deleteDailySummary(currentSummary)
                 dismiss()
             }
             Button(RecallLocalization.text("取消"), role: .cancel) {}
         } message: {
-            Text(RecallLocalization.text("原始记录不会被删除，可在 7 天内从最近删除恢复总结。"))
+            Text(RecallLocalization.both("原始记录会保留。7 天内可从最近删除恢复这份回顾。", "Original records will remain. Restore this review from Recently Deleted within 7 days."))
         }
-    }
-}
-
-private struct SummarySourceDeletionSheet: View {
-    @Environment(\.dismiss) private var dismiss
-    let item: DailySummaryItem
-    let sourceCount: Int
-    let onConfirm: (MemoryDeletionReason, Bool) -> Void
-    @State private var reason: MemoryDeletionReason = .noLongerNeeded
-    @State private var suppressSimilar = false
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 20) {
-            HStack(alignment: .top, spacing: 14) {
-                Image(systemName: "trash.slash.fill")
-                    .font(.title2)
-                    .foregroundStyle(RecallPalette.warning)
-                    .frame(width: 48, height: 48)
-                    .background(RecallPalette.warning.opacity(0.12), in: RoundedRectangle(cornerRadius: 14))
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(RecallLocalization.text("删除内容和原始记录？"))
-                        .font(.title2.weight(.semibold))
-                    Text(item.title)
-                        .foregroundStyle(RecallPalette.secondary)
-                        .lineLimit(2)
-                }
-            }
-
-            VStack(alignment: .leading, spacing: 8) {
-                Label("本次会删除 \(sourceCount) 条来源记录", systemImage: "doc.text.magnifyingglass")
-                    .font(.headline)
-                Text(RecallLocalization.text("相关内容会退出时间线、搜索、问一问和派生提醒，并在“最近删除”中保留 7 天。"))
-                    .foregroundStyle(RecallPalette.secondary)
-            }
-            .padding(16)
-            .background(RecallPalette.warning.opacity(0.07), in: RoundedRectangle(cornerRadius: 14))
-
-            Picker(RecallLocalization.text("为什么删除（仅用于本机整理）"), selection: $reason) {
-                ForEach(MemoryDeletionReason.allCases) { Text($0.title).tag($0) }
-            }
-
-            VStack(alignment: .leading, spacing: 6) {
-                Toggle(RecallLocalization.text("以后不再记录类似内容"), isOn: $suppressSimilar)
-                Text(RecallLocalization.text("可选。它只影响之后的新采集，不会改变本次删除的内容和范围；过滤规则可在“设置”中移除。"))
-                    .font(.caption)
-                    .foregroundStyle(RecallPalette.secondary)
-            }
-
-            HStack {
-                Button(RecallLocalization.text("取消")) { dismiss() }
-                    .keyboardShortcut(.cancelAction)
-                Spacer()
-                Button(RecallLocalization.text("删除内容和原始记录"), role: .destructive) {
-                    onConfirm(reason, suppressSimilar)
-                    dismiss()
-                }
-                .buttonStyle(.borderedProminent)
-            }
-        }
-        .padding(26)
-        .frame(width: 590)
     }
 }
 

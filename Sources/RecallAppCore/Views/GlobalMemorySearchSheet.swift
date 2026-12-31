@@ -19,6 +19,7 @@ struct GlobalMemorySearchContent: View {
     @State private var topicID = ""
     @State private var start = Calendar.current.date(byAdding: .day, value: -6, to: .now) ?? .now
     @State private var end = Date.now
+    private var hasFilters: Bool { !app.isEmpty || !topicID.isEmpty || usesDates }
 
     init(workspace: GlobalSearchWorkspace, initialQuery: String = "", initialDates: Bool = false) {
         self.workspace = workspace
@@ -37,7 +38,8 @@ struct GlobalMemorySearchContent: View {
             HStack {
                 Text(RecallLocalization.text("搜索记忆")).font(.title2.bold())
                 Spacer()
-                Button(RecallLocalization.text("完成")) { dismiss() }
+                Button(RecallLocalization.text("关闭")) { dismiss() }
+                    .keyboardShortcut(.cancelAction)
             }
             TextField(RecallLocalization.text("关键词、主题或人名"), text: $query)
                 .font(.system(size: 16)).textFieldStyle(.plain).focused($queryFocused)
@@ -55,6 +57,15 @@ struct GlobalMemorySearchContent: View {
                     ForEach(workspace.topics) { Text($0.title).tag($0.id) }
                 }.frame(maxWidth: 240)
                 Spacer()
+                if hasFilters {
+                    Button(RecallLocalization.both("清除筛选", "Clear filters")) {
+                        app = ""
+                        topicID = ""
+                        usesDates = false
+                        queryFocused = true
+                    }
+                    .help(RecallLocalization.both("保留关键词，移除来源、主题和日期限制", "Keep keywords and remove app, topic and date filters"))
+                }
             }
             HStack(spacing: 16) {
                 Toggle(RecallLocalization.text("限定日期"), isOn: $usesDates).fixedSize()
@@ -81,10 +92,12 @@ struct GlobalMemorySearchContent: View {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 12) {
                     if !workspace.isLoading, request.hasCriteria, workspace.hits.isEmpty, workspace.message == nil {
-                        Text(RecallLocalization.text("没有匹配内容，可以换一个词或扩大范围。"))
+                        Text(hasFilters
+                            ? RecallLocalization.both("当前范围内没有结果。试试清除筛选，保留关键词。", "No matches in this scope. Clear filters to keep searching with the same keywords.")
+                            : RecallLocalization.both("没有匹配的记忆。试试更短的关键词。", "No matches. Try fewer words."))
                     }
                     if !request.hasCriteria {
-                        Text(RecallLocalization.text("搜索记录、主题、每日回顾、周期回顾、提醒与长期记忆。支持多个关键词组合；全程本地检索。"))
+                        Text(RecallLocalization.both("输入关键词或选择筛选条件，在本机查找记录、主题、回顾、提醒和长期记忆。", "Type keywords or choose filters to search local records, topics, reviews, reminders and long-term memories."))
                             .foregroundStyle(RecallPalette.secondary)
                     }
                     ForEach(workspace.hits) { hit in
@@ -100,8 +113,12 @@ struct GlobalMemorySearchContent: View {
                     }
                 }.padding(.vertical, 8).frame(maxWidth: .infinity, alignment: .leading)
             }.clipped()
-            Text(RecallLocalization.text("最多显示 50 项；缩小关键词、日期或来源可继续定位。"))
-                .font(.caption).foregroundStyle(RecallPalette.secondary)
+            if !workspace.isLoading && !workspace.hits.isEmpty {
+                Text(workspace.hits.count >= 50
+                    ? RecallLocalization.both("仅显示前 50 项，添加关键词或筛选条件可缩小范围。", "Showing the first 50 results. Add keywords or filters to narrow the search.")
+                    : RecallLocalization.both("\(workspace.hits.count) 项结果", "\(workspace.hits.count) results"))
+                    .font(.caption).foregroundStyle(RecallPalette.secondary)
+            }
         }.padding(24).frame(minWidth: 720, idealWidth: 820, minHeight: 540, idealHeight: 670)
             .onAppear { queryFocused = true; workspace.activate(request) }
             .onDisappear { workspace.deactivate() }

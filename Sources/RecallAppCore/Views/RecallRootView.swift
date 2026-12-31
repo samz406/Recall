@@ -158,7 +158,7 @@ package struct RecallRootView: View {
         .sheet(item: $model.reminderDraft) { reminder in
             ReminderScheduleSheet(reminder: reminder, preferredHour: model.state.reminderLearningProfile.preferredHour) { date, recurrence in
                 model.approveReminder(reminder, dueAt: date, recurrence: recurrence)
-            }
+            }.environmentObject(model)
         }
         .sheet(isPresented: $showingRecordSheet) {
             RecordSheet()
@@ -641,7 +641,7 @@ private struct RecordSheet: View {
     }
 }
 
-private struct TimelineDeletionRequest: Identifiable {
+struct CaptureDeletionRequest: Identifiable {
     let id = UUID()
     let captures: [CaptureRecord]
     let impact: MemoryDeletionImpact
@@ -662,7 +662,7 @@ private struct TimelineContentView: View {
     @State private var showsCalendar = false
     @State private var isManaging = false
     @State private var selectedCaptureIDs: Set<UUID> = []
-    @State private var deletionRequest: TimelineDeletionRequest?
+    @State private var deletionRequest: CaptureDeletionRequest?
     @State private var captureShowingDetail: CaptureRecord?
     @State private var recordToScroll: UUID?
 
@@ -818,7 +818,7 @@ private struct TimelineContentView: View {
                 Toggle(RecallLocalization.text("隐藏记录标题"), isOn: $hideTitles)
             } label: {
                 HStack(spacing: 4) {
-                    Image(systemName: "line.3.horizontal.decrease")
+                    Image(systemName: searchAllDates ? "calendar.badge.magnifyingglass" : "line.3.horizontal.decrease")
                     Image(systemName: "chevron.down").font(.system(size: 8.5, weight: .semibold)).foregroundStyle(RecallPalette.secondary)
                 }
                 .font(.system(size: 12, weight: .medium))
@@ -831,6 +831,7 @@ private struct TimelineContentView: View {
             .menuStyle(.borderlessButton)
             .menuIndicator(.hidden)
             .fixedSize()
+            .accessibilityLabel(RecallLocalization.text("搜索范围与显示选项"))
             .help(RecallLocalization.text("搜索范围与显示选项"))
             Picker(RecallLocalization.text("来源"), selection: $workspace.query.source) {
                 Text(RecallLocalization.text("全部来源")).tag("")
@@ -949,15 +950,17 @@ private struct TimelineContentView: View {
                 .foregroundStyle(RecallPalette.accent)
             Text(isSearching || !sourceFilter.isEmpty ? "没有符合筛选条件的记录" : "当天没有记录")
                 .font(.headline)
-            Text(isSearching
-                 ? (searchAllDates ? "已搜索全部日期，可以更换关键词或来源。" : "正在搜索所选日期，可更换关键词、日期，或切换为全部日期。")
-                 : "\(dayTitle(for: selectedDay)) 暂无匹配记录，可切换左侧日期或清除来源筛选。")
-                .font(.subheadline)
-                .foregroundStyle(RecallPalette.secondary)
-            if isSearching || !sourceFilter.isEmpty { Button(RecallLocalization.text("清除筛选")) { searchText = ""; sourceFilter = "" } }
-            if !Calendar.current.isDateInToday(selectedDay) {
+            if isSearching && !searchAllDates {
+                Button(RecallLocalization.both("在全部日期中搜索", "Search all dates")) { searchAllDates = true }
+                    .buttonStyle(.borderedProminent)
+            }
+            if !sourceFilter.isEmpty {
+                Button(RecallLocalization.both("查看所有来源", "Include all sources")) { sourceFilter = "" }
+            }
+            if isSearching {
+                Button(RecallLocalization.both("清除关键词", "Clear keywords")) { searchText = "" }
+            } else if !Calendar.current.isDateInToday(selectedDay) {
                 Button(RecallLocalization.text("回到今天")) { selectDay(.now) }
-                    .buttonStyle(.bordered)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -999,31 +1002,39 @@ private struct TimelineContentView: View {
 
     private func requestDeletion(_ requestedCaptures: [CaptureRecord]) {
         guard !requestedCaptures.isEmpty else { return }
-        deletionRequest = TimelineDeletionRequest(
+        deletionRequest = CaptureDeletionRequest(
             captures: requestedCaptures,
             impact: model.deletionImpact(for: requestedCaptures)
         )
     }
 
     private var selectionBar: some View {
-        HStack(spacing: 14) {
-            Button(selectedCaptureIDs.count == captures.count ? "取消全选" : "全选当前结果") {
-                let visibleIDs = Set(captures.map(\.id))
-                if visibleIDs.isSubset(of: selectedCaptureIDs) {
-                    selectedCaptureIDs.subtract(visibleIDs)
-                } else {
-                    selectedCaptureIDs.formUnion(visibleIDs)
+        let visibleIDs = Set(captures.map(\.id))
+        let allSelected = !visibleIDs.isEmpty && visibleIDs.isSubset(of: selectedCaptureIDs)
+        let hidden = selectedCaptureIDs.subtracting(visibleIDs).count
+        return VStack(alignment: .leading, spacing: 8) {
+            if hidden > 0 && !workspace.isLoading {
+                HStack {
+                    Label(RecallLocalization.both("含 \(hidden) 条当前结果之外的记录", "\(hidden) selected outside these results"), systemImage: "eye.slash")
+                        .foregroundStyle(RecallPalette.warning)
+                    Button(RecallLocalization.both("取消选中这些记录", "Deselect those records")) {
+                        selectedCaptureIDs.formIntersection(visibleIDs)
+                    }
+                }.font(.callout)
+            }
+            HStack(spacing: 10) {
+                Button(allSelected ? RecallLocalization.both("取消全选当前结果", "Deselect results") : RecallLocalization.both("全选当前结果", "Select results")) {
+                    if allSelected { selectedCaptureIDs.subtract(visibleIDs) }
+                    else { selectedCaptureIDs.formUnion(visibleIDs) }
                 }
+                .disabled(visibleIDs.isEmpty || workspace.isLoading)
+                Spacer()
+                Button(RecallLocalization.both("删除所选 \(selectedCaptureIDs.count) 条…", "Delete \(selectedCaptureIDs.count) selected…"), role: .destructive) {
+                    requestDeletion(model.state.captures.filter { selectedCaptureIDs.contains($0.id) })
+                }
+                .buttonStyle(.bordered)
+                .disabled(selectedCaptureIDs.isEmpty || workspace.isLoading)
             }
-            .buttonStyle(.bordered)
-            Text("已选择 \(selectedCaptureIDs.count) 条")
-                .font(.subheadline.weight(.medium))
-            Spacer()
-            Button(RecallLocalization.text("移到最近删除"), role: .destructive) {
-                requestDeletion(model.state.captures.filter { selectedCaptureIDs.contains($0.id) })
-            }
-            .buttonStyle(.borderedProminent)
-            .disabled(selectedCaptureIDs.isEmpty)
         }
         .padding(.horizontal, 24)
         .padding(.vertical, 12)
@@ -1295,7 +1306,7 @@ private enum SourceApplicationIcons {
     }
 }
 
-private struct CaptureDeletionSheet: View {
+struct CaptureDeletionSheet: View {
     @Environment(\.dismiss) private var dismiss
     let captures: [CaptureRecord]
     let impact: MemoryDeletionImpact
@@ -1312,22 +1323,29 @@ private struct CaptureDeletionSheet: View {
                     .frame(width: 48, height: 48)
                     .background(RecallPalette.warning.opacity(0.12), in: RoundedRectangle(cornerRadius: 14))
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(captures.count == 1 ? "删除这条记忆？" : "删除 \(captures.count) 条记忆？")
+                    Text(RecallLocalization.both("将 \(captures.count) 条记录移到最近删除？", "Move \(captures.count) record(s) to Recently Deleted?"))
                         .font(.title2.weight(.semibold))
-                    Text(RecallLocalization.text("内容会立即退出搜索与问一问，并在最近删除中保留 7 天。"))
+                    Text(RecallLocalization.both("搜索和问一问会立即排除这些记录。7 天内可恢复。", "Search and Ask will exclude these records immediately. You can restore them within 7 days."))
                         .foregroundStyle(RecallPalette.secondary)
                 }
             }
 
             impactCard
 
-            Picker(RecallLocalization.text("删除原因"), selection: $reason) {
-                ForEach(MemoryDeletionReason.allCases) { Text($0.title).tag($0) }
+            DisclosureGroup(RecallLocalization.both("删除原因与后续过滤（可选）", "Reason and future filtering (optional)")) {
+                VStack(alignment: .leading, spacing: 8) {
+                    Picker(RecallLocalization.text("删除原因"), selection: $reason) {
+                        ForEach(MemoryDeletionReason.allCases) { Text($0.title).tag($0) }
+                    }
+                    Toggle(RecallLocalization.text("以后也忽略相似内容"), isOn: $suppressSimilar)
+                    Text(RecallLocalization.both("开启后会在本机保存内容特征和来源应用。可在设置中移除过滤规则。", "Stores content features and the source app locally. Remove the rule in Settings."))
+                        .font(.caption).foregroundStyle(RecallPalette.secondary)
+                }.padding(.top, 8)
             }
-            Toggle(RecallLocalization.text("以后也忽略相似内容"), isOn: $suppressSimilar)
-            Text(RecallLocalization.text("开启后会在本机保存内容特征和来源应用，用于拦截相似采集；可在“设置”中删除规则。"))
-                .font(.caption)
-                .foregroundStyle(RecallPalette.secondary)
+            if suppressSimilar {
+                Label(RecallLocalization.both("以后也会忽略相似内容", "Future similar records will also be ignored"), systemImage: "line.3.horizontal.decrease.circle")
+                    .foregroundStyle(RecallPalette.warning)
+            }
 
             HStack {
                 Button(RecallLocalization.text("取消")) { dismiss() }.keyboardShortcut(.cancelAction)
@@ -1346,25 +1364,26 @@ private struct CaptureDeletionSheet: View {
 
     private var impactCard: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text(RecallLocalization.text("将同步处理")).font(.headline)
+            Text(RecallLocalization.both("本次影响范围", "Affected items")).font(.headline)
             LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], alignment: .leading, spacing: 10) {
-                impactLine("本地记录", impact.captureCount, "doc.text")
-                impactLine("原始截图", impact.screenshotCount, "photo")
-                impactLine("受影响总结", impact.summaryCount, "calendar.badge.clock")
-                impactLine("总结条目", impact.summaryItemCount, "list.bullet.rectangle")
-                impactLine("派生提醒", impact.reminderCount, "bell.slash")
-                impactLine("历史回答", impact.conversationCount, "bubble.left.and.bubble.right")
-                impactLine("智能状态", impact.intelligenceCount, "brain.head.profile")
+                impactLine(RecallLocalization.both("本地记录", "Records"), impact.captureCount, "doc.text")
+                impactLine(RecallLocalization.both("原始截图", "Screenshots"), impact.screenshotCount, "photo")
+                impactLine(RecallLocalization.both("每日回顾", "Daily reviews"), impact.summaryCount, "calendar.badge.clock")
+                impactLine(RecallLocalization.both("回顾条目", "Review entries"), impact.summaryItemCount, "list.bullet.rectangle")
+                impactLine(RecallLocalization.both("关联提醒", "Linked reminders"), impact.reminderCount, "bell.slash")
+                impactLine(RecallLocalization.both("历史回答", "Past answers"), impact.conversationCount, "bubble.left.and.bubble.right")
+                impactLine(RecallLocalization.both("分析结果", "Analysis results"), impact.intelligenceCount, "brain.head.profile")
             }
         }
         .padding(16)
         .background(RecallPalette.warning.opacity(0.07), in: RoundedRectangle(cornerRadius: 14))
     }
 
+    @ViewBuilder
     private func impactLine(_ title: String, _ count: Int, _ icon: String) -> some View {
-        Label("\(title) · \(count)", systemImage: icon)
-            .font(.subheadline)
-            .foregroundStyle(count == 0 ? RecallPalette.secondary : RecallPalette.text)
+        if count > 0 {
+            Label("\(title) · \(count)", systemImage: icon).font(.subheadline)
+        }
     }
 }
 
@@ -1401,6 +1420,7 @@ private struct ChatView: View {
     @State private var contentOverflowsViewport = false
     @State private var messageViewportHeight: CGFloat = 0
     @State private var showsSessionHistory = false
+    @State private var confirmsClear = false
     @AppStorage("recall.chat.sidebar") private var prefersHistorySidebar = false
 
     init(initialQuestion: String = "", initiallyFocused: Bool = false) {
@@ -1660,6 +1680,14 @@ private struct ChatView: View {
                 model.pendingChatDraft = nil
                 focusTrigger += 1
             }
+        }
+        .confirmationDialog(RecallLocalization.both("清空当前对话？", "Clear this chat?"), isPresented: $confirmsClear, titleVisibility: .visible) {
+            Button(RecallLocalization.both("清空对话", "Clear chat"), role: .destructive) {
+                if ChatCommand.parse(question) == .clear { submitQuestion() }
+            }
+            Button(RecallLocalization.text("取消"), role: .cancel) {}
+        } message: {
+            Text(RecallLocalization.both("当前消息会被清空，保存的原始记录会保留。", "Messages in this chat will be cleared. Saved records will remain."))
         }
         .coordinateSpace(name: ChatCommandLayoutAnchor.space)
         .onExitCommand {
@@ -2022,6 +2050,14 @@ private struct ChatView: View {
     }
 
     private func send() {
+        if ChatCommand.parse(question) == .clear && (hasChatMessages || model.isThinking) {
+            confirmsClear = true
+        } else {
+            submitQuestion()
+        }
+    }
+
+    private func submitQuestion() {
         let text = question.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
         question = ""
@@ -3639,7 +3675,7 @@ private struct ChatComposer: View {
             .help(RecallLocalization.both("停止生成 (Esc)", "Stop generating (Esc)"))
         } else {
             Button(action: submit) {
-                Image(systemName: "arrow.up")
+                Image(systemName: ChatCommand.parse(question) == .clear ? "trash" : "arrow.up")
                     .font(.system(size: 14, weight: .bold))
                     .foregroundStyle(RecallPalette.onAccent)
                     .frame(width: 32, height: 32)
@@ -3648,7 +3684,8 @@ private struct ChatComposer: View {
             }
             .buttonStyle(.plain)
             .disabled(!canSend)
-            .accessibilityLabel(ChatCommand.parse(question) == .clear ? "清空当前会话" : "发送消息")
+            .accessibilityLabel(ChatCommand.parse(question) == .clear ? RecallLocalization.both("清空当前对话", "Clear this chat") : RecallLocalization.text("发送消息"))
+            .help(ChatCommand.parse(question) == .clear ? RecallLocalization.both("清空当前对话…", "Clear this chat…") : RecallLocalization.text("发送消息"))
         }
     }
 
