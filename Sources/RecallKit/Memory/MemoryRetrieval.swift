@@ -231,15 +231,46 @@ public struct MemoryRetrievalEngine: Sendable {
             }
             return false
         }
+        func isAssistantOrStyleDirective(_ content: String) -> Bool {
+            if MemoryPersonalization.preferenceSlot(content) != nil { return true }
+            let cues = [
+                "回答时", "回答要", "回答请", "整理回顾", "周报", "总结时", "输出格式", "希望 recall",
+                "先给结论", "结论先行", "少铺垫", "附上依据", "附上来源", "用英文", "用中文",
+                "respond", "answer format", "concise", "conclusion first"
+            ]
+            return cues.contains { content.localizedCaseInsensitiveContains($0) }
+        }
+        let isAdvisoryOrPlanningQuestion: Bool = {
+            let advisoryCues = [
+                "建议", "注意什么", "下一步", "怎么选", "如何选", "取舍", "权衡", "规划", "方向",
+                "评估", "帮我分析", "帮我判断", "怎么看", "复盘", "周报", "总结", "概览", "梳理",
+                "advice", "recommend", "next step", "prioritize", "tradeoff", "plan", "summary", "review"
+            ]
+            return advisoryCues.contains { question.localizedCaseInsensitiveContains($0) }
+        }()
+
         let relevant = claims.filter { claim in
-            if claim.kind == .person && !AboutMeCategoryFilter.isLexicon(claim) {
-                guard matchesQuestion(claim) else { return false }
-            } else if [.goal, .habit].contains(claim.kind) && !claim.explicit {
-                // Unconfirmed/observed goals or habits require topical overlap; user-explicit role/focus & habits apply across their scope.
-                guard matchesQuestion(claim) else { return false }
+            guard [.preference, .constraint, .workflow, .goal, .habit, .person].contains(claim.kind),
+                  claim.usable(at: now),
+                  MemoryPersonalization.applies(claim, question: question, entities: entities, conversationID: conversationID) else {
+                return false
             }
-            return [.preference, .constraint, .workflow, .goal, .habit, .person].contains(claim.kind) && claim.usable(at: now)
-                && MemoryPersonalization.applies(claim, question: question, entities: entities, conversationID: conversationID)
+            if claim.kind == .person || AboutMeCategoryFilter.isLexicon(claim) {
+                return matchesQuestion(claim)
+            }
+            if claim.scope == .conversation || claim.scope == .project {
+                return true
+            }
+            if isAssistantOrStyleDirective(claim.content) {
+                return true
+            }
+            // Non-explicit observations (auto-extracted beliefs/notes) must never be blindly injected into unrelated queries.
+            if !claim.explicit {
+                return matchesQuestion(claim)
+            }
+            // Explicit global goals/constraints/principles apply when topically relevant or during advisory/planning queries,
+            // rather than polluting narrow factual/ticket lookups (e.g. "221", "gmaker").
+            return matchesQuestion(claim) || isAdvisoryOrPlanningQuestion
         }.sorted { a, b in
             func priority(_ item: MemoryClaim) -> Int {
                 switch item.scope { case .conversation: 4; case .project: 3; case .global: 1; default: 2 }

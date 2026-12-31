@@ -56,6 +56,52 @@ public struct InterpretedEvidence: Sendable {
         }
     }
 
+    /// Truncates interpreted text cleanly at sentence/clause/word boundaries so fallback lists never end mid-word ("Gm...").
+    public static func cleanClip(_ text: String, limit: Int) -> String {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard limit > 1, trimmed.count > limit else { return trimmed }
+        let prefix = String(trimmed.prefix(limit))
+        let minKeep = max(12, Int(Double(limit) * 0.6))
+        let strongBreaks: Set<Character> = ["。", "！", "？", "\n", "；", ";", "!", "?"]
+        if let idx = prefix.lastIndex(where: { strongBreaks.contains($0) }),
+           prefix.distance(from: prefix.startIndex, to: idx) >= minKeep {
+            return String(prefix[...idx]).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        let softBreaks: Set<Character> = ["，", ",", "、", "：", ":", " ", "）", ")"]
+        if let idx = prefix.lastIndex(where: { softBreaks.contains($0) }),
+           prefix.distance(from: prefix.startIndex, to: idx) >= minKeep {
+            let cut = String(prefix[..<idx]).trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "，,、：:；;")))
+            if !cut.isEmpty { return cut + "…" }
+        }
+        return String(trimmed.prefix(limit - 1)).trimmingCharacters(in: .whitespacesAndNewlines) + "…"
+    }
+
+    /// Joins an optional title and detail without producing "X：X" duplication.
+    public static func composeTitleAndDetail(title: String, detail: String, topic: String? = nil) -> String {
+        let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanDetail = detail.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanTopic = topic?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let normTitle = cleanTitle.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
+            .trimmingCharacters(in: CharacterSet.punctuationCharacters.union(.whitespacesAndNewlines))
+        let normDetail = cleanDetail.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
+            .trimmingCharacters(in: CharacterSet.punctuationCharacters.union(.whitespacesAndNewlines))
+        let head: String
+        if !cleanTopic.isEmpty, !cleanTitle.localizedCaseInsensitiveContains(cleanTopic) {
+            head = "[\(cleanTopic)] \(cleanTitle)"
+        } else {
+            head = cleanTitle
+        }
+        if cleanDetail.isEmpty || normDetail == normTitle {
+            return head
+        }
+        if !normTitle.isEmpty, normDetail.hasPrefix(normTitle) {
+            return (!cleanTopic.isEmpty && !cleanDetail.localizedCaseInsensitiveContains(cleanTopic))
+                ? "[\(cleanTopic)] \(cleanDetail)"
+                : cleanDetail
+        }
+        return head.isEmpty ? cleanDetail : "\(head)：\(cleanDetail)"
+    }
+
     /// The entries of one saved review: highlighted items first, then the day's other matters/agreements,
     /// followed by structured reference/reading notes from the review ledger so study materials and non-highlighted
     /// records remain answerable without exposing raw OCR.
@@ -69,14 +115,9 @@ public struct InterpretedEvidence: Sendable {
         func add(id: UUID, topic: String?, title: String, detail: String, status: String?, kind: DailyItemKind?, sourceIDs: [UUID]) {
             let title = title.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !title.isEmpty, !sourceIDs.isEmpty, titles.insert(title).inserted else { return }
-            let cleanTopic = topic?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            var text = (!cleanTopic.isEmpty && !title.localizedCaseInsensitiveContains(cleanTopic))
-                ? "[\(cleanTopic)] \(title)"
-                : title
-            let detail = detail.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !detail.isEmpty, detail != title { text += "：" + detail }
+            var text = Self.composeTitleAndDetail(title: title, detail: detail, topic: topic)
             if let status { text += "（" + Self.statusLabel(status) + "）" }
-            text = PrivacyEngine().redact(String(text.prefix(600)))
+            text = Self.cleanClip(PrivacyEngine().redact(text), limit: 600)
             guard used + text.count <= budget || result.isEmpty else { return }
             used += text.count
             let label = kind == .reference ? "每日回顾·资料线索" : "每日回顾"

@@ -183,9 +183,10 @@ public enum CognitionExtractor {
                     for evidence in userEvidences {
                         if let question = extractQuestion(from: evidence.quote, topicTitle: topicTitle),
                            !Self.isResolutionStatement(evidence.quote) {
+                            let origin: CognitiveThread.Origin = ThinkingEvidence.isExplicitReflectionQuestion(evidence.quote) ? .userAdded : .statedQuestion
                             mergeThread(
                                 question: question,
-                                origin: .statedQuestion,
+                                origin: origin,
                                 blockerCategory: nil,
                                 topicUUID: topicUUID,
                                 day: summaryDay,
@@ -229,7 +230,8 @@ public enum CognitionExtractor {
 
             // 2d. 观点 / 假设 / 决定 / 计划 / 原则快照抽取（优先读取结构化 cognitionHint，离线或旧账本回退规则）
             if let hint = unit.cognitionHint {
-                if let stanceKind = hint.stanceKind,
+                if hint.reviewable != false,
+                   let stanceKind = hint.stanceKind,
                    let rawStmt = hint.stanceStatement,
                    let cleanStmt = sanitizedText(rawStmt, maxLength: 220, minLength: 6),
                    let primaryEv = userEvidences.first(where: {
@@ -507,6 +509,7 @@ public enum CognitionExtractor {
     private static let questionMarkers = [
         "怎么", "如何", "为什么", "为何", "是否", "要不要", "该不该", "能不能",
         "还没想清楚", "没想清楚", "想不通", "不确定", "拿不准", "纠结", "卡在",
+        "思考的问题", "纠结的问题", "待思考", "到底是", "到底用", "到底选", "到底要",
         "？", "?", "how to", "whether to", "why does", "not sure whether"
     ]
 
@@ -550,9 +553,10 @@ public enum CognitionExtractor {
     }
 
     static func extractQuestion(from quote: String, topicTitle: String?) -> String? {
-        guard let clean = sanitizedText(quote, maxLength: 160, minLength: 5),
+        guard let clean = sanitizedText(quote, maxLength: 180, minLength: 5),
               ThinkingEvidence.acceptable(clean) else { return nil }
-        guard questionMarkers.contains(where: { clean.localizedCaseInsensitiveContains($0) }) else { return nil }
+        guard ThinkingEvidence.isOpenQuestionFraming(clean)
+                || questionMarkers.contains(where: { clean.localizedCaseInsensitiveContains($0) }) else { return nil }
         // 取包含疑问线索的子句，避免逗号前的进展或假设流水账稀释问题主干
         let subclauses = clean.components(separatedBy: CharacterSet(charactersIn: "。；;，,\n"))
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -564,7 +568,14 @@ public enum CognitionExtractor {
             .first(where: { questionMarkers.contains(where: $0.localizedCaseInsensitiveContains) })
             ?? clean
 
-        var formatted = matchedClause
+        var formatted = matchedClause.replacingOccurrences(
+            of: #"^(?:本周|今天|近期|最近|目前|这周|现在)?(?:思考|在想|纠结|讨论|待思考|待决定|核心)的问题[：:]\s*"#,
+            with: "",
+            options: .regularExpression
+        )
+        if formatted.count < 4 {
+            formatted = matchedClause
+        }
         if !formatted.hasSuffix("？") && !formatted.hasSuffix("?") {
             formatted += "？"
         }
@@ -574,7 +585,7 @@ public enum CognitionExtractor {
            !formatted.localizedCaseInsensitiveContains(topic) {
             formatted = "\(topic)：\(formatted)"
         }
-        return String(formatted.prefix(60))
+        return String(formatted.prefix(80))
     }
 
     private static func questionCore(_ question: String) -> String {

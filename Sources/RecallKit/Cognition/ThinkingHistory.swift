@@ -67,8 +67,8 @@ public struct ThinkingHistory {
         }
         let today = calendar.startOfDay(for: now)
         let views = state.cognition.stances.filter {
-            $0.kind != .principle && $0.day.date <= today && state.cognition.analysis.permits($0)
-                && ($0.originSummaryIDs.isEmpty || ThinkingEvidence.acceptable($0.statement))
+            $0.kind != .principle && $0.day.date <= today && state.cognition.analysis.permits($0, records: live)
+                && (ThinkingAnalysis.isExplicitThinkingEntry($0, records: live) || $0.reviewSourceID != nil || ThinkingEvidence.acceptable($0.statement))
                 && ($0.kind != .decision || ThinkingEvidence.validDecision($0.statement))
                 && $0.sourceIDs.allSatisfy { live[$0] != nil } && current($0.evidence)
         }
@@ -107,7 +107,7 @@ public struct ThinkingHistory {
 
     static func permits(_ stance: StanceSnapshot, in state: RecallState) -> Bool {
         let live = Dictionary(uniqueKeysWithValues: EvidenceAccess.records(state).map { ($0.id, $0) })
-        return state.cognition.analysis.permits(stance) && !stance.evidence.isEmpty && stance.sourceIDs.allSatisfy { live[$0] != nil }
+        return state.cognition.analysis.permits(stance, records: live) && !stance.evidence.isEmpty && stance.sourceIDs.allSatisfy { live[$0] != nil }
             && stance.evidence.allSatisfy { ev in
                 guard ThinkingEvidence.personal(ev, records: live, cognition: state.cognition), let record = live[ev.captureID] else { return false }
                 return ev.sourceVersion == CaptureUnderstandingEngine.sourceVersion(record, in: state)

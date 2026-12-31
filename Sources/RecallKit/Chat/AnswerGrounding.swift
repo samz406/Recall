@@ -25,10 +25,34 @@ public struct AnswerGrounding: Sendable {
         InterpretedEvidence.Entry(id: UUID(), day: Calendar.current.startOfDay(for: .now), label: "每日回顾", text: text, sourceIDs: sourceIDs)
     }
 
-    static func isNoEvidenceReply(_ text: String) -> Bool {
-        text == noEvidenceChinese || text == noEvidenceEnglish
-            || (text.hasPrefix("我没有在本地记忆中找到与“") && text.hasSuffix("”相关的记录。你可以先使用“记录此刻”保存一个工作节点。"))
-            || (text.hasPrefix("No matching saved records for ‘") && text.hasSuffix("’. Record a moment first."))
+    public static func isFallbackReply(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.hasPrefix("没能整理成完整回答，下面是相关的已整理事项：")
+            || trimmed.hasPrefix("I could not write a full answer. These are the related items on record:")
+    }
+
+    public static func isNoEvidenceReply(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed == noEvidenceChinese || trimmed == noEvidenceEnglish
+            || (trimmed.hasPrefix("我没有在本地记忆中找到与“") && trimmed.hasSuffix("”相关的记录。你可以先使用“记录此刻”保存一个工作节点。"))
+            || (trimmed.hasPrefix("No matching saved records for ‘") && trimmed.hasSuffix("’. Record a moment first."))
+    }
+
+    /// Detects a concise, citation-free refusal written naturally by the model (e.g. "当前记录中没有找到与「3323」相关的内容"),
+    /// so grounding does not strip the echoed query term and fall back into dumping unrelated items.
+    static func isNaturalNoRecordDraft(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.count <= 260, citationNumbers(trimmed).isEmpty else { return false }
+        let markers = [
+            "没有找到相关", "没有查到相关", "未找到相关", "没有找到与", "未找到与", "没有查到与",
+            "找不到与", "找不到相关", "没有相关记录", "没有相关本地记录", "无相关本地记录",
+            "没有可用的记录", "暂无相关记录", "记录中没有", "记录里没有", "没有记录提到",
+            "no matching local record", "no local records", "no relevant records", "no usable records were found", "could not find any record"
+        ]
+        guard markers.contains(where: { trimmed.localizedCaseInsensitiveContains($0) }) else { return false }
+        // Must not simultaneously assert a positive completion/release outcome.
+        let positiveOutcome = #"(?<![未没不无])(?:已上线|已发布|已部署|已完成|完成了|已经完成|\bdeployed\b|\breleased\b|\bcompleted\b)"#
+        return trimmed.range(of: positiveOutcome, options: [.regularExpression, .caseInsensitive]) == nil
     }
 
     /// One sentence of the draft and where it sits, so removing it leaves the rest of the layout intact.
@@ -111,12 +135,23 @@ public struct AnswerGrounding: Sendable {
 
     /// Deterministic check of one sentence against the items it cites (or all items when it cites none):
     /// numbers, dates, and completion or release claims must be in that material.
-    static func locallySupported(_ unit: Unit, entries: [InterpretedEvidence.Entry]) -> Bool {
+    static func locallySupported(
+        _ unit: Unit,
+        entries: [InterpretedEvidence.Entry],
+        userSuppliedText: String = ""
+    ) -> Bool {
         let cited = unit.citations.compactMap { $0 >= 1 && $0 <= entries.count ? entries[$0 - 1] : nil }
         if !unit.citations.isEmpty && cited.isEmpty { return false }
         let support = cited.isEmpty ? entries : cited
-        let corpus = support.map(\.text).joined(separator: "\n") + " " + support.map { recordedDateText($0.day) }.joined(separator: " ")
+        var corpus = support.map(\.text).joined(separator: "\n") + " " + support.map { recordedDateText($0.day) }.joined(separator: " ")
         let claim = stripStructuralPrefix(unit.text.replacingOccurrences(of: #"\[\d+\]"#, with: "", options: .regularExpression))
+        let trimmedUserSupplied = userSuppliedText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isUncitedUserAcknowledgement = unit.citations.isEmpty && !trimmedUserSupplied.isEmpty
+        let isNegativeRecallClaim = ["没有找到", "未找到", "没有查到", "记录中未见", "记录里没有", "没有相关", "no matching", "not found"]
+            .contains(where: { claim.localizedCaseInsensitiveContains($0) })
+        if !trimmedUserSupplied.isEmpty && (isUncitedUserAcknowledgement || isNegativeRecallClaim) {
+            corpus += "\n" + trimmedUserSupplied
+        }
         let claimWithoutSummaryCount = claim.replacingOccurrences(
             of: #"(?:共|共有|分为|分|以下|包括|主要有|上述|以上|这)\s*[1-9]\s*(?:项|条|点|件事|个方面|处|个阶段|个步骤)"#,
             with: "",
@@ -125,7 +160,9 @@ public struct AnswerGrounding: Sendable {
         guard isClaimNumbersSupported(claimWithoutSummaryCount, in: corpus),
               dateTerms(claim).isSubset(of: supportedDateTerms(in: corpus)) else { return false }
         for outcome in outcomes where claim.range(of: outcome.claim, options: [.regularExpression, .caseInsensitive]) != nil {
-            guard support.contains(where: { supportsOutcome(outcome, claim: claim, in: $0.text) }) else { return false }
+            let backedByRecords = support.contains(where: { supportsOutcome(outcome, claim: claim, in: $0.text) })
+            let backedByUserInput = isUncitedUserAcknowledgement && supportsOutcome(outcome, claim: claim, in: trimmedUserSupplied)
+            guard backedByRecords || backedByUserInput else { return false }
         }
         return true
     }
@@ -190,12 +227,20 @@ public struct AnswerGrounding: Sendable {
         question: String,
         entries: [InterpretedEvidence.Entry],
         responder: any LLMResponding,
+        userSuppliedText: String = "",
         onStatus: (@MainActor @Sendable (String) -> Void)? = nil
     ) async throws -> Result {
         let trimmed = stripThinking(draft).trimmingCharacters(in: .whitespacesAndNewlines)
         if isNoEvidenceReply(trimmed) || entries.isEmpty { return Result(content: noEvidence, sourceIDs: [], removedCount: 0) }
+        if isNaturalNoRecordDraft(trimmed) {
+            return Result(content: trimmed, sourceIDs: [], removedCount: 0)
+        }
+        let combinedUserText = [question, userSuppliedText]
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .joined(separator: "\n")
         let all = units(trimmed)
-        var removed = Set(all.indices.filter { !locallySupported(all[$0], entries: entries) })
+        var removed = Set(all.indices.filter { !locallySupported(all[$0], entries: entries, userSuppliedText: combinedUserText) })
         var reason: String? = removed.isEmpty ? nil : "local-removed=\(removed.count)"
         var auditUnavailable = false
         let checkable = all.indices.filter { !removed.contains($0) && isRisky(all[$0]) }
@@ -213,7 +258,7 @@ public struct AnswerGrounding: Sendable {
         }
         let kept = all.indices.filter { !removed.contains($0) }
         guard !kept.isEmpty else {
-            return fallback(entries: entries, removed: removed.count, reason: reason ?? "no-supported-sentence")
+            return fallback(entries: entries, question: question, removed: removed.count, reason: reason ?? "no-supported-sentence")
         }
         var lines = trimmed.components(separatedBy: "\n")
         var originallyPopulatedLines: Set<Int> = []
@@ -231,7 +276,7 @@ public struct AnswerGrounding: Sendable {
         }
         let survivingKept = kept.filter { lines[all[$0].line] != "\u{0}" }
         guard !survivingKept.isEmpty else {
-            return fallback(entries: entries, removed: removed.count, reason: reason ?? "no-supported-sentence")
+            return fallback(entries: entries, question: question, removed: removed.count, reason: reason ?? "no-supported-sentence")
         }
         let body = lines.filter { $0 != "\u{0}" }.joined(separator: "\n")
             .replacingOccurrences(of: #"\n{3,}"#, with: "\n\n", options: .regularExpression)
@@ -249,7 +294,7 @@ public struct AnswerGrounding: Sendable {
                     reason: reason ?? "uncited"
                 )
             }
-            return fallback(entries: entries, removed: removed.count, reason: reason ?? "no-cited-sentence")
+            return fallback(entries: entries, question: question, removed: removed.count, reason: reason ?? "no-cited-sentence")
         }
         let renumbered = renumber(body, entries: entries)
         return Result(content: renumbered.content, sourceIDs: renumbered.sourceIDs, removedCount: removed.count, reason: reason)
@@ -336,18 +381,90 @@ public struct AnswerGrounding: Sendable {
         return Set(flagged.compactMap { ($0 as? Int) ?? ($0 as? String).flatMap(Int.init) }.filter(allowed.contains))
     }
 
-    /// Shown when no checked sentence remains: the interpreted items themselves, grouped by day, newest first.
-    static func fallback(entries: [InterpretedEvidence.Entry], removed: Int = 0, reason: String? = nil) -> Result {
+    /// Shown when no checked sentence remains: only genuinely relevant interpreted items (at most 6),
+    /// grouped by day, newest first. When the question names specific terms and zero items match, returns `noEvidence`
+    /// instead of dumping unrelated history under a misleading "related items" header.
+    static func fallback(
+        entries: [InterpretedEvidence.Entry],
+        question: String = "",
+        removed: Int = 0,
+        reason: String? = nil
+    ) -> Result {
         let uniqueEntries = InterpretedEvidence.deduplicate(entries)
         guard !uniqueEntries.isEmpty else { return Result(content: noEvidence, sourceIDs: [], removedCount: removed, reason: reason) }
+        let selectedEntries = relevantFallbackEntries(from: uniqueEntries, question: question, limit: 6)
+        guard !selectedEntries.isEmpty else {
+            return Result(content: noEvidence, sourceIDs: [], removedCount: removed, reason: reason)
+        }
         let formatter = DateFormatter(); formatter.dateFormat = RecallLocalization.both("M月d日", "MMM d")
-        let days = Dictionary(grouping: uniqueEntries.prefix(20).enumerated(), by: { $0.element.day }).sorted { $0.key > $1.key }
+        let days = Dictionary(grouping: selectedEntries.enumerated(), by: { $0.element.day }).sorted { $0.key > $1.key }
         var lines = [RecallLocalization.both("没能整理成完整回答，下面是相关的已整理事项：", "I could not write a full answer. These are the related items on record:")]
         for (day, items) in days {
-            lines.append("**\(formatter.string(from: day))**\n" + items.map { "- \($0.element.text) [\($0.offset + 1)]" }.joined(separator: "\n"))
+            lines.append("**\(formatter.string(from: day))**\n" + items.map { item -> String in
+                let display = InterpretedEvidence.cleanClip(Self.deduplicateHeadingPrefix(item.element.text), limit: 220)
+                return "- \(display) [\(item.offset + 1)]"
+            }.joined(separator: "\n"))
         }
-        let renumbered = renumber(lines.joined(separator: "\n\n"), entries: uniqueEntries)
+        let renumbered = renumber(lines.joined(separator: "\n\n"), entries: selectedEntries)
         return Result(content: renumbered.content, sourceIDs: renumbered.sourceIDs, removedCount: removed, reason: reason)
+    }
+
+    /// Filters fallback entries by topical overlap when the user asked about specific entities/terms,
+    /// while preserving recent items for pure time-span overview or generic status questions (e.g. "昨天我做了什么", "上线了吗").
+    private static func relevantFallbackEntries(
+        from entries: [InterpretedEvidence.Entry],
+        question: String,
+        limit: Int
+    ) -> [InterpretedEvidence.Entry] {
+        let trimmed = question.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, AskAgent.overviewArguments(trimmed, now: .now, calendar: .current) == nil else {
+            return Array(entries.prefix(limit))
+        }
+        let genericPhrases = [
+            "上线了吗", "发布了么", "发布了吗", "完成了吗", "部署了吗", "好了吗", "做好了吗", "做完了吗",
+            "上线了没有", "发布了没有", "完成了没有", "部署了没有",
+            "上线了", "发布了", "部署了", "完成了", "上线", "发布", "部署", "完成",
+            "进展", "进度", "状态", "情况", "总结", "回顾", "问题", "事情", "工作", "记录",
+            "继续啊", "继续", "展开说说", "展开", "详细说说", "详细", "具体", "下一步", "待办", "提醒",
+            "status", "progress", "update", "summary", "done", "released", "deployed"
+        ]
+        var stripped = trimmed
+        for phrase in genericPhrases.sorted(by: { $0.count > $1.count }) {
+            stripped = stripped.replacingOccurrences(of: phrase, with: " ", options: .caseInsensitive)
+        }
+        let terms = QuestionTerms.topicTerms(stripped).filter { $0.count >= 2 }
+        // Only apply strict topical filtering when concrete subject terms remain beyond generic status phrasing.
+        guard !terms.isEmpty else { return Array(entries.prefix(limit)) }
+        let scored: [(entry: InterpretedEvidence.Entry, score: Int, index: Int)] = entries.enumerated().compactMap { idx, entry in
+            let haystack = entry.text + " " + entry.label
+            var score = 0
+            if trimmed.count >= 2, trimmed.count <= 40, haystack.localizedCaseInsensitiveContains(trimmed) {
+                score += 12
+            }
+            for term in terms where haystack.localizedCaseInsensitiveContains(term) {
+                score += term.count >= 3 ? 5 : 2
+            }
+            guard score > 0 else { return nil }
+            return (entry, score, idx)
+        }
+        guard !scored.isEmpty else { return [] }
+        return scored.sorted { lhs, rhs in
+            if lhs.score != rhs.score { return lhs.score > rhs.score }
+            if lhs.entry.day != rhs.entry.day { return lhs.entry.day > rhs.entry.day }
+            return lhs.index < rhs.index
+        }.prefix(limit).map(\.entry)
+    }
+
+    private static func deduplicateHeadingPrefix(_ text: String) -> String {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let colon = trimmed.firstIndex(where: { $0 == "：" || $0 == ":" }) else { return trimmed }
+        let head = String(trimmed[..<colon]).trimmingCharacters(in: .whitespacesAndNewlines)
+        let tail = String(trimmed[trimmed.index(after: colon)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !head.isEmpty, !tail.isEmpty else { return trimmed }
+        if tail.caseInsensitiveCompare(head) == .orderedSame || tail.lowercased().hasPrefix(head.lowercased()) {
+            return tail
+        }
+        return trimmed
     }
 
     /// The item's own date in the forms a sentence may use.

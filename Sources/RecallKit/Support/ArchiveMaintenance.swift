@@ -71,6 +71,11 @@ extension RecallState {
                 let needsBackfill = currentVersions.count != ids.count
                     || currentVersions.values.contains(where: { !$0.hasPrefix("memory2:") })
                     || !ids.allSatisfy({ currentVersions[$0] != nil })
+                    || ids.contains(where: { id in
+                        guard let list = correctionsByCapture[id], list.contains(where: { $0.kind == .completed }),
+                              let source = capturesByID[id] else { return false }
+                        return currentVersions[id] != WeeklyReviewEngine.sourceVersion(source, state: self, matchingCorrections: list)
+                    })
                 if needsBackfill {
                     self.weeklyReports[i].sourceVersions = Dictionary(uniqueKeysWithValues: ids.compactMap { id in
                         guard let source = capturesByID[id] else { return nil }

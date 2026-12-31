@@ -27,6 +27,10 @@ enum TopicCompletionVerification {
         let encoder = JSONEncoder(); encoder.dateEncodingStrategy = .iso8601
         try encoder.encode(RecallState(captures: [first, second], dailySummaries: summaries)).write(to: storage.stateURL)
         let store = try FileMemoryStore(storage: storage, deferMaintenance: true, credentials: InMemoryCredentialStore())
+        let initialSeed = await store.snapshot()
+        let weekPeriod = ReviewPeriod.make(.recentSeven, at: now)
+        let historicalReport = try await WeeklyReviewEngine().generate(in: initialSeed, period: weekPeriod, template: ReviewTemplate(kind: .personal), now: now)
+        _ = try await store.commitWeeklyReport(historicalReport)
         let before = await store.snapshot(), engine = MatterMemoryEngine(), cache = MemoryWorkspaceCache()
         guard let target = engine.files(in: before).first(where: { $0.title == "Atlas 页面验收" }) else { throw Failure(errorDescription: "未建立合成回顾主题") }
         let originalProjection = try await cache.prepare(in: before)
@@ -61,6 +65,9 @@ enum TopicCompletionVerification {
         let organized = await store.snapshot()
         try expect(organized.dailySummaries == before.dailySummaries && engine.files(in: organized).first { $0.id == target.id }?.latest.status == .completed,
             "重新整理覆盖完成状态或移除了回顾")
+        try expect(organized.weeklyReports.first { $0.id == historicalReport.id }?.isReadable == true
+            && !(organized.weeklyReports.first { $0.id == historicalReport.id }?.items.isEmpty ?? true),
+            "标记主题已完成误清空了历史周回顾正文")
         try expect(organized.memoryKnowledge.claims.contains { $0.status == .completed && $0.evidence.contains { $0.correctedBy == correction.id } },
             "完成状态没有用户更正来源")
         let reopened = try FileMemoryStore(storage: storage, deferMaintenance: true, credentials: InMemoryCredentialStore())
@@ -86,6 +93,13 @@ enum TopicCompletionVerification {
         let reorganized = await reopened.snapshot()
         let restoredTopic = engine.files(in: reorganized).first { $0.id == target.id }
         try expect(restoredTopic?.latest.status == .pending, "撤销后重建仍显示完成")
+        try expect(reorganized.weeklyReports.first { $0.id == historicalReport.id }?.isReadable == true,
+            "撤销主题完成误清空了历史周回顾正文")
+        // Factual dispute (`inaccurate`) must still invalidate the dependent weekly report.
+        try await reopened.saveMatterCorrection(MatterCorrection(evidenceIDs: [first.id], kind: .inaccurate))
+        let afterInaccurate = await reopened.snapshot()
+        try expect(afterInaccurate.weeklyReports.first { $0.id == historicalReport.id }?.isReadable == false,
+            "事实纠错（inaccurate）未按安全规则撤回依赖周回顾")
         try expect(restoredTopic?.latest.quotes.contains(second.ocrText) == true, "记忆账本还原主题事件时丢失了逐字依据")
         try expect(restoredTopic?.latest.headline?.isEmpty == false, "记忆账本还原主题事件时丢失了结论标题")
         if let restoredTopic {

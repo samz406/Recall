@@ -218,10 +218,13 @@ struct DailySummariesView: View {
     private func recentMissingReviewDays(in snapshot: ReviewPresentationCache.DailyListSnapshot) -> [Date] {
         let calendar = Calendar.current
         let today = calendar.startOfDay(for: .now)
-        let earliest = calendar.date(byAdding: .day, value: -7, to: today) ?? today
-        return snapshot.recordedDays
-            .filter { $0 < today && $0 >= earliest && !snapshot.reviewDays.contains($0) }
-            .sorted(by: >)
+        let savedStarts = Set(snapshot.reviewDays.map { calendar.startOfDay(for: $0) })
+        return (1...DailySummarySettings.automaticLookbackDays).compactMap { offset -> Date? in
+            guard let day = calendar.date(byAdding: .day, value: -offset, to: today) else { return nil }
+            let start = calendar.startOfDay(for: day)
+            guard !savedStarts.contains(start), (snapshot.recordCountsByDay[start] ?? 0) > 0 else { return nil }
+            return start
+        }
     }
 
     private func openMissingDay(_ day: Date) {
@@ -238,57 +241,59 @@ struct DailySummariesView: View {
         // read as a rendering glitch.
         return ScrollView(showsIndicators: false) {
             LazyVStack(alignment: .leading, spacing: 8) {
+                Text(RecallLocalization.both("已保存 \(summaries.count) 天", "\(summaries.count) days saved"))
+                    .font(RecallTypography.annotation)
+                    .foregroundStyle(RecallPalette.secondary.opacity(0.85))
+                    .padding(.bottom, 4)
                 if !missingDays.isEmpty {
                     VStack(alignment: .leading, spacing: 6) {
-                        HStack(spacing: 5) {
+                        HStack(spacing: 6) {
                             Image(systemName: "calendar.badge.exclamationmark")
                                 .font(.caption)
                                 .foregroundStyle(RecallPalette.warning)
-                            Text(RecallLocalization.both("近 7 天有 \(missingDays.count) 天待补生成", "\(missingDays.count) recent day(s) missing"))
-                                .font(RecallTypography.annotation.weight(.medium))
+                            Text(RecallLocalization.both("近 \(DailySummarySettings.automaticLookbackDays) 天有 \(missingDays.count) 天未生成", "\(missingDays.count) recent day(s) missing"))
+                                .font(.caption.weight(.semibold))
                                 .foregroundStyle(RecallPalette.text)
                         }
-                        ForEach(missingDays.prefix(3), id: \.self) { day in
+                        ForEach(missingDays, id: \.self) { day in
                             let count = snapshot.recordCountsByDay[day] ?? 0
-                            let isActiveMissing = selectedID == nil && Calendar.current.isDate(selectedDateBinding.wrappedValue, inSameDayAs: day)
+                            let isSelected = selectedID == nil && Calendar.current.isDate(selectedDateBinding.wrappedValue, inSameDayAs: day)
                             Button {
                                 openMissingDay(day)
                             } label: {
                                 HStack(spacing: 6) {
                                     Text(day.formatted(.dateTime.month().day().weekday()))
-                                        .font(.caption.weight(isActiveMissing ? .semibold : .regular))
-                                        .foregroundStyle(isActiveMissing ? RecallPalette.accent : RecallPalette.text)
+                                        .font(.caption.weight(isSelected ? .semibold : .medium))
+                                        .foregroundStyle(isSelected ? RecallPalette.accent : RecallPalette.text)
                                         .lineLimit(1)
-                                    Spacer(minLength: 4)
-                                    Text(RecallLocalization.both("\(count) 条", "\(count)"))
+                                    Text(RecallLocalization.both("\(count) 条记录", "\(count) records"))
                                         .font(.caption2)
                                         .foregroundStyle(RecallPalette.secondary)
+                                    Spacer(minLength: 0)
                                 }
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 5)
-                                .background(
-                                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                        .fill(isActiveMissing ? RecallPalette.accent.opacity(0.12) : RecallPalette.surface.opacity(0.75))
-                                )
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 3)
+                                .background(isSelected ? RecallPalette.selected : Color.clear, in: RoundedRectangle(cornerRadius: 5))
+                                .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
                         }
+                        if model.isDailyReviewModelAvailable {
+                            Button(RecallLocalization.both("一键补齐", "Generate all")) {
+                                model.generateMissingDailyReviews(on: missingDays)
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .disabled(model.isGeneratingDailySummary)
+                            .padding(.top, 2)
+                        }
                     }
                     .padding(10)
-                    .background(
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .fill(RecallPalette.warning.opacity(0.08))
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .strokeBorder(RecallPalette.warning.opacity(0.22), lineWidth: 1)
-                    )
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(RecallPalette.surface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(RecallPalette.warning.opacity(0.35), lineWidth: 1))
                     .padding(.bottom, 4)
                 }
-                Text(RecallLocalization.both("已保存 \(summaries.count) 天", "\(summaries.count) days saved"))
-                    .font(RecallTypography.annotation)
-                    .foregroundStyle(RecallPalette.secondary.opacity(0.85))
-                    .padding(.bottom, 4)
                 ForEach(summaries.prefix(visibleCount)) { summary in
                     let meta = snapshot.rowMeta[summary.id]
                     RecallListChoice(

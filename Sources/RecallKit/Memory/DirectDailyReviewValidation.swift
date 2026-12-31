@@ -65,7 +65,12 @@ extension DirectDailyReviewEngine {
             let restoredHint = knowledge.cognitionHint
             let restoredStance: DailyReviewDraft.StanceDraft? = {
                 guard let kind = restoredHint?.stanceKind, let stmt = restoredHint?.stanceStatement else { return nil }
-                return DailyReviewDraft.StanceDraft(kind: kind.rawValue, statement: stmt, mentionedAlternatives: restoredHint?.mentionedAlternatives)
+                return DailyReviewDraft.StanceDraft(
+                    kind: kind.rawValue,
+                    statement: stmt,
+                    mentionedAlternatives: restoredHint?.mentionedAlternatives,
+                    reviewable: restoredHint?.reviewable
+                )
             }()
             let item = DailyReviewDraft.Item(section: "progress", title: clean(previous.title), detail: clean(previous.detail),
                 owner: knowledge.ownedByUser ? .user : .unknown, status: UnderstandingStatus(rawValue: knowledge.status) ?? .unknown,

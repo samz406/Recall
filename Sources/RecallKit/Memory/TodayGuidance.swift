@@ -293,7 +293,7 @@ extension LocalBriefing.TodayOverviewData {
         let summaries = Set(state.dailySummaries.map(\.id))
         for stance in state.cognition.stances.sorted(by: { $0.day.sortKey > $1.day.sortKey }).prefix(160) {
             guard stance.day.date < today, stance.supersededBy == nil,
-                  stance.kind == .principle || state.cognition.analysis.permits(stance),
+                  stance.kind == .principle || state.cognition.analysis.permits(stance, records: live),
                   !stance.evidence.isEmpty, Set(stance.originSummaryIDs).isSubset(of: summaries),
                   ThinkingEvidence.acceptable(stance.statement),
                   anchoredToFocus(stance, focus: focus, text: text),

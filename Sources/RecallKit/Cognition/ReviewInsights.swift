@@ -104,8 +104,8 @@ public struct PersonalReviewLens: Sendable {
             matches(stance.topicID) && stance.day.date <= end && !stance.evidence.isEmpty
                 && Set(stance.originSummaryIDs).isSubset(of: summaryIDs)
                 && stance.evidence.allSatisfy(valid)
-                && (stance.kind == .principle || state.cognition.analysis.permits(stance))
-                && (stance.originSummaryIDs.isEmpty || ThinkingEvidence.acceptable(stance.statement))
+                && (stance.kind == .principle || state.cognition.analysis.permits(stance, records: records))
+                && (ThinkingAnalysis.isExplicitThinkingEntry(stance, records: records) || stance.reviewSourceID != nil || ThinkingEvidence.acceptable(stance.statement))
         }
         var events: [Event] = []
         let privacy = PrivacyEngine()

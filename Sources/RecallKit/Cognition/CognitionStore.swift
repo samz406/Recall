@@ -143,6 +143,11 @@ extension FileMemoryStore {
                 didExtractAny = true
             }
         }
+        if let currentSnapshot = state.cognition.snapshots.first(where: { $0.monthKey == CognitiveSnapshot.rollingCurrentKey }),
+           CognitionDetectors.hasUnmergedVariantFocuses(in: currentSnapshot) {
+            CognitionDetectors.updateMonthlySnapshots(in: &state, now: now, calendar: calendar)
+            didExtractAny = true
+        }
         if didExtractAny {
             try persistReviewState(indexChanged: true, invalidateAnalysis: false)
         }
@@ -450,11 +455,46 @@ extension FileMemoryStore {
         state.cognition.analysis.track(.corrected, id: evidence.captureID, now: .now)
         let key = ThinkingEvidence.key(evidence)
         state.cognition.suppress(subjectKey: key)
+        let redactedSnippet = PrivacyEngine().redact(ThinkingEvidence.display(evidence.quote))
+        if !redactedSnippet.isEmpty,
+           !state.cognition.excludedQuotes.contains(where: { $0.key == key }) {
+            state.cognition.excludedQuotes.append(ExcludedThinkingQuote(
+                key: key,
+                captureID: evidence.captureID,
+                snippet: redactedSnippet,
+                excludedAt: .now
+            ))
+            if state.cognition.excludedQuotes.count > 50 {
+                state.cognition.excludedQuotes = Array(state.cognition.excludedQuotes.suffix(50))
+            }
+        }
         state.cognition.signals.removeAll {
             ($0.evidence + $0.counterEvidence).contains { ThinkingEvidence.key($0) == key }
         }
         _ = ThinkingEvidence.audit(&state)
         ThinkingEvidence.cleanNotices(&state)
+        state.cognition.revision = UUID()
+        state.cognition.lastDetectorRunAt = nil
+        do { try persistReviewState(indexChanged: true, invalidateAnalysis: false) }
+        catch { state = before; throw error }
+    }
+
+    public func restoreThinkingAttribution(key: String, now: Date = .now, calendar: Calendar = .current) throws {
+        guard state.cognition.settings.enabled else { return }
+        let existing = state.cognition.excludedQuotes.first { $0.key == key }
+        guard existing != nil || state.cognition.isSuppressed(subjectKey: key) else { return }
+        let before = state
+        state.cognition.unsuppress(subjectKey: key)
+        state.cognition.excludedQuotes.removeAll { $0.key == key }
+        if let captureID = existing?.captureID {
+            for summary in state.dailySummaries where summary.sourceCaptureIDs.contains(captureID)
+                || summary.ledger.contains(where: { $0.evidenceIDs.contains(captureID) }) {
+                state.cognition.processedLedgerVersions.removeValue(forKey: summary.id.uuidString)
+                _ = CognitionExtractor.extract(summary: summary, into: &state, calendar: calendar)
+            }
+            CognitionExtractor.extractDirectUserThoughts(in: &state, calendar: calendar)
+        }
+        _ = ThinkingEvidence.audit(&state)
         state.cognition.revision = UUID()
         state.cognition.lastDetectorRunAt = nil
         do { try persistReviewState(indexChanged: true, invalidateAnalysis: false) }
@@ -548,6 +588,14 @@ extension FileMemoryStore {
         state.cognition.signals[i].presentedAt = now
         state.cognition.signals[i].deferredUntil = now.addingTimeInterval(3 * 86_400)
         state.attentionInbox.removeAll { $0.kind == .cognition && $0.signalID == id }
+        state.cognition.revision = UUID()
+        do { try persistReviewState(invalidateAnalysis: false) } catch { state = before; throw error }
+    }
+
+    public func deferJudgment(_ id: UUID, days: Int = 3, now: Date = .now) throws {
+        guard let idx = state.cognition.stances.firstIndex(where: { $0.id == id }) else { return }
+        let before = state
+        state.cognition.stances[idx].deferredUntil = now.addingTimeInterval(Double(max(1, days)) * 86_400)
         state.cognition.revision = UUID()
         do { try persistReviewState(invalidateAnalysis: false) } catch { state = before; throw error }
     }
@@ -697,6 +745,7 @@ extension FileMemoryStore {
                 if let id = input.oldStanceID, let index = state.cognition.stances.firstIndex(where: { $0.id == id }) {
                     state.cognition.analysis.track(.reviewed, id: record.id, now: now)
                     state.cognition.stances[index].reviewSourceID = record.id
+                    state.cognition.stances[index].deferredUntil = nil
                     for i in state.cognition.signals.indices where state.cognition.signals[i].kind == .untestedAssumption
                         && state.cognition.signals[i].stanceIDs.contains(id) {
                         let signalID = state.cognition.signals[i].id

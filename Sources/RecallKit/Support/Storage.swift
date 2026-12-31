@@ -1075,10 +1075,9 @@ public actor FileMemoryStore {
         if correction.kind == .notMine || correction.kind == .inaccurate {
             state.topicRegistry.organization?.purge(Set(correction.evidenceIDs))
         }
-        // Marking a result done only changes a status overlay. The saved daily review stays valid, so it is
-        // kept (and its day is neither treated as unattempted nor queued for regeneration). Everything built
-        // on top of it, such as weekly reviews and topic reviews, is still invalidated and rebuilt.
-        // Excluding or disputing a source changes the evidence itself, so those still drop the review.
+        // Marking a result done only changes a status overlay. Saved historical daily and weekly reviews
+        // remain intact (and the day is neither treated as unattempted nor queued for regeneration);
+        // only topic reviews and derived projections refresh. Excluding or disputing a source still withdraws reviews.
         state.invalidateMemoryOutputs(sourceIDs: Set(correction.evidenceIDs), keepingDailyReviewText: correction.kind == .completed)
         if !affectedDays.isEmpty, correction.kind != .completed {
             state.dailyReviewAttemptedDays.removeAll { affectedDays.contains(calendar.startOfDay(for: $0)) }

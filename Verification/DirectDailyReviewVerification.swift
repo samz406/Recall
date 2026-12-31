@@ -89,6 +89,7 @@ enum DirectDailyReviewVerification {
         try await requestOwnershipAndWording()
         try await othersAndReferencesAreNotMyActions()
         try await unknownSpeakerCannotClaimFirstPersonNarrative()
+        try await unmarkedScreenActionRoleAndFallbackDemotion()
         try await knownCompletionCannotBecomeAction()
         try await unmarkedScreenActionStateRecoversWithoutDroppingDay()
         try await overlongOrMalformedNarrativeRecoversWithoutDroppingDay()
@@ -1574,6 +1575,100 @@ enum DirectDailyReviewVerification {
         try expect(po.summary.items.count == 7 && po.summary.todos.isEmpty
             && po.summary.items.contains { $0.title == "屏幕配置参数待下午确认" },
             "局部修复未保留已通过的 6 条重点或未合并修复后的条目")
+    }
+
+    private actor StubbornScreenActionModel: LLMResponding {
+        var requests: [LLMRequest] = []
+        func log() -> [LLMRequest] { requests }
+        func answer(to request: LLMRequest) async throws -> LLMAnswer {
+            requests.append(request)
+            let docs = try JSONSerialization.jsonObject(with: Data(request.context[0].ocrText.utf8)) as! [[String: Any]]
+            let id = docs[0]["id"] as! String
+            let items: [[String: Any]] = [
+                [
+                    "section": "actions",
+                    "title": "整理 Atlas 跨仓暂缓清单",
+                    "detail": "屏幕上记录了 Atlas 跨仓暂缓清单的待跟进事项。",
+                    "topic": "Atlas 竞品原型",
+                    "kind": "matter",
+                    "category": "work",
+                    "owner": "user",
+                    "status": "pending",
+                    "explicitCommitment": true,
+                    "condition": NSNull(),
+                    "evidence": [["id": id, "quote": "TODO：整理 Atlas 跨仓暂缓清单"]]
+                ],
+                [
+                    "section": "progress",
+                    "title": "Atlas 合成校验已通过",
+                    "detail": "Atlas 合成校验运行通过并保留了本地记录。",
+                    "topic": "Atlas 竞品原型",
+                    "kind": "matter",
+                    "category": "work",
+                    "owner": "user",
+                    "status": "completed",
+                    "explicitCommitment": false,
+                    "condition": NSNull(),
+                    "stance": [
+                        "kind": "judgment",
+                        "statement": "你要批评，用你一百力气优化好，我觉得可以砍掉这个吧。",
+                        "mentionedAlternatives": false
+                    ],
+                    "evidence": [["id": id, "quote": "Atlas 合成校验运行通过"]]
+                ]
+            ]
+            let coverage = docs.map { ["id": $0["id"]!, "disposition": "used"] as [String: Any] }
+            let payload: [String: Any] = ["overview": "记录了 Atlas 跨仓暂缓清单与合成校验进展。", "items": items, "coverage": coverage]
+            return LLMAnswer(content: String(decoding: try JSONSerialization.data(withJSONObject: payload), as: UTF8.self), citedCaptureIDs: [])
+        }
+    }
+
+    static func unmarkedScreenActionRoleAndFallbackDemotion() async throws {
+        // 1. Stance quality gate rejects AI meta-prompts & dangling demonstrative fragments while keeping real judgments.
+        try expect(!ThinkingEvidence.plausibleView("你要批评，用你一百力气优化好，我觉得可以砍掉这个吧。"),
+                   "AI 批评指令与无主语“砍掉这个吧”不应通过观点门禁")
+        try expect(ThinkingEvidence.plausibleView("决定先在本地把违规待办降级为进展，避免单条待办导致整天回顾失败。"),
+                   "具体明确的工程决策被误伤")
+        let noisyStance = StanceSnapshot(
+            subjectKey: "topic:test", subjectLabel: "主题维护交互",
+            statement: "你要批评，用你一百力气优化好，我觉得可以砍掉这个吧。",
+            kind: .judgment, day: LocalDay(Date.now), evidence: [],
+            originSummaryIDs: [UUID()]
+        )
+        try expect(!ThinkingEvidence.isDisplayableStance(noisyStance), "低质自动观点不应在主题页展示")
+
+        // 2. Unmarked screen OCR (`enterKeyTrigger`, `textOrigin: .screenOCR`) explicitly communicates `actionAllowed: false`,
+        //    targets repair on attempt 0, and safely demotes a stubborn invalid action to progress on attempt 1 instead of failing the day.
+        let screenText = "TODO：整理 Atlas 跨仓暂缓清单\nAtlas 合成校验运行通过"
+        let storage = try RecallStorage(rootURL: FileManager.default.temporaryDirectory.appendingPathComponent("recall-screen-action-" + UUID().uuidString))
+        defer { try? FileManager.default.removeItem(at: storage.rootURL) }
+        let store = try FileMemoryStore(storage: storage, deferMaintenance: true, credentials: InMemoryCredentialStore())
+        let now = Date.now
+        let capture = CaptureRecord(
+            eventTemplate: .enterKeyTrigger,
+            createdAt: now.addingTimeInterval(-3),
+            sourceAppName: "Orca",
+            sourceBundleIdentifier: "com.example.orca",
+            contentHash: UUID().uuidString,
+            ocrText: screenText,
+            textOrigin: .screenOCR
+        )
+        try await store.addCapture(capture)
+        try await store.updatePrivacy(PrivacySettings(cloudUseEnabled: true))
+        try await store.updateLLMConfiguration(LLMConfiguration(provider: .openAICompatible, model: "synthetic", apiKey: "verification-placeholder"))
+        let period = ReviewPeriod(start: now.addingTimeInterval(-20), end: now)
+        let model = StubbornScreenActionModel()
+        let outcome = try await store.generateDirectDailyReview(day: capture.createdAt, period: period, responder: model)
+        let calls = await model.log()
+        try expect(calls.count == 2, "首次违规未触发定向修复，或重试次数超限")
+        try expect(calls[0].context[0].ocrText.contains(#""actionAllowed":false"#),
+                   "屏幕 OCR 原文未向模型明确传递 actionAllowed=false")
+        try expect(calls[1].question.contains("整理 Atlas 跨仓暂缓清单") && calls[1].question.contains("actionAllowed=false"),
+                   "二次修复指令未指出具体违规条目和 actionAllowed=false 原因")
+        try expect(outcome.summary.todos.isEmpty && outcome.summary.items.count == 2,
+                   "二次兜底未将屏幕 OCR 违规待办安全降级为进展，导致整天回顾丢失或误建待办")
+        try expect(outcome.summary.items.allSatisfy { $0.knowledge?.cognitionHint?.stanceStatement == nil },
+                   "低质 AI 指令残片仍写入了每日回顾的 stance 线索")
     }
 }
 

@@ -1271,8 +1271,8 @@ private struct TodayOverview: View {
     }
 
     /// Single-primary-button hierarchy:
-    /// - Blocked card: solid primary = 已解除阻碍 | secondary = 完成了 | text button = 先放下
-    /// - Non-blocked card: no forced solid primary | secondary = 完成了, 记一句进展 | text button = 先放下
+    /// - Blocked card: solid primary = 已解除阻碍 | secondary = 完成了 | text button = 暂不跟进
+    /// - Non-blocked card: no forced solid primary | secondary = 完成了, 记一句进展 | text button = 暂不跟进
     @ViewBuilder private func focusControls(_ item: LocalBriefing.ResumeItem) -> some View {
         if item.kind == .openMatter {
             if item.isBlocked {
@@ -1309,7 +1309,8 @@ private struct TodayOverview: View {
                 .controlSize(.small)
             }
 
-            RecallActionMenu(t("先放下", "Later"), size: .small, textOnly: true) { setAsideChoices(item) }
+            RecallActionMenu(t("暂不跟进", "Pause"), size: .small, textOnly: true) { setAsideChoices(item) }
+                .help(t("推迟到明天或下周，或不再在「今天」提醒；保留所有记录", "Defer to tomorrow or next week, or stop reminding in Today while keeping all records"))
         } else if item.kind == .dueReminder,
                   let id = item.reminderID,
                   let reminder = model.state.reminders.first(where: { $0.id == id }) {
@@ -1320,13 +1321,14 @@ private struct TodayOverview: View {
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
-            RecallActionMenu(t("先放下", "Snooze"), size: .small, textOnly: true) {
+            RecallActionMenu(t("稍后提醒", "Snooze"), size: .small, textOnly: true) {
                 ForEach(ReminderSnoozeOption.allCases.filter { $0.isAvailable() }) { option in
                     Button(option.title(preferredHour: model.state.reminderLearningProfile.preferredHour)) {
                         model.snoozeReminder(reminder, until: option.date(preferredHour: model.state.reminderLearningProfile.preferredHour))
                     }
                 }
             }
+            .help(t("推迟这条提醒的时间", "Snooze this reminder"))
         }
         focusPrimaryEntryControls(for: item)
     }
@@ -1522,7 +1524,7 @@ private struct TodayOverview: View {
         case .finished: return t("✓ 今日已处理", "✓ Handled today")
         case .milestone: return t("✓ 阶段已处理", "✓ Phase done")
         case .dropped: return t("不再跟进", "Dropped")
-        default: return item.until?.date.formatted(date: .abbreviated, time: .omitted) ?? t("暂时搁置", "Paused")
+        default: return item.until?.date.formatted(date: .abbreviated, time: .omitted) ?? t("已暂停", "Paused")
         }
     }
 
@@ -1794,7 +1796,7 @@ private struct TodayOverview: View {
         } else if item.kind == .dueReminder, let id = item.reminderID,
                   let reminder = model.state.reminders.first(where: { $0.id == id }) {
             Button(t("做完了", "Mark done")) { model.completeReminder(reminder) }
-            Menu(t("今天先放下", "Snooze")) {
+            Menu(t("稍后提醒", "Snooze")) {
                 ForEach(ReminderSnoozeOption.allCases.filter { $0.isAvailable() }) { option in
                     Button(option.title(preferredHour: model.state.reminderLearningProfile.preferredHour)) {
                         model.snoozeReminder(reminder, until: option.date(preferredHour: model.state.reminderLearningProfile.preferredHour))
@@ -2228,7 +2230,7 @@ private struct TodayCompactQueueRow: View {
                         onStartInlineProgress()
                     }
                     Divider()
-                    Button(t("今天先放下", "Pause for today")) {
+                    Button(t("今天暂不跟进", "Pause for today")) {
                         Task { await model.setAsideTodayItem(item, choice: .tomorrow) }
                     }
                     setAsideMenuBuilder()

@@ -140,23 +140,28 @@ public struct MemoryReadTools: Sendable {
         var entries = structuredMatches(query: question, reviews: reviews, allowedIDs: Set(allowed.map(\.id)), bounds: bounds)
         let byID = Dictionary(uniqueKeysWithValues: allowed.map { ($0.id, $0) })
         let baseTerms = QuestionTerms.topicTerms(question)
+        let isLongQuery = question.trimmingCharacters(in: .whitespacesAndNewlines).count >= 45 || baseTerms.count >= 8
         let terms = AboutMeLexicon.expandedSearchTerms(for: question, baseTerms: baseTerms, in: state)
         var ids: [UUID] = []
-        if let textIndex, !terms.isEmpty {
-            ids = textIndex.ids(matching: terms, start: bounds?.start, end: bounds?.end, limit: limit * 4).filter { byID[$0] != nil }
-        }
-        if ids.isEmpty {
-            let matched = MemorySearchEngine().search(MemorySearchQuery(text: question, startDate: bounds?.start, endDate: bounds?.end), in: allowed, limit: limit * 4).map(\.capture.id)
-            if !matched.isEmpty {
-                ids = matched
-            } else if terms.count > baseTerms.count {
-                ids = allowed.filter { record in
-                    terms.contains { record.searchableText.localizedCaseInsensitiveContains($0) }
-                }.sorted { $0.createdAt > $1.createdAt }.prefix(limit * 4).map(\.id)
+        if !isLongQuery || entries.isEmpty {
+            if let textIndex, !terms.isEmpty {
+                ids = textIndex.ids(matching: terms, start: bounds?.start, end: bounds?.end, limit: limit * 4).filter { byID[$0] != nil }
             }
-        }
-        for entry in interpreted.entries(forRecords: ids, reviews: reviews).entries where !entries.contains(where: { InterpretedEvidence.isDuplicate(entry, of: $0) }) {
-            entries.append(entry)
+            if ids.isEmpty {
+                let matched = MemorySearchEngine().search(MemorySearchQuery(text: question, startDate: bounds?.start, endDate: bounds?.end), in: allowed, limit: limit * 4).map(\.capture.id)
+                if !matched.isEmpty {
+                    ids = matched
+                } else if terms.count > baseTerms.count {
+                    ids = allowed.filter { record in
+                        terms.contains { record.searchableText.localizedCaseInsensitiveContains($0) }
+                    }.sorted { $0.createdAt > $1.createdAt }.prefix(limit * 4).map(\.id)
+                }
+            }
+            let rawMapped = interpreted.entries(forRecords: ids, reviews: reviews).entries
+            let filteredMapped = isLongQuery ? filterLongQueryEntries(rawMapped, question: question, terms: terms) : rawMapped
+            for entry in filteredMapped where !entries.contains(where: { InterpretedEvidence.isDuplicate(entry, of: $0) }) {
+                entries.append(entry)
+            }
         }
         if entries.count < min(4, limit), let range {
             let rangedReviews = reviews
@@ -172,8 +177,34 @@ public struct MemoryReadTools: Sendable {
         }
         return Array(prioritizeWorkEntries(rerankByFeedback(InterpretedEvidence.deduplicate(entries))).prefix(limit)).map { item in
             var copy = item
-            if copy.text.count > 600 { copy.text = String(copy.text.prefix(599)) + "…" }
+            if copy.text.count > 600 { copy.text = InterpretedEvidence.cleanClip(copy.text, limit: 600) }
             return copy
+        }
+    }
+
+    private func filterLongQueryEntries(
+        _ entries: [InterpretedEvidence.Entry],
+        question: String,
+        terms: [String]
+    ) -> [InterpretedEvidence.Entry] {
+        let genericNoise: Set<String> = [
+            "模式", "区分", "提示", "屏幕", "文字", "按钮", "系统", "方案", "问题", "设计", "功能", "页面",
+            "内容", "记录", "情况", "状态", "规则", "方式", "过程", "机制", "结构", "逻辑", "操作", "界面",
+            "实现", "展示", "支持", "使用", "进行", "需要", "可以", "同时", "一起", "各自", "如果", "只要"
+        ]
+        let specific = terms.filter { $0.count >= 2 && !genericNoise.contains($0.lowercased()) }
+        guard !specific.isEmpty else { return entries }
+        return entries.filter { entry in
+            let haystack = entry.text + " " + entry.label
+            var hits = 0
+            var strongHit = false
+            for term in specific where haystack.localizedCaseInsensitiveContains(term) {
+                hits += 1
+                if term.count >= 3 || !term.allSatisfy({ $0.unicodeScalars.allSatisfy { (0x4E00...0x9FFF).contains($0.value) } }) {
+                    strongHit = true
+                }
+            }
+            return strongHit || hits >= 2
         }
     }
 
@@ -443,11 +474,36 @@ public struct MemoryReadTools: Sendable {
         let checkTerms = terms.isEmpty ? (needle.isEmpty ? [] : [needle]) : terms
         guard !checkTerms.isEmpty else { return [] }
 
+        let genericLongQueryNoise: Set<String> = [
+            "模式", "区分", "提示", "屏幕", "文字", "按钮", "系统", "方案", "问题", "设计", "功能", "页面",
+            "内容", "记录", "情况", "状态", "规则", "方式", "过程", "机制", "结构", "逻辑", "操作", "界面",
+            "实现", "展示", "支持", "使用", "进行", "需要", "可以", "同时", "一起", "各自", "如果", "只要",
+            "mode", "system", "design", "button", "screen", "text", "rule", "status"
+        ]
+        let isLongOrMultiTermQuery = needle.count >= 45 || checkTerms.count >= 8
+        let specificTerms = checkTerms.filter { !genericLongQueryNoise.contains($0.lowercased()) }
+
         func score(_ text: String) -> Int {
             var total = 0
-            if needle.count >= 2, text.localizedCaseInsensitiveContains(needle) { total += 10 }
+            if needle.count >= 2, needle.count <= 48, text.localizedCaseInsensitiveContains(needle) { total += 10 }
+            var distinctHits = 0
+            var strongSpecificHits = 0
             for term in checkTerms where text.localizedCaseInsensitiveContains(term) {
-                total += term.count >= 3 ? 5 : 2
+                let lowered = term.lowercased()
+                let isNoise = genericLongQueryNoise.contains(lowered)
+                if isNoise {
+                    total += 1
+                } else {
+                    total += term.count >= 3 ? 5 : 2
+                    distinctHits += 1
+                    if term.count >= 3 || !term.allSatisfy({ $0.unicodeScalars.allSatisfy { (0x4E00...0x9FFF).contains($0.value) } }) {
+                        strongSpecificHits += 1
+                    }
+                }
+            }
+            if isLongOrMultiTermQuery && !specificTerms.isEmpty {
+                // Prevent long pasted docs from matching unrelated essays via a single generic 2-char word like "模式"/"区分".
+                guard strongSpecificHits >= 1 || distinctHits >= 2 || total >= 6 else { return 0 }
             }
             return total
         }
@@ -705,8 +761,14 @@ public struct MemoryReadTools: Sendable {
     }
 
     private func entry(_ claim: MemoryClaim, label: String) -> InterpretedEvidence.Entry {
-        InterpretedEvidence.Entry(id: claim.id, day: calendar.startOfDay(for: claim.date), label: label,
-                                  text: clip(claim.title + "：" + claim.content, 400), sourceIDs: claim.sourceIDs)
+        let composed = InterpretedEvidence.composeTitleAndDetail(title: claim.title, detail: claim.content)
+        return InterpretedEvidence.Entry(
+            id: claim.id,
+            day: calendar.startOfDay(for: claim.date),
+            label: label,
+            text: clip(composed, 400),
+            sourceIDs: claim.sourceIDs
+        )
     }
 
     func allowedCaptures() -> [CaptureRecord] {
@@ -774,8 +836,7 @@ public struct MemoryReadTools: Sendable {
 
     private func clip(_ text: String, _ limit: Int) -> String {
         let redacted = PrivacyEngine().redact(text)
-        guard redacted.count > limit else { return redacted }
-        return String(redacted.prefix(limit)) + "…"
+        return InterpretedEvidence.cleanClip(redacted, limit: limit)
     }
 
     private func reject(_ reason: String) -> MemoryToolResult {

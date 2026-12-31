@@ -304,8 +304,8 @@ extension RecallState {
                                 mandatoryWithdrawals: withdrawn.mandatory)
     }
 
-    /// `keepingDailyReviewText` is for a status-only change such as "mark done": the saved daily review text
-    /// stays, while every report built on top of it is dropped so it is rebuilt with the new status.
+    /// `keepingDailyReviewText` is for a status-only change such as "mark done": saved daily and historical
+    /// weekly review text stay intact while topic reviews and derived projections refresh with the new status.
     mutating func invalidateMemoryOutputs(sourceIDs: Set<UUID>, preservingDailyReviews: Bool = false,
                                           keepingDailyReviewText: Bool = false,
                                           mandatoryWithdrawals: Set<UUID> = []) {
@@ -321,12 +321,14 @@ extension RecallState {
         userMemories.removeAll { !Set($0.evidenceIDs).isDisjoint(with: sourceIDs) }
         insights.removeAll { !Set($0.evidenceIDs).isDisjoint(with: sourceIDs) }
         learnedRoutines.removeAll { !Set($0.evidenceIDs).isDisjoint(with: sourceIDs) }
-        for i in weeklyReports.indices where !weeklyReports[i].sourceIDs.isDisjoint(with: sourceIDs) {
-            let report = weeklyReports[i]
-            if preservingDailyReviews, report.dailySynthesisVersion != nil,
-               report.sourceIDs.isDisjoint(with: mandatoryWithdrawals),
-               WeeklyReviewEngine.sourcesUnchanged(report, in: self) { continue }
-            weeklyReports[i].invalidate()
+        if !(keepingDailyReviewText && mandatoryWithdrawals.isEmpty) {
+            for i in weeklyReports.indices where !weeklyReports[i].sourceIDs.isDisjoint(with: sourceIDs) {
+                let report = weeklyReports[i]
+                if preservingDailyReviews, report.dailySynthesisVersion != nil,
+                   report.sourceIDs.isDisjoint(with: mandatoryWithdrawals),
+                   WeeklyReviewEngine.sourcesUnchanged(report, in: self) { continue }
+                weeklyReports[i].invalidate()
+            }
         }
         cognition.invalidateSources(sourceIDs)
         let liveSignalIDs = Set(cognition.signals.map(\.id))

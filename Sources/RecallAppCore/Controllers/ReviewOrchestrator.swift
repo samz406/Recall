@@ -562,6 +562,17 @@ extension RecallAppModel {
         let reason: DailySummaryReason = state.dailyReview(on: day) == nil ? .generate : .regenerate
         enqueueDailyReviews([day], reason: reason)
     }
+
+    package func generateMissingDailyReviews(on days: [Date]) {
+        let calendar = Calendar.current
+        let now = Date.now
+        let missing = days
+            .map { calendar.startOfDay(for: $0) }
+            .filter { $0 <= now && state.dailyReview(on: $0, calendar: calendar) == nil }
+        guard !missing.isEmpty else { return }
+        pauseAutomaticDailyReviews()
+        enqueueDailyReviews(missing, reason: .generate)
+    }
     /// A manual date selection must not resume an unrelated automatic backlog on completion.
     func pauseAutomaticDailyReviews() {
         let now = Date.now, calendar = Calendar.current

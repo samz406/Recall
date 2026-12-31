@@ -410,7 +410,8 @@ struct MatterWorkspaceView: View {
             HStack(spacing: 6) {
                 filterChip(t("跟进中 \(split.active.count)", "Active \(split.active.count)"), value: .active)
                 if !split.dormant.isEmpty || filter == .dormant {
-                    filterChip(t("先放下 \(split.dormant.count)", "Shelved \(split.dormant.count)"), value: .dormant)
+                    filterChip(t("已暂停 \(split.dormant.count)", "Paused \(split.dormant.count)"), value: .dormant)
+                        .help(t("暂不跟进或超过 7 天未更新的主题，保留全部记录，可随时恢复", "Paused topics and topics quiet for 7+ days. All records are kept and can be resumed anytime."))
                 }
                 filterChip(t("已完成 \(split.done.count)", "Done \(split.done.count)"), value: .completed)
                 filterChip(t("全部 \(totalCount)", "All \(totalCount)"), value: .all)
@@ -505,7 +506,7 @@ struct MatterWorkspaceView: View {
                     Text(t(model.matterFiles.isEmpty
                            ? "找回一件事的经过，让 Recall 更了解你。保存的相关记录会串联在这里，点开即可十秒看清现状与下一步。"
                            : (filter == .active && search.isEmpty && !split.dormant.isEmpty
-                              ? "超过 7 天未更新的主题已自动归入「先放下」，随时可以切过去继续跟进。"
+                              ? "超过 7 天未更新的主题已自动归入「已暂停」，随时可以切过去继续跟进。"
                               : "可以切换筛选状态或清空搜索词查看其他主题。"),
                            model.matterFiles.isEmpty
                            ? "Trace how things unfolded and help Recall understand you. Related records appear together here."
@@ -518,7 +519,7 @@ struct MatterWorkspaceView: View {
                         }
                         .buttonStyle(.borderedProminent)
                     } else if filter == .active && search.isEmpty && !split.dormant.isEmpty {
-                        Button(t("查看先放下（\(split.dormant.count)）", "View shelved (\(split.dormant.count))")) {
+                        Button(t("查看已暂停（\(split.dormant.count)）", "View paused (\(split.dormant.count))")) {
                             filter = .dormant
                         }
                         .buttonStyle(.plain)
@@ -820,7 +821,7 @@ struct MatterWorkspaceView: View {
         .accessibilityAddTraits(tab == value ? .isSelected : [])
     }
 
-    /// Unified right-click menu matching the Topic Detail action vocabulary (`记下进展`、`做完了`、`先放下`、`继续问`、`归入项目`).
+    /// Unified right-click menu matching the Topic Detail action vocabulary (`记下进展`、`已完成`、`暂不跟进`、`继续问`、`归入项目`).
     @ViewBuilder
     private func topicContextMenu(_ file: MatterFile, lifecycle: Topic.Lifecycle) -> some View {
         let pinned = model.state.topicRegistry.pinned(file.id)
@@ -834,7 +835,7 @@ struct MatterWorkspaceView: View {
             }
             .disabled(model.completingMatterIDs.contains(file.id))
 
-            Button(t("先放下", "Shelve for now")) {
+            Button(t("暂不跟进", "Pause")) {
                 Task { await model.setTopicLifecycle(id: file.id, fallbackTitle: file.title, lifecycle: .dormant) }
             }
         } else {
@@ -946,7 +947,7 @@ private struct TopicListRowView: View {
         guard showLifecycleBadge else { return nil }
         switch lifecycle {
         case .dormant:
-            return (t("先放下", "Shelved"), .neutral)
+            return (t("已暂停", "Paused"), .neutral)
         case .done, .archived:
             return (t("已完成", "Done"), .accent)
         case .active:
@@ -955,6 +956,8 @@ private struct TopicListRowView: View {
     }
 
     var body: some View {
+        let showOverflowMenu = isHovered && !isSaving
+
         VStack(alignment: .leading, spacing: 5) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 if isPinned { Image(systemName: "pin.fill").font(.caption).foregroundStyle(RecallPalette.accent) }
@@ -964,23 +967,29 @@ private struct TopicListRowView: View {
                     .lineLimit(1)
                     .frame(maxWidth: .infinity, alignment: .leading)
 
-                if isHovered && !isSaving {
+                Group {
+                    if let quietLabel {
+                        Text(quietLabel)
+                            .font(.caption.monospacedDigit())
+                    } else {
+                        Text(TopicListPresentation.relativeTime(file.latest.date))
+                            .font(RecallTypography.annotation)
+                    }
+                }
+                .foregroundStyle(RecallPalette.secondary)
+                .fixedSize()
+                .frame(minWidth: 28, alignment: .trailing)
+                .opacity(showOverflowMenu ? 0 : 1)
+                .accessibilityHidden(showOverflowMenu)
+            }
+            .overlay(alignment: .trailing) {
+                if showOverflowMenu {
                     RecallOverflowMenu(
                         accessibilityLabel: t("更多主题操作", "More topic actions"),
                         helpText: t("更多操作", "More actions")
                     ) {
                         menuBuilder()
                     }
-                } else if let quietLabel {
-                    Text(quietLabel)
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(RecallPalette.secondary)
-                        .fixedSize()
-                } else {
-                    Text(TopicListPresentation.relativeTime(file.latest.date))
-                        .font(RecallTypography.annotation)
-                        .foregroundStyle(RecallPalette.secondary)
-                        .fixedSize()
                 }
             }
 
@@ -1541,7 +1550,7 @@ private struct TopicDetailContentView: View {
         case .done, .archived:
             return (t("已完成", "Done"), .accent)
         case .dormant:
-            return (t("先放下", "Shelved"), .neutral)
+            return (t("已暂停", "Paused"), .neutral)
         case .active:
             if file.latest.status == .blocked {
                 return (t("卡住了", "Blocked"), .warning)
@@ -2321,7 +2330,7 @@ private struct TopicDetailActionFooter: View {
                     }
 
                     if showsShelveError {
-                        Label(t("未能放下这件事，请重试。", "Could not shelve this topic. Please retry."), systemImage: "exclamationmark.circle")
+                        Label(t("未能暂停跟进，请重试。", "Could not pause this topic. Please retry."), systemImage: "exclamationmark.circle")
                             .font(RecallTypography.annotation)
                             .foregroundStyle(RecallPalette.warning)
                     }
@@ -2393,10 +2402,11 @@ private struct TopicDetailActionFooter: View {
 
     private var shelveButton: some View {
         Button(action: onShelve) {
-            Label(isShelving ? t("正在放下…", "Shelving…") : t("先放下", "Shelve"), systemImage: "pause")
+            Label(isShelving ? t("正在暂停…", "Pausing…") : t("暂不跟进", "Pause"), systemImage: "pause")
         }
         .buttonStyle(.bordered)
         .controlSize(.regular)
+        .help(t("移出「跟进中」，保留所有记录；有新进展时会自动恢复", "Move out of Active while keeping all records; resumes automatically on new progress"))
         .disabled(isShelving || model.completingMatterIDs.contains(file.id))
     }
 
