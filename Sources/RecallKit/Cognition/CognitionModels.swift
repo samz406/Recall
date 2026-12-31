@@ -178,6 +178,7 @@ public struct StanceSnapshot: Identifiable, Codable, Hashable, Sendable {
     public var verificationNote: String?
     /// Only an explicit retrospective links an outcome to a judgment. No copied note text.
     public var reviewSourceID: UUID? = nil
+    public var deferredUntil: Date? = nil
     public var createdAt: Date
 
     public init(
@@ -198,6 +199,7 @@ public struct StanceSnapshot: Identifiable, Codable, Hashable, Sendable {
         changeReasonSourceID: UUID? = nil,
         verifiedAt: Date? = nil,
         verificationNote: String? = nil,
+        deferredUntil: Date? = nil,
         createdAt: Date = .now
     ) {
         self.id = id
@@ -217,6 +219,7 @@ public struct StanceSnapshot: Identifiable, Codable, Hashable, Sendable {
         self.changeReasonSourceID = changeReasonSourceID
         self.verifiedAt = verifiedAt
         self.verificationNote = verificationNote
+        self.deferredUntil = deferredUntil
         self.createdAt = createdAt
     }
 
@@ -225,7 +228,7 @@ public struct StanceSnapshot: Identifiable, Codable, Hashable, Sendable {
         case certainty, hasAlternatives, alternativesVerifiedByModel
         case day, evidence, originSummaryIDs
         case supersededBy, changeReason, changeReasonSourceID
-        case verifiedAt, verificationNote, reviewSourceID, createdAt
+        case verifiedAt, verificationNote, reviewSourceID, deferredUntil, createdAt
     }
 
     public init(from decoder: Decoder) throws {
@@ -247,8 +250,13 @@ public struct StanceSnapshot: Identifiable, Codable, Hashable, Sendable {
         changeReasonSourceID = try c.decodeIfPresent(UUID.self, forKey: .changeReasonSourceID)
         verifiedAt = try c.decodeIfPresent(Date.self, forKey: .verifiedAt)
         reviewSourceID = try c.decodeIfPresent(UUID.self, forKey: .reviewSourceID)
+        deferredUntil = try c.decodeIfPresent(Date.self, forKey: .deferredUntil)
         verificationNote = try c.decodeIfPresent(String.self, forKey: .verificationNote)
         createdAt = try c.decode(Date.self, forKey: .createdAt)
+    }
+
+    public func isDeferred(at now: Date = .now) -> Bool {
+        deferredUntil.map { $0 > now } ?? false
     }
 
     public var sourceIDs: [UUID] {
@@ -1154,6 +1162,22 @@ public struct CognitionThoughtInput: Sendable {
     }
 }
 
+public struct ExcludedThinkingQuote: Identifiable, Codable, Hashable, Sendable {
+    public var key: String
+    public var captureID: UUID
+    public var snippet: String
+    public var excludedAt: Date
+
+    public var id: String { key }
+
+    public init(key: String, captureID: UUID, snippet: String, excludedAt: Date = .now) {
+        self.key = key
+        self.captureID = captureID
+        self.snippet = String(snippet.trimmingCharacters(in: .whitespacesAndNewlines).prefix(80))
+        self.excludedAt = excludedAt
+    }
+}
+
 public struct CognitionState: Codable, Sendable {
     public var threads: [CognitiveThread] = []
     public var stances: [StanceSnapshot] = []
@@ -1166,6 +1190,7 @@ public struct CognitionState: Codable, Sendable {
     public var verifiedStanceRelations: [VerifiedStanceRelation] = []
     public var shownBridgeKeys: [String] = []
     public var suppressedKeys: [String] = []
+    public var excludedQuotes: [ExcludedThinkingQuote] = []
     var reviewResponses: [String: InsightResponse] = [:]
     public var feedbackStats: [String: SignalFeedbackStats] = [:]
     public var actionEvents: [CognitionActionEvent] = []
@@ -1189,7 +1214,7 @@ public struct CognitionState: Codable, Sendable {
     private enum CodingKeys: String, CodingKey {
         case threads, stances, concepts, signals, snapshots
         case processedLedgerVersions, refinedCandidateHashes, refinedPairHashes, verifiedStanceRelations
-        case shownBridgeKeys, suppressedKeys, reviewResponses, feedbackStats, actionEvents, jobs
+        case shownBridgeKeys, suppressedKeys, excludedQuotes, reviewResponses, feedbackStats, actionEvents, jobs
         case analysis, topicLastOpenedAt, lastDetectorRunAt, lastProactiveNoticeWeekKey, presentationDates
         case needsStanceShiftRefresh, revision, settings
     }
@@ -1207,6 +1232,7 @@ public struct CognitionState: Codable, Sendable {
         verifiedStanceRelations = try c.decodeIfPresent([VerifiedStanceRelation].self, forKey: .verifiedStanceRelations) ?? []
         shownBridgeKeys = try c.decodeIfPresent([String].self, forKey: .shownBridgeKeys) ?? []
         suppressedKeys = try c.decodeIfPresent([String].self, forKey: .suppressedKeys) ?? []
+        excludedQuotes = try c.decodeIfPresent([ExcludedThinkingQuote].self, forKey: .excludedQuotes) ?? []
         reviewResponses = try c.decodeIfPresent([String: InsightResponse].self, forKey: .reviewResponses) ?? [:]
         feedbackStats = try c.decodeIfPresent([String: SignalFeedbackStats].self, forKey: .feedbackStats) ?? [:]
         actionEvents = try c.decodeIfPresent([CognitionActionEvent].self, forKey: .actionEvents) ?? []
@@ -1332,6 +1358,10 @@ public struct CognitionState: Codable, Sendable {
                 || (!signal.stanceIDs.isEmpty && !Set(signal.stanceIDs).isSubset(of: survivingStanceIDs))
                 || (!signal.conceptIDs.isEmpty && !Set(signal.conceptIDs).isSubset(of: survivingConceptIDs))
         }
+
+        let priorExcludedCount = excludedQuotes.count
+        excludedQuotes.removeAll { sourceIDs.contains($0.captureID) }
+        if excludedQuotes.count != priorExcludedCount { changed = true }
 
         // 5. 月度快照：凡涉及被删来源的月份移除，下次检测器按最新账本重建
         let priorSnapshotCount = snapshots.count
@@ -1563,6 +1593,7 @@ public struct CognitionState: Codable, Sendable {
         shownBridgeKeys = []
         if !keepSuppressedKeys {
             suppressedKeys = []
+            excludedQuotes = []
             presentationDates = []
             reviewResponses = [:]
             feedbackStats = [:]

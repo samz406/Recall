@@ -2010,7 +2010,7 @@ public enum CognitionDetectors {
         var isLeafClosed: Bool
     }
 
-    private static func hasUnmergedVariantFocuses(in snapshot: CognitiveSnapshot) -> Bool {
+    static func hasUnmergedVariantFocuses(in snapshot: CognitiveSnapshot) -> Bool {
         let tokens = snapshot.topDistributions.compactMap { FocusGroupResolver.projectPrefixToken(in: $0.title)?.lowercased() }
         return Set(tokens).count < tokens.count
     }

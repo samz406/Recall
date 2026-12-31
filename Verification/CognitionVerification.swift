@@ -1631,6 +1631,13 @@ enum CognitionVerification {
         try await feedbackStore.rejectThinkingAttribution(evidence[5])
         let rejected = await feedbackStore.snapshot()
         try expect(rejected.cognition.stances.isEmpty && rejected.captures.count == records.count, "纠正归属应撤下判断并保留原记录")
+        try expect(rejected.cognition.excludedQuotes.count == 1 && rejected.cognition.excludedQuotes[0].captureID == records[5].id,
+                   "排除引文应留下可恢复记录")
+        try await feedbackStore.restoreThinkingAttribution(key: rejected.cognition.excludedQuotes[0].key, now: now)
+        let restoredAfterReject = await feedbackStore.snapshot()
+        try expect(restoredAfterReject.cognition.excludedQuotes.isEmpty
+                   && !restoredAfterReject.cognition.isSuppressed(subjectKey: rejected.cognition.excludedQuotes[0].key),
+                   "恢复已隐藏引文应解除屏蔽并清空恢复列表")
 
         let storage = try RecallStorage(rootURL: FileManager.default.temporaryDirectory.appendingPathComponent("thinking-" + UUID().uuidString))
         defer { try? FileManager.default.removeItem(at: storage.rootURL) }
@@ -1644,10 +1651,17 @@ enum CognitionVerification {
         let deferred = paused.cognition.signals.first { $0.id == selected[0].id }
         try expect(deferred?.isVisible(at: now.addingTimeInterval(86_400)) == false &&
                    deferred?.isVisible(at: now.addingTimeInterval(3 * 86_400)) == true, "暂缓应在三天后结束")
+        try await store.deferJudgment(stance.id, days: 3, now: now)
+        let deferredStanceState = await store.snapshot()
+        let deferredStance = deferredStanceState.cognition.stances.first { $0.id == stance.id }
+        try expect(deferredStance?.isDeferred(at: now.addingTimeInterval(86_400)) == true
+                   && deferredStance?.isDeferred(at: now.addingTimeInterval(4 * 86_400)) == false,
+                   "暂不回看应持久生效 3 天并在到期后自动解除")
         let note = try await store.submitCognitionThought(.init(mode: .decisionReview, text: "实测后发现数据量影响更大，下次固定样本。", topicID: topic.id, oldStanceID: stance.id), now: now)
         let reopened = try verificationStore(storage: storage, deferMaintenance: true)
         let saved = ThinkingHistory(in: await reopened.snapshot(), now: now)
         guard let reviewed = saved.judgments.first(where: { $0.id == stance.id }) else { throw Failure(errorDescription: "复盘后丢失原判断") }
+        try expect(reviewed.deferredUntil == nil, "完成复盘后应自动清除暂缓标记")
         try expect(saved.review(for: reviewed)?.id == note.id, "重新打开后复盘记录丢失")
         _ = try await reopened.rebuildCognition(now: now)
         let rebuilt = await reopened.snapshot()
@@ -1854,6 +1868,34 @@ enum CognitionVerification {
         try expect(auditedHistory.judgments.count == 1 && auditedHistory.questions.count == 1
                    && auditedHistory.questions[0].question.contains("到底是用独立进程还是统一入口协作"),
                    "审计应清理旧噪音判断并把「本周思考的问题：…」迁移到未决问题，实际 judgments=\(auditedHistory.judgments.count) questions=\(auditedHistory.questions.map(\.question))")
+
+        // Model-marked reviewable == false hints must be skipped during extraction
+        let nonReviewableCap = makeCapture(createdAt: makeDay(2, from: now), text: "我倾向把按钮间距微调两像素。")
+        var reviewableState = RecallState(captures: [nonReviewableCap])
+        reviewableState.topicRegistry = TopicRegistry(topics: [topic])
+        reviewableState.cognition.settings.enabled = true
+        let nonReviewableRow = DailyMatterLedgerEntry(
+            topic: topic.title,
+            topicID: topic.id,
+            kind: .matter,
+            status: "progressed",
+            section: "progress",
+            title: topic.title,
+            detail: nonReviewableCap.ocrText,
+            ownedByUser: true,
+            quotes: [DailyLedgerQuote(text: nonReviewableCap.ocrText, sourceIDs: [nonReviewableCap.id], speaker: "user")],
+            evidenceIDs: [nonReviewableCap.id],
+            occurredAt: nonReviewableCap.createdAt,
+            category: "work",
+            cognitionHint: DailyCognitionHint(
+                stanceKind: .judgment,
+                stanceStatement: nonReviewableCap.ocrText,
+                mentionedAlternatives: false,
+                reviewable: false
+            )
+        )
+        _ = CognitionExtractor.extract(summary: makeSummary(day: nonReviewableCap.createdAt, entries: [nonReviewableRow], captures: [nonReviewableCap]), into: &reviewableState)
+        try expect(reviewableState.cognition.stances.isEmpty, "模型标记 reviewable=false 的微调意见不应进入历史判断")
 
         try expect(ThinkingQuestionStyle("什么是留白？") == .explore && ThinkingQuestionStyle("如何选择方案？") == .decision
                    && ThinkingQuestionStyle("未来会怎样？") == .prediction && ThinkingQuestionStyle("怎样提高速度？") == .growth

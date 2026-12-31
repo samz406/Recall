@@ -14,7 +14,9 @@ struct ThinkingJournal: View {
 
     @EnvironmentObject private var model: RecallAppModel
     let history: ThinkingHistory
+    var snapshotDiff: CognitiveSnapshotDiff? = nil
     var featuredJudgmentID: UUID? = nil
+    var featuredThreadID: UUID? = nil
     var useTwoColumnLayout: Bool = false
     let compose: (ThinkingSheetContext.ActionType) -> Void
 
@@ -22,20 +24,35 @@ struct ThinkingJournal: View {
     @State private var expandedQuestionID: UUID?
     @State private var expandedJudgmentID: UUID?
     @State private var showAllInTab = false
+    @State private var selectedFocus: ThinkingFocusFilter? = nil
+    @State private var showsExcludedPopover = false
 
     private var reviewedJudgments: [StanceSnapshot] {
-        history.judgments.filter { history.review(for: $0) != nil }
+        let base = history.judgments.filter { history.review(for: $0) != nil }
+        guard let selectedFocus else { return base }
+        return base.filter { selectedFocus.matches(stance: $0, registry: model.state.topicRegistry) }
     }
 
     private var orderedJudgments: [StanceSnapshot] {
         let readyIDs = Set(history.ready.map(\.id))
         let all = history.ready + history.judgments.filter { !readyIDs.contains($0.id) }
+        if let selectedFocus {
+            return all.filter { selectedFocus.matches(stance: $0, registry: model.state.topicRegistry) }
+        }
         guard let featuredJudgmentID else { return all }
         return all.filter { $0.id != featuredJudgmentID }
     }
 
+    private var visibleQuestions: [CognitiveThread] {
+        if let selectedFocus {
+            return history.questions.filter { selectedFocus.matches(thread: $0, registry: model.state.topicRegistry) }
+        }
+        guard let featuredThreadID else { return history.questions }
+        return history.questions.filter { $0.id != featuredThreadID }
+    }
+
     private var hasFocusCard: Bool {
-        CognitionDetectors.snapshotDiff(in: model.state) != nil || history.latestChange != nil
+        snapshotDiff != nil || history.latestChange != nil
     }
 
     var body: some View {
@@ -46,13 +63,29 @@ struct ThinkingJournal: View {
                 HStack(alignment: .top, spacing: 16) {
                     ledgerCard
                         .frame(minWidth: 440, maxWidth: .infinity, alignment: .topLeading)
-                    RollingFocusShiftCard(history: history)
-                        .frame(width: 320, alignment: .topLeading)
+                    RollingFocusShiftCard(
+                        history: history,
+                        diff: snapshotDiff,
+                        selectedFocus: selectedFocus,
+                        onSelectFocus: { next in
+                            selectedFocus = next
+                            showAllInTab = false
+                        }
+                    )
+                    .frame(width: 320, alignment: .topLeading)
                 }
             } else {
                 VStack(alignment: .leading, spacing: 16) {
                     ledgerCard
-                    RollingFocusShiftCard(history: history)
+                    RollingFocusShiftCard(
+                        history: history,
+                        diff: snapshotDiff,
+                        selectedFocus: selectedFocus,
+                        onSelectFocus: { next in
+                            selectedFocus = next
+                            showAllInTab = false
+                        }
+                    )
                 }
             }
         } else {
@@ -70,6 +103,29 @@ struct ThinkingJournal: View {
                 ledgerTabs
             }
 
+            if let selectedFocus {
+                HStack(spacing: 6) {
+                    Image(systemName: "line.3.horizontal.decrease.circle")
+                        .font(.caption)
+                        .foregroundStyle(RecallPalette.accent)
+                    Text(t("已按「\(selectedFocus.title)」筛选", "Filtered by \(selectedFocus.title)"))
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(RecallPalette.text)
+                    Spacer(minLength: 6)
+                    Button(t("显示全部", "Clear")) {
+                        withAnimation(.easeInOut(duration: 0.14)) {
+                            self.selectedFocus = nil
+                        }
+                    }
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(RecallPalette.accent)
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(RecallPalette.selected.opacity(0.6), in: RoundedRectangle(cornerRadius: 8))
+            }
+
             switch selectedTab {
             case .judgments:
                 judgmentsList(items: orderedJudgments, isReviewedFilter: false)
@@ -82,11 +138,25 @@ struct ThinkingJournal: View {
             Divider()
                 .opacity(0.6)
 
-            HStack(spacing: 8) {
+            HStack(spacing: 10) {
                 Text(t("长期原则与价值取向已归入「关于我」", "Long-term principles & values live in About Me"))
                     .font(.caption2)
                     .foregroundStyle(RecallPalette.secondary)
                 Spacer(minLength: 4)
+                let excluded = model.state.cognition.excludedQuotes
+                if !excluded.isEmpty {
+                    Button {
+                        showsExcludedPopover.toggle()
+                    } label: {
+                        Text(t("已隐藏 \(excluded.count) 条", "\(excluded.count) hidden"))
+                            .font(.caption2)
+                            .foregroundStyle(RecallPalette.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .popover(isPresented: $showsExcludedPopover, arrowEdge: .bottom) {
+                        excludedQuotesPopover(excluded)
+                    }
+                }
                 Button {
                     model.openAboutMeWorkspace()
                 } label: {
@@ -104,10 +174,43 @@ struct ThinkingJournal: View {
         .recallSurface(padding: 16)
     }
 
+    private func excludedQuotesPopover(_ items: [ExcludedThinkingQuote]) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(t("已手动隐藏的引文", "Manually hidden quotes"))
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(RecallPalette.text)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(items.reversed()) { item in
+                        HStack(alignment: .top, spacing: 8) {
+                            Text(item.snippet)
+                                .font(.caption)
+                                .foregroundStyle(RecallPalette.secondary)
+                                .lineLimit(2)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                            Button(t("恢复", "Restore")) {
+                                model.restoreThinkingAttribution(key: item.key)
+                                if model.state.cognition.excludedQuotes.count <= 1 {
+                                    showsExcludedPopover = false
+                                }
+                            }
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(RecallPalette.accent)
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+            }
+            .frame(maxHeight: 200)
+        }
+        .padding(14)
+        .frame(width: 320)
+    }
+
     private var ledgerTabs: some View {
         HStack(spacing: 3) {
             tabPill(.judgments, title: t("历史判断", "Judgments"), count: orderedJudgments.count)
-            tabPill(.questions, title: t("未决问题", "Questions"), count: history.questions.count)
+            tabPill(.questions, title: t("未决问题", "Questions"), count: visibleQuestions.count)
             tabPill(.reviewed, title: t("已复盘", "Reviewed"), count: reviewedJudgments.count)
         }
         .padding(3)
@@ -147,9 +250,18 @@ struct ThinkingJournal: View {
 
     @ViewBuilder
     private var questionsList: some View {
-        if history.questions.isEmpty {
+        if visibleQuestions.isEmpty {
             HStack(spacing: 12) {
-                Text(t("还没有持续跟进的问题。记下一件还没想明白的事，之后有新记录时会自动接上思路。", "No open questions yet. Save something you are still working through to pick it up later."))
+                let emptyCopy: String = {
+                    if let selectedFocus {
+                        return t("「\(selectedFocus.title)」下还没有记录未决问题。", "No open questions under \(selectedFocus.title) yet.")
+                    }
+                    if featuredThreadID != nil {
+                        return t("当前唯一一个未决问题已在上方展示，记下结论或新增问题后会归档在这里。", "Your only open question is highlighted above. Additional questions will collect here.")
+                    }
+                    return t("还没有持续跟进的问题。记下一件还没想明白的事，之后有新记录时会自动接上思路。", "No open questions yet. Save something you are still working through to pick it up later.")
+                }()
+                Text(emptyCopy)
                     .font(.callout)
                     .foregroundStyle(RecallPalette.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -162,7 +274,7 @@ struct ThinkingJournal: View {
             }
             .padding(.vertical, 6)
         } else {
-            let visible = showAllInTab ? history.questions : Array(history.questions.prefix(4))
+            let visible = showAllInTab ? visibleQuestions : Array(visibleQuestions.prefix(4))
             VStack(alignment: .leading, spacing: 0) {
                 ForEach(Array(visible.enumerated()), id: \.element.id) { index, thread in
                     if index > 0 {
@@ -171,8 +283,8 @@ struct ThinkingJournal: View {
                     questionRow(thread)
                 }
             }
-            if history.questions.count > 4 {
-                expandToggleButton(totalCount: history.questions.count)
+            if visibleQuestions.count > 4 {
+                expandToggleButton(totalCount: visibleQuestions.count)
             }
         }
     }
@@ -284,6 +396,11 @@ struct ThinkingJournal: View {
     private func judgmentsList(items: [StanceSnapshot], isReviewedFilter: Bool) -> some View {
         if items.isEmpty {
             let emptyText: String = {
+                if let selectedFocus {
+                    return isReviewedFilter
+                        ? t("「\(selectedFocus.title)」下还没有已复盘的判断。", "No reviewed judgments under \(selectedFocus.title) yet.")
+                        : t("「\(selectedFocus.title)」下还没有沉淀的历史判断，点击上方「记一笔」可随时记录。", "No judgments under \(selectedFocus.title) yet. Capture one anytime above.")
+                }
                 if isReviewedFilter {
                     return t("还没有复盘记录。在「历史判断」中展开任意一条，即可记下当时的结果与经验。", "No reviews yet. Expand any judgment to record how it turned out.")
                 }

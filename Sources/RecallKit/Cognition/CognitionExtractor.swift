@@ -230,7 +230,8 @@ public enum CognitionExtractor {
 
             // 2d. 观点 / 假设 / 决定 / 计划 / 原则快照抽取（优先读取结构化 cognitionHint，离线或旧账本回退规则）
             if let hint = unit.cognitionHint {
-                if let stanceKind = hint.stanceKind,
+                if hint.reviewable != false,
+                   let stanceKind = hint.stanceKind,
                    let rawStmt = hint.stanceStatement,
                    let cleanStmt = sanitizedText(rawStmt, maxLength: 220, minLength: 6),
                    let primaryEv = userEvidences.first(where: {

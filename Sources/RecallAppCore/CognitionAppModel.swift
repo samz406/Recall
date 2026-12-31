@@ -23,6 +23,34 @@ extension RecallAppModel {
         }
     }
 
+    func deferThinkingJudgment(_ stance: StanceSnapshot, days: Int = 3) {
+        Task {
+            do {
+                try await store.deferJudgment(stance.id, days: days)
+                state = await store.snapshot()
+            } catch {
+                recordError(error, source: "Cognition", message: "暂缓回看这条判断失败")
+            }
+        }
+    }
+
+    func quickReviewJudgment(_ stance: StanceSnapshot, verdict: String) {
+        Task {
+            let ok = await submitCognitionThought(CognitionThoughtInput(
+                mode: .decisionReview,
+                text: verdict,
+                topicID: stance.topicID,
+                oldStanceID: stance.id
+            ))
+            if ok {
+                noticeMessage = RecallLocalization.both(
+                    "已记下复盘，可在「已复盘」随时查看或删除。",
+                    "Review saved. You can inspect or delete it anytime under Reviewed."
+                )
+            }
+        }
+    }
+
     func trackThinking(_ action: ThinkingAnalysis.Action, id: UUID? = nil) {
         guard !isPreview, state.cognition.settings.isRunningAllowed else { return }
         Task {
@@ -148,9 +176,21 @@ extension RecallAppModel {
             do {
                 try await store.rejectThinkingAttribution(evidence)
                 state = await store.snapshot()
-                noticeMessage = RecallLocalization.both("已排除这段引文，原始记录保留。", "Excluded this quote. Original record preserved.")
+                noticeMessage = RecallLocalization.both("已隐藏这段引文，可在账本底部随时恢复，原始记录保留。", "Hidden this quote. Restore anytime from the journal footer; original record preserved.")
             } catch {
                 recordError(error, source: "Cognition", message: "保存归属反馈失败")
+            }
+        }
+    }
+
+    func restoreThinkingAttribution(key: String) {
+        Task {
+            do {
+                try await store.restoreThinkingAttribution(key: key)
+                state = await store.snapshot()
+                noticeMessage = RecallLocalization.both("已恢复该引文。", "Restored this quote.")
+            } catch {
+                recordError(error, source: "Cognition", message: "恢复已隐藏引文失败")
             }
         }
     }

@@ -72,6 +72,7 @@ struct DailyReviewDraft: Codable, Sendable {
         var kind: String?
         var statement: String?
         var mentionedAlternatives: Bool?
+        var reviewable: Bool? = nil
     }
     struct Item: Codable, Hashable, Sendable {
         var section: String; var title: String; var detail: String
@@ -350,7 +351,7 @@ public struct DirectDailyReviewEngine: Sendable {
         每个输入 id 必须恰好返回一条 coverage，disposition=used/background/uncertain。items 或 ledger 引用了该材料就标 used。原文缺上下文用 uncertain，重复材料、界面噪声或无新增价值用 background。
         每项还要给出：topic=这件事所属持续性主题或功能模块的稳定名称（4–30字，具体到业务对象或模块，如“发布流程页面改版”；单个 PR、小修复或单步操作写在 title 里，topic 优先归入所属模块或已有项目主线，不要按单个 PR 号拆成碎主题；不要用应用名、日期、“工作/学习”泛称，也不要把“当日工作学习记录”“每日笔记整理”这类记笔记动作本身当作 topic，笔记里记下的具体事项按各自事项分别命名；同一件事在不同日子用同一个名字）；kind=matter（我有实际推进、产出、决策、阻塞或明确后续行动的事项；具体需求、接口、字段、定时任务或缺陷修复里的业务规则与技术结论一律归为 matter，不得标为 preference 或 agreement）、preference（我明确表达的跨事项长期个人工作或沟通偏好）、agreement（我明确提出的跨项目长期个人原则或边界红线，不含单个需求的业务逻辑）、person（我记录中提及的人物身份、关系或专属术语解释）、reference（读到的资料、文章、他人内容，以及单纯浏览商品搜索页未下单、随手看行情资讯、一次性试玩网页且无我产出或后续承诺的记录，不要强行标为 matter）。资料类 topic 可以为 null。preference/agreement/person 只在原文由我明确说出且跨单次任务长期有效时才用，其 title 必须写成脱离原对话仍主语清晰、独立完整的陈述句（禁止“所以…”等残句）。category=这件事的类别：work（工作、项目、代码、交付、客户）、personal（家庭、生活、健康、运动、出行、娱乐）、learning（学习、阅读、课程、练习）；拿不准为 null，不要硬猜。
         输出：{"overview":"概括","items":[{"section":"progress","title":"具体事情","detail":"完整摘要","topic":"所属主题","kind":"matter","category":"work","owner":"unknown","status":"unknown","explicitCommitment":false,"condition":null,"reminderID":null,"evidence":[{"id":"输入id","quote":"逐字原文"}]}],"ledger":[{"section":"progress","title":"具体事情","detail":"完整摘要","topic":"所属主题","kind":"matter","category":"work","owner":"unknown","status":"unknown","explicitCommitment":false,"condition":null,"evidence":[{"id":"输入id","quote":"逐字原文"}]}],"coverage":[{"id":"输入id","disposition":"used"}]}。
-        仅 owner="user" 且有逐字 evidence 时可附：跨天未决问题 "openQuestion"（<=50字，报错/短指令留空）；判断/假设/取舍 "stance":{"kind":"judgment|assumption|decision","statement":"归纳","mentionedAlternatives":false}；跨项目踩坑或通用原则 "principleCandidate"（独立句，勿填进度/分支/字段规则）。
+        仅 owner="user" 且有逐字 evidence 时可附：跨天未决问题 "openQuestion"（<=50字）；跨天可复盘判断/假设/取舍 "stance":{"kind":"judgment|assumption|decision","statement":"归纳","mentionedAlternatives":false,"reviewable":true}（日常事实或琐碎改动省略）；跨项目原则 "principleCandidate"（独立句）。
         涉及领域概念可附 "concepts":["概念1"]（1–2个去“修复/优化/推进/调整/更新/整理/测试/处理”后的专有名词）；无则省略，不编造或推断性格。
         日回顾只写当天的具体事件、执行结果和本人原话。决定要保留明确说出的理由，不做跨周趋势推测。items 是阅读页的重点，优先覆盖当天有事实依据的不同主线。ledger 补充 items 未收录的可核对事项，每项都要有稳定 topic、逐字 evidence、来源和状态。分组材料中不同事项的重要结果和限制至少保留在一处。最后根据 items 写 overview，概览中的主线都要在正文有对应条目。
         \(knownTopicsSection(input.knownTopics, projects: input.knownProjects))\(input.lexiconContext.isEmpty ? "" : "\n        用户术语与人物词表（仅供理解原文中的缩写指代与统一归并主题名称，不作为当天新发生的事实、成果或承诺）：\(input.lexiconContext)")
@@ -734,7 +735,12 @@ public struct DirectDailyReviewEngine: Sendable {
             let restoredHint = knowledge.cognitionHint
             let restoredStance: DailyReviewDraft.StanceDraft? = {
                 guard let kind = restoredHint?.stanceKind, let stmt = restoredHint?.stanceStatement else { return nil }
-                return DailyReviewDraft.StanceDraft(kind: kind.rawValue, statement: stmt, mentionedAlternatives: restoredHint?.mentionedAlternatives)
+                return DailyReviewDraft.StanceDraft(
+                    kind: kind.rawValue,
+                    statement: stmt,
+                    mentionedAlternatives: restoredHint?.mentionedAlternatives,
+                    reviewable: restoredHint?.reviewable
+                )
             }()
             let item = DailyReviewDraft.Item(section: "progress", title: clean(previous.title), detail: clean(previous.detail),
                 owner: knowledge.ownedByUser ? .user : .unknown, status: UnderstandingStatus(rawValue: knowledge.status) ?? .unknown,
@@ -1126,7 +1132,9 @@ public struct DirectDailyReviewEngine: Sendable {
         var stanceKind: StanceSnapshot.Kind?
         var stanceStatement: String?
         var mentionedAlternatives: Bool?
+        var reviewable: Bool?
         if owned, let draft = item.stance,
+           draft.reviewable != false,
            let rawKind = draft.kind?.trimmingCharacters(in: .whitespacesAndNewlines),
            let parsedKind = StanceSnapshot.Kind(rawValue: rawKind),
            [.judgment, .assumption, .decision].contains(parsedKind),
@@ -1136,6 +1144,7 @@ public struct DirectDailyReviewEngine: Sendable {
             stanceKind = parsedKind
             stanceStatement = cleanStmt
             mentionedAlternatives = draft.mentionedAlternatives
+            reviewable = draft.reviewable
         }
         var cleanConcepts: [String] = []
         for raw in (item.concepts ?? []).prefix(4) {
@@ -1166,6 +1175,7 @@ public struct DirectDailyReviewEngine: Sendable {
             stanceKind: stanceKind,
             stanceStatement: stanceStatement,
             mentionedAlternatives: mentionedAlternatives,
+            reviewable: reviewable,
             concepts: cleanConcepts,
             principleCandidate: principleCandidate
         )
