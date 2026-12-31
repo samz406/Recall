@@ -15,18 +15,13 @@ struct RemindersView: View {
     @State private var scheduledPage = 1
     @State private var creationResult: ReminderCreationResult?
     @State private var highlightedReminderID: UUID?
-    @State private var lists: ReminderPageLists?
     @State private var isConfirmingAddAll = false
     @State private var remindingAgain: ReminderCandidate?
     @State private var scheduledLimit = 20
     @State private var proposedLimit = 20
     private let pageSize = 20
 
-    // Filtered and sorted once per reminder change instead of on every property access;
-    // falls back synchronously on the very first frame before onAppear caches it so switching tabs never flashes empty.
-    private var currentLists: ReminderPageLists {
-        lists ?? ReminderPageLists(model.state.reminders, captures: model.state.captures)
-    }
+    private var currentLists: ReminderPageLists { model.reminderPageLists }
     private var proposed: [ReminderCandidate] { currentLists.proposed }
     private var scheduled: [ReminderCandidate] { currentLists.active }
 
@@ -67,7 +62,7 @@ struct RemindersView: View {
                     .padding(.horizontal, 24).padding(.top, 12)
             }
             if reminderTab == 2 {
-                ReminderHistoryView(previewHover: previewHistoryHover, showSources: { reminderShowingSources = $0 }, remindAgain: { remindingAgain = $0 })
+                ReminderHistoryView(snapshot: currentLists, previewHover: previewHistoryHover, showSources: { reminderShowingSources = $0 }, remindAgain: { remindingAgain = $0 })
             } else {
             ScrollViewReader { proxy in
             ScrollView {
@@ -93,8 +88,7 @@ struct RemindersView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .background(RecallPalette.background)
-        .onAppear { lists = ReminderPageLists(model.state.reminders, captures: model.state.captures); openRequestedReminder() }
-        .onChange(of: model.state.reminders) { _, reminders in lists = ReminderPageLists(reminders, captures: model.state.captures) }
+        .onAppear { openRequestedReminder() }
         .onChange(of: model.navigationRevision) { _, _ in openRequestedReminder() }
         .sheet(item: $reminderBeingScheduled) { reminder in
             ReminderScheduleSheet(
@@ -1188,16 +1182,23 @@ private struct ReminderDeliveryBadge: View {
 }
 
 
-/// Derived lists for the reminder page, rebuilt only when reminders change.
+/// The status is part of each row's grouping key, so tabs can filter merged rows.
 struct ReminderPageLists {
-    var proposed: [ReminderCandidate] = []
-    var active: [ReminderCandidate] = []
-    /// Matches the merged rows the history tab shows, not raw records.
-    var historyRows = 0
-    init() {}
+    let revision = UUID()
+    let calendar: Calendar
+    let proposed: [ReminderCandidate]
+    let active: [ReminderCandidate]
+    let history: ReminderHistoryIndex
+    let mergedHistory: [ReminderHistoryRow]
+    var historyRows: Int { mergedHistory.count }
+
     init(_ reminders: [ReminderCandidate], captures: [CaptureRecord]) {
         proposed = ReminderListLocation.proposed(reminders)
         active = ReminderListLocation.active(reminders)
-        historyRows = ReminderHistoryIndex(reminders: reminders, captures: captures).rows().count
+        let index = ReminderHistoryIndex(reminders: reminders, captures: captures)
+        let current = Calendar.current
+        calendar = current
+        history = index
+        mergedHistory = index.rows(calendar: current)
     }
 }

@@ -11,32 +11,37 @@ struct ReminderHistoryView: View {
     @State private var confirmsDeletion = false
     @State private var disabledSource: ReminderSourceChoice?
     @State private var confirmsSource = false
+    let snapshot: ReminderPageLists
     let previewHover: Bool
     let showSources: (ReminderCandidate) -> Void
     let remindAgain: (ReminderCandidate) -> Void
     private let pageSize = 20
 
-    /// Built when reminders change; filtered results are rebuilt only when a filter or the debounced search changes.
-    @State private var index = ReminderHistoryIndex(reminders: [], captures: [])
+    private var index: ReminderHistoryIndex { snapshot.history }
     @State private var appliedSearch = ""
-    @State private var matched: [ReminderCandidate] = []
+    @State private var matchingRows: [ReminderHistoryRow] = []
     @State private var rows: [ReminderHistoryRow] = []
     @State private var filterCounts: [ReminderHistoryFilter: Int] = [:]
-    private var ignoredIDs: Set<UUID> { Set(matched.filter { filter.includes($0.status) && $0.status == .dismissed }.map(\.id)) }
+    @State private var ignoredIDs: Set<UUID> = []
     private var pageCount: Int { max(1, (rows.count + pageSize - 1) / pageSize) }
     private var firstRowID: String? { rows.first?.id }
 
-    private func rebuildIndex() {
-        index = ReminderHistoryIndex(reminders: model.state.reminders, captures: model.state.captures)
-        applyFilters()
-    }
     private func applyFilters() {
-        matched = index.matching(search: appliedSearch, sourceID: sourceID)
-        rows = index.rows(filter: filter, search: appliedSearch, sourceID: sourceID)
-        // Count merged rows, matching the list and the tab badge rather than raw records.
-        filterCounts = Dictionary(uniqueKeysWithValues: ReminderHistoryFilter.allCases.map { value in
-            (value, value == filter ? rows.count : index.rows(filter: value, search: appliedSearch, sourceID: sourceID).count)
-        })
+        let matches = appliedSearch.isEmpty && sourceID == nil
+            ? snapshot.mergedHistory
+            : index.rows(search: appliedSearch, sourceID: sourceID)
+        matchingRows = matches
+        let completed = matches.lazy.filter { $0.latest.status == .completed }.count
+        filterCounts = [.all: matches.count, .completed: completed, .dismissedAndCancelled: matches.count - completed]
+        showStatus(filter, in: matches)
+    }
+
+    private func showStatus(_ status: ReminderHistoryFilter, in matches: [ReminderHistoryRow]) {
+        let visible = status == .all ? matches : matches.filter { status.includes($0.latest.status) }
+        rows = visible
+        ignoredIDs = visible.reduce(into: Set<UUID>()) { ids, row in
+            if row.latest.status == .dismissed { ids.formUnion(row.reminders.map(\.id)) }
+        }
     }
 
     var body: some View {
@@ -64,7 +69,7 @@ struct ReminderHistoryView: View {
             .frame(maxWidth: 1_100)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .onChange(of: filter) { _, _ in page = 1; applyFilters() }
+        .onChange(of: filter) { _, value in page = 1; showStatus(value, in: matchingRows) }
         .task(id: search) {
             // Debounce typing; clearing applies immediately.
             if !search.isEmpty { try? await Task.sleep(for: .milliseconds(200)) }
@@ -72,9 +77,9 @@ struct ReminderHistoryView: View {
             appliedSearch = search; page = 1; applyFilters()
         }
         .onChange(of: sourceID) { _, _ in page = 1; applyFilters() }
-        .onChange(of: model.state.reminders) { _, _ in rebuildIndex() }
+        .onChange(of: snapshot.revision) { _, _ in applyFilters() }
         .onChange(of: rows.count) { _, _ in page = min(page, pageCount) }
-        .onAppear { rebuildIndex(); openDestination() }
+        .onAppear { applyFilters(); openDestination() }
         .onChange(of: model.navigationRevision) { _, _ in openDestination() }
         .confirmationDialog(deletion?.onlyDismissed == true ? "清理已忽略记录？" : "删除历史记录？", isPresented: $confirmsDeletion,
                             titleVisibility: .visible, presenting: deletion) { item in
@@ -84,7 +89,7 @@ struct ReminderHistoryView: View {
             Button(RecallLocalization.text("取消"), role: .cancel) {}
         } message: { item in
             Text(item.onlyDismissed
-                 ? "清理当前筛选范围内的全部已忽略记录，包含其他页。原始记忆、已完成与已取消记录保留；有效期内的忽略规则继续生效。"
+                 ? "清理所有页中符合筛选条件的已忽略记录。原始记录、已完成和已取消的待办会保留。忽略规则仍然生效。"
                  : "只删除所选历史记录，原始记忆和待处理待办保留。有效期内的忽略规则继续生效。")
         }
         .confirmationDialog("不再从此应用识别待办？", isPresented: $confirmsSource, titleVisibility: .visible, presenting: disabledSource) { source in
@@ -172,7 +177,7 @@ struct ReminderHistoryView: View {
                 ForEach(Array(group.rows.enumerated()), id: \.element.id) { offset, row in
                     if offset > 0 { Divider().overlay(RecallPalette.border) }
                     ReminderHistoryEntry(row: row, compact: compact, previewHovered: previewHover && row.id == firstRowID,
-                        busy: model.isUpdatingReminderHistory,
+                        busy: model.isUpdatingReminderHistory || search != appliedSearch,
                         source: { showSources(row.sourceReminder) },
                         remindAgain: { remindAgain(againCandidate(row)) },
                         restore: { model.restoreReminderHistory(row.reminderIDs) },
@@ -214,18 +219,18 @@ struct ReminderHistoryView: View {
     }
     @ViewBuilder private var cleanupButton: some View {
         if !ignoredIDs.isEmpty {
-            Button("清理 \(ignoredIDs.count) 条已忽略记录") {
+            Button(RecallLocalization.both("清理所有页的 \(ignoredIDs.count) 条已忽略记录…", "Clear \(ignoredIDs.count) dismissed across pages…")) {
                 deletion = HistoryDeletion(ids: ignoredIDs, onlyDismissed: true); confirmsDeletion = true
             }.font(.system(size: 12)).buttonStyle(.plain).foregroundStyle(RecallPalette.accent)
-                .disabled(model.isUpdatingReminderHistory).help(RecallLocalization.text("仅清理当前筛选范围内的已忽略记录，包含其他页"))
+                .disabled(model.isUpdatingReminderHistory || search != appliedSearch)
+                .help(RecallLocalization.text("仅清理当前筛选范围内的已忽略记录，包含其他页"))
         }
     }
     private func openDestination() {
         guard case .reminder(let id) = model.destination,
               model.state.reminders.contains(where: { $0.id == id && $0.status.isHistory }) else { return }
         filter = .all; sourceID = nil; search = ""; appliedSearch = ""
-        if index.reminders.isEmpty { rebuildIndex() }
-        let all = index.rows()
+        let all = snapshot.mergedHistory
         let destinationPage = (all.firstIndex { $0.reminderIDs.contains(id) } ?? 0) / pageSize + 1
         Task { @MainActor in await Task.yield(); page = destinationPage }
     }
@@ -391,7 +396,9 @@ private struct ReminderHistoryEntry: View {
         Button(RecallLocalization.text("恢复为待确认"), action: restore)
         applicationActions
         Divider()
-        Button(RecallLocalization.text("删除历史记录"), role: .destructive, action: delete)
+        Button(row.reminders.count > 1
+            ? RecallLocalization.both("删除整组 \(row.reminders.count) 条历史记录…", "Delete all \(row.reminders.count) records in this group…")
+            : RecallLocalization.both("删除历史记录…", "Delete history entry…"), role: .destructive, action: delete)
     }
     @ViewBuilder private var visibleActions: some View {
         Button(RecallLocalization.both("详情", "Details"), action: source)

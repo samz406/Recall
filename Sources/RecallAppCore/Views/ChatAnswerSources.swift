@@ -18,11 +18,9 @@ struct ChatAnswerSources: View {
     private var liveAppliedClaims: [MemoryClaim] {
         guard model.state.memoryKnowledgeSettings.referencesEnabled, !appliedClaimIDs.isEmpty else { return [] }
         let explicitIDs = Set(appliedClaimIDs)
+        let settings = model.state.memoryKnowledgeSettings
         return model.state.memoryKnowledge.claims.filter { claim in
-            claim.kind.isPersonal
-                && claim.usable()
-                && model.state.memoryKnowledgeSettings.references(claim)
-                && explicitIDs.contains(claim.id)
+            explicitIDs.contains(claim.id) && claim.kind.isPersonal && claim.usable() && settings.references(claim)
         }
     }
 
@@ -35,7 +33,6 @@ struct ChatAnswerSources: View {
     package var body: some View {
         let citedNumbers = content.isEmpty ? nil : ChatSourceIndex.inlineCitationNumbers(in: content)
         let clusters = workspace.clusters(for: citations, citedNumbers: citedNumbers)
-        let ids = clusters.flatMap(\.memberIDs)
         let appliedClaims = liveAppliedClaims
         let styleBadges = liveStyleBadges
         let personalTotal = appliedClaims.count + (styleBadges.isEmpty ? 0 : 1)
@@ -98,9 +95,10 @@ struct ChatAnswerSources: View {
 
             if !clusters.isEmpty {
                 let visibleClusters = Array(clusters.prefix(3))
-                let hiddenClusters = Array(clusters.dropFirst(3))
+                let hiddenClusters = clusters.dropFirst(3)
                 SettingsChipFlow(spacing: 8) {
-                    if ids.count == 1, let id = ids.first, workspace.record(id: id)?.memoryDirective != nil,
+                    if clusters.count == 1, let members = clusters.first?.memberIDs, members.count == 1,
+                       let id = members.first, workspace.record(id: id)?.memoryDirective != nil,
                        model.state.messages.last?.role == .assistant, model.state.messages.last?.content.hasPrefix("已记住：") == true,
                        model.state.messages.last?.citations == citations,
                        model.state.memoryKnowledge.claims.contains(where: { $0.usable() && $0.sourceIDs.contains(id) }) {
@@ -120,7 +118,7 @@ struct ChatAnswerSources: View {
                     if !hiddenClusters.isEmpty {
                         Button { showsSources = true } label: {
                             HStack(spacing: 5) {
-                                Text(RecallLocalization.both("另有 \(hiddenClusters.count) 组来源", "\(hiddenClusters.count) more source\(hiddenClusters.count == 1 ? "" : "s")"))
+                                Text(RecallLocalization.both("查看全部 \(clusters.count) 组来源", "View all \(clusters.count) source groups"))
                                 Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold))
                             }
                             .font(.caption)
@@ -585,6 +583,7 @@ package struct ChatSourcesPopover: View {
     @ObservedObject var workspace: ChatSourcesWorkspace
     let numberedCitations: [ChatSourceIndex.NumberedCitation]
     let clusteredSources: [ChatSourceCluster]?
+    private let clusterByPrimaryID: [UUID: ChatSourceCluster]
     let onOpen: (UUID) -> Void
     let onExcludeAndRegenerate: ((Set<UUID>) -> Void)?
     let isActionDisabled: Bool
@@ -605,6 +604,7 @@ package struct ChatSourcesPopover: View {
         self.workspace = workspace
         self.numberedCitations = numberedCitations
         self.clusteredSources = nil
+        self.clusterByPrimaryID = [:]
         self.onOpen = onOpen
         self.onExcludeAndRegenerate = onExcludeAndRegenerate
         self.isActionDisabled = isActionDisabled
@@ -622,6 +622,7 @@ package struct ChatSourcesPopover: View {
             ChatSourceIndex.NumberedCitation(number: $0.primaryRow.citationNumber ?? 0, id: $0.primaryRow.id)
         }
         self.clusteredSources = clusters
+        self.clusterByPrimaryID = Dictionary(clusters.map { ($0.primaryRow.id, $0) }, uniquingKeysWith: { first, _ in first })
         self.onOpen = onOpen
         self.onExcludeAndRegenerate = onExcludeAndRegenerate
         self.isActionDisabled = isActionDisabled
@@ -639,6 +640,7 @@ package struct ChatSourcesPopover: View {
             ChatSourceIndex.NumberedCitation(number: $0.offset + 1, id: $0.element)
         }
         self.clusteredSources = nil
+        self.clusterByPrimaryID = [:]
         self.onOpen = onOpen
         self.onExcludeAndRegenerate = onExcludeAndRegenerate
         self.isActionDisabled = isActionDisabled
@@ -654,11 +656,6 @@ package struct ChatSourcesPopover: View {
     private var visible: ChatSourcePage? { loadedKey == key ? loaded : nil }
     private var citationIDs: [UUID] { numberedCitations.map(\.id) }
     private var supportsExclude: Bool { onExcludeAndRegenerate != nil }
-
-    private var clusterByPrimaryID: [UUID: ChatSourceCluster] {
-        guard let clusteredSources else { return [:] }
-        return Dictionary(uniqueKeysWithValues: clusteredSources.map { ($0.primaryRow.id, $0) })
-    }
 
     private var selectedExcludedSourceIDs: Set<UUID> {
         var ids = Set<UUID>()
@@ -688,8 +685,8 @@ package struct ChatSourcesPopover: View {
             }
             if supportsExclude {
                 Text(RecallLocalization.both(
-                    "勾选不相关来源后点击下方按钮，将剔除这些记录并原地重新回答；点击条目文字可查看原文。",
-                    "Select irrelevant sources to exclude them and regenerate in place, or click a row to inspect it."
+                    "点标题查看原文。勾选后重新回答时，会排除整组来源，原始记录会保留。",
+                    "Open a title to check the original. Retrying excludes selected groups without deleting records."
                 ))
                 .font(.caption)
                 .foregroundStyle(RecallPalette.secondary)
@@ -700,29 +697,26 @@ package struct ChatSourcesPopover: View {
                 .onChange(of: search) { _, _ in page = 0 }
             Divider()
             results
-            Divider()
-            pagination
+            if let visible, visible.pageCount > 1 {
+                Divider()
+                pagination(visible)
+            }
             if let onExcludeAndRegenerate {
+                let selectedIDs = selectedExcludedSourceIDs
                 HStack(spacing: 8) {
-                    if excludedClusterIDs.isEmpty {
-                        Text(RecallLocalization.both("未选择待排除来源", "No sources selected"))
-                            .font(.caption)
-                            .foregroundStyle(RecallPalette.secondary)
-                    } else {
-                        Text(RecallLocalization.both(
-                            "已选 \(excludedClusterIDs.count) 组（共 \(selectedExcludedSourceIDs.count) 条记录）",
-                            "\(excludedClusterIDs.count) selected (\(selectedExcludedSourceIDs.count) records)"
-                        ))
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(RecallPalette.warning)
+                    if !selectedIDs.isEmpty {
+                        Text(RecallLocalization.both("排除 \(selectedIDs.count) 条记录", "Exclude \(selectedIDs.count) records"))
+                            .font(.caption.weight(.medium)).foregroundStyle(RecallPalette.warning)
+                        Button(RecallLocalization.both("清空选择", "Deselect all")) { excludedClusterIDs.removeAll() }
+                            .buttonStyle(.borderless).font(.caption)
                     }
                     Spacer()
                     Button(RecallLocalization.both("排除所选并重答", "Exclude & retry")) {
-                        onExcludeAndRegenerate(selectedExcludedSourceIDs)
+                        onExcludeAndRegenerate(selectedIDs)
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
-                    .disabled(selectedExcludedSourceIDs.isEmpty || isActionDisabled)
+                    .disabled(selectedIDs.isEmpty || isActionDisabled || visible == nil)
                 }
             }
         }
@@ -734,8 +728,13 @@ package struct ChatSourcesPopover: View {
     @ViewBuilder private var results: some View {
         if let visible {
             if visible.rows.isEmpty {
-                Text(RecallLocalization.both("没有匹配的来源", "No matching sources"))
-                    .foregroundStyle(RecallPalette.secondary).frame(maxWidth: .infinity, maxHeight: .infinity)
+                VStack(spacing: 8) {
+                    Text(RecallLocalization.both("没有匹配的来源", "No matching sources"))
+                        .foregroundStyle(RecallPalette.secondary)
+                    if !search.isEmpty {
+                        Button(RecallLocalization.both("清除搜索", "Clear search")) { search = "" }
+                    }
+                }.frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 ScrollViewReader { proxy in
                     ScrollView {
@@ -750,12 +749,13 @@ package struct ChatSourcesPopover: View {
                                             if isExcluded { excludedClusterIDs.remove(row.id) }
                                             else { excludedClusterIDs.insert(row.id) }
                                         } label: {
-                                            Image(systemName: isExcluded ? "minus.circle.fill" : "circle")
+                                            Image(systemName: isExcluded ? "checkmark.square.fill" : "square")
                                                 .font(.system(size: 14, weight: .medium))
                                                 .foregroundStyle(isExcluded ? RecallPalette.warning : RecallPalette.secondary.opacity(0.7))
-                                                .padding(.top, 11)
+                                                .frame(width: 28, height: 36).contentShape(Rectangle())
                                         }
                                         .buttonStyle(.plain)
+                                        .accessibilityLabel(isExcluded ? RecallLocalization.both("保留这组来源", "Keep this group") : RecallLocalization.both("排除这组来源", "Exclude this group"))
                                         .help(isExcluded
                                               ? RecallLocalization.both("取消排除", "Keep this source")
                                               : RecallLocalization.both("标记为无关并排除", "Mark irrelevant to exclude"))
@@ -826,15 +826,13 @@ package struct ChatSourcesPopover: View {
         }.padding(.vertical, 10).padding(.horizontal, 3).frame(maxWidth: .infinity, alignment: .leading)
             .contentShape(Rectangle())
     }
-    private var pagination: some View {
+    private func pagination(_ visible: ChatSourcePage) -> some View {
         HStack(spacing: 10) {
-            if let visible {
-                Text("\(visible.firstPosition)–\(visible.lastPosition) / \(visible.total)")
-                    .font(.caption).foregroundStyle(RecallPalette.secondary)
-                Spacer()
-                Button(RecallLocalization.text("上一页")) { page = max(0, visible.page - 1) }.disabled(visible.page == 0)
-                Button(RecallLocalization.text("下一页")) { page = visible.page + 1 }.disabled(visible.page + 1 >= visible.pageCount)
-            } else { Text(" ").font(.caption); Spacer() }
+            Text("\(visible.firstPosition)–\(visible.lastPosition) / \(visible.total)")
+                .font(.caption).foregroundStyle(RecallPalette.secondary)
+            Spacer()
+            Button(RecallLocalization.text("上一页")) { page = max(0, visible.page - 1) }.disabled(visible.page == 0)
+            Button(RecallLocalization.text("下一页")) { page = visible.page + 1 }.disabled(visible.page + 1 >= visible.pageCount)
         }.font(.caption).buttonStyle(.borderless)
     }
     private func load() async {

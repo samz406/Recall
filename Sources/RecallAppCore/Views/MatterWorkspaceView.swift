@@ -38,10 +38,15 @@ struct MatterWorkspaceView: View {
     let continueChat: (String) -> Void
 
     private func matchesSearch(_ file: MatterFile) -> Bool {
-        guard !search.isEmpty else { return true }
-        let aliases = model.state.topicRegistry.resolvedTopic(for: file)?.aliases.joined(separator: " ") ?? ""
-        let haystack = file.title + " " + aliases + " " + file.events.map(\.detail).joined(separator: " ")
-        return haystack.localizedCaseInsensitiveContains(search)
+        let term = search.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !term.isEmpty else { return true }
+        if file.title.localizedCaseInsensitiveContains(term) { return true }
+        let aliases = model.state.topicRegistry.resolvedTopic(for: file)?.aliases ?? []
+        if aliases.contains(where: { $0.localizedCaseInsensitiveContains(term) }) { return true }
+        if file.events.contains(where: { $0.detail.localizedCaseInsensitiveContains(term) }) { return true }
+        // Preserve matches spanning field boundaries without joining every event for single words.
+        guard term.contains(" ") else { return false }
+        return (file.title + " " + aliases.joined(separator: " ") + " " + file.events.map(\.detail).joined(separator: " ")).localizedCaseInsensitiveContains(term)
     }
 
     private struct TopicsProjection {
@@ -72,21 +77,28 @@ struct MatterWorkspaceView: View {
             func weight(_ file: MatterFile) -> Int {
                 (file.latest.status == .blocked ? 8 : 0) + (file.latest.nextAction == nil ? 0 : 4) + min(5, file.events.count)
             }
-            return files.sorted { a,b in
-                if registry.pinned(a.id) != registry.pinned(b.id) { return registry.pinned(a.id) }
-                if order == .smart { return false }
-                if order == .opened && lastOpened(a) != lastOpened(b) { return lastOpened(a) > lastOpened(b) }
-                if order == .important && weight(a) != weight(b) { return weight(a) > weight(b) }
-                return a.latest.date > b.latest.date
+            guard files.count > 1 else { return files }
+            let sortOrder = order
+            let keyed = files.map { file in
+                (file: file, pinned: registry.pinned(file.id),
+                 opened: sortOrder == .opened ? lastOpened(file) : Date.distantPast,
+                 priority: sortOrder == .important ? weight(file) : 0)
             }
+            return keyed.sorted { a, b in
+                if a.pinned != b.pinned { return a.pinned }
+                if sortOrder == .smart { return false }
+                if a.opened != b.opened { return a.opened > b.opened }
+                if a.priority != b.priority { return a.priority > b.priority }
+                return a.file.latest.date > b.file.latest.date
+            }.map { $0.file }
         }
         let split = (active: sorted(buckets.active), dormant: sorted(buckets.shelved), done: sorted(buckets.done))
-        let allItems = split.active + split.dormant + split.done
+        let totalCount = split.active.count + split.dormant.count + split.done.count
         let filtered: [MatterFile] = switch filter {
         case .active: split.active
         case .dormant: split.dormant
         case .completed: split.done
-        case .all: allItems
+        case .all: split.active + split.dormant + split.done
         }
         let resolvedID: String?
         if let selectedTopicID, filtered.contains(where: { $0.id == selectedTopicID }) {
@@ -97,14 +109,14 @@ struct MatterWorkspaceView: View {
         return TopicsProjection(
             split: split,
             cooledIDs: buckets.cooledIDs,
-            totalCount: allItems.count,
+            totalCount: totalCount,
             filtered: filtered,
             effectiveSelectedID: resolvedID
         )
     }
 
     private var recentTopicTitles: [String] {
-        Array(TopicListPresentation.workspaceBuckets(model.matterFiles, registry: model.state.topicRegistry).active.map(\.title).prefix(4))
+        TopicListPresentation.workspaceBuckets(model.matterFiles, registry: model.state.topicRegistry).active.prefix(4).map(\.title)
     }
 
     var body: some View {
@@ -212,12 +224,12 @@ struct MatterWorkspaceView: View {
         .confirmationDialog(t("解散这个项目？", "Remove this project?"),
                             isPresented: Binding(get: { pendingProjectDelete != nil }, set: { if !$0 { pendingProjectDelete = nil } }),
                             presenting: pendingProjectDelete) { project in
-            Button(t("解散项目（保留旗下主题）", "Remove project (keep topics)"), role: .destructive) {
+            Button(t("解散项目", "Remove project"), role: .destructive) {
                 pendingProjectDelete = nil
                 Task { await model.deleteProject(project) }
             }
-        } message: { _ in
-            Text(t("旗下的主题会回到未归入项目列表，任何记录都不会删除。", "Topics inside will return to Unassigned. No records are deleted."))
+        } message: { project in
+            Text(t("「\(project.title)」下的主题会回到未归入项目列表，原始记录会保留。", "Topics in “\(project.title)” will return to Unassigned. Records will remain."))
         }
         .confirmationDialog(t("删除这个主题？", "Delete this topic?"),
                             isPresented: Binding(get: { pendingDelete != nil }, set: { if !$0 { pendingDelete = nil } }),
@@ -227,8 +239,8 @@ struct MatterWorkspaceView: View {
                 pendingDelete = nil
                 Task { await model.deleteTopic(file) }
             }
-        } message: { _ in
-            Text(t("只移除主题、小结与完成标记，原始记录和截图不会删除。", "Only the topic, its summary and completion mark are removed. Records and screenshots are kept."))
+        } message: { file in
+            Text(t("将移除「\(file.title)」及其小结和完成标记。原始记录和截图会保留。", "Removes “\(file.title)”, its summary and completion mark. Original records and screenshots stay."))
         }
         .sheet(item: $previewCluster) { suggestion in
             TopicProjectPreview(suggestion: suggestion).environmentObject(model)
@@ -333,7 +345,7 @@ struct MatterWorkspaceView: View {
     private func topicsMasterPane(splitMode: Bool, projection: TopicsProjection) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             VStack(alignment: .leading, spacing: 10) {
-                topicSearchField(placeholder: t("筛选主题…", "Filter topics…"))
+                topicSearchField(placeholder: t("搜索主题、别名或进展", "Search topics, aliases or updates"))
                 filterChipsRow(split: projection.split, totalCount: projection.totalCount)
                 if !model.matterFiles.isEmpty { topicListControls }
             }
@@ -486,7 +498,7 @@ struct MatterWorkspaceView: View {
                 HStack(spacing: 10) {
                     filterChipsRow(split: split, totalCount: projection.totalCount)
                     Spacer(minLength: 8)
-                    topicSearchField(placeholder: t("筛选主题…", "Filter topics…"))
+                    topicSearchField(placeholder: t("搜索主题、别名或进展", "Search topics, aliases or updates"))
                         .frame(maxWidth: 250)
                 }
                 .padding(.bottom, 8)
@@ -504,7 +516,7 @@ struct MatterWorkspaceView: View {
                            model.matterFiles.isEmpty ? "Start with a topic" : (filter == .active && search.isEmpty ? "No recently active topics" : "No matching topics")))
                         .font(.headline)
                     Text(t(model.matterFiles.isEmpty
-                           ? "找回一件事的经过，让 Recall 更了解你。保存的相关记录会串联在这里，点开即可十秒看清现状与下一步。"
+                           ? "同一件事的记录会按主题放在一起。先记下一条进展，方便下次接着做。"
                            : (filter == .active && search.isEmpty && !split.dormant.isEmpty
                               ? "超过 7 天未更新的主题已自动归入「已暂停」，随时可以切过去继续跟进。"
                               : "可以切换筛选状态或清空搜索词查看其他主题。"),
@@ -526,10 +538,8 @@ struct MatterWorkspaceView: View {
                         .font(.callout.weight(.medium))
                         .foregroundStyle(RecallPalette.accent)
                     } else if projection.totalCount > 0 {
-                        Button(t("查看全部（\(projection.totalCount)）", "Show all (\(projection.totalCount))")) {
-                            search = ""
+                        Button(t("在所有分组中查看（\(projection.totalCount)）", "All groups (\(projection.totalCount))")) {
                             filter = .all
-                            scope = .any
                         }
                         .buttonStyle(.plain)
                         .font(.callout.weight(.medium))
@@ -559,7 +569,8 @@ struct MatterWorkspaceView: View {
             }
 
             if filteredFiles.count > limit {
-                Button(RecallLocalization.text("再显示 20 条")) { limit += 20 }
+                let more = min(20, filteredFiles.count - limit)
+                Button(t("再显示 \(more) 条", "Show \(more) more")) { limit += more }
                     .buttonStyle(.plain)
                     .font(.system(size: 12.5, weight: .medium))
                     .foregroundStyle(RecallPalette.accent)
@@ -1107,8 +1118,8 @@ struct TopicDetailView: View {
                     onDismiss()
                 }
             }
-        } message: { _ in
-            Text(t("只移除主题、小结与完成标记，原始记录和截图不会删除。", "Only the topic, its summary and completion mark are removed. Records and screenshots are kept."))
+        } message: { file in
+            Text(t("将移除「\(file.title)」及其小结和完成标记。原始记录和截图会保留。", "Removes “\(file.title)”, its summary and completion mark. Original records and screenshots stay."))
         }
     }
 }
@@ -2423,6 +2434,7 @@ struct MatterCorrectionHistorySheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var visibleCount = 20
     @State private var source: CaptureRecord?
+    @State private var pendingRemoval: MatterCorrection?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -2457,7 +2469,7 @@ struct MatterCorrectionHistorySheet: View {
                             if correction.kind == .eventDate, let date = correction.eventAt {
                                 Text("发生时间改为 \(date.formatted())")
                             }
-                            let sources = model.state.captures.filter { correction.evidenceIDs.contains($0.id) }
+                            let sources = model.linkedRecords(Set(correction.evidenceIDs))
                             HStack {
                                 RecallActionMenu("查看来源（\(sources.count)）") {
                                     ForEach(sources) { capture in
@@ -2465,20 +2477,27 @@ struct MatterCorrectionHistorySheet: View {
                                     }
                                 }.disabled(sources.isEmpty)
                                 Spacer()
-                                Button(RecallLocalization.text("删除这条更正"), role: .destructive) { model.removeMatterCorrection(correction.id) }
+                                Button(t("删除更正…", "Remove correction…"), role: .destructive) { pendingRemoval = correction }
                             }
-                            Text(RecallLocalization.text("删除更正后，会重新使用原始记录；已完成的提醒不会自动恢复。"))
-                                .font(.caption).foregroundStyle(RecallPalette.secondary)
                         }.padding(20).frame(maxWidth: .infinity, alignment: .leading)
                             .background(RecallPalette.surface, in: RoundedRectangle(cornerRadius: 16))
                     }
                     if model.state.matterCorrections.count > visibleCount {
-                        Button(RecallLocalization.text("再显示 20 条")) { visibleCount += 20 }
+                        let more = min(20, model.state.matterCorrections.count - visibleCount)
+                        Button(t("再显示 \(more) 条", "Show \(more) more")) { visibleCount += more }
                     }
                 }.padding(24)
             }.clipped()
         }.frame(minWidth: 640, idealWidth: 760, minHeight: 480, idealHeight: 640)
             .sheet(item: $source) { CaptureDetailSheet(capture: $0).environmentObject(model) }
+            .confirmationDialog(t("删除这条更正？", "Remove this correction?"), isPresented: Binding(
+                get: { pendingRemoval != nil }, set: { if !$0 { pendingRemoval = nil } }
+            ), titleVisibility: .visible, presenting: pendingRemoval) { correction in
+                Button(t("删除更正", "Remove correction"), role: .destructive) { model.removeMatterCorrection(correction.id) }
+                Button(RecallLocalization.text("取消"), role: .cancel) {}
+            } message: { _ in
+                Text(t("将重新使用原始记录。已完成的提醒不会自动恢复。", "Recall will use the original records again. Completed reminders stay completed."))
+            }
     }
 }
 

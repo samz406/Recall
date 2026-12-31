@@ -123,12 +123,22 @@ public struct ReminderHistoryIndex: Sendable {
     public init(reminders: [ReminderCandidate], captures: [CaptureRecord]) {
         let history = reminders.filter { $0.status.isHistory }
         self.reminders = history
-        let wanted = Set(history.flatMap(\.sourceCaptureIDs))
-        let captures = Dictionary(captures.lazy.filter { wanted.contains($0.id) }.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let wanted = Set(history.lazy.filter { $0.origin != .manual }.flatMap(\.sourceCaptureIDs))
+        let captures: [UUID: CaptureRecord] = wanted.isEmpty ? [:] : Dictionary(
+            captures.lazy.filter { wanted.contains($0.id) }.map { ($0.id, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
         let resolved = Dictionary(history.map { ($0.id, Self.sources(for: $0, captures: captures)) }, uniquingKeysWith: { first, _ in first })
         sourcesByID = resolved
-        let all = history.sorted { $0.updatedAt > $1.updatedAt }.flatMap { resolved[$0.id] ?? [] }
-        sourceChoices = Dictionary(all.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first }).values
+        // Keep the newest display name for each source without sorting the entire history.
+        var newest: [String: (date: Date, source: ReminderSourceChoice)] = [:]
+        for reminder in history {
+            for source in resolved[reminder.id] ?? [] {
+                if let previous = newest[source.id], previous.date >= reminder.updatedAt { continue }
+                newest[source.id] = (reminder.updatedAt, source)
+            }
+        }
+        sourceChoices = newest.values.map { $0.source }
             .sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
     }
     private static func sources(for reminder: ReminderCandidate, captures: [UUID: CaptureRecord]) -> [ReminderSourceChoice] {
@@ -142,16 +152,20 @@ public struct ReminderHistoryIndex: Sendable {
     }
     public func matching(search: String = "", sourceID: String? = nil) -> [ReminderCandidate] {
         let terms = search.split(whereSeparator: \.isWhitespace).map(String.init)
+        if terms.isEmpty && sourceID == nil { return reminders }
         return reminders.filter { reminder in
             let sources = sources(for: reminder)
             guard sourceID == nil || sources.contains(where: { $0.id == sourceID }) else { return false }
+            if terms.isEmpty { return true }
             let haystack = reminder.title + " " + reminder.detail + " " + sources.map(\.title).joined(separator: " ")
             return terms.allSatisfy { haystack.localizedStandardContains($0) }
         }
     }
     public func rows(filter: ReminderHistoryFilter = .all, search: String = "", sourceID: String? = nil, calendar: Calendar = .current) -> [ReminderHistoryRow] {
         var rows: [String: ReminderHistoryRow] = [:]
-        for reminder in matching(search: search, sourceID: sourceID).filter({ filter.includes($0.status) }).sorted(by: {
+        let matches = matching(search: search, sourceID: sourceID)
+        let included = filter == .all ? matches : matches.filter { filter.includes($0.status) }
+        for reminder in included.sorted(by: {
             let left = ReminderHistoryRow.date(of: $0), right = ReminderHistoryRow.date(of: $1)
             return left == right ? $0.id.uuidString < $1.id.uuidString : left > right
         }) {

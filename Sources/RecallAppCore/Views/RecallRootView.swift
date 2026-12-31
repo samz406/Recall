@@ -1447,16 +1447,14 @@ private struct ChatView: View {
     }
 
     private var visibleMessages: [ConversationMessage] {
-        model.state.messages.filter {
+        let messages = model.state.messages
+        let lastID = messages.last?.id
+        return messages.filter {
             $0.role != .system
-                || $0.id == model.state.messages.last?.id
+                || $0.id == lastID
                 || $0.content.hasPrefix("已将前")
                 || $0.content.hasPrefix("Compacted ")
         }
-    }
-
-    private var latestAssistantID: UUID? {
-        visibleMessages.last(where: { $0.role == .assistant })?.id
     }
 
     private var activeSessionTitle: String {
@@ -1487,22 +1485,6 @@ private struct ChatView: View {
             }
         }
         return RecallLocalization.text("问一问")
-    }
-
-    /// Count of recent (last 24h) screenOCR captures not yet covered by a DailySummary or CaptureUnderstanding,
-    /// so users know transparently whether freshly captured screen moments are included in the current answer.
-    private var unorganizedRecentScreenCount: Int {
-        let cutoff = Date.now.addingTimeInterval(-86_400)
-        let coveredIDs = Set(model.state.dailySummaries.flatMap(\.sourceCaptureIDs))
-        let excludedBundles = model.state.privacy.excludedBundleIdentifiers
-        return model.state.captures.reduce(into: 0) { count, record in
-            guard record.createdAt >= cutoff,
-                  record.textOrigin == .screenOCR,
-                  record.understanding == nil,
-                  !coveredIDs.contains(record.id),
-                  !excludedBundles.contains(record.sourceBundleIdentifier ?? "") else { return }
-            count += 1
-        }
     }
 
     private var latestSystemReceipt: String? {
@@ -1579,18 +1561,19 @@ private struct ChatView: View {
             ])
             candidates = items
         }
-        let unasked = candidates.filter { !askedQuestionsSet.contains($0.prompt) }
+        let asked = askedQuestionsSet
+        let unasked = candidates.filter { !asked.contains($0.prompt) }
         return Array((unasked.isEmpty ? candidates : unasked).prefix(4))
     }
 
-    private var contextualFollowUpItems: [QuickPromptItem] {
-        guard !model.isThinking,
-              let last = visibleMessages.last,
+    private func contextualFollowUpItems(in displayed: [ConversationMessage]) -> [QuickPromptItem] {
+        guard !model.isThinking, question.isEmpty,
+              let last = displayed.last,
               last.role == .assistant,
               !last.citations.isEmpty else {
             return []
         }
-        let lastQuestion = visibleMessages.dropLast().last(where: { $0.role == .user })?.content ?? ""
+        let lastQuestion = displayed.dropLast().last(where: { $0.role == .user })?.content ?? ""
         return ChatFollowUpGenerator.suggestions(
             lastQuestion: lastQuestion,
             lastAnswer: last,
@@ -1803,7 +1786,7 @@ private struct ChatView: View {
             )
             .zIndex(2)
 
-            if !ChatCommand.isCommandInput(question) {
+            Group {
                 ChatReadingColumn {
                     HStack(spacing: 8) {
                         ForEach(emptyStatePromptItems) { item in
@@ -1816,6 +1799,9 @@ private struct ChatView: View {
                 }
                 .padding(.top, 12)
             }
+            .opacity(question.isEmpty ? 1 : 0)
+            .allowsHitTesting(question.isEmpty)
+            .accessibilityHidden(!question.isEmpty)
 
             Spacer(minLength: 36)
         }
@@ -1823,7 +1809,7 @@ private struct ChatView: View {
     }
 
     private var latestAssistantCoversTodayMissingReview: Bool {
-        guard let lastAssistant = visibleMessages.last(where: { $0.role == .assistant }) else { return false }
+        guard let lastAssistant = model.state.messages.last(where: { $0.role == .assistant }) else { return false }
         let today = Calendar.current.startOfDay(for: .now)
         let liveMissing = ChatMissingReviewPresentation.liveMissingDays(from: lastAssistant.missingReviewDays, in: model.state)
         return liveMissing.contains(today)
@@ -1831,7 +1817,7 @@ private struct ChatView: View {
 
     @ViewBuilder
     private var unorganizedStatusBanner: some View {
-        let pendingCount = unorganizedRecentScreenCount
+        let pendingCount = model.pendingScreenCount()
         if pendingCount > 0 {
             let coveredByInlineAction = latestAssistantCoversTodayMissingReview
             ChatReadingColumn {
@@ -1846,24 +1832,24 @@ private struct ChatView: View {
                     Text(
                         (model.isOrganizingMemory || model.isGeneratingDailySummary)
                             ? RecallLocalization.both(
-                                "后台正在整理 \(pendingCount) 条近期屏幕记录，完成后重答即可纳入最新内容",
-                                "Organizing \(pendingCount) recent screen capture\(pendingCount == 1 ? "" : "s") in the background; retry once ready to include them"
+                                "正在整理 \(pendingCount) 条近期屏幕记录，完成后可重新提问。",
+                                "Organizing \(pendingCount) recent screen records. Ask again when ready."
                             )
                             : coveredByInlineAction
                                 ? RecallLocalization.both(
-                                    "近 24 小时另有 \(pendingCount) 条屏幕记录尚未整理，点击上方补生成回顾即可一并纳入",
-                                    "\(pendingCount) recent screen capture\(pendingCount == 1 ? "" : "s") not yet organized; use the review action above to include them"
+                                    "近 24 小时有 \(pendingCount) 条屏幕记录待整理。可在上方补生成回顾。",
+                                    "\(pendingCount) screen records from the last 24 hours are pending. Use the review action above."
                                 )
                                 : RecallLocalization.both(
-                                    "有 \(pendingCount) 条近 24 小时屏幕记录尚未整理，暂未纳入当前回答",
-                                    "\(pendingCount) recent screen capture\(pendingCount == 1 ? "" : "s") not yet organized and excluded from this answer"
+                                    "近 24 小时有 \(pendingCount) 条屏幕记录尚未整理。",
+                                    "\(pendingCount) screen records from the last 24 hours are pending."
                                 )
                     )
                     .font(.caption)
                     .foregroundStyle(RecallPalette.secondary)
-                    .lineLimit(1)
+                    .fixedSize(horizontal: false, vertical: true)
                     Spacer(minLength: 4)
-                    if !coveredByInlineAction && model.state.allowsModelTextProcessing && !model.isGeneratingDailySummary {
+                    if !coveredByInlineAction && model.state.allowsModelTextProcessing && !model.isGeneratingDailySummary && !model.isOrganizingMemory {
                         Button(RecallLocalization.both("立即整理今天", "Organize today")) {
                             model.backfillDailyReviews([Calendar.current.startOfDay(for: .now)])
                         }
@@ -1888,7 +1874,7 @@ private struct ChatView: View {
                     ChatReadingColumn {
                         VStack(spacing: 16) {
                             let displayed = visibleMessages
-                            let lastAssistant = latestAssistantID
+                            let lastAssistant = displayed.last(where: { $0.role == .assistant })?.id
                             ForEach(Array(displayed.enumerated()), id: \.element.id) { index, message in
                                 let startsFreshTopic = index > 0
                                     && message.role == .user
@@ -1917,7 +1903,7 @@ private struct ChatView: View {
                                 )
                                 .id(message.id)
                             }
-                            let followUps = contextualFollowUpItems
+                            let followUps = contextualFollowUpItems(in: displayed)
                             if !followUps.isEmpty {
                                 HStack(spacing: 8) {
                                     ForEach(followUps) { item in
@@ -2043,7 +2029,7 @@ private struct ChatView: View {
 
     private func sendPrompt(_ prompt: String) {
         let text = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty, !model.isThinking else { return }
+        guard question.isEmpty, !text.isEmpty, !model.isThinking else { return }
         question = ""
         scrollRequest += 1
         model.ask(text)
@@ -3337,18 +3323,6 @@ private struct ChatComposer: View {
         return "line.3.horizontal.decrease"
     }
 
-    private var availableAppNames: [String] {
-        var counts: [String: Int] = [:]
-        for capture in model.state.captures {
-            guard let raw = capture.sourceAppName?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { continue }
-            counts[raw, default: 0] += 1
-        }
-        return counts
-            .sorted { lhs, rhs in lhs.value == rhs.value ? lhs.key < rhs.key : lhs.value > rhs.value }
-            .prefix(15)
-            .map(\.key)
-    }
-
     private var commandSuggestions: [ChatCommand] {
         guard isFocused, dismissedCommandQuery != question else { return [] }
         return ChatCommand.suggestions(for: question)
@@ -3440,7 +3414,7 @@ private struct ChatComposer: View {
     private var composerScopeControl: some View {
         let currentCategory = model.chatScope.category
         let currentApp = model.chatScope.appName
-        let apps = availableAppNames
+        let apps = model.chatScopeApps
         return HStack(spacing: 3) {
             Menu {
                 Button {
@@ -3480,7 +3454,7 @@ private struct ChatComposer: View {
                         Text(RecallLocalization.text("最近三十天"))
                     }
                 }
-                if !apps.isEmpty {
+                if !apps.isEmpty || currentApp != nil {
                     Divider()
                     Menu(RecallLocalization.both("指定应用", "By app")) {
                         Button {
@@ -3559,7 +3533,8 @@ private struct ChatComposer: View {
                 }
                 .buttonStyle(.plain)
                 .disabled(isSending)
-                .help(RecallLocalization.both("清除时间/应用/主题范围", "Clear time/app/topic scope"))
+                .accessibilityLabel(RecallLocalization.both("清除时间、应用和主题限制", "Clear date, app and topic filters"))
+                .help(RecallLocalization.both("清除时间、应用和主题限制，保留记忆类型", "Clear date, app and topic filters, keeping the memory type"))
             }
         }
         .padding(.horizontal, 9)

@@ -597,7 +597,8 @@ private struct DailySummaryManagementSheet: View {
     }
 
     var body: some View {
-        let availableIDs = Set(model.state.captures.map(\.id))
+        let records = model.liveCapturesByID
+        let sections = Dictionary(grouping: currentSummary.items, by: \.section)
         VStack(spacing: 0) {
             HStack(alignment: .top, spacing: 14) {
                 Image(systemName: "slider.horizontal.3")
@@ -622,13 +623,13 @@ private struct DailySummaryManagementSheet: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 20) {
                     ForEach(DailySummarySection.displaySections) { section in
-                        let sectionItems = currentSummary.items.filter { $0.section == section }
+                        let sectionItems = sections[section] ?? []
                         if !sectionItems.isEmpty {
                             VStack(alignment: .leading, spacing: 10) {
                                 Label(section.title, systemImage: section.systemImage)
                                     .font(.headline)
                                 ForEach(sectionItems) { item in
-                                    let sourceIDs = availableIDs.intersection(item.evidenceIDs)
+                                    let sourceIDs = Set(item.evidenceIDs.filter { records[$0] != nil })
                                     HStack(alignment: .top, spacing: 12) {
                                         VStack(alignment: .leading, spacing: 4) {
                                             Text(item.title).font(.system(size: 15, weight: .semibold))
@@ -656,7 +657,7 @@ private struct DailySummaryManagementSheet: View {
                                             if !sourceIDs.isEmpty {
                                                 Divider()
                                                 Button(RecallLocalization.both("连同 \(sourceIDs.count) 条关联记录一起删除…", "Also delete \(sourceIDs.count) linked record(s)…"), role: .destructive) {
-                                                    let records = model.state.captures.filter { sourceIDs.contains($0.id) }
+                                                    let records = model.linkedRecords(sourceIDs)
                                                     guard !records.isEmpty else { return }
                                                     pendingDeletion = CaptureDeletionRequest(captures: records, impact: model.deletionImpact(for: records))
                                                 }
@@ -692,12 +693,12 @@ private struct DailySummaryManagementSheet: View {
                 .padding(24)
             }
         }
-        .frame(width: 760, height: 720)
+        .frame(minWidth: 620, idealWidth: 760, minHeight: 440, idealHeight: 650)
         .sheet(item: $sourceItem) { item in
             DailyEvidenceSheet(
                 title: item.title,
                 quotes: item.knowledge?.quotes ?? [],
-                captures: model.state.captures.filter { item.evidenceIDs.contains($0.id) }
+                captures: model.linkedRecords(Set(item.evidenceIDs))
             ) { capture in
                 sourceItem = nil
                 dismiss()

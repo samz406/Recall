@@ -85,6 +85,7 @@ package final class RecallAppModel: ObservableObject {
 
     @Published package var state = RecallState() {
         didSet {
+            cachedOfflineDay = nil
             let capturesChanged = oldValue.captures != state.captures
             timelineWorkspace.update(captures: state.captures)
             chatSources.update(state)
@@ -93,7 +94,16 @@ package final class RecallAppModel: ObservableObject {
                 todayInputsRevision &+= 1
                 cachedDossier = nil
             }
+            if capturesChanged || oldValue.dailySummaries != state.dailySummaries ||
+                oldValue.privacy.excludedBundleIdentifiers != state.privacy.excludedBundleIdentifiers {
+                cachedPendingScreens = nil
+            }
+            let remindersChanged = oldValue.reminders != state.reminders
+            if capturesChanged || remindersChanged {
+                cachedReminderLists = nil
+            }
             if capturesChanged {
+                cachedChatApps = nil
                 cachedCapturesByID = nil
                 if let source = sourceToOpen, !state.captures.contains(where: { $0.id == source.id }) {
                     sourceToOpen = nil
@@ -115,7 +125,7 @@ package final class RecallAppModel: ObservableObject {
                     activeCognitionEcho = nil
                 }
             }
-            if oldValue.reminders != state.reminders {
+            if remindersChanged {
                 reminderCoordinator.proposedReminderCount = state.reminders.reduce(into: 0) { count, item in
                     if item.status == .proposed { count += 1 }
                 }
@@ -135,6 +145,48 @@ package final class RecallAppModel: ObservableObject {
     private var cachedTopicReviewsByID: [String: TopicModelReview]?
     private var cachedMatterLookup: [String: MatterFile]?
     private var cachedCapturesByID: [UUID: CaptureRecord]?
+    private var cachedChatApps: [String]?
+    private var cachedPendingScreens: (asOf: Date, validThrough: Date, count: Int)?
+    private var cachedReminderLists: ReminderPageLists?
+
+    // The tab badge and the history page must share the same grouping and source snapshot.
+    var reminderPageLists: ReminderPageLists {
+        if let cachedReminderLists, cachedReminderLists.calendar == Calendar.current { return cachedReminderLists }
+        let lists = ReminderPageLists(state.reminders, captures: state.captures)
+        cachedReminderLists = lists
+        return lists
+    }
+
+    var chatScopeApps: [String] {
+        if let cachedChatApps { return cachedChatApps }
+        var counts: [String: Int] = [:]
+        for record in state.captures {
+            guard let name = record.sourceAppName?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty else { continue }
+            counts[name, default: 0] += 1
+        }
+        let apps = counts.sorted { $0.value == $1.value ? $0.key < $1.key : $0.value > $1.value }
+            .prefix(15).map(\.key)
+        cachedChatApps = apps
+        return apps
+    }
+
+    func pendingScreenCount(now: Date = .now) -> Int {
+        if let cached = cachedPendingScreens, now >= cached.asOf, now <= cached.validThrough { return cached.count }
+        let cutoff = now.addingTimeInterval(-86_400)
+        let excluded = state.privacy.excludedBundleIdentifiers
+        var pending: [UUID: Date] = [:]
+        for record in state.captures where record.createdAt >= cutoff && record.textOrigin == .screenOCR
+            && record.understanding == nil && !excluded.contains(record.sourceBundleIdentifier ?? "") {
+            pending[record.id] = record.createdAt
+        }
+        for summary in state.dailySummaries {
+            if pending.isEmpty { break }
+            for id in summary.sourceCaptureIDs { pending.removeValue(forKey: id) }
+        }
+        let expiry = pending.values.min()?.addingTimeInterval(86_400) ?? .distantFuture
+        cachedPendingScreens = (now, expiry, pending.count)
+        return pending.count
+    }
     private var lastActiveRefreshAt: Date?
     private var lastRefreshedArchiveRevision: UInt64?
 
@@ -951,16 +1003,41 @@ package final class RecallAppModel: ObservableObject {
         return summary
     }
 
+    private var cachedOfflineDay: (calendar: Calendar, locale: String, result: LocalBriefing.OfflineDay)?
+
+    func offlineDaySnapshot(_ day: Date) -> LocalBriefing.OfflineDay {
+        let calendar = Calendar.current
+        let locale = RecallLocalization.locale.identifier
+        if let cached = cachedOfflineDay, cached.calendar == calendar, cached.locale == locale,
+           calendar.isDate(day, inSameDayAs: cached.result.day) {
+            return cached.result
+        }
+        let result = LocalBriefing.offlineDay(day, in: state, calendar: calendar)
+        cachedOfflineDay = (calendar, locale, result)
+        return result
+    }
+
+    // Deletion and evidence sheets need the live archive even while the workspace refreshes.
+    var liveCapturesByID: [UUID: CaptureRecord] {
+        if let cachedCapturesByID { return cachedCapturesByID }
+        let built = Dictionary(state.captures.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        cachedCapturesByID = built
+        return built
+    }
+
+    func linkedRecords(_ ids: Set<UUID>) -> [CaptureRecord] {
+        guard !ids.isEmpty else { return [] }
+        let lookup = liveCapturesByID
+        return ids.compactMap { lookup[$0] }.sorted {
+            $0.createdAt == $1.createdAt ? $0.id.uuidString < $1.id.uuidString : $0.createdAt > $1.createdAt
+        }
+    }
+
     func captureRecord(id: UUID) -> CaptureRecord? {
         if let hit = memoryWorkspace?.sources[id] {
             return hit
         }
-        if let lookup = cachedCapturesByID {
-            return lookup[id]
-        }
-        let built = Dictionary(state.captures.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-        cachedCapturesByID = built
-        return built[id]
+        return liveCapturesByID[id]
     }
 
     func matterFileLookupTable() -> [String: MatterFile] {

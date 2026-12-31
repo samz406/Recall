@@ -488,14 +488,9 @@ private struct TodayOverview: View {
         let due = fullBrief.actionItems.filter { $0.kind == .dueReminder && $0.id != fullBrief.actionItems.first?.id }
         let calendar = Calendar.current
         let todayStart = calendar.startOfDay(for: now)
-        let recentChecks = fullBrief.checks.filter { item in
-            let age = calendar.dateComponents([.day], from: calendar.startOfDay(for: item.date), to: todayStart).day ?? 0
-            return age <= 14
-        }
-        let staleChecks = fullBrief.checks.filter { item in
-            let age = calendar.dateComponents([.day], from: calendar.startOfDay(for: item.date), to: todayStart).day ?? 0
-            return age > 14
-        }
+        let cutoff = calendar.date(byAdding: .day, value: -14, to: todayStart) ?? .distantPast
+        let recentChecks = fullBrief.checks.filter { $0.date >= cutoff }
+        let staleChecks = fullBrief.checks.filter { $0.date < cutoff }
         // Only promote Checks into a primary card when there are actionable checks within 14 days;
         // older >2-week records sit quietly in a compact one-line strip at the bottom.
         let activeSlots: [ContextSlot] = {
@@ -904,17 +899,18 @@ private struct TodayOverview: View {
     private func recentRawCapturesForToday() -> [CaptureRecord] {
         let cutoff = Calendar.current.date(byAdding: .hour, value: -48, to: .now) ?? .distantPast
         let excluded = model.state.privacy.excludedBundleIdentifiers
-        return model.state.captures
-            .filter {
-                $0.createdAt >= cutoff
-                    && $0.eventTemplate != .dailyReview
-                    && $0.memoryDirective == nil
-                    && $0.isMemoryEvidenceArchive != true
-                    && !excluded.contains($0.sourceBundleIdentifier ?? "")
-            }
-            .sorted { $0.createdAt > $1.createdAt }
-            .prefix(5)
-            .map { $0 }
+        var recent: [CaptureRecord] = []
+        recent.reserveCapacity(6)
+        for record in model.state.captures {
+            guard record.createdAt >= cutoff, record.eventTemplate != .dailyReview,
+                  record.memoryDirective == nil, record.isMemoryEvidenceArchive != true,
+                  !excluded.contains(record.sourceBundleIdentifier ?? "") else { continue }
+            if recent.count == 5, let oldest = recent.last, record.createdAt <= oldest.createdAt { continue }
+            let position = recent.firstIndex { $0.createdAt < record.createdAt } ?? recent.count
+            recent.insert(record, at: position)
+            if recent.count > 5 { recent.removeLast() }
+        }
+        return recent
     }
 
     private func fridayWeeklyWrapUpPrompt(now: Date = .now) -> (count: Int, weekKey: String)? {
@@ -932,7 +928,7 @@ private struct TodayOverview: View {
             report.isReadable && report.period.end >= weekInterval.start && report.createdAt >= weekInterval.start
         }
         guard !alreadyReviewedThisWeek else { return nil }
-        let weekCount = model.state.captures.filter {
+        let weekCount = model.state.captures.lazy.filter {
             $0.createdAt >= weekInterval.start && $0.createdAt <= now && $0.eventTemplate != .dailyReview && $0.memoryDirective == nil
         }.count
         guard weekCount >= 3 else { return nil }
@@ -945,16 +941,16 @@ private struct TodayOverview: View {
                 .font(.title3)
                 .foregroundStyle(RecallPalette.accent)
             VStack(alignment: .leading, spacing: 3) {
-                Text(t("本周已积累 \(count) 条工作记录，30 秒生成工作周报", "\(count) records saved this week — draft your weekly wrap-up in 30s"))
+                Text(t("本周已保存 \(count) 条工作记录", "\(count) work records saved this week"))
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(RecallPalette.text)
-                Text(t("每条进展附带原始截图与文字出处，不瞎编、可直接复制 Markdown。", "Every bullet cites saved local records and exports cleanly to Markdown."))
+                Text(t("选择时间范围和模板，整理一份可查看来源的周报。", "Choose dates and a template for a weekly review with sources."))
                     .font(.caption)
                     .foregroundStyle(RecallPalette.secondary)
             }
             Spacer(minLength: 8)
             if model.state.isModelReady {
-                Button(t("去生成周报", "Create weekly review")) {
+                Button(t("新建周报…", "New weekly review…")) {
                     model.weeklyReportToOpen = nil
                     model.openWeeklyComposerRequested = true
                     switchToReviewsTab()
@@ -977,6 +973,7 @@ private struct TodayOverview: View {
             }
             .buttonStyle(.plain)
             .help(t("本周先不提示", "Dismiss for this week"))
+            .accessibilityLabel(t("本周不再提示生成周报", "Hide the weekly review prompt for this week"))
         }
         .padding(14)
         .background(RecallPalette.accent.opacity(0.07), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
@@ -995,7 +992,7 @@ private struct TodayOverview: View {
                         .font(.subheadline.weight(.semibold))
                 }
                 if !hasWaiting {
-                    Text(t("在工作应用中按快捷键截一屏，或点「记下进展」留一句下次从哪开始，隔天打开就能十秒接上。", "Press the shortcut in any app or log progress before switching context so you can resume in ten seconds."))
+                    Text(t("点「记下进展」写下做到哪一步，下次打开时接着做。", "Use Log progress to leave a starting point for next time."))
                         .font(.callout)
                         .foregroundStyle(RecallPalette.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -1003,13 +1000,13 @@ private struct TodayOverview: View {
             } else {
                 VStack(alignment: .leading, spacing: 8) {
                     HStack(alignment: .firstTextBaseline) {
-                        Text(t("刚刚留下的记录", "Recently captured"))
+                        Text(t("近 48 小时的记录", "Records from the last 48 hours"))
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(RecallPalette.text)
                         RecallStatusBadge(title: "\(recent.count)")
                         Spacer()
                         if !model.state.isModelReady {
-                            Button(t("连接模型自动整理 →", "Connect model to organize →")) {
+                            Button(t("连接模型…", "Connect model…")) {
                                 model.showsModelConnectionSheet = true
                             }
                             .buttonStyle(.plain)
@@ -1017,7 +1014,7 @@ private struct TodayOverview: View {
                             .foregroundStyle(RecallPalette.accent)
                         }
                     }
-                    Text(t("你最近保存的片段都在这里。补一句备注或设为提醒，下次打开直接排在第一位。", "Your latest saved moments are right here. Add a quick note or reminder to pin your next step."))
+                    Text(t("最多显示最近 5 条。点标题查看原文，在更多操作中设置提醒。", "Up to five recent records. Open a title for details or use More to set a reminder."))
                         .font(.caption)
                         .foregroundStyle(RecallPalette.secondary)
 
@@ -1078,17 +1075,17 @@ private struct TodayOverview: View {
                 .buttonStyle(.plain)
 
                 HStack(spacing: 6) {
-                    Button(record.userNote == nil ? t("补备注", "Note") : t("改备注", "Edit note")) {
-                        inlineNoteDraft = record.userNote ?? ""
-                        inlineNoteCaptureID = isEditingNote ? nil : record.id
-                        if !isEditingNote {
-                            DispatchQueue.main.async {
-                                focusedInlineField = .recentCapture(record.id)
-                            }
+                    if !isEditingNote {
+                        Button(record.userNote == nil ? t("添加备注", "Add note") : t("编辑备注", "Edit note")) {
+                            inlineNoteDraft = record.userNote ?? ""
+                            inlineNoteCaptureID = record.id
+                            DispatchQueue.main.async { focusedInlineField = .recentCapture(record.id) }
                         }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(inlineNoteCaptureID != nil)
+                        .help(inlineNoteCaptureID == nil ? t("编辑这条记录的备注", "Edit this note") : t("请先保存或取消正在编辑的备注", "Save or cancel the current note first"))
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
 
                     RecallOverflowMenu(
                         accessibilityLabel: t("更多记录操作", "More record actions"),
@@ -1110,7 +1107,7 @@ private struct TodayOverview: View {
             }
             if isEditingNote {
                 HStack(spacing: 6) {
-                    TextField(t("一句话说明为什么存这条 / 下一步做什么…", "One line on why this matters or your next step…"), text: $inlineNoteDraft)
+                    TextField(t("下一步打算做什么？", "What do you want to do next?"), text: $inlineNoteDraft)
                         .textFieldStyle(.roundedBorder)
                         .focused($focusedInlineField, equals: .recentCapture(record.id))
                         .onSubmit {
@@ -1136,6 +1133,9 @@ private struct TodayOverview: View {
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 7)
+        .onDisappear {
+            if inlineNoteCaptureID == record.id { inlineNoteCaptureID = nil }
+        }
         .background(RecallPalette.background.opacity(0.65), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(RecallPalette.border.opacity(0.7), lineWidth: 1))
     }
@@ -2739,20 +2739,18 @@ struct OfflineDayCard: View {
         let calendar = Calendar.current
         let today = calendar.startOfDay(for: .now)
         let yesterday = calendar.date(byAdding: .day, value: -1, to: today) ?? today
-        if model.state.captures.contains(where: { calendar.isDate($0.createdAt, inSameDayAs: today) && $0.eventTemplate != .dailyReview }) {
-            return today
+        var latest: Date?
+        var hasYesterday = false
+        for record in model.state.captures where record.eventTemplate != .dailyReview {
+            if record.createdAt >= today && calendar.isDate(record.createdAt, inSameDayAs: today) { return today }
+            if record.createdAt >= yesterday && record.createdAt < today { hasYesterday = true }
+            latest = max(latest ?? record.createdAt, record.createdAt)
         }
-        if model.state.captures.contains(where: { calendar.isDate($0.createdAt, inSameDayAs: yesterday) && $0.eventTemplate != .dailyReview }) {
-            return yesterday
-        }
-        if let latest = model.state.captures.filter({ $0.eventTemplate != .dailyReview }).map(\.createdAt).max() {
-            return latest
-        }
-        return today
+        return hasYesterday ? yesterday : (latest ?? today)
     }
 
     var body: some View {
-        let result = LocalBriefing.offlineDay(day, in: model.state)
+        let result = model.offlineDaySnapshot(day)
         VStack(alignment: .leading, spacing: 14) {
             HStack(alignment: .top) {
                 VStack(alignment: .leading, spacing: 4) {
@@ -2761,7 +2759,7 @@ struct OfflineDayCard: View {
                         .font(.caption).foregroundStyle(RecallPalette.secondary)
                 }
                 Spacer()
-                DatePicker("", selection: $day, in: ...Date.now, displayedComponents: .date).labelsHidden().fixedSize()
+                DatePicker(t("查看日期", "Review date"), selection: $day, in: ...Date.now, displayedComponents: .date).labelsHidden().fixedSize()
             }
             if result.recordCount == 0 {
                 Text(t("这一天没有保存的记录。", "No records were saved on this day.")).foregroundStyle(RecallPalette.secondary)
@@ -2774,7 +2772,10 @@ struct OfflineDayCard: View {
                             Text("\(group.count) · " + group.first.formatted(date: .omitted, time: .shortened) + "–" + group.last.formatted(date: .omitted, time: .shortened))
                                 .font(.caption).foregroundStyle(RecallPalette.secondary)
                             Spacer()
-                            if let first = group.sourceIDs.first { Button(t("查看", "View")) { model.destination = .record(first) }.buttonStyle(.plain).font(.caption).foregroundStyle(RecallPalette.accent) }
+                            if let first = group.sourceIDs.first {
+                                Button(t("查看首条", "First record")) { model.destination = .record(first) }
+                                    .buttonStyle(.plain).font(.caption).foregroundStyle(RecallPalette.accent)
+                            }
                         }
                         ForEach(group.titles, id: \.self) { Text("· " + $0).font(.caption).foregroundStyle(RecallPalette.secondary).lineLimit(1) }
                     }
@@ -2789,13 +2790,13 @@ struct OfflineDayCard: View {
                 if !result.actionLeads.isEmpty {
                     Divider()
                     Text(t("可能的待办线索", "Possible to-dos")).font(.subheadline.weight(.semibold))
-                    Text(t("按本地规则识别，可能有误；需要时点“提醒我”再安排时间。", "Found by local rules and may be wrong. Choose Remind me to schedule one."))
+                    Text(t("这些建议还没有定时。选择「设置提醒」后确认时间。", "No alerts are scheduled yet. Choose Set reminder to confirm a time."))
                         .font(.caption).foregroundStyle(RecallPalette.secondary)
                     ForEach(result.actionLeads) { lead in
                         HStack {
                             Text("· " + lead.title).font(.callout).lineLimit(2)
                             Spacer()
-                            Button(t("提醒我", "Remind me")) { model.prepareReminder(title: lead.title, detail: "", sourceIDs: lead.sourceIDs) }.font(.caption)
+                            Button(t("设置提醒…", "Set reminder…")) { model.prepareReminder(title: lead.title, detail: "", sourceIDs: lead.sourceIDs) }.font(.caption)
                         }
                     }
                 }
@@ -2820,7 +2821,7 @@ struct OfflineDayCard: View {
             hasInitializedDay = true
         }
         .onChange(of: model.state.captures.count) { _, _ in
-            if LocalBriefing.offlineDay(day, in: model.state).recordCount == 0 {
+            if model.offlineDaySnapshot(day).recordCount == 0 {
                 day = preferredInitialDay()
             }
         }

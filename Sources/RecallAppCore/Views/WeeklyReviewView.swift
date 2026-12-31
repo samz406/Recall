@@ -1493,19 +1493,37 @@ private struct ReviewMaterialsSheet: View {
     @State private var selected: ReviewItem?
     private var report: WeeklyReport? { model.state.weeklyReports.first { $0.id == reportID && $0.isReadable } }
     var body: some View {
-        let rows = report?.items.filter { $0.memberTopicIDs == nil && (query.isEmpty || $0.title.localizedCaseInsensitiveContains(query)
-            || $0.narrative?.summary.localizedCaseInsensitiveContains(query) == true) } ?? []
+        let report = self.report
+        let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rows = report?.items.filter { $0.memberTopicIDs == nil && (term.isEmpty || $0.title.localizedCaseInsensitiveContains(term)
+            || $0.narrative?.summary.localizedCaseInsensitiveContains(term) == true) } ?? []
+        let matchingArchived = (report?.modelCoverage?.archivedFragments ?? []).filter {
+            term.isEmpty || $0.title.localizedCaseInsensitiveContains(term)
+                || $0.reason.localizedCaseInsensitiveContains(term)
+                || $0.quote.localizedCaseInsensitiveContains(term)
+        }
         VStack(alignment: .leading, spacing: 18) {
-            HStack { Text(RecallLocalization.text("本期整理依据")).font(.title2.bold()); Spacer(); Button(RecallLocalization.text("完成")) { dismiss() } }
+            HStack {
+                Text(RecallLocalization.both("本期回顾的来源", "Review sources")).font(.title2.bold())
+                Spacer()
+                Button(RecallLocalization.text("关闭")) { dismiss() }.keyboardShortcut(.cancelAction)
+            }
             if let report { Text(report.period.label).font(.caption).foregroundStyle(RecallPalette.secondary) }
-            Text(RecallLocalization.text("这里保留本期的候选材料与完整过程，包含未进入回顾正文的零碎记录；材料标题不代表已确认的真实事项。"))
+            Text(RecallLocalization.both("这里也列出了未写入正文的记录。点击材料可核对原文。", "Includes records omitted from the review. Open an item to check its sources."))
                 .foregroundStyle(RecallPalette.secondary).fixedSize(horizontal: false, vertical: true)
-            TextField(RecallLocalization.text("搜索材料标题"), text: $query).textFieldStyle(.roundedBorder)
+            HStack {
+                TextField(RecallLocalization.both("搜索标题、摘要或折叠片段", "Search titles, summaries or folded excerpts"), text: $query).textFieldStyle(.roundedBorder)
+                if !self.query.isEmpty {
+                    Button(RecallLocalization.both("清除搜索", "Clear search")) { self.query = "" }
+                }
+            }
             Divider()
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 12) {
                     if report == nil { Text(RecallLocalization.text("来源已删除或更正，请重新生成后再查看。")) }
-                    else if rows.isEmpty { Text(RecallLocalization.text("没有匹配的材料。")) }
+                    else if rows.isEmpty && matchingArchived.isEmpty {
+                        Text(term.isEmpty ? RecallLocalization.both("本期没有可查看的材料。", "No sources available.") : RecallLocalization.text("没有匹配的材料。"))
+                    }
                     ForEach(Array(rows.prefix(limit))) { item in
                         Button { selected = item } label: {
                             VStack(alignment: .leading, spacing: 6) {
@@ -1518,18 +1536,15 @@ private struct ReviewMaterialsSheet: View {
                             }.padding(14).frame(maxWidth: .infinity, alignment: .leading).reviewSurface()
                         }.buttonStyle(.plain)
                     }
-                    if rows.count > limit { Button(RecallLocalization.text("再显示 20 组材料")) { limit += 20 } }
-                    if let archived = report?.modelCoverage?.archivedFragments, !archived.isEmpty {
-                        let matchingArchived = archived.filter {
-                            query.isEmpty || $0.title.localizedCaseInsensitiveContains(query)
-                                || $0.reason.localizedCaseInsensitiveContains(query)
-                                || $0.quote.localizedCaseInsensitiveContains(query)
-                        }
+                    if rows.count > limit {
+                        let more = min(20, rows.count - limit)
+                        Button(RecallLocalization.both("再显示 \(more) 组材料", "Show \(more) more")) { limit += more }
+                    }
                         if !matchingArchived.isEmpty {
                             Divider().padding(.vertical, 6)
                             Text(RecallLocalization.both(
-                                "已折叠的瞬时操作碎片（\(matchingArchived.count) 条）",
-                                "Folded ephemeral fragments (\(matchingArchived.count))"
+                                "未写入正文的片段（\(matchingArchived.count) 条）",
+                                "Excerpts omitted from the review (\(matchingArchived.count))"
                             ))
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(RecallPalette.secondary)
@@ -1555,7 +1570,6 @@ private struct ReviewMaterialsSheet: View {
                                 .reviewSurface()
                             }
                         }
-                    }
                 }
             }.clipped()
         }.padding(28).frame(width: 720, height: 600)
@@ -1578,8 +1592,14 @@ private struct ReviewSourcesSheet: View {
     var body: some View {
         let sourceIsCurrent = current
         VStack(alignment: .leading, spacing: 18) {
-            HStack { Text(sourceIsCurrent ? item.title : "依据已变化").font(.title2.bold()); Spacer(); Button(RecallLocalization.text("完成")) { dismiss() } }
-            Text(RecallLocalization.text("回看原始记录，核对发生时间、归属与前后变化。")) .foregroundStyle(RecallPalette.secondary)
+            HStack {
+                Text(sourceIsCurrent ? item.title : RecallLocalization.both("来源已变化", "Sources changed")).font(.title2.bold())
+                Spacer()
+                Button(RecallLocalization.text("关闭")) { dismiss() }.keyboardShortcut(.cancelAction)
+            }
+            if sourceIsCurrent {
+                Text(RecallLocalization.both("点击记录查看原文，或在时间线查看前后记录。", "Open a record or view surrounding entries in Timeline.")).foregroundStyle(RecallPalette.secondary)
+            }
             Divider()
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 22) {
@@ -1595,7 +1615,7 @@ private struct ReviewSourcesSheet: View {
                             VStack(alignment: .leading, spacing: 10) {
                                 Text((entry.eventTimeKnown == true ? "发生于 " : "记录于 ") + entry.date.formatted()).font(.caption).foregroundStyle(RecallPalette.secondary)
                                 Text(entry.text).textSelection(.enabled)
-                                ForEach(model.state.captures.filter { entry.sourceIDs.contains($0.id) }.sorted { $0.createdAt > $1.createdAt }) { capture in
+                                ForEach(model.linkedRecords(Set(entry.sourceIDs))) { capture in
                                     HStack(spacing: 10) {
                                         Button {
                                             source = capture
@@ -1623,7 +1643,7 @@ private struct ReviewSourcesSheet: View {
                             VStack(alignment: .leading, spacing: 10) {
                                 Text(RecallLocalization.text("记录中的后续安排")).font(.caption).foregroundStyle(RecallPalette.secondary)
                                 Text(action).textSelection(.enabled)
-                                ForEach(model.state.captures.filter { item.nextActionSourceIDs.contains($0.id) }.sorted { $0.createdAt > $1.createdAt }) { capture in
+                                ForEach(model.linkedRecords(Set(item.nextActionSourceIDs))) { capture in
                                     HStack(spacing: 10) {
                                         Button {
                                             source = capture
