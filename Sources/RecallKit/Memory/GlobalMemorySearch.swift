@@ -103,6 +103,7 @@ public struct GlobalMemorySearch: Sendable {
             return value == signature.expected
         }
     }
+    private let aliases: [(names: [String], expiry: Date?)]
     private let documents: [Document]
     private let expirations: [Date]
     private let applications: [UUID: String]
@@ -192,7 +193,14 @@ public struct GlobalMemorySearch: Sendable {
                 date: claim.date, sourceIDs: Set(claim.sourceIDs), destination: .knowledge(claim.id)),
                 text: claim.content, signatures: signatures, validUntil: claim.validUntil))
         }
-        expirations = rows.compactMap(\.validUntil).sorted()
+        let expiryByID = Dictionary(state.memoryKnowledge.claims.map { ($0.id, $0.validUntil) }, uniquingKeysWith: { first, _ in first })
+        let pairs = AboutMeLexicon.activePairs(in: state, now: now)
+        let entries: [(names: [String], expiry: Date?)] = pairs.map { pair in
+            ([pair.alias, pair.expansion, pair.coreExpansion].filter { $0.count >= 2 },
+             pair.claimID.flatMap { expiryByID[$0] ?? nil })
+        }
+        aliases = entries
+        expirations = (rows.compactMap(\.validUntil) + entries.compactMap { $0.expiry }).sorted()
         documents = rows.sorted {
             $0.hit.date == $1.hit.date ? $0.hit.id < $1.hit.id : $0.hit.date > $1.hit.date
         }
@@ -202,13 +210,50 @@ public struct GlobalMemorySearch: Sendable {
         (try? result(for: GlobalMemorySearchQuery(text: text, start: start, end: end, app: app, topicSources: topicSources), limit: limit)) ?? []
     }
     public func result(for query: GlobalMemorySearchQuery, limit: Int = 50, now: Date = .now) throws -> [MemorySearchHit] {
+        try scan(query, groups: query.text.split(whereSeparator: \.isWhitespace).map { [String($0)] }, any: false, limit: limit, now: now)
+    }
+
+    /// Only interactive search may relax text matching. All stages share the same scope and source checks.
+    public func suggestedResult(for query: GlobalMemorySearchQuery, limit: Int = 50, now: Date = .now) throws -> (hits: [MemorySearchHit], partial: Bool) {
+        let exact = try result(for: query, limit: limit, now: now)
+        guard exact.count < limit, !query.text.isEmpty, exact.isEmpty || !aliases.isEmpty else { return (exact, false) }
+        let terms = query.text.split(whereSeparator: \.isWhitespace).map(String.init)
+        func variants(_ word: String) -> [String] {
+            var names = [word]
+            for entry in aliases where entry.expiry.map({ $0 > now }) ?? true {
+                guard entry.names.contains(where: { $0.caseInsensitiveCompare(word) == .orderedSame }) else { continue }
+                for name in entry.names where !names.contains(name) { names.append(name) }
+                if names.count >= 12 { break }
+            }
+            return names
+        }
+        try Task.checkCancellation()
+        let groups = terms.map(variants)
+        if groups.contains(where: { $0.count > 1 }) {
+            let matches = try scan(query, groups: groups, any: false, limit: limit, now: now)
+            let seen = Set(exact.map(\.id))
+            let additional = matches.filter { !seen.contains($0.id) }
+            if !additional.isEmpty { return (Array((exact + additional).prefix(limit)), false) }
+        }
+        guard exact.isEmpty else { return (exact, false) }
+        var tokens = Array(terms.prefix(12))
+        query.text.enumerateSubstrings(in: query.text.startIndex..<query.text.endIndex, options: .byWords) { word, _, _, stop in
+            if let word, word.count >= 2, !tokens.contains(word) { tokens.append(word) }
+            if tokens.count >= 16 { stop = true }
+        }
+        guard tokens.count > 1 else { return ([], false) }
+        let possible = try scan(query, groups: tokens.map(variants), any: true, limit: limit, now: now)
+        return (possible, !possible.isEmpty)
+    }
+
+    private func scan(_ query: GlobalMemorySearchQuery, groups: [[String]], any: Bool, limit: Int, now: Date) throws -> [MemorySearchHit] {
         try Task.checkCancellation()
         guard query.hasCriteria, limit > 0, query.start == nil || query.end == nil || query.start! < query.end! else { return [] }
-        let terms = query.text.split(whereSeparator: \.isWhitespace).map(String.init)
-        let needles = terms.map(Term.init), phrase = Term(query.text)
+        let terms = groups.flatMap { $0 }
+        let needles = groups.map { $0.map(Term.init) }, phrase = Term(query.text)
         // Scan cheap title matches first. The index already has the tie-break order.
         var seen = Set<String>(), hits: [MemorySearchHit] = []
-        for titlesOnly in (terms.isEmpty ? [false] : [true, false]) {
+        for titlesOnly in (terms.isEmpty || any ? [false] : [true, false]) {
             for document in documents {
                 try Task.checkCancellation()
                 let row = document.hit
@@ -223,8 +268,11 @@ public struct GlobalMemorySearch: Sendable {
                       query.topicSources == nil || !row.sourceIDs.isDisjoint(with: query.topicSources!) else { continue }
                 if titlesOnly {
                     guard phrase.matches(row.title) else { continue }
-                } else if !needles.allSatisfy({ $0.matches(row.title) || $0.matches(document.text) }) {
-                    continue
+                } else {
+                    let matches: ([Term]) -> Bool = { group in
+                        group.contains { $0.matches(row.title) || $0.matches(document.text) }
+                    }
+                    guard (any ? needles.contains(where: matches) : needles.allSatisfy(matches)) else { continue }
                 }
                 guard document.signatures.allSatisfy(versions.matches) else { continue }
                 seen.insert(document.hit.id)

@@ -12,6 +12,8 @@ private enum TopicListFilter: Int, CaseIterable {
 
 struct MatterWorkspaceView: View {
     @EnvironmentObject private var model: RecallAppModel
+    @AppStorage("recall.memory.thinkingInviteSeen") private var inviteSeen = false
+    @State private var inviting = false
     @AppStorage("recall.memory.tab") private var tab: MatterWorkspaceTab = .topics
     @State private var search = ""
     @State private var filter: TopicListFilter = .active
@@ -114,6 +116,15 @@ struct MatterWorkspaceView: View {
         )
     }
 
+    private var invitationExample: MatterFile? {
+        let settings = model.state.cognition.settings
+        guard !settings.enabled, !settings.paused, !settings.onboardingAcknowledged,
+              !inviteSeen || inviting else { return nil }
+        let reviews = model.state.dailySummaries
+        guard reviews.count >= 3, Set(reviews.map { LocalDay($0.day) }).count >= 3 else { return nil }
+        return model.matterFiles.first { !$0.latest.evidenceIDs.isEmpty && !$0.title.isEmpty }
+    }
+
     private var recentTopicTitles: [String] {
         TopicListPresentation.workspaceBuckets(model.matterFiles, registry: model.state.topicRegistry).active.prefix(4).map(\.title)
     }
@@ -139,6 +150,18 @@ struct MatterWorkspaceView: View {
                 }
                 .clipped()
             case .topics:
+                if let example = invitationExample {
+                    HStack(spacing: 12) {
+                        Text(t("还记得「\(example.title)」吗？在「思考」里可以回看当时的问题和决定。", "Revisit questions and decisions about “\(example.title)” in Thinking."))
+                            .lineLimit(2).frame(maxWidth: .infinity, alignment: .leading)
+                        Button(t("了解并开启…", "Learn more…")) { inviting = false; tab = .thinking }
+                        Button(t("暂不需要", "No thanks")) { inviting = false }.buttonStyle(.plain)
+                    }
+                    .font(.callout).padding(.horizontal, 24).padding(.vertical, 10)
+                    .background(RecallPalette.selected)
+                    .onAppear { inviting = true; inviteSeen = true }
+                    .onDisappear { inviting = false }
+                }
                 topicsWorkspace
             }
         }

@@ -582,6 +582,18 @@ extension FileMemoryStore {
         do { try persistReviewState(invalidateAnalysis: false) } catch { state = before; throw error }
     }
 
+    public func keepGoalImportant(_ id: UUID, now: Date = .now, calendar: Calendar = .current) throws {
+        guard let until = calendar.date(byAdding: .day, value: 30, to: now),
+              state.memoryKnowledge.claims.contains(where: { $0.id == id && $0.kind == .goal && $0.usable(at: now) }) else { return }
+        let before = state
+        state.cognition.goalReviewAfter = state.cognition.goalReviewAfter.filter { $0.value > now }
+        state.cognition.goalReviewAfter[id] = until
+        let ids = Set(state.cognition.signals.filter { $0.targetGoalClaimID == id }.map(\.id))
+        state.attentionInbox.removeAll { item in item.kind == .cognition && ids.contains(where: { item.signalID == $0 }) }
+        state.cognition.revision = UUID()
+        do { try persistReviewState(invalidateAnalysis: false) } catch { state = before; throw error }
+    }
+
     public func deferThinkingSignal(_ id: UUID, now: Date = .now) throws {
         guard let i = state.cognition.signals.firstIndex(where: { $0.id == id && $0.isVisible(at: now) }) else { return }
         let before = state

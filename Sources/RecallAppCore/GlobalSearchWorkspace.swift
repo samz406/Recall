@@ -34,6 +34,8 @@ package final class GlobalSearchWorkspace: ObservableObject {
         var weekly: [WeeklyReport]
         var reminders: [ReminderCandidate]
         var claims: [MemoryClaim]
+        var entities: [MemoryEntity]
+        var settings: MemoryKnowledgeSettings
         var corrections: [MatterCorrection]
         var feedback: [SummaryFeedback]
         var excluded: Set<String>
@@ -42,6 +44,8 @@ package final class GlobalSearchWorkspace: ObservableObject {
         var locale: String
         var timeZone: String
         init(_ state: RecallState, matters: [MatterFile]) {
+            entities = state.memoryKnowledge.entities
+            settings = state.memoryKnowledgeSettings
             registry = state.topicRegistry
             linkedTopics = state.workflow.linkedTopics
             captures = state.captures; daily = state.dailySummaries; weekly = state.weeklyReports
@@ -53,9 +57,11 @@ package final class GlobalSearchWorkspace: ObservableObject {
     }
     private struct Cached {
         let query: GlobalMemorySearchQuery
+        let partial: Bool
         let hits: [MemorySearchHit]
         let validUntil: Date?
     }
+    @Published package private(set) var partial = false
     @Published package private(set) var hits: [MemorySearchHit] = []
     @Published package private(set) var sources: [String] = []
     @Published package private(set) var topics: [GlobalSearchTopic] = []
@@ -88,7 +94,7 @@ package final class GlobalSearchWorkspace: ObservableObject {
         buildTask?.cancel(); resultTask?.cancel(); expiryTask?.cancel()
         buildTask = nil; index = nil; cache.removeAll()
         // Withdraw old results synchronously on deletion, correction or privacy changes.
-        hits = []; sources = []; topics = []; isLoading = false; message = nil
+        partial = false; hits = []; sources = []; topics = []; isLoading = false; message = nil
         metadataNeedsRefresh = true
         if active {
             refreshMetadataIfNeeded()
@@ -127,24 +133,24 @@ package final class GlobalSearchWorkspace: ObservableObject {
         query = next; requestID = UUID()
         let request = requestID, revision = revision
         resultTask?.cancel(); expiryTask?.cancel()
-        hits = []; message = nil
+        partial = false; hits = []; message = nil
         guard active, next.hasCriteria else { isLoading = false; return }
         isLoading = true
         guard let index else { prepareIndex(); return }
         if let saved = cache.first(where: { $0.query == next && ($0.validUntil.map { $0 > Date.now } ?? true) }) {
-            hits = saved.hits; isLoading = false; scheduleExpiry(saved.validUntil); return
+            partial = saved.partial; hits = saved.hits; isLoading = false; scheduleExpiry(saved.validUntil); return
         }
         resultTask = Task { [weak self] in
             do {
                 if debounce && changedText { try await Task.sleep(for: .milliseconds(180)) }
                 try Task.checkCancellation()
-                let worker = Task.detached(priority: .userInitiated) { try index.result(for: next) }
+                let worker = Task.detached(priority: .userInitiated) { try index.suggestedResult(for: next) }
                 let result = try await withTaskCancellationHandler { try await worker.value } onCancel: { worker.cancel() }
                 guard let self, !Task.isCancelled, self.active, self.requestID == request, self.revision == revision else { return }
                 let expiry = index.nextExpiry()
-                self.cache.insert(Cached(query: next, hits: result, validUntil: expiry), at: 0)
+                self.cache.insert(Cached(query: next, partial: result.partial, hits: result.hits, validUntil: expiry), at: 0)
                 self.cache = Array(self.cache.prefix(6))
-                self.resultBuildCount += 1; self.hits = result; self.isLoading = false
+                self.resultBuildCount += 1; self.partial = result.partial; self.hits = result.hits; self.isLoading = false
                 self.scheduleExpiry(expiry)
             } catch {
                 guard let self, !Task.isCancelled, self.requestID == request else { return }

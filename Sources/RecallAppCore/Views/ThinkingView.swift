@@ -137,8 +137,8 @@ struct ThinkingView: View {
 
             VStack(alignment: .leading, spacing: 8) {
                 Label(t("默认完全在本地运行，不新增任何屏幕采集，也不推断性格画像。", "Runs locally by default, adds zero screen capture, and never diagnoses personality."), systemImage: "lock.shield")
-                Label(t("只使用已核对归属于你本人的账本条目；资料线索不会被当成你的观点。", "Uses only user-owned ledger entries; reference clips are never treated as your stance."), systemImage: "checkmark.seal")
-                Label(t("随时可在设置中暂停、按类别关闭或一键清除全部认知派生数据。", "Pause, disable individual signal types, or wipe derived data anytime in Settings."), systemImage: "slider.horizontal.3")
+                Label(t("只使用已核对归属于你本人的回顾记录；资料线索不会被当成你的观点。", "Uses only user-owned ledger entries; reference clips are never treated as your stance."), systemImage: "checkmark.seal")
+                Label(t("随时可在设置中暂停、按类别关闭或一键清除整理出的思考内容。", "Pause, disable individual signal types, or wipe derived data anytime in Settings."), systemImage: "slider.horizontal.3")
             }
             .font(.subheadline)
             .foregroundStyle(RecallPalette.text)
@@ -150,7 +150,7 @@ struct ThinkingView: View {
                     next.onboardingAcknowledged = true
                     model.updateCognitionSettings(next)
                 } label: {
-                    Text(t("开启思考脉络", "Turn On Thinking"))
+                    Text(t("开启思考整理", "Turn On Thinking"))
                         .font(.system(size: 13, weight: .semibold))
                         .padding(.horizontal, 6)
                 }
@@ -165,7 +165,7 @@ struct ThinkingView: View {
         HStack(spacing: 10) {
             Image(systemName: "pause.circle.fill")
                 .foregroundStyle(RecallPalette.warning)
-            Text(t("持续认知分析已暂停，已有问题线与思考记录仍可查看。", "Cognitive analysis is paused; existing threads and signals remain viewable."))
+            Text(t("思考整理已暂停，之前的问题和想法仍可查看。", "Cognitive analysis is paused; existing threads and signals remain viewable."))
                 .font(.subheadline)
                 .foregroundStyle(RecallPalette.text)
             Spacer()
@@ -693,7 +693,7 @@ private struct ActiveThinkingBenchCard: View {
                 .controlSize(.small)
                 .disabled(isSaving || trimmedDraft.count < 2)
 
-                Button(t("存为未决问题", "Save question")) {
+                Button(t("留待以后再想", "Save question")) {
                     saveThought(mode: .openQuestion)
                 }
                 .buttonStyle(.bordered)
@@ -807,7 +807,7 @@ struct CognitiveSignalCard: View {
                 .overlay(alignment: .leading) { Rectangle().fill(RecallPalette.accent.opacity(0.45)).frame(width: 2) }
             }
 
-            Text(reflection.prompt)
+            Text(signal.targetGoalClaimID == nil ? reflection.prompt : t("这个目标现在还重要吗？", "Is this goal still important?"))
                 .font(.callout.weight(.medium))
                 .foregroundStyle(RecallPalette.text)
                 .fixedSize(horizontal: false, vertical: true)
@@ -839,17 +839,22 @@ struct CognitiveSignalCard: View {
                 label: {
                     let days = Set(signal.evidence.map { LocalDay($0.eventAt ?? $0.recordedAt) }).count
                     let count = Set(signal.evidence.map(\.captureID)).count
-                    Text(t("查看依据 · \(count) 条记录 · \(days) 天", "Evidence · \(count) records · \(days) days"))
+                    Text(t("查看相关记录 · \(count) 条记录 · \(days) 天", "Evidence · \(count) records · \(days) days"))
                         .font(.caption)
                         .foregroundStyle(RecallPalette.secondary)
                 }
             )
 
             HStack(spacing: 8) {
-                Button(t("与 AI 讨论", "Discuss with AI")) { model.openAskWithSignalContext(signal) }
-                    .buttonStyle(.borderedProminent)
-                Button(t("写下想法", "Write a thought")) { beginInlineReply(.note(signal)) }
-                    .buttonStyle(.bordered)
+                if let id = signal.targetGoalClaimID,
+                   let goal = model.state.memoryKnowledge.claims.first(where: { $0.id == id && $0.kind == .goal }) {
+                    GoalReviewActions(goal: goal) { _ in beginInlineReply(.updateGoal(signal)) }
+                } else {
+                    Button(t("与 AI 讨论", "Discuss with AI")) { model.openAskWithSignalContext(signal) }
+                        .buttonStyle(.borderedProminent)
+                    Button(t("写下想法", "Write a thought")) { beginInlineReply(.note(signal)) }
+                        .buttonStyle(.bordered)
+                }
                 cardMenu
             }
             .controlSize(.small)
@@ -876,8 +881,9 @@ struct CognitiveSignalCard: View {
             if signal.kind == .stanceShift {
                 Button(t("确认变化并记下原因", "Confirm change")) { beginInlineReply(.confirmStanceShift(signal)) }
             }
-            if signal.kind == .attentionDrift, signal.targetGoalClaimID != nil {
-                Button(t("更新目标", "Update goal")) { beginInlineReply(.updateGoal(signal)) }
+            if signal.targetGoalClaimID != nil {
+                Button(t("与 AI 讨论", "Discuss with AI")) { model.openAskWithSignalContext(signal) }
+                Button(t("写下想法", "Write a thought")) { beginInlineReply(.note(signal)) }
             }
             if signal.kind == .openLoop, let tid = signal.threadIDs.first {
                 Button(t("一个月后再看", "Park for 30 days")) { model.parkCognitiveThread(tid, days: 30) }
@@ -1214,7 +1220,7 @@ struct ThoughtComposerSheet: View {
         case .review: return t("回看当时的判断", "Review a judgment")
         case .answerSignal: return t("记下结论", "Record conclusion")
         case .confirmStanceShift: return t("记下改变判断的原因", "Record Why Your View Changed")
-        case .updateGoal: return t("更新当前主线目标", "Update Primary Goal")
+        case .updateGoal: return t("调整目标", "Update Primary Goal")
         case .promotePrinciple: return t("收入「关于我」原则与经验", "Save to About Me")
         case .threadNote: return t("写下想法", "Write a thought")
         case .answerThread: return t("记下问题结论", "Record Conclusion")
@@ -1224,13 +1230,13 @@ struct ThoughtComposerSheet: View {
     private var promptSubtitle: String {
         switch context.action {
         case .newThought:
-            return t("由你明确写下的问题或判断会作为独立本人记录保存，后续参与每日回顾与思考脉络整理。", "Saved as an explicit personal record for reviews and thinking threads.")
+            return t("写下的问题或判断会单独保存，用于每日回顾和整理想法。", "Saved as an explicit personal record for reviews and thinking threads.")
         case .review(let stance):
             return stance.statement + "\n\n" + t("后来发生了什么？哪些预期得到支持，哪些需要修正？下次会怎么选？", "What happened? Which expectations held up, and what would you do next time?")
         case .note(let sig), .answerSignal(let sig):
             return sig.displayTitle + " — " + sig.reflection.prompt
         case .confirmStanceShift(let sig):
-            return sig.body + " " + t("写下原因后会进入该主题的「观点演进」决策日志。", "Saved into the topic's Decision Log.")
+            return sig.body + " " + t("原因会和这次决定一起保存在主题里。", "Saved into the topic's Decision Log.")
         case .updateGoal(let sig):
             return sig.body + " " + t("新目标会替代旧目标，并保留历史版本。", "Supersedes the previous goal while preserving history.")
         case .promotePrinciple:
@@ -1823,7 +1829,7 @@ struct RollingFocusShiftCard: View {
             return t("\(jCount) 条判断", "\(jCount) judgments")
         }
         if qCount > 0 {
-            return t("\(qCount) 个未决问题", "\(qCount) open questions")
+            return t("\(qCount) 个待想清的问题", "\(qCount) open questions")
         }
         return nil
     }
@@ -2010,12 +2016,12 @@ struct CognitionSettingsCard: View {
         let diag = model.state.cognition.diagnostics()
 
         SettingsCard(
-            title: t("持续认知服务（思考）", "Continuous Cognitive Service (Thinking)"),
-            subtitle: t("基于每日回顾账本发现长期未决问题、目标与记录分布变化、观点演进和跨领域联系。默认关闭，支持随时暂停与清除。", "Surfaces open loops, goal drift, stance shifts, and cross-domain bridges from your daily ledgers. Off by default.")
+            title: t("整理我的思考", "Continuous Cognitive Service (Thinking)"),
+            subtitle: t("从每日回顾中找出还没想清的问题，看看自己的判断和关注点有哪些变化。默认关闭，可随时暂停或清除。", "Surfaces open loops, goal drift, stance shifts, and cross-domain bridges from your daily ledgers. Off by default.")
         ) {
             SettingsRow(
-                title: t("启用持续认知服务", "Enable cognitive service"),
-                detail: t("开启后在「记忆 → 思考」与「今天」展示基于本人账本的思考问题。", "Shows evidence-backed thinking prompts in Memory → Thinking and Today.")
+                title: t("启用思考整理", "Enable cognitive service"),
+                detail: t("开启后在「记忆 → 思考」与「今天」展示基于自己的记录的思考问题。", "Shows evidence-backed thinking prompts in Memory → Thinking and Today.")
             ) {
                 Toggle("", isOn: Binding(
                     get: { settings.enabled },
@@ -2163,7 +2169,7 @@ struct CognitionSettingsCard: View {
                             let helpfulText = diag.helpfulRate.map { "\(Int(($0 * 100).rounded()))%" } ?? "—"
                             let answerText = diag.answerRate.map { "\(Int(($0 * 100).rounded()))%" } ?? "—"
                             Text(t(
-                                "近 7 天回答或采取行动：\(diag.weeklyActedOrAnsweredCount) 次 · 有启发率：\(helpfulText) · 回答率：\(answerText) · 未决问题线：\(diag.openThreadCount) 条 · 观点快照：\(diag.stanceCount) 条 · 概念节点：\(diag.conceptCount) 个",
+                                "近 7 天回答或采取行动：\(diag.weeklyActedOrAnsweredCount) 次 · 有启发率：\(helpfulText) · 回答率：\(answerText) · 待想清的问题：\(diag.openThreadCount) 条 · 历史想法：\(diag.stanceCount) 条 · 相关概念：\(diag.conceptCount) 个",
                                 "7d acted/answered: \(diag.weeklyActedOrAnsweredCount) · Helpful: \(helpfulText) · Answer rate: \(answerText) · Open threads: \(diag.openThreadCount)"
                             ))
                             .font(.caption)
@@ -2204,7 +2210,7 @@ struct CognitionSettingsCard: View {
                 SettingsDivider()
 
                 HStack(spacing: 12) {
-                    Button(t("重新分析账本", "Rebuild from ledger")) {
+                    Button(t("重新整理记录", "Rebuild from ledger")) {
                         model.rebuildCognitionNow()
                     }
                     .buttonStyle(.bordered)
@@ -2219,14 +2225,14 @@ struct CognitionSettingsCard: View {
             }
         }
         .confirmationDialog(
-            t("清除全部认知派生数据？", "Clear all derived cognitive data?"),
+            t("清除整理出的思考内容？", "Clear all derived cognitive data?"),
             isPresented: $confirmsClear
         ) {
             Button(t("清除认知数据（保留原始记录与回顾）", "Clear cognitive data (keep records)"), role: .destructive) {
                 model.clearCognitionDataNow()
             }
         } message: {
-            Text(t("将清空所有问题线、观点快照、概念向量、思考信号与月度对比快照；原始记录、截图与每日回顾不会删除。", "Removes all threads, stance snapshots, concept vectors, and signals. Source records and reviews are untouched."))
+            Text(t("将清空所有问题线、历史想法、概念向量、思考信号与月度对比快照；原始记录、截图与每日回顾不会删除。", "Removes all threads, stance snapshots, concept vectors, and signals. Source records and reviews are untouched."))
         }
     }
 }
@@ -2254,7 +2260,7 @@ private struct ThinkingQuietStatusBar: View {
 
     private func label(_ report: ThinkingAnalysis, _ settings: CognitionSettings) -> String {
         if settings.paused { return t("分析已暂停", "Paused") }
-        if model.isRunningCognition { return t("正在整理思考脉络…", "Updating…") }
+        if model.isRunningCognition { return t("正在整理想法…", "Updating…") }
         let modeText: String
         if !settings.modelRefinement || !settings.activeDiscovery || settings.disabledKinds.contains(.discovery) {
             modeText = t("纯本地整理", "Local only")

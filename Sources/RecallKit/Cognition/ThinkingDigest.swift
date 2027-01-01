@@ -48,6 +48,13 @@ public enum ThinkingDigest {
         var versions: [UUID: String] = [:]
         var candidates: [(signal: CognitiveSignal, score: Int)] = []
         for signal in cognition.signals {
+            if let id = signal.targetGoalClaimID {
+                guard (cognition.goalReviewAfter[id] ?? .distantPast) <= now,
+                      state.memoryKnowledgeSettings.referencesEnabled,
+                      state.memoryKnowledge.claims.contains(where: {
+                          $0.id == id && $0.usable(at: now) && state.memoryKnowledgeSettings.references($0)
+                      }) else { continue }
+            }
             guard signal.isVisible(at: now), (signal.kind == .principleCandidate) == principles,
                   signal.kind != .reentryBrief, CognitionDetectors.passesAdmissionGates(signal, in: state),
                   signal.sourceIDs.allSatisfy({ records[$0] != nil }),

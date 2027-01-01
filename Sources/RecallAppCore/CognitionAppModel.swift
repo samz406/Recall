@@ -12,6 +12,18 @@ extension RecallAppModel {
         ThinkingDigest.selection(in: state, now: now).filter { $0.state == .new }.count
     }
 
+    func keepGoalImportant(_ goal: MemoryClaim) {
+        Task {
+            do {
+                try await store.keepGoalImportant(goal.id)
+                state = await store.snapshot()
+                noticeMessage = RecallLocalization.both("已保留目标，30 天内不再询问。", "Goal kept. We won't ask again for 30 days.")
+            } catch {
+                recordError(error, source: "Cognition", message: "暂时无法保存目标反馈")
+            }
+        }
+    }
+
     func deferThinkingSignal(_ signal: CognitiveSignal) {
         Task {
             do {
@@ -123,7 +135,7 @@ extension RecallAppModel {
         cognitionTask = nil
         let taskID = beginTask(
             RecallLocalization.both("重新分析认知脉络", "Rebuild cognition"),
-            target: RecallLocalization.both("每日回顾账本", "Daily ledgers"),
+            target: RecallLocalization.both("每日回顾", "Daily ledgers"),
             phase: RecallLocalization.both("整理问题线与观点变化", "Extracting threads and stances"),
             retry: { [weak self] in self?.rebuildCognitionNow() }
         )
@@ -164,7 +176,7 @@ extension RecallAppModel {
                 try await store.clearCognitionData()
                 reentryBriefByTopicID.removeAll()
                 state = await store.snapshot()
-                noticeMessage = RecallLocalization.both("已清除全部认知派生数据，原始记录与回顾不受影响。", "Cleared all cognitive derived data.")
+                noticeMessage = RecallLocalization.both("已清除整理出的思考内容，原始记录与回顾不受影响。", "Cleared all cognitive derived data.")
             } catch {
                 recordError(error, source: "Cognition", message: "清除认知数据失败")
             }
@@ -176,7 +188,7 @@ extension RecallAppModel {
             do {
                 try await store.rejectThinkingAttribution(evidence)
                 state = await store.snapshot()
-                noticeMessage = RecallLocalization.both("已隐藏这段引文，可在账本底部随时恢复，原始记录保留。", "Hidden this quote. Restore anytime from the journal footer; original record preserved.")
+                noticeMessage = RecallLocalization.both("已隐藏这段引文，可在思考记录底部随时恢复，原始记录保留。", "Hidden this quote. Restore anytime from the journal footer; original record preserved.")
             } catch {
                 recordError(error, source: "Cognition", message: "保存归属反馈失败")
             }
@@ -262,7 +274,7 @@ extension RecallAppModel {
         do {
             _ = try await store.updateGoalFromAttentionDrift(signalID: signal.id, newGoalStatement: newGoalText)
             await refresh()
-            noticeMessage = RecallLocalization.both("已更新主线目标，旧目标已归档为历史版本。", "Updated primary goal.")
+            noticeMessage = RecallLocalization.both("已更新目标，旧目标已归档为历史版本。", "Updated primary goal.")
             return true
         } catch {
             recordError(error, source: "Cognition", message: error.localizedDescription)

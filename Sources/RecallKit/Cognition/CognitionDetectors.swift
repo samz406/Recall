@@ -796,6 +796,7 @@ public enum CognitionDetectors {
         // 1. 优先对比已确认的显式目标
         var results: [CognitiveSignal] = []
         for goal in explicitGoals {
+            if let until = state.cognition.goalReviewAfter[goal.id], until > now { continue }
             let goalLabel = extractCoreGoalLabel(from: goal.content)
             let goalTerms = Set(QuestionTerms.topicTerms(goalLabel))
             guard !goalTerms.isEmpty else { continue }
@@ -842,8 +843,8 @@ public enum CognitionDetectors {
                 "Your stated goal '\(String(goalLabel.prefix(20)))' matched \(recentMatched.count)/\(recentEntries.count) records in two weeks (\(recentPct)%) vs \(baseMatched.count)/\(baselineEntries.count) over the prior four (\(basePct)%). Counts do not measure time spent."
             )
             let question = RecallLocalization.both(
-                "最近调整了方向，还是有些进展没记下来？",
-                "Has your focus changed, or is some progress missing from your records?"
+                "最近两周，相关记录占比下降了。这个目标现在还重要吗？",
+                "This goal appeared less often in the last two weeks. Is it still important to you?"
             )
             let why = RecallLocalization.both(
                 "对比已确认的目标与最近两周及前四周的记录分布占比计算得出（仅统计记录分布，不代表实际花费时间）。",

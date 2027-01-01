@@ -1671,25 +1671,37 @@ private struct ChatView: View {
 
     private var emptyStatePromptItems: [QuickPromptItem] {
         let candidates: [QuickPromptItem]
-        if model.chatScope.topicID != nil {
-            candidates = [
-                QuickPromptItem(
-                    label: RecallLocalization.both("梳理最近进展", "Recent progress"),
-                    prompt: RecallLocalization.both("梳理最近的进展与当前状态", "Summarize recent progress and current status")
-                ),
-                QuickPromptItem(
-                    label: RecallLocalization.both("关键结论与原因", "Key decisions"),
-                    prompt: RecallLocalization.both("查找当时的关键结论与原因", "Find key decisions and reasons")
-                ),
-                QuickPromptItem(
-                    label: RecallLocalization.both("待办与阻碍", "To-dos & blockers"),
-                    prompt: RecallLocalization.both("这件事还有哪些待办或阻碍？", "What to-dos or blockers remain?")
-                ),
-                QuickPromptItem(
-                    label: RecallLocalization.both("明早提醒跟进", "Remind tomorrow 9 AM"),
-                    prompt: RecallLocalization.both("明天上午 9 点提醒我跟进这件事", "Remind me tomorrow at 9 AM to follow up on this")
-                )
-            ]
+        if let id = model.chatScope.topicID {
+            var items: [QuickPromptItem] = []
+            if let file = model.matterFileLookupTable()[id] {
+                let latest = file.latest
+                if latest.status == .blocked {
+                    items.append(.init(label: RecallLocalization.both("卡在哪里？", "Blockers"),
+                                       prompt: RecallLocalization.both("上次卡在哪里？有哪些办法还没试过？", "Where did I get stuck and what haven't I tried?")))
+                }
+                let cognition = model.state.cognition
+                if cognition.settings.enabled, !cognition.settings.paused,
+                   let topic = model.state.topicRegistry.resolvedTopic(for: file),
+                   cognition.stances.contains(where: { stance in
+                       stance.topicID == topic.id && stance.supersededBy == nil && !stance.isDeferred(at: .now)
+                       && stance.evidence.contains { $0.speaker == "user" && file.evidenceIDs.contains($0.captureID) }
+                   }) {
+                    items.append(.init(label: RecallLocalization.both("当时为什么这样选？", "Decision history"),
+                                       prompt: RecallLocalization.both("当时为什么做这个决定？后来有哪些新情况？", "Why did I decide this and what has changed since?")))
+                }
+                if latest.status != .completed, (Calendar.current.dateComponents([.day], from: latest.date, to: Date.now).day ?? 0) >= 3 {
+                    items.append(.init(label: RecallLocalization.both("上次停在哪？", "Pick up"),
+                                       prompt: RecallLocalization.both("上次停在哪一步？从哪里接着做？", "Where did I stop and how can I pick this up?")))
+                } else if latest.nextAction != nil && latest.status != .completed {
+                    items.append(.init(label: RecallLocalization.both("下一步怎么做？", "Next step"),
+                                       prompt: RecallLocalization.both("按上次留下的下一步，我需要先准备什么？", "What should I prepare for the next step I recorded?")))
+                }
+            }
+            items.append(.init(label: RecallLocalization.both("最近有何进展？", "Recent progress"),
+                               prompt: RecallLocalization.both("梳理最近的进展与当前状态", "Summarize recent progress and current status")))
+            items.append(.init(label: RecallLocalization.both("还有什么没解决？", "Open questions"),
+                               prompt: RecallLocalization.both("还有哪些问题没解决？请附上相关记录。", "Which questions remain open? Include the relevant records.")))
+            candidates = items
         } else {
             var items: [QuickPromptItem] = []
             if let recentTopic = model.matterFiles.first {
@@ -1720,7 +1732,7 @@ private struct ChatView: View {
         }
         let asked = askedQuestionsSet
         let unasked = candidates.filter { !asked.contains($0.prompt) }
-        return Array((unasked.isEmpty ? candidates : unasked).prefix(4))
+        return Array((unasked.isEmpty ? candidates : unasked).prefix(3))
     }
 
     private func contextualFollowUpItems(in displayed: [ConversationMessage]) -> [QuickPromptItem] {

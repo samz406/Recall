@@ -348,6 +348,7 @@ private struct TodayOverview: View {
     let switchToReviewsTab: () -> Void
 
     @State private var finishingTopic: LocalBriefing.ResumeItem?
+    @AppStorage("recall.today.wrappedDay") private var wrappedDay = 0
     @State private var showsAllResume = false
     @State private var showsSetAside = false
     @State private var showsAllChecks = false
@@ -405,7 +406,7 @@ private struct TodayOverview: View {
             case .latestReview: return t("关键变化", "Key changes")
             case .checks: return t("待确认", "Are these done?")
             case .commitments: return t("我答应的事", "Promises")
-            case .cognitiveSignal: return t("思考线索", "Thinking")
+            case .cognitiveSignal: return t("值得回看的想法", "Thinking")
             case .hints: return t("历史提示", "Hints")
             case .offlineDay: return t("本地回顾", "Local review")
             }
@@ -476,7 +477,10 @@ private struct TodayOverview: View {
         let topCognitiveSignal = model.topTodayCognitiveSignal()
         let offlineMode = !model.state.isModelReady
         let sparseBeginner = model.state.captures.count < 15 && model.matterFiles.isEmpty
-        let due = fullBrief.actionItems.filter { $0.kind == .dueReminder && $0.id != fullBrief.actionItems.first?.id }
+        let day = LocalDay(now).sortKey
+        let canWrap = data.moment == .evening && (data.completedToday > 0 || data.updatedTopicsToday > 0)
+        let wrapped = canWrap && wrappedDay == day
+        let due = fullBrief.actionItems.filter { $0.kind == .dueReminder && (wrapped || $0.id != fullBrief.actionItems.first?.id) }
         let recentChecks = fullBrief.checks
         let wrapUp = fridayWeeklyWrapUpPrompt(now: now)
         let activeSlots: [ContextSlot] = {
@@ -559,7 +563,7 @@ private struct TodayOverview: View {
                             .lineSpacing(3)
                             .fixedSize(horizontal: false, vertical: true)
                         HStack {
-                            Button(t("查看依据", "View evidence")) { model.openSources(hint.sources) }
+                            Button(t("查看相关记录", "View evidence")) { model.openSources(hint.sources) }
                                 .buttonStyle(.plain).focusEffectDisabled(false).foregroundStyle(RecallPalette.accent)
                             Spacer()
                             Button(t("不相关", "Not relevant")) {
@@ -586,7 +590,12 @@ private struct TodayOverview: View {
 
         let actions = resumeSection(brief, fullBrief: fullBrief, moment: data.moment, sameTopicExtra: data.sameTopicExtraCount, now: now)
         return VStack(alignment: .leading, spacing: 16) {
-            if wideLayout && !due.isEmpty {
+            if canWrap {
+                eveningCard(data, day: day, wrapped: wrapped)
+            }
+            if wrapped {
+                if !due.isEmpty { renderSlot(.dueReminders) }
+            } else if wideLayout && !due.isEmpty {
                 HStack(alignment: .top, spacing: 24) {
                     actions.frame(maxWidth: .infinity, alignment: .topLeading)
                     renderSlot(.dueReminders).frame(width: 352)
@@ -612,6 +621,35 @@ private struct TodayOverview: View {
             }
         }
         .frame(maxWidth: wideLayout && !due.isEmpty ? .infinity : 800, alignment: .leading)
+    }
+
+    private func eveningCard(_ data: LocalBriefing.TodayOverviewData, day: Int, wrapped: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 9) {
+            HStack {
+                Text(wrapped ? t("今天就到这里", "Done for today") : t("今日小结", "Today's summary")).font(.headline)
+                Spacer()
+                Button(t("查看回顾", "Reviews"), action: switchToReviewsTab)
+                    .buttonStyle(.plain).foregroundStyle(RecallPalette.accent)
+            }
+            let summary = [
+                data.completedToday > 0 ? t("完成 \(data.completedToday) 件事", "\(data.completedToday) completed") : "",
+                data.updatedTopicsToday > 0 ? t("\(data.updatedTopicsToday) 个主题有更新", "\(data.updatedTopicsToday) topics updated") : ""
+            ].filter { !$0.isEmpty }.joined(separator: " · ")
+            Text(summary).font(.callout)
+            if let next = data.brief.actionItems.first(where: { $0.kind == .openMatter }) {
+                let step = next.nextAction?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                Button { openItem(next) } label: {
+                    Text(t("明天可以接着做 · ", "Pick up tomorrow · ") + (step.isEmpty ? next.title : step))
+                        .lineLimit(2).multilineTextAlignment(.leading)
+                }.buttonStyle(.plain).foregroundStyle(RecallPalette.accent)
+            }
+            Button(wrapped ? t("继续工作", "Resume work") : t("今天告一段落", "Wrap up for today")) {
+                wrappedDay = wrapped ? 0 : day
+            }
+            .buttonStyle(.bordered).controlSize(.small)
+            .disabled(!wrapped && (inlineComposer != nil || inlineNoteCaptureID != nil))
+            .help(t("只收起今天的工作列表，到期提醒照常显示", "Hide today's queue only. Due reminders stay visible."))
+        }.recallSurface(padding: 16)
     }
 
     private func checkSection(recentChecks: [LocalBriefing.ResumeItem], now: Date) -> some View {
@@ -2300,7 +2338,7 @@ private struct TodayCheckRowView: View {
                     helpText: t("更多操作", "More actions")
                 ) {
                     Button(t("记下进展…", "Log progress…"), action: onLogProgress)
-                    Button(t("查看依据", "View evidence"), action: onOpenEvidence)
+                    Button(t("查看相关记录", "View evidence"), action: onOpenEvidence)
                     Divider()
                     Button(t("忽略这条事项", "Ignore this item"), role: .destructive, action: onDrop)
                 }
@@ -2321,7 +2359,7 @@ private struct TodayCheckRowView: View {
             Button(t("确认完成", "Confirm done"), action: onMarkDone)
             Button(t("继续跟进", "Not yet (return to Resume)"), action: onKeepOpen)
             Button(t("记下进展…", "Log progress…"), action: onLogProgress)
-            Button(t("查看依据", "View evidence"), action: onOpenEvidence)
+            Button(t("查看相关记录", "View evidence"), action: onOpenEvidence)
             Divider()
             Button(t("不再跟进", "Stop following"), role: .destructive, action: onDrop)
         }

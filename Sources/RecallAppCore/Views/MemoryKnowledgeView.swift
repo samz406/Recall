@@ -14,6 +14,7 @@ struct MemoryKnowledgeView: View {
     @State private var draft = ""
     @State private var query = ""
     @State private var filter: AboutMeCategoryFilter = .all
+    @AppStorage("recall.about.mutedKinds") private var mutedKinds = ""
     @State private var includeHistory = false
     @State private var visibleCount = 20
     @State private var saving = false
@@ -72,7 +73,7 @@ struct MemoryKnowledgeView: View {
                 }
                 Button(RecallLocalization.text("取消"), role: .cancel) {}
             } message: { _ in
-                Text(RecallLocalization.both("包括未展开的建议。已保存的信息和原始记录会保留。", "Includes collapsed suggestions. Your saved information and sources are kept."))
+                Text(RecallLocalization.both("包括未展开的建议。我确认的信息和原始记录会保留。", "Includes collapsed suggestions. Your saved information and sources are kept."))
             }
             .onChange(of: query) { _, _ in visibleCount = 20 }
             .onChange(of: filter) { _, _ in visibleCount = 20 }
@@ -126,7 +127,8 @@ struct MemoryKnowledgeView: View {
     }
 
     private var content: some View {
-        let pendingCandidates = candidates
+        let muted = Set(mutedKinds.split(separator: ",").map(String.init))
+        let pendingCandidates = candidates.filter { !muted.contains($0.kind.rawValue) }
         return ScrollViewReader { proxy in
             LazyVStack(alignment: .leading, spacing: 16) {
                 HStack(alignment: .center, spacing: 12) {
@@ -237,7 +239,7 @@ struct MemoryKnowledgeView: View {
         return VStack(alignment: .leading, spacing: 0) {
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 8) {
-                    Text(RecallLocalization.both("近期发现 · 待确认", "Recent observations · unconfirmed"))
+                    Text(RecallLocalization.both("待确认的发现", "Recent observations · unconfirmed"))
                         .font(.system(size: 15, weight: .semibold))
                     Text(RecallLocalization.both("\(candidates.count) 条", "\(candidates.count)"))
                         .font(.caption.weight(.semibold))
@@ -470,7 +472,7 @@ struct MemoryKnowledgeView: View {
                             } label: {
                                 Text(expanded
                                     ? RecallLocalization.both("收起依据", "Hide quote")
-                                    : RecallLocalization.both("查看依据", "View quote"))
+                                    : RecallLocalization.both("查看相关记录", "View quote"))
                                     .font(.caption)
                                     .foregroundStyle(RecallPalette.accent)
                             }
@@ -496,14 +498,15 @@ struct MemoryKnowledgeView: View {
                     .foregroundStyle(RecallPalette.accent)
                     .disabled(model.isUpdatingPersonaProfile)
 
-                    Button(RecallLocalization.both("忽略", "Dismiss")) {
-                        expandedEvidenceKeys.remove(candidate.key)
-                        Task { await model.updatePersonaProfile(.dismissCandidate(candidate)) }
-                    }
-                    .buttonStyle(.plain)
-                    .font(.caption)
-                    .foregroundStyle(RecallPalette.secondary)
-                    .disabled(model.isUpdatingPersonaProfile)
+                    Menu(RecallLocalization.both("忽略", "Dismiss")) {
+                        Button(RecallLocalization.both("忽略这条", "Dismiss this one")) {
+                            expandedEvidenceKeys.remove(candidate.key)
+                            Task { await model.updatePersonaProfile(.dismissCandidate(candidate)) }
+                        }
+                        Button(RecallLocalization.both("不再推荐同类建议", "Hide suggestions of this type")) {
+                            mutedKinds += candidate.kind.rawValue + ","
+                        }
+                    }.fixedSize().controlSize(.small).disabled(model.isUpdatingPersonaProfile)
                 }
                 .fixedSize()
             }
@@ -932,7 +935,7 @@ struct MemoryKnowledgeView: View {
         let isReferencing = model.state.memoryKnowledgeSettings.referencesEnabled
         return Menu {
             Button(RecallLocalization.both("补充带适用范围或有效期的背景…", "Add scoped or expiring context…")) { adding = true }
-            Toggle(RecallLocalization.both("显示已停用的记录", "Show inactive memories"), isOn: $includeHistory)
+            Toggle(RecallLocalization.both("显示历史信息（已停用）", "Show inactive memories"), isOn: $includeHistory)
             Divider()
             Button(RecallLocalization.both(
                 isReferencing ? "暂停在问答和回顾中参考" : "恢复在问答和回顾中参考",
@@ -941,6 +944,9 @@ struct MemoryKnowledgeView: View {
                 var settings = model.state.memoryKnowledgeSettings
                 settings.referenceInChat = !isReferencing
                 model.updateMemorySettings(settings)
+            }
+            if !mutedKinds.isEmpty {
+                Button(RecallLocalization.both("恢复已隐藏的建议类型", "Restore hidden suggestion types")) { mutedKinds = "" }
             }
             let hasDismissedPrinciples = model.state.cognition.signals.contains {
                 $0.kind == .principleCandidate && $0.state == .dismissed
@@ -1274,6 +1280,22 @@ struct MemoryAliasEditor: View {
     }
 }
 
+struct GoalReviewActions: View {
+    @EnvironmentObject private var model: RecallAppModel
+    let goal: MemoryClaim
+    let edit: (MemoryClaim) -> Void
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Button(RecallLocalization.both("仍然重要", "Still important")) { model.keepGoalImportant(goal) }
+                .help(RecallLocalization.both("30 天内不再询问这个目标", "Hide this question for 30 days"))
+            Button(RecallLocalization.both("调整目标", "Edit goal")) { edit(goal) }
+            Button(RecallLocalization.both("不再关注", "Pause goal")) { model.setMemoryReference(goal, enabled: false) }
+                .help(RecallLocalization.both("暂停参考，可在「关于我」中恢复", "Pause this goal. Restore it in About Me."))
+        }.controlSize(.small)
+    }
+}
+
 private struct GoalReviewCard: View {
     @EnvironmentObject private var model: RecallAppModel
     let edit: (MemoryClaim) -> Void
@@ -1292,9 +1314,9 @@ private struct GoalReviewCard: View {
         if let signal = current, let id = signal.targetGoalClaimID,
            let goal = model.state.memoryKnowledge.claims.first(where: { $0.id == id && $0.explicit && $0.usable() && $0.scope != .conversation }) {
             VStack(alignment: .leading, spacing: 10) {
-                Text(RecallLocalization.both("目标与近期记录", "Goals and recent records")).font(.headline)
+                Text(RecallLocalization.both("这个目标现在还重要吗？", "Is this goal still important?")).font(.headline)
                 Text(signal.body).fixedSize(horizontal: false, vertical: true)
-                DisclosureGroup(RecallLocalization.both("查看依据", "See evidence")) {
+                DisclosureGroup(RecallLocalization.both("查看相关记录", "See evidence")) {
                     ForEach(Array((signal.evidence + signal.counterEvidence).enumerated()), id: \.offset) { _, evidence in
                         Button {
                             model.openEvidenceRecord(id: evidence.captureID)
@@ -1305,14 +1327,7 @@ private struct GoalReviewCard: View {
                         }.buttonStyle(.plain)
                     }
                 }.font(.callout)
-                HStack {
-                    Button(RecallLocalization.both("修改目标", "Edit goal")) { edit(goal) }
-                    Button(RecallLocalization.both("暂时收起", "Snooze")) { model.deferThinkingSignal(signal) }
-                    Menu(RecallLocalization.both("更多", "More")) {
-                        Button(RecallLocalization.both("与目标无关", "Unrelated")) { model.submitSignalFeedback(signal, choice: .unrelated) }
-                        Button(RecallLocalization.both("暂停参考此目标", "Pause this goal")) { model.setMemoryReference(goal, enabled: false) }
-                    }.fixedSize()
-                }.controlSize(.small)
+                GoalReviewActions(goal: goal, edit: edit)
             }
             .recallSurface(padding: 16)
             .onAppear { if signal.presentedAt == nil { model.markCognitiveSignalSeen(signal.id) } }

@@ -1189,6 +1189,7 @@ public struct CognitionState: Codable, Sendable {
     public var refinedPairHashes: [String] = []
     public var verifiedStanceRelations: [VerifiedStanceRelation] = []
     public var shownBridgeKeys: [String] = []
+    public var goalReviewAfter: [UUID: Date] = [:]
     public var suppressedKeys: [String] = []
     public var excludedQuotes: [ExcludedThinkingQuote] = []
     var reviewResponses: [String: InsightResponse] = [:]
@@ -1214,7 +1215,7 @@ public struct CognitionState: Codable, Sendable {
     private enum CodingKeys: String, CodingKey {
         case threads, stances, concepts, signals, snapshots
         case processedLedgerVersions, refinedCandidateHashes, refinedPairHashes, verifiedStanceRelations
-        case shownBridgeKeys, suppressedKeys, excludedQuotes, reviewResponses, feedbackStats, actionEvents, jobs
+        case goalReviewAfter, shownBridgeKeys, suppressedKeys, excludedQuotes, reviewResponses, feedbackStats, actionEvents, jobs
         case analysis, topicLastOpenedAt, lastDetectorRunAt, lastProactiveNoticeWeekKey, presentationDates
         case needsStanceShiftRefresh, revision, settings
     }
@@ -1231,6 +1232,7 @@ public struct CognitionState: Codable, Sendable {
         refinedPairHashes = try c.decodeIfPresent([String].self, forKey: .refinedPairHashes) ?? []
         verifiedStanceRelations = try c.decodeIfPresent([VerifiedStanceRelation].self, forKey: .verifiedStanceRelations) ?? []
         shownBridgeKeys = try c.decodeIfPresent([String].self, forKey: .shownBridgeKeys) ?? []
+        goalReviewAfter = try c.decodeIfPresent([UUID: Date].self, forKey: .goalReviewAfter) ?? [:]
         suppressedKeys = try c.decodeIfPresent([String].self, forKey: .suppressedKeys) ?? []
         excludedQuotes = try c.decodeIfPresent([ExcludedThinkingQuote].self, forKey: .excludedQuotes) ?? []
         reviewResponses = try c.decodeIfPresent([String: InsightResponse].self, forKey: .reviewResponses) ?? [:]
@@ -1592,7 +1594,8 @@ public struct CognitionState: Codable, Sendable {
         verifiedStanceRelations = []
         shownBridgeKeys = []
         if !keepSuppressedKeys {
-            suppressedKeys = []
+            goalReviewAfter = [:]
+        suppressedKeys = []
             excludedQuotes = []
             presentationDates = []
             reviewResponses = [:]

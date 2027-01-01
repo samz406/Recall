@@ -19,7 +19,7 @@ struct GlobalMemorySearchContent: View {
     @State private var topicID = ""
     @State private var start = Calendar.current.date(byAdding: .day, value: -6, to: .now) ?? .now
     @State private var end = Date.now
-    private var hasFilters: Bool { !app.isEmpty || !topicID.isEmpty || usesDates }
+    private var hasFilters: Bool { !app.isEmpty || !topicID.isEmpty || usesDates || TimelineQuery.datedSearch(query) != nil }
 
     init(workspace: GlobalSearchWorkspace, initialQuery: String = "", initialDates: Bool = false) {
         self.workspace = workspace
@@ -42,7 +42,10 @@ struct GlobalMemorySearchContent: View {
                 Button(RecallLocalization.text("关闭")) { dismiss() }
                     .keyboardShortcut(.cancelAction)
             }
-            TextField(RecallLocalization.both("搜索关键词，或试试「上个月讨论的支付方案」", "Search keywords or try ‘last month payments’"), text: $query)
+            TextField(RecallLocalization.both("搜索关键词，或试试「上个月讨论的支付方案」", "Search keywords or try ‘last month payments’"), text: Binding(get: { query }, set: { input in
+                query = input
+                acceptSourcePrefix(input)
+            }))
                 .font(.system(size: 16)).textFieldStyle(.plain).focused($queryFocused)
                 .padding(.horizontal, 14).padding(.vertical, 12).frame(minHeight: 52)
                 .background(RecallPalette.surface, in: RoundedRectangle(cornerRadius: 10))
@@ -63,6 +66,7 @@ struct GlobalMemorySearchContent: View {
                         app = ""
                         topicID = ""
                         usesDates = false
+                    query = request.text
                         queryFocused = true
                     }
                     .help(RecallLocalization.both("保留关键词，移除来源、主题和日期限制", "Keep keywords and remove app, topic and date filters"))
@@ -84,10 +88,10 @@ struct GlobalMemorySearchContent: View {
                     Text(RecallLocalization.both("正在搜索…", "Searching…")).font(.callout).foregroundStyle(RecallPalette.secondary)
                 }
             }
-            if let parsed = TimelineQuery.datedSearch(query) {
-                Text((usesDates ? RecallLocalization.both("使用自选日期", "Custom dates") : parsed.label) + " · " +
-                     (parsed.text.isEmpty ? RecallLocalization.both("全部记录", "All records") : parsed.text))
-                    .font(.caption).foregroundStyle(RecallPalette.secondary)
+            filterChips
+            if workspace.partial {
+                Text(RecallLocalization.both("没有完全匹配的记录，以下 \(workspace.hits.count) 条可能相关", "No exact matches. Showing \(workspace.hits.count) possible matches."))
+                    .font(.callout).foregroundStyle(RecallPalette.secondary)
             }
             if let message = workspace.message {
                 HStack {
@@ -130,6 +134,15 @@ struct GlobalMemorySearchContent: View {
                     }
                 }.padding(.vertical, 8).frame(maxWidth: .infinity, alignment: .leading)
             }.clipped()
+            if !workspace.isLoading, !request.text.isEmpty, workspace.message == nil,
+               request.text.count > 10 || workspace.hits.count < 3 || workspace.partial {
+                Button(RecallLocalization.both("去「问一问」按大意帮我找 →", "Find by meaning in Ask →")) {
+                    let prompt = RecallLocalization.both("帮我找与以下描述相关的记录", "Find records related to")
+                    let scope = [dateFilterLabel, app].filter { !$0.isEmpty }.joined(separator: " · ")
+                    model.openAskWithPrompt([prompt, scope, request.text].filter { !$0.isEmpty }.joined(separator: "  "), topicID: topicID.isEmpty ? nil : topicID)
+                    dismiss()
+                }.disabled(model.isThinking).buttonStyle(.plain).foregroundStyle(RecallPalette.accent)
+            }
             if !workspace.isLoading && !workspace.hits.isEmpty {
                 Text(workspace.hits.count >= 50
                     ? RecallLocalization.both("仅显示前 50 项，添加关键词或筛选条件可缩小范围。", "Showing the first 50 results. Add keywords or filters to narrow the search.")
@@ -142,6 +155,59 @@ struct GlobalMemorySearchContent: View {
             .onChange(of: request) { _, value in workspace.setQuery(value) }
             .onChange(of: start) { _, value in if end < value { end = value } }
     }
+    /// Only convert a complete source name followed by a space, never a partial app name.
+    private func acceptSourcePrefix(_ input: String) {
+        guard app.isEmpty else { return }
+        let parsed = TimelineQuery.datedSearch(input)
+        let words = parsed?.text ?? input
+        let lower = words.lowercased()
+        guard let source = workspace.sources.filter({ !$0.isEmpty && lower.hasPrefix($0.lowercased() + " ") })
+            .max(by: { $0.count < $1.count }) else { return }
+        app = source
+        query = (parsed?.label ?? "") + String(words.dropFirst(source.count + 1))
+    }
+
+    private var dateFilterLabel: String {
+        if usesDates {
+            return start.formatted(date: .abbreviated, time: .omitted) + " – " + end.formatted(date: .abbreviated, time: .omitted)
+        }
+        return TimelineQuery.datedSearch(query)?.label ?? ""
+    }
+
+    @ViewBuilder private var filterChips: some View {
+        if hasFilters || request.text.split(whereSeparator: \.isWhitespace).count > 1 {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    if !dateFilterLabel.isEmpty {
+                        chip(dateFilterLabel) { query = request.text; usesDates = false }
+                    }
+                    if !app.isEmpty { chip(app) { app = "" } }
+                    if !topicID.isEmpty {
+                        chip(workspace.topics.first { $0.id == topicID }?.title ?? RecallLocalization.text("主题")) { topicID = "" }
+                    }
+                    let terms = request.text.split(whereSeparator: \.isWhitespace).map(String.init)
+                    ForEach(Array(terms.prefix(10).indices), id: \.self) { index in
+                        chip(terms[index]) {
+                            var remaining = terms
+                            remaining.remove(at: index)
+                            query = (TimelineQuery.datedSearch(query)?.label ?? "") + remaining.joined(separator: " ")
+                        }
+                    }
+                }
+            }.fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private func chip(_ label: String, remove: @escaping () -> Void) -> some View {
+        Button { remove(); queryFocused = true } label: {
+            HStack(spacing: 5) {
+                Text(label).lineLimit(1).frame(maxWidth: 200)
+                Image(systemName: "xmark")
+            }.font(.caption).padding(.horizontal, 9).padding(.vertical, 4)
+                .background(RecallPalette.selected, in: Capsule())
+        }.buttonStyle(.plain).accessibilityLabel(RecallLocalization.both("移除", "Remove") + " " + label)
+    }
+
     private static func shorterQueries(_ text: String) -> [String] {
         let words = text.split(whereSeparator: \.isWhitespace).map(String.init)
         if words.count > 1 { return words }

@@ -25,6 +25,17 @@ enum GlobalSearchVerification {
         let other = record("[聊天·对方] SavedReferenceToken 对方保存的资料", app: "Synthetic Chat")
         let state = RecallState(captures: [corrected, archived, generated, tail, other])
         let search = GlobalMemorySearch(state: state, matters: [])
+        var named = state
+        named.memoryKnowledge.entities = [MemoryEntity(id: "person", name: "TailNeedleToken", aliases: ["小林"], kind: "person", sourceIDs: [tail.id])]
+        let alias = try GlobalMemorySearch(state: named, matters: []).suggestedResult(for: .init(text: "小林"))
+        try expect(!alias.partial && alias.hits.first?.sourceIDs == [tail.id], "已授权的人名别名未匹配")
+        named.memoryKnowledgeSettings.referenceInChat = false
+        let paused = try GlobalMemorySearch(state: named, matters: []).suggestedResult(for: .init(text: "小林"))
+        try expect(paused.hits.isEmpty, "暂停参考后仍使用人名别名")
+        let relaxed = try search.suggestedResult(for: .init(text: "TailNeedleToken AbsentTerm"))
+        try expect(relaxed.partial && relaxed.hits.map(\.id) == search.search("TailNeedleToken").map(\.id), "部分匹配未标明或返回无关记录")
+        let scoped = try search.suggestedResult(for: .init(text: "TailNeedleToken AbsentTerm", app: "Synthetic Chat"))
+        try expect(scoped.hits.isEmpty && !scoped.partial, "放宽关键词不应跨越来源限制")
         let found = search.search("tailneedletoken")
         try expect(found.count == 1 && found[0].sourceIDs == [tail.id] && found[0].detail.contains("TailNeedleToken")
             && found[0].detail.count <= 302, "长正文尾部漏搜，或摘要不包含命中位置/长度无界")

@@ -204,6 +204,8 @@ public enum LocalBriefing {
         public var collapsedActionItems: [ResumeItem]
         public var iOweCommitments: [Commitment]
         public var moment: Moment = .working
+        public var completedToday = 0
+        public var updatedTopicsToday = 0
         public var hints: [Hint] = []
         public var changes: [String] = []
         public var reviewID: UUID?
@@ -264,6 +266,19 @@ public enum LocalBriefing {
         let iOwe = allCommitments.filter { $0.direction == .iOwe }
         var overview = TodayOverviewData(brief: brief, collapsedActionItems: collapsed, iOweCommitments: iOwe)
         overview.moment = Moment.at(calendar.component(.hour, from: now))
+        if overview.moment == .evening {
+            let live = Set(usableRecords.map(\.id))
+            overview.completedToday = state.todayDecisions.values.filter { decision in
+                (decision.disposition == .finished || decision.disposition == .milestone)
+                    && calendar.isDate(decision.updated, inSameDayAs: now)
+                    && !decision.sources.isEmpty && decision.sources.isSubset(of: live)
+            }.count
+            overview.updatedTopicsToday = matters.filter { file in
+                let event = file.latest
+                return calendar.isDate(event.date, inSameDayAs: now)
+                    && !event.evidenceIDs.isEmpty && Set(event.evidenceIDs).isSubset(of: live)
+            }.count
+        }
         overview.sameTopicExtraCount = Dictionary(uniqueKeysWithValues: collapsed.compactMap { item in
             extraByTopic[item.canonicalTopic].map { (item.id, $0) }
         })
