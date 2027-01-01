@@ -31,7 +31,6 @@ struct MatterWorkspaceView: View {
     @State private var newProjectName = ""
     @State private var limit = 30
     @State private var quickProgressDraft: QuickProgressDraft?
-    @State private var addingHistorical = false
     @State private var addingMemory = false
     @State private var merging = false
     @State private var mergeInitialMemberID: String?
@@ -181,14 +180,10 @@ struct MatterWorkspaceView: View {
         .sheet(item: $quickProgressDraft) { draft in
             QuickProgressSheet(
                 draft: draft,
-                recentTopics: recentTopicTitles,
-                onOpenHistoricalForm: { addingHistorical = true }
+                recentTopics: recentTopicTitles
             ) { note in
                 await model.saveManualMatter(note)
             }
-        }
-        .sheet(isPresented: $addingHistorical) {
-            ManualMatterSheet { await model.saveManualMatter($0) }
         }
         .alert(t("新建项目", "New project"),
                isPresented: Binding(
@@ -1222,6 +1217,18 @@ private struct TopicDetailContentView: View {
                                 linkedReminders: linkedReminders,
                                 dossier: dossier
                             )
+
+                            let references = model.referenceIDs(for: file.id)
+                            if !references.isEmpty {
+                                Button {
+                                    sourcesSheet = TopicSourcesSheetRequest(
+                                        title: file.title, evidenceIDs: references, quotes: [],
+                                        context: t("手动关联的参考资料", "Manually linked references")
+                                    )
+                                } label: {
+                                    Label(t("查看关联资料（\(references.count)）", "View references (\(references.count))"), systemImage: "paperclip")
+                                }.buttonStyle(.borderless)
+                            }
 
                             let agreements = topicAgreements(for: file)
                             if !agreements.isEmpty {

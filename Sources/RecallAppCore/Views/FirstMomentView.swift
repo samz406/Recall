@@ -502,318 +502,305 @@ struct FirstMomentView: View {
     }
 }
 
-/// Unified 5-in-1 Quick Capture composer: replaces having to choose between separate forms for
-/// free text, topic progress, backdated entries, thoughts/questions, and imported reference notes.
 struct TextEvidenceEntrySheet: View {
     @EnvironmentObject private var model: RecallAppModel
+
+    var body: some View {
+        QuickProgressSheet(draft: QuickProgressDraft(topicTitle: "", lockedTopic: false),
+                           recentTopics: model.matterFiles.prefix(5).map(\.title), quick: true) {
+            await model.saveManualMatter($0)
+        }
+    }
+}
+
+struct ReferenceRequest: Identifiable {
+    let id = UUID()
+    var urls: [URL] = []
+}
+
+struct ReferenceDraft: Identifiable {
+    let id = UUID()
+    var text = ""
+    var title = ""
+    var source = ""
+    var author = ""
+    var reason = ""
+    var topicID: String?
+    var hasDate = false
+    var date = Date.now
+    var warning: String?
+    var acceptsPartialText = false
+    var failure: String?
+    var savedID: UUID?
+
+    var canSave: Bool {
+        savedID == nil && (warning == nil || acceptsPartialText) && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && text.utf8.count <= 250_000 && reason.count <= 500
+    }
+}
+
+private func refText(_ zh: String, _ en: String) -> String { RecallLocalization.both(zh, en) }
+
+struct ReferenceFields: View {
+    @EnvironmentObject private var model: RecallAppModel
+    @Binding var draft: ReferenceDraft
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            TextField(refText("资料标题（可选）", "Title (optional)"), text: $draft.title)
+            TextField(refText("为什么保存这份资料？（可选）", "Why save this? (optional)"), text: $draft.reason)
+            if !model.matterFiles.isEmpty {
+                Picker(refText("关联主题", "Topic"), selection: $draft.topicID) {
+                    Text(refText("不关联", "None")).tag(Optional<String>.none)
+                    ForEach(model.matterFiles) { file in Text(file.title).tag(Optional(file.id)) }
+                }.frame(maxWidth: 380)
+            }
+            DisclosureGroup(refText("来源、作者和原始时间", "Source, author and date")) {
+                HStack {
+                    TextField(refText("来源", "Source"), text: $draft.source)
+                    TextField(refText("原作者", "Author"), text: $draft.author)
+                }.padding(.top, 6)
+                HStack {
+                    Toggle(refText("指定时间", "Set date"), isOn: $draft.hasDate)
+                    if draft.hasDate {
+                        DatePicker(refText("原始时间", "Original date"), selection: $draft.date).labelsHidden()
+                    }
+                    Spacer()
+                }
+            }
+            Text(refText("按外部资料保存，文中的承诺不会自动算到你名下。", "Saved as reference material. Commitments in it are not attributed to you."))
+                .font(.caption).foregroundStyle(RecallPalette.secondary)
+        }.textFieldStyle(.roundedBorder)
+    }
+}
+
+struct ReferenceImportSheet: View {
+    @EnvironmentObject private var model: RecallAppModel
     @Environment(\.dismiss) private var dismiss
+    let request: ReferenceRequest
+    @State private var drafts = [ReferenceDraft()]
+    @State private var selected = 0
+    @State private var busy = false
+    @State private var progress: String?
+    @State private var message: String?
+    @State private var reading: Task<Void, Never>?
+    @State private var opened: CaptureRecord?
+    @State private var started = false
+    @State private var confirmDiscard = false
+    @FocusState private var editing: Bool
 
-    enum CaptureMode: Int, CaseIterable {
-        case noteOrProgress = 0
-        case thoughtOrQuestion = 1
-        case importedReference = 2
-    }
-
-    @State private var mode: CaptureMode = .noteOrProgress
-    @State private var text = ""
-    @State private var title = ""
-    @State private var status: WorkEpisodeStatus = .progressed
-    @State private var thoughtIsQuestion = true
-    @State private var source = "Plain text"
-    @State private var author = ""
-    @State private var hasDate = false
-    @State private var occurredAt = Date.now
-    @State private var importError: String?
-    @State private var isSaving = false
-
-    private func t(_ zh: String, _ en: String) -> String { RecallLocalization.both(zh, en) }
-
-    private var recentTopics: [String] {
-        Array(
-            TopicListPresentation.workspaceBuckets(model.matterFiles, registry: model.state.topicRegistry)
-                .active
-                .map(\.title)
-                .prefix(5)
-        )
-    }
-
-    private var trimmedText: String {
-        text.trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    private var trimmedTitle: String {
-        title.trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    private var canSave: Bool {
-        !isSaving && !trimmedText.isEmpty && text.utf8.count <= 250_000
+    private var ready: Int { drafts.lazy.filter(\.canSave).count }
+    private var saved: Int { drafts.lazy.filter { $0.savedID != nil }.count }
+    private var empty: Bool {
+        guard drafts.count == 1, let item = drafts.first else { return false }
+        return item.text.isEmpty && item.title.isEmpty && item.reason.isEmpty && item.source.isEmpty
+            && item.author.isEmpty && item.topicID == nil && !item.hasDate && item.failure == nil
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            quickCaptureHeader
-            modePicker
-            titleSection
-            modeSpecificControls
-            editorSection
-            backdateRow
-            privacyFootnote
-            if let importError {
-                Text(importError).font(.caption).foregroundStyle(RecallPalette.warning)
-            }
-            footerRow
-        }
-        .padding(24)
-        .frame(width: 680, height: mode == .importedReference ? 640 : 520)
-        .background(RecallPalette.background)
-    }
-
-    private var quickCaptureHeader: some View {
-        HStack {
-            Text(t("快速记一句", "Quick capture"))
-                .font(.title2.bold())
-            Spacer()
-            Button(t("取消", "Cancel")) { dismiss() }
-                .keyboardShortcut(.cancelAction)
-        }
-    }
-
-    private var modePicker: some View {
-        Picker(t("记录类型", "Capture type"), selection: $mode) {
-            Text(t("随手记 / 进展", "Note / Progress")).tag(CaptureMode.noteOrProgress)
-            Text(t("想法 / 问题", "Thought / Question")).tag(CaptureMode.thoughtOrQuestion)
-            Text(t("资料 / 纪要", "Reference / Notes")).tag(CaptureMode.importedReference)
-        }
-        .pickerStyle(.segmented)
-    }
-
-    private var titlePlaceholder: String {
-        switch mode {
-        case .noteOrProgress:
-            return t("关联主题或标题（选填；填了会串联到对应主题并出现在「今天」）", "Topic or title (optional; links to Topics & Today)")
-        case .thoughtOrQuestion:
-            return t("相关主题（选填）", "Related topic (optional)")
-        case .importedReference:
-            return t("资料标题（选填）", "Reference title (optional)")
-        }
-    }
-
-    private var titleSection: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            TextField(titlePlaceholder, text: $title)
-                .textFieldStyle(.roundedBorder)
-
-            if mode != .importedReference && !recentTopics.isEmpty {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 6) {
-                        ForEach(recentTopics, id: \.self) { recent in
-                            Button(recent) { title = (title == recent) ? "" : recent }
-                                .buttonStyle(.plain)
-                                .font(.caption)
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 3)
-                                .foregroundStyle(title == recent ? RecallPalette.accent : RecallPalette.secondary)
-                                .background(title == recent ? RecallPalette.selected : RecallPalette.border.opacity(0.28), in: Capsule())
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    @ViewBuilder
-    private var modeSpecificControls: some View {
-        if mode == .noteOrProgress && !trimmedTitle.isEmpty {
-            HStack(spacing: 8) {
-                Text(t("状态", "Status"))
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(RecallPalette.secondary)
-                ForEach([WorkEpisodeStatus.progressed, .blocked, .completed, .explored], id: \.self) { item in
-                    RecallFilterChip(
-                        title: item == .explored ? t("仅作记录", "Note only") : item.progressChoiceLabel,
-                        selected: status == item
-                    ) {
-                        status = item
-                    }
-                }
-            }
-        } else if mode == .thoughtOrQuestion {
-            Picker(t("形态", "Kind"), selection: $thoughtIsQuestion) {
-                Text(t("待想的问题（持续追踪）", "Open question")).tag(true)
-                Text(t("当下判断 / 观点（日后复盘）", "Judgment / stance")).tag(false)
-            }
-            .pickerStyle(.segmented)
-        } else if mode == .importedReference {
-            importFields
-        }
-    }
-
-    private var editorSection: some View {
-        ZStack(alignment: .topLeading) {
-            TextEditor(text: $text)
-                .font(.system(size: 15))
-                .scrollContentBackground(.hidden)
-                .padding(8)
-                .background(RecallPalette.surface)
-                .clipShape(RoundedRectangle(cornerRadius: 10))
-                .overlay(RoundedRectangle(cornerRadius: 10).stroke(RecallPalette.border, lineWidth: 1))
-                .frame(minHeight: 170)
-            if text.isEmpty {
-                Text(placeholderText)
-                    .font(.system(size: 14))
-                    .foregroundStyle(RecallPalette.secondary.opacity(0.7))
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 14)
-                    .allowsHitTesting(false)
-            }
-        }
-    }
-
-    @ViewBuilder
-    private var backdateRow: some View {
-        if mode != .importedReference {
-            HStack(spacing: 12) {
-                Toggle(t("补记更早发生的时间", "Backdate occurred time"), isOn: $hasDate)
-                    .toggleStyle(.checkbox)
-                    .font(.caption)
-                if hasDate {
-                    DatePicker("", selection: $occurredAt, in: ...Date.now)
-                        .labelsHidden()
-                }
-                Spacer()
-            }
-        }
-    }
-
-    private var privacyFootnote: some View {
-        Text(mode == .importedReference
-             ? t("导入资料不等于本人承诺。保存后可查看、纠正或删除；不会自动发送给模型。", "Imported material is not your personal commitment. Saving never triggers an automatic model call.")
-             : t("仅保存在本机，随时可在时间线追溯或删除。", "Saved locally only; traceable and deletable anytime in Timeline."))
-            .font(.caption)
-            .foregroundStyle(RecallPalette.secondary)
-    }
-
-    private var footerRow: some View {
-        HStack(spacing: 10) {
-            Button(t("贴入剪贴板", "Paste clipboard")) { pasteClipboard() }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-            Button(t("导入 .txt / .md", "Import .txt / .md")) { importFile() }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-            Spacer()
-            Button(isSaving ? t("正在保存…", "Saving…") : t("保存到记忆", "Save to memory")) { submit() }
-                .buttonStyle(.borderedProminent)
-                .keyboardShortcut(.return, modifiers: [.command])
-                .disabled(!canSave)
-        }
-    }
-
-    private var placeholderText: String {
-        switch mode {
-        case .noteOrProgress:
-            return t("写下刚才推进了什么、答应了什么，或留一句「下一步：…」给下次的自己…", "Jot down what moved forward, a commitment, or “Next step: …” for next time…")
-        case .thoughtOrQuestion:
-            return t("写下你正在纠结的问题、取舍或当下的判断，未来可随时对照后续事实复盘…", "Write an open question or judgment you want to revisit against future evidence…")
-        case .importedReference:
-            return t("粘贴会议纪要、文章摘录或他人发来的背景资料…", "Paste meeting notes, excerpts, or reference text…")
-        }
-    }
-
-    private var importFields: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Picker(t("来源", "Source"), selection: $source) {
-                    ForEach(["Plain text", "Granola", "Otter", "Teams", "Zoom", "Other"], id: \.self) { Text($0) }
+                Text(refText("添加资料", "Add reference")).font(.title2.bold())
+                Spacer()
+                Button(refText("粘贴文字", "Paste text")) { paste() }
+                Button(refText("选择文件…", "Choose files…")) { chooseFiles() }
+            }.disabled(busy || reading != nil)
+            Text(refText("支持图片、PDF、TXT 和 Markdown。仅保存预览中的文字，不复制原文件。", "Images, PDF, TXT and Markdown. Only previewed text is saved, not the original files."))
+                .foregroundStyle(RecallPalette.secondary).font(.callout)
+            if let progress {
+                HStack {
+                    ProgressView().controlSize(.small)
+                    Text(progress).font(.callout)
+                    if reading != nil {
+                        Button(refText("停止读取", "Stop reading")) { reading?.cancel() }
+                    }
                 }
-                TextField(t("原作者（选填）", "Original author (optional)"), text: $author)
-                    .textFieldStyle(.roundedBorder)
             }
-            Toggle(t("指定原始时间", "Set original date"), isOn: $hasDate)
-            if hasDate {
-                DatePicker(t("原始时间", "Original date"), selection: $occurredAt)
+            if let message { Text(message).font(.callout).foregroundStyle(RecallPalette.warning) }
+            if drafts.count > 1 { selection }
+            if drafts.indices.contains(selected) {
+                let id = drafts[selected].id
+                preview(binding(for: id)).id(id)
+            }
+            Divider()
+            HStack {
+                Text(refText("已保存 \(saved) / \(drafts.count)", "Saved \(saved) of \(drafts.count)"))
+                    .foregroundStyle(RecallPalette.secondary).font(.callout)
+                Spacer()
+                Button(saved == drafts.count ? refText("完成", "Done") : refText("关闭", "Close")) {
+                    if drafts.contains(where: { $0.savedID == nil && !$0.text.isEmpty }) {
+                        confirmDiscard = true
+                    } else {
+                        reading?.cancel()
+                        dismiss()
+                    }
+                }.keyboardShortcut(.cancelAction).disabled(busy)
+                if saved < drafts.count {
+                    Button(drafts.count == 1 ? refText("保存资料", "Save reference") : refText("保存可用的 \(ready) 份资料", "Save \(ready) ready items")) {
+                        saveReady()
+                    }
+                    .buttonStyle(.borderedProminent).keyboardShortcut(.return, modifiers: .command)
+                    .disabled(busy || reading != nil || ready == 0)
+                }
+            }
+        }
+        .padding(22).frame(width: 640)
+        .interactiveDismissDisabled(busy || drafts.contains { $0.savedID == nil && !$0.text.isEmpty })
+        .confirmationDialog(refText("放弃未保存的资料？", "Discard unsaved references?"), isPresented: $confirmDiscard, titleVisibility: .visible) {
+            Button(refText("放弃未保存的内容", "Discard unsaved text"), role: .destructive) {
+                reading?.cancel()
+                dismiss()
+            }
+            Button(refText("继续编辑", "Keep editing"), role: .cancel) {}
+        }
+        .onAppear {
+            guard !started else { return }
+            started = true
+            if request.urls.isEmpty { editing = true } else { read(request.urls) }
+        }
+        .onDisappear { reading?.cancel() }
+        .sheet(item: $opened) { CaptureDetailSheet(capture: $0).environmentObject(model) }
+    }
+
+    // Bind by identity so removing a preview cannot redirect editor updates to its neighbour.
+    private func binding(for id: UUID) -> Binding<ReferenceDraft> {
+        Binding(get: { drafts.first { $0.id == id } ?? ReferenceDraft() }, set: { updated in
+            if let i = drafts.firstIndex(where: { $0.id == id }), drafts[i].savedID == nil {
+                drafts[i] = updated
+            }
+        })
+    }
+
+    private var selection: some View {
+        HStack {
+            Picker(refText("预览", "Preview"), selection: $selected) {
+                ForEach(drafts.indices, id: \.self) { i in
+                    let item = drafts[i]
+                    let name = item.title.isEmpty ? refText("文字", "Text") : item.title
+                    let prefix = item.savedID != nil ? "✓ " : (item.failure == nil && item.warning == nil ? "" : "⚠ ")
+                    Text("\(prefix)\(i + 1) · \(name)").tag(i)
+                }
+            }
+            Button(refText("上一份", "Previous")) { selected -= 1 }.disabled(selected == 0)
+            Button(refText("下一份", "Next")) { selected += 1 }.disabled(selected + 1 >= drafts.count)
+            if drafts[selected].savedID == nil {
+                Button(refText("移出", "Remove")) {
+                    drafts.remove(at: selected)
+                    selected = min(selected, drafts.count - 1)
+                }.disabled(busy || reading != nil)
             }
         }
     }
 
-    private func pasteClipboard() {
-        guard let clip = NSPasteboard.general.string(forType: .string)?.trimmingCharacters(in: .whitespacesAndNewlines), !clip.isEmpty else {
-            importError = t("剪贴板里当前没有文字。", "The clipboard currently has no text.")
+    private func preview(_ item: Binding<ReferenceDraft>) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            if let id = item.wrappedValue.savedID {
+                Label(refText("已保存，可在时间线和搜索中找回。", "Saved to Timeline and searchable."), systemImage: "checkmark.circle")
+                    .foregroundStyle(RecallPalette.accent)
+                Button(refText("查看保存的记录", "View saved record")) { opened = model.liveCapturesByID[id] }
+                    .disabled(model.liveCapturesByID[id] == nil)
+            } else {
+                if let failure = item.wrappedValue.failure {
+                    Text(failure).foregroundStyle(RecallPalette.danger).font(.callout)
+                }
+                if let warning = item.wrappedValue.warning {
+                    Text(warning).foregroundStyle(RecallPalette.warning).font(.callout)
+                    Toggle(refText("仅保存预览中的部分文字", "Save only the partial text shown"), isOn: item.acceptsPartialText)
+                        .toggleStyle(.checkbox)
+                }
+                TextEditor(text: item.text)
+                    .focused($editing).font(.body).scrollContentBackground(.hidden)
+                    .frame(height: 145).padding(8)
+                    .background(RecallPalette.surface, in: RoundedRectangle(cornerRadius: 8))
+                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(editing ? RecallPalette.accent : RecallPalette.border))
+                    .accessibilityLabel(refText("资料正文，可粘贴或编辑", "Reference text, paste or edit"))
+                if item.wrappedValue.text.utf8.count > 250_000 || item.wrappedValue.reason.count > 500 {
+                    Text(refText("正文最多 250 KB，备注最多 500 字。", "Maximum 250 KB of text and 500 characters of notes.")).foregroundStyle(RecallPalette.danger)
+                }
+                ReferenceFields(draft: item)
+            }
+        }.disabled(busy || reading != nil)
+    }
+
+    private func paste() {
+        guard let value = NSPasteboard.general.string(forType: .string), !value.isEmpty else {
+            message = refText("剪贴板里没有文字。", "No text on the clipboard.")
             return
         }
-        importError = nil
-        text = text.isEmpty ? clip : (text + "\n" + clip)
+        message = nil
+        if drafts[selected].savedID != nil {
+            guard drafts.count < 20 else { message = limitMessage; return }
+            drafts.append(ReferenceDraft())
+            selected = drafts.count - 1
+        }
+        let separator = drafts[selected].text.isEmpty ? "" : "\n"
+        drafts[selected].text += separator + value
+        drafts[selected].failure = nil
+        editing = true
     }
 
-    private func importFile() {
+    private var limitMessage: String { refText("一次最多添加 20 份资料，请分批选择。", "Choose up to 20 items per batch.") }
+
+    private func chooseFiles() {
         let panel = NSOpenPanel()
-        panel.allowedContentTypes = [.plainText, UTType(filenameExtension: "md") ?? .plainText]
-        panel.allowsMultipleSelection = false
-        guard panel.runModal() == .OK, let url = panel.url else { return }
-        do {
-            let size = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
-            guard size <= 250_000 else { throw WorkflowError.invalid }
-            text = try String(contentsOf: url, encoding: .utf8)
-            title = url.deletingPathExtension().lastPathComponent
-            mode = .importedReference
-            importError = nil
-        } catch {
-            importError = t("仅支持 250 KB 以内的 UTF-8 文本。", "Choose a UTF-8 text file smaller than 250 KB.")
+        panel.allowsMultipleSelection = true
+        panel.canChooseDirectories = false
+        panel.allowedContentTypes = [.image, .pdf, .plainText, .text] + ["md", "markdown", "csv", "log"].compactMap { UTType(filenameExtension: $0) }
+        if panel.runModal() == .OK { read(panel.urls) }
+    }
+
+    private func read(_ urls: [URL]) {
+        guard !urls.isEmpty, reading == nil else { return }
+        guard urls.count + (empty ? 0 : drafts.count) <= 20 else { message = limitMessage; return }
+        message = nil
+        reading = Task { @MainActor in
+            defer { reading = nil; progress = nil }
+            let importer = FileTextImporter()
+            for (offset, url) in urls.enumerated() {
+                guard !Task.isCancelled else { break }
+                progress = refText("正在读取 \(offset + 1)/\(urls.count) · ", "Reading \(offset + 1)/\(urls.count) · ") + url.lastPathComponent
+                var draft = ReferenceDraft()
+                draft.title = url.lastPathComponent
+                draft.source = refText("导入文件", "Imported file")
+                do {
+                    let result = try await importer.preview(from: url)
+                    draft.text = result.text
+                    if result.truncated || result.omittedPages > 0 || result.unreadablePages > 0 {
+                        draft.warning = result.truncated
+                            ? refText("文字过长，预览只包含开头部分。请核对后再保存。", "Only the beginning of the text fits. Review it before saving.")
+                            : refText("仅提取了部分文字。未读取 \(result.omittedPages) 页，未识别到文字 \(result.unreadablePages) 页。请核对预览。",
+                                                "Partial extraction. \(result.omittedPages) pages skipped, \(result.unreadablePages) without text. Review the preview.")
+                    }
+                } catch { draft.failure = error.localizedDescription }
+                guard !Task.isCancelled else { break }
+                if empty { drafts[0] = draft } else { drafts.append(draft) }
+                selected = drafts.count - 1
+            }
+            if Task.isCancelled {
+                message = refText("已停止读取。已读取的资料仍可预览和保存。", "Stopped reading. Loaded items are still available.")
+            }
+            if let i = drafts.firstIndex(where: { $0.savedID == nil && ($0.warning != nil || $0.failure != nil) }) {
+                selected = i
+            }
         }
     }
 
-    private func submit() {
-        guard canSave else { return }
-        importError = nil
-        switch mode {
-        case .noteOrProgress:
-            if trimmedTitle.count >= 2 && trimmedTitle.count <= 80 {
-                isSaving = true
-                let note = ManualMatterNote(
-                    title: trimmedTitle,
-                    detail: trimmedText,
-                    status: status,
-                    eventAt: hasDate ? occurredAt : .now,
-                    nextAction: ManualMatterNote.extractedNextAction(from: trimmedText)
-                )
-                Task { @MainActor in
-                    let ok = await model.saveManualMatter(note)
-                    isSaving = false
-                    if ok { dismiss() }
-                    else { importError = t("保存失败，请检查内容后重试。", "Could not save. Please check the entry and retry.") }
-                }
-            } else {
-                model.saveTextEntry(
-                    trimmedText,
-                    title: trimmedTitle,
-                    imported: false,
-                    source: "Plain text",
-                    author: "",
-                    occurredAt: hasDate ? occurredAt : nil
-                )
+    private func saveReady() {
+        guard !busy, reading == nil, ready > 0 else { return }
+        busy = true
+        let indices = drafts.indices.filter { drafts[$0].canSave }
+        Task { @MainActor in
+            defer { busy = false; progress = nil }
+            for (offset, i) in indices.enumerated() {
+                progress = refText("正在保存 \(offset + 1)/\(indices.count)", "Saving \(offset + 1)/\(indices.count)")
+                do {
+                    let record = try await model.saveReference(drafts[i])
+                    drafts[i].savedID = record.id
+                    drafts[i].failure = nil
+                } catch { drafts[i].failure = error.localizedDescription }
             }
-        case .thoughtOrQuestion:
-            isSaving = true
-            let input = CognitionThoughtInput(
-                mode: thoughtIsQuestion ? .openQuestion : .thoughtOrStance,
-                text: trimmedText,
-                topicTitle: trimmedTitle.isEmpty ? nil : trimmedTitle
-            )
-            Task { @MainActor in
-                let ok = await model.submitCognitionThought(input)
-                isSaving = false
-                if ok { dismiss() }
-                else { importError = t("保存想法失败，请重试。", "Could not save this thought. Please retry.") }
-            }
-        case .importedReference:
-            model.saveTextEntry(
-                trimmedText,
-                title: trimmedTitle,
-                imported: true,
-                source: source,
-                author: author,
-                occurredAt: hasDate ? occurredAt : nil
-            )
+            await model.refresh()
+            selected = drafts.firstIndex { $0.savedID == nil } ?? 0
         }
     }
 }

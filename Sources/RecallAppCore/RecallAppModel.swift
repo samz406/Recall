@@ -87,6 +87,10 @@ package final class RecallAppModel: ObservableObject {
         didSet {
             cachedOfflineDay = nil
             let capturesChanged = oldValue.captures != state.captures
+            if capturesChanged || oldValue.topicRegistry != state.topicRegistry || oldValue.topicGroups != state.topicGroups ||
+                oldValue.matterCorrections != state.matterCorrections || oldValue.privacy != state.privacy {
+                cachedReferenceIDs = nil
+            }
             timelineWorkspace.update(captures: state.captures)
             chatSources.update(state)
             globalSearch.update(state, matters: matterFiles)
@@ -145,6 +149,12 @@ package final class RecallAppModel: ObservableObject {
     private var cachedTopicReviewsByID: [String: TopicModelReview]?
     private var cachedMatterLookup: [String: MatterFile]?
     private var cachedCapturesByID: [UUID: CaptureRecord]?
+    private var cachedReferenceIDs: [String: [UUID]]?
+
+    func referenceIDs(for topic: String) -> [UUID] {
+        if cachedReferenceIDs == nil { cachedReferenceIDs = state.referenceIDsByTopic() }
+        return cachedReferenceIDs?[state.canonicalTopicID(topic)] ?? []
+    }
     private var cachedChatApps: [String]?
     private var cachedPendingScreens: (asOf: Date, validThrough: Date, count: Int)?
     private var cachedReminderLists: ReminderPageLists?
@@ -207,6 +217,7 @@ package final class RecallAppModel: ObservableObject {
     @Published var isShowingOnboardingSample = false
     @Published var showsModelConnectionSheet = false
     @Published package var showsTextEntry = false
+    @Published var referenceRequest: ReferenceRequest?
     @Published var showsHistoricalRecordSheet = false
     @Published var showsThoughtComposer = false
     @Published var openThinkingTabRequested = false

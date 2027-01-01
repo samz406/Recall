@@ -360,7 +360,8 @@ public final class CapturePipeline {
     /// The same pause, app, window, site and suppression rules apply as for a screen record.
     @discardableResult
     public func recordText(_ text: String, origin: CaptureTextOrigin, sourceAppName: String?, sourceBundleIdentifier: String?,
-                           windowTitle: String? = nil, target: CaptureTarget? = nil, note: String? = nil) async throws -> CaptureRecord {
+                           windowTitle: String? = nil, target: CaptureTarget? = nil, note: String? = nil,
+                           metadata: TextImportMetadata? = nil) async throws -> CaptureRecord {
         let currentState = await store.snapshot()
         let raw = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !raw.isEmpty else { throw CapturePipelineError.captureExcluded("没有可保存的文字。") }
@@ -378,6 +379,7 @@ public final class CapturePipeline {
             windowTitle: windowTitle ?? context?.windowTitle, contentHash: digest, isRedacted: redacted != raw, ocrText: redacted,
             summary: LocalSummary.make(from: redacted), tags: LocalSummary.tags(from: redacted), textOrigin: origin)
         record.userNote = Self.cleanNote(note)
+        if origin == .importedText { record.importMetadata = metadata }
         if currentState.privacy.recordPageAddress { record.pageURL = PrivacyEngine.sanitizedPageURL(context?.pageURL) }
         record.sourceMessages = SourceNormalizer.messages(for: record, bindings: currentState.workflow.identityBindings)
         let latest = await store.snapshot()

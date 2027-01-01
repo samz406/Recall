@@ -26,6 +26,7 @@ public struct TextImportMetadata: Codable, Hashable, Sendable {
     public var occurredAt: Date?
     public var importedAt: Date
     public var meetingSessionID: UUID?
+    public var topicID: String? = nil
     public init(source: String, author: String? = nil, occurredAt: Date? = nil, importedAt: Date = .now, meetingSessionID: UUID? = nil) {
         self.source = source; self.author = author; self.occurredAt = occurredAt; self.importedAt = importedAt; self.meetingSessionID = meetingSessionID
     }
@@ -110,11 +111,12 @@ public extension FileMemoryStore {
         state.reminders[i].status = .proposed; state.reminders[i].acceptedAt = nil; state.reminders[i].plannedForDay = nil; state.reminders[i].updatedAt = .now
         do { try persistReviewState() } catch { state = before; throw error }
     }
-    @discardableResult func saveText(_ text: String, title: String?, metadata: TextImportMetadata? = nil) throws -> CaptureRecord {
+    @discardableResult func saveText(_ text: String, title: String?, metadata: TextImportMetadata? = nil, recordedAt: Date = .now) throws -> CaptureRecord {
         let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty, clean.utf8.count <= 250_000 else { throw WorkflowError.invalid }
         let safe = PrivacyEngine().redact(clean)
-        var record = CaptureRecord(eventTemplate: .manualMoment,
+        guard recordedAt <= Date.now else { throw WorkflowError.invalid }
+        var record = CaptureRecord(eventTemplate: .manualMoment, createdAt: recordedAt,
             sourceAppName: metadata?.source ?? "Recall", sourceBundleIdentifier: "im.recall.text",
             windowTitle: title, imageRelativePath: nil, contentHash: CaptureUnderstandingEngine.digest(safe),
             isRedacted: safe != clean, ocrText: safe, summary: title, tags: [], textOrigin: metadata == nil ? .userInput : .importedText)

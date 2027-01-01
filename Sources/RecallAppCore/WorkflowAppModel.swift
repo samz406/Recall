@@ -107,14 +107,11 @@ extension RecallAppModel {
     func finishOnboarding() {
         Task { do { var workflow = state.workflow; workflow.onboardingCompleted = true; try await store.updateWorkflow(workflow); showsOnboarding = false; state = await store.snapshot() } catch { noticeMessage = error.localizedDescription } }
     }
-    func saveTextEntry(_ text: String, title: String, imported: Bool, source: String, author: String, occurredAt: Date?) {
-        Task {
-            do {
-                let metadata = imported ? TextImportMetadata(source: source, author: author.isEmpty ? nil : author, occurredAt: occurredAt) : nil
-                let record = try await store.saveText(text, title: title.isEmpty ? nil : title, metadata: metadata)
-                showsTextEntry = false; await refresh(); sourceToOpen = record
-            } catch { noticeMessage = error.localizedDescription }
-        }
+    func saveQuickNote(_ text: String, recordedAt: Date) async throws {
+        let record = try await store.saveText(text, title: nil, recordedAt: recordedAt)
+        await refresh()
+        showSavedFeedback(record, target: nil)
+        runCognitionIfNeeded(forceDetectors: true)
     }
     func saveIdentity(captureID: UUID, sender: String) {
         guard let source = state.captures.first(where: { $0.id == captureID }), let bundle = source.sourceBundleIdentifier,

@@ -1,4 +1,5 @@
 import Foundation
+import AppKit
 import PDFKit
 import UniformTypeIdentifiers
 
@@ -33,7 +34,21 @@ public struct FileTextImporter: Sendable {
         return nil
     }
 
+    public struct Preview: Sendable {
+        public let text: String
+        public let omittedPages: Int
+        public let unreadablePages: Int
+        public let truncated: Bool
+    }
+
     public func text(from url: URL) async throws -> String {
+        try await preview(from: url).text
+    }
+
+    public func preview(from url: URL) async throws -> Preview {
+        try Task.checkCancellation()
+        var omitted = 0, unreadable = 0
+        var truncated = false
         guard let kind = Self.kind(of: url) else { throw FileTextImportError.unsupported }
         let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
         guard size <= Self.maximumBytes else { throw FileTextImportError.tooLarge }
@@ -44,13 +59,51 @@ public struct FileTextImporter: Sendable {
             text = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .utf16) ?? ""
         case .pdf:
             guard let document = PDFDocument(url: url) else { throw FileTextImportError.unreadable }
-            text = (0..<min(document.pageCount, Self.maximumPDFPages)).compactMap { document.page(at: $0)?.string }.joined(separator: "\n")
+            guard !document.isLocked else { throw FileTextImportError.unreadable }
+            var parts: [String] = []
+            var bytes = 0
+            let count = min(document.pageCount, Self.maximumPDFPages)
+            omitted = document.pageCount - count
+            for index in 0..<count {
+                try Task.checkCancellation()
+                guard let page = document.page(at: index) else { unreadable += 1; continue }
+                var value = page.string?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                if value.isEmpty {
+                    let imageData = autoreleasepool {
+                        page.thumbnail(of: CGSize(width: 1600, height: 2100), for: .mediaBox).tiffRepresentation
+                    }
+                    if let imageData {
+                        value = (try? await recognizer.recognizeText(in: imageData, context: .document)) ?? ""
+                    }
+                    try Task.checkCancellation()
+                    if value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        unreadable += 1
+                        continue
+                    }
+                }
+                parts.append(value)
+                bytes += value.utf8.count + 1
+                if bytes > 250_000 {
+                    omitted += count - index - 1
+                    break
+                }
+            }
+            text = parts.joined(separator: "\n")
         case .image:
             guard let data = try? Data(contentsOf: url) else { throw FileTextImportError.unreadable }
             text = try await recognizer.recognizeText(in: data, context: .document)
         }
         let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty else { throw FileTextImportError.empty }
-        return String(clean.prefix(240_000))
+        var limited = String(clean.prefix(240_000))
+        if limited.utf8.count > 250_000 {
+            var bytes = limited.utf8.prefix(250_000)
+            while !bytes.isEmpty && String(bytes: bytes, encoding: .utf8) == nil {
+                    bytes = bytes.dropLast()
+                }
+            limited = String(decoding: bytes, as: UTF8.self)
+        }
+        truncated = limited.utf8.count < clean.utf8.count
+        return Preview(text: limited, omittedPages: omitted, unreadablePages: unreadable, truncated: truncated)
     }
 }

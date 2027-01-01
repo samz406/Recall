@@ -143,7 +143,16 @@ enum InternationalWorkflowVerification {
     static func importsAndIdentity() async throws {
         let storage = try storage(); defer { try? FileManager.default.removeItem(at: storage.rootURL) }
         let store = try verificationStore(storage: storage, deferMaintenance: true)
-        let imported = try await store.saveText("[聊天·自己] I will submit the launch report.", title: "External notes", metadata: TextImportMetadata(source: "Otter"))
+        let earlier = Date.now.addingTimeInterval(-3600)
+        let note = try await store.saveText("Backdated note", title: nil, recordedAt: earlier)
+        try expect(note.createdAt == earlier && note.textOrigin == .userInput, "Quick note lost its date or authorship")
+        let question = try await store.submitCognitionThought(.init(mode: .openQuestion, text: "What changed?"), occurredAt: earlier)
+        try expect(question.manualMatter?.eventAt == earlier && question.createdAt > earlier, "Question lost its event or recording time")
+        var metadata = TextImportMetadata(source: "Otter")
+        metadata.topicID = "topic:atlas"
+        let imported = try await store.saveText("[聊天·自己] I will submit the launch report.", title: "External notes", metadata: metadata)
+        let roundTrip = try JSONDecoder().decode(CaptureRecord.self, from: JSONEncoder().encode(imported))
+        try expect(roundTrip.importMetadata?.topicID == metadata.topicID, "Reference lost its topic")
         let blocks = CaptureUnderstandingEngine.blocks(for: imported)
         try expect(imported.textOrigin == .importedText && blocks.allSatisfy { $0.speaker == .unknown && $0.isReference }, "Imported notes impersonated the user")
         let chat = record("[聊天·角色未知] [发言者·Morgan] [时间·10:20] I will submit the Atlas report.")

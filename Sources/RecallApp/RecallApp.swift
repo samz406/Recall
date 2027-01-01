@@ -146,7 +146,7 @@ private struct MenuBarPanel: View {
                 model.showsTextEntry = true
                 RecallAppDelegate.activateMainWindow()
             } label: {
-                menuRow(title: RecallLocalization.both("快速记一句…", "Quick capture…"), shortcut: nil)
+                menuRow(title: RecallLocalization.both("快速记录…", "Quick note…"), shortcut: nil)
             }
             .buttonStyle(.plain)
 

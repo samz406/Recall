@@ -82,37 +82,20 @@ extension RecallAppModel {
         )
     }
 
-    /// Files dropped on the window. Text is extracted on this Mac; the file itself is not copied.
-    func importFiles(_ urls: [URL]) {
-        guard !isRecording, !urls.isEmpty else { return }
-        isRecording = true
-        Task {
-            defer { isRecording = false }
-            var saved = 0, failures: [String] = []
-            for url in urls.prefix(20) {
-                do {
-                    let text = try await FileTextImporter().text(from: url)
-                    _ = try await pipeline.recordText(
-                        text,
-                        origin: .importedText,
-                        sourceAppName: RecallLocalization.both("导入文件", "Imported file"),
-                        sourceBundleIdentifier: "im.recall.file",
-                        windowTitle: url.lastPathComponent
-                    )
-                    saved += 1
-                } catch { failures.append(url.lastPathComponent + "：" + error.localizedDescription) }
-            }
-            await refresh()
-            recordDiagnostic(
-                failures.isEmpty ? .info : .warning,
-                source: "Import",
-                message: "导入文件完成",
-                metadata: ["saved": "\(saved)", "failed": "\(failures.count)"]
-            )
-            noticeMessage = failures.isEmpty
-                ? RecallLocalization.both("已导入 \(saved) 个文件的文字。", "Imported text from \(saved) file(s).")
-                : RecallLocalization.both("已导入 \(saved) 个；未导入：", "Imported \(saved); skipped: ") + failures.prefix(3).joined(separator: "；")
-        }
+    func saveReference(_ draft: ReferenceDraft) async throws -> CaptureRecord {
+        guard !showsOnboarding, !isRecording else { throw WorkflowError.changed }
+        let source = draft.source.trimmingCharacters(in: .whitespacesAndNewlines)
+        let author = draft.author.trimmingCharacters(in: .whitespacesAndNewlines)
+        let title = draft.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let privacy = PrivacyEngine()
+        let label = source.isEmpty ? RecallLocalization.both("导入资料", "Reference") : privacy.redact(source)
+        var metadata = TextImportMetadata(source: label, author: author.isEmpty ? nil : privacy.redact(author),
+                                          occurredAt: draft.hasDate ? draft.date : nil)
+        metadata.topicID = draft.topicID
+        return try await pipeline.recordText(
+            draft.text, origin: .importedText, sourceAppName: label, sourceBundleIdentifier: "im.recall.file",
+            windowTitle: title.isEmpty ? nil : privacy.redact(title), note: draft.reason, metadata: metadata
+        )
     }
 
     private func saveText(_ text: String, origin: CaptureTextOrigin, appName: String?, bundleIdentifier: String?, windowTitle: String? = nil, target: CaptureTarget? = nil) {

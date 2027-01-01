@@ -8,6 +8,22 @@ package struct GlobalSearchTopic: Identifiable, Equatable {
     package let sourceIDs: Set<UUID>
 }
 
+// External references belong to the selected topic without fabricating progress or commitments.
+extension RecallState {
+    func referenceIDsByTopic() -> [String: [UUID]] {
+        let invalid = Set(matterCorrections.filter { $0.kind == .notMine || $0.kind == .inaccurate }.flatMap(\.evidenceIDs))
+        var groups: [String: [UUID]] = [:]
+        for record in captures {
+            guard let id = record.importMetadata?.topicID, record.textOrigin == .importedText,
+                  !privacy.excludedBundleIdentifiers.contains(record.sourceBundleIdentifier ?? ""),
+                  !invalid.contains(record.id), record.memoryDirective == nil,
+                  record.isMemoryEvidenceArchive != true else { continue }
+            groups[canonicalTopicID(id), default: []].append(record.id)
+        }
+        return groups
+    }
+}
+
 /// App-owned lazy search cache, shared by successive sheet presentations.
 @MainActor
 package final class GlobalSearchWorkspace: ObservableObject {
@@ -20,10 +36,12 @@ package final class GlobalSearchWorkspace: ObservableObject {
         var corrections: [MatterCorrection]
         var feedback: [SummaryFeedback]
         var excluded: Set<String>
+        var registry: TopicRegistry
         var matters: [MatterFile]
         var locale: String
         var timeZone: String
         init(_ state: RecallState, matters: [MatterFile]) {
+            registry = state.topicRegistry
             captures = state.captures; daily = state.dailySummaries; weekly = state.weeklyReports
             reminders = state.reminders; claims = state.memoryKnowledge.claims; corrections = state.matterCorrections
             feedback = state.summaryFeedback; excluded = state.privacy.excludedBundleIdentifiers; self.matters = matters
@@ -89,8 +107,11 @@ package final class GlobalSearchWorkspace: ObservableObject {
         }.compactMap(\.sourceAppName))).sorted()
         let invalid = Set(state.matterCorrections.filter { $0.kind == .notMine || $0.kind == .inaccurate }.flatMap(\.evidenceIDs))
         let allowed = Set(state.captures.filter { !state.privacy.excludedBundleIdentifiers.contains($0.sourceBundleIdentifier ?? "") }.map(\.id)).subtracting(invalid)
+        let references = state.referenceIDsByTopic()
+        let snapshot = state
         topics = matters.compactMap { file in
-            let ids = Set(file.events.filter { !$0.evidenceIDs.isEmpty && Set($0.evidenceIDs).isSubset(of: allowed) }.flatMap(\.evidenceIDs))
+            var ids = Set(file.events.filter { !$0.evidenceIDs.isEmpty && Set($0.evidenceIDs).isSubset(of: allowed) }.flatMap(\.evidenceIDs))
+            ids.formUnion(references[snapshot.canonicalTopicID(file.id)] ?? [])
             return ids.isEmpty ? nil : GlobalSearchTopic(id: file.id, title: file.title, sourceIDs: ids)
         }
     }

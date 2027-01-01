@@ -224,9 +224,9 @@ extension RecallAppModel {
         }
     }
 
-    func submitCognitionThought(_ input: CognitionThoughtInput) async -> Bool {
+    func submitCognitionThought(_ input: CognitionThoughtInput, occurredAt: Date? = nil) async -> Bool {
         do {
-            let savedRecord = try await store.submitCognitionThought(input)
+            let savedRecord = try await store.submitCognitionThought(input, occurredAt: occurredAt)
             await refresh()
             if input.mode == .thoughtOrStance || input.mode == .openQuestion,
                let echo = CognitionDetectors.instantEcho(for: savedRecord, in: state) {

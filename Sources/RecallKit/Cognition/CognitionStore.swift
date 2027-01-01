@@ -636,7 +636,8 @@ extension FileMemoryStore {
     // MARK: - Answer Flywheel & Explicit Thought Recording
 
     @discardableResult
-    public func submitCognitionThought(_ input: CognitionThoughtInput, now: Date = .now, calendar: Calendar = .current) throws -> CaptureRecord {
+    public func submitCognitionThought(_ input: CognitionThoughtInput, now: Date = .now, calendar: Calendar = .current, occurredAt: Date? = nil) throws -> CaptureRecord {
+        let eventTime = occurredAt ?? now
         let trimmed = input.text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard (2...2_000).contains(trimmed.count),
               trimmed.filter({ $0.isLetter || $0.isNumber }).count >= 2 else {
@@ -683,14 +684,14 @@ extension FileMemoryStore {
             title: noteTitle,
             detail: trimmed,
             status: status,
-            eventAt: now
+            eventAt: eventTime
         )
         var record = try manualNote.capture(recordedAt: now)
         record.sourceAppName = RecallLocalization.both("思考记录", "Thinking Note")
         record.tags = ["cognition", input.mode.rawValue]
 
         state.captures.insert(record, at: 0)
-        let day = LocalDay(now, timeZone: calendar.timeZone)
+        let day = LocalDay(eventTime, timeZone: calendar.timeZone)
         let evidence = MemoryEvidence(
             captureID: record.id,
             fragment: 0,
@@ -698,7 +699,7 @@ extension FileMemoryStore {
             speaker: "user",
             sourceVersion: CaptureUnderstandingEngine.sourceVersion(record, in: state),
             recordedAt: now,
-            eventAt: now,
+            eventAt: eventTime,
             sourceApp: record.sourceAppName,
             sourceBundle: record.sourceBundleIdentifier
         )

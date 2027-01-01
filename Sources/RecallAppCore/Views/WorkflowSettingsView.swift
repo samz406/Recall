@@ -65,7 +65,7 @@ struct WorkflowSettingsView: View {
             SettingsDivider()
             SettingsRow(title: w("快速开始", "Start here")) {
                 HStack(spacing: 8) {
-                    Button(w("快速记一句", "Quick capture")) { model.showsTextEntry = true }.settingsSecondaryButton()
+                    Button(w("快速记录", "Quick note")) { model.showsTextEntry = true }.settingsSecondaryButton()
                     Button(w("重新打开上手向导", "Open setup wizard")) { model.showsOnboarding = true }.settingsLinkButton()
                 }
             }

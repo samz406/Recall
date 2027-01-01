@@ -285,7 +285,9 @@ package struct TodayWorkspaceView: View {
         if selectedTab == .overview {
             HStack(spacing: 10) {
                 Button {
-                    quickProgressDraft = QuickProgressDraft(topicTitle: "", lockedTopic: false)
+                    let first = model.todayOverviewSnapshot(now: .now).overviewData.brief.actionItems.first
+                    let topic = first.flatMap { $0.kind == .openMatter ? model.resolveMatterFile(for: $0)?.title : nil }
+                    quickProgressDraft = QuickProgressDraft(topicTitle: topic ?? "", lockedTopic: false)
                 } label: {
                     Label(t("记下进展", "Log progress"), systemImage: "square.and.pencil")
                 }
@@ -1031,12 +1033,6 @@ private struct TodayOverview: View {
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
-                Button(t("快速记一句", "Quick note")) {
-                    model.showsTextEntry = true
-                }
-                .buttonStyle(.plain)
-                .font(.caption.weight(.medium))
-                .foregroundStyle(RecallPalette.accent)
                 if !model.matterFiles.isEmpty {
                     Button(t("浏览全部主题", "Browse topics")) {
                         model.openMattersSectionRequested = true
@@ -2456,275 +2452,231 @@ private struct TodayCheckRowView: View {
     }
 }
 
-/// Minimalist progress logger shared across Today and Topics:
-/// When opened for an existing topic (`lockedTopic == true`), shows a clickable topic pill in the header
-/// (tap to tweak or switch topic) and keeps status choices concise (`推进中` / `卡住了` / `做完了`).
+/// The same body-first composer handles an unclassified note and contextual progress.
 struct QuickProgressSheet: View {
     @Environment(\.dismiss) private var dismiss
+    @EnvironmentObject private var model: RecallAppModel
     let draft: QuickProgressDraft
-    var recentTopics: [String] = []
-    var onOpenHistoricalForm: (() -> Void)? = nil
+    let recentTopics: [String]
+    let quick: Bool
     let save: (ManualMatterNote) async -> Bool
 
+    private enum Intent: Hashable { case note, progress, thought, question, reference }
+    @State private var intent: Intent
     @State private var title: String
     @State private var detail = ""
     @State private var status: WorkEpisodeStatus
     @State private var markAsNextStep: Bool
-    @State private var isEditingLockedTopic = false
-    @State private var isSaving = false
-    @State private var saveError: String?
-    /// True while the caret is in the editor, including while an input method is still composing.
-    @State private var detailInputActive = false
+    @State private var category: ReviewCategory = .unclassified
+    @State private var backdate = false
+    @State private var date = Date.now
+    @State private var saving = false
+    @State private var errorText: String?
+    @State private var reference = ReferenceDraft()
+    @FocusState private var writing: Bool
+    @State private var confirmDiscard = false
 
-    init(
-        draft: QuickProgressDraft,
-        recentTopics: [String] = [],
-        onOpenHistoricalForm: (() -> Void)? = nil,
-        save: @escaping (ManualMatterNote) async -> Bool
-    ) {
+    init(draft: QuickProgressDraft, recentTopics: [String] = [], quick: Bool = false,
+         save: @escaping (ManualMatterNote) async -> Bool) {
         self.draft = draft
         self.recentTopics = recentTopics
-        self.onOpenHistoricalForm = onOpenHistoricalForm
+        self.quick = quick
         self.save = save
+        _intent = State(initialValue: quick ? .note : .progress)
         _title = State(initialValue: draft.topicTitle)
         _markAsNextStep = State(initialValue: draft.markAsNextStep)
         _status = State(initialValue: draft.defaultStatus == .pending ? .progressed : draft.defaultStatus)
     }
 
-    private var resolvedNextStep: String? {
-        guard status != .completed, markAsNextStep else { return nil }
-        let trimmed = detail.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
-        return ManualMatterNote.extractedNextAction(from: trimmed) ?? LocalBriefing.firstClause(trimmed)
-    }
-
-    private var savedDetail: String {
-        guard draft.allowsEmptyDetail, detail.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return detail }
-        switch status {
-        case .blocked: return t("仍被阻碍，待处理。", "Still blocked.")
-        case .completed: return t("已完成。", "Done.")
-        default: return t("已解除阻碍，继续推进。", "Unblocked; continuing.")
+    private var bodyText: String { detail.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var topic: String { title.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var action: String {
+        switch intent {
+        case .note: return t("保存记录", "Save note")
+        case .progress: return t("保存进展", "Save progress")
+        case .question: return t("保存问题", "Save question")
+        case .thought: return t("保存想法", "Save thought")
+        case .reference: return t("保存资料", "Save reference")
         }
     }
 
-    private var note: ManualMatterNote {
-        ManualMatterNote(
-            title: title,
-            detail: savedDetail,
-            status: status,
-            eventAt: .now,
-            nextAction: resolvedNextStep
-        )
+    private var validation: String? {
+        if bodyText.utf8.count > 250_000 { return t("文字超过 250 KB，请分段保存。", "Over 250 KB. Save in smaller parts.") }
+        switch intent {
+        case .progress:
+            if !(3...80).contains(topic.count) || topic.filter({ $0.isLetter || $0.isNumber }).count < 2 {
+                return t("请选择主题或填写 3–80 字的主题名。", "Choose a topic or enter a 3–80 character name.")
+            }
+            if bodyText.count > 4000 { return t("每条进展最多 4000 字。", "Progress is limited to 4,000 characters.") }
+        case .question, .thought:
+            if bodyText.count > 2000 || bodyText.filter({ $0.isLetter || $0.isNumber }).count < 2 {
+                return t("想法或问题需要 2–2000 字。", "Enter 2–2,000 characters.")
+            }
+            if !topic.isEmpty && !(3...80).contains(topic.count) { return t("主题名需为 3–80 字。", "Use 3–80 characters for the topic.") }
+        case .reference:
+            if reference.reason.count > 500 { return t("备注最多 500 字。", "Use up to 500 characters for the note.") }
+        case .note: break
+        }
+        return nil
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            HStack(alignment: .firstTextBaseline) {
-                Text(draft.markAsNextStep ? t("给下次的自己留一句", "Note for next time") : t("记下进展", "Log progress"))
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Text(quick ? t("快速记录", "Quick note") : (draft.markAsNextStep ? t("留给下次", "Next step") : t("记下进展", "Log progress")))
                     .font(.title2.bold())
                 Spacer()
-                if draft.lockedTopic && !isEditingLockedTopic {
-                    Button {
-                        withAnimation(.easeInOut(duration: 0.14)) {
-                            isEditingLockedTopic = true
-                        }
-                    } label: {
-                        HStack(spacing: 5) {
-                            Image(systemName: "tag.fill")
-                                .font(.system(size: 10))
-                            Text(title)
-                                .font(.caption.weight(.semibold))
-                                .lineLimit(1)
-                            Image(systemName: "pencil")
-                                .font(.system(size: 9.5, weight: .semibold))
-                                .opacity(0.75)
-                        }
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 4)
-                        .foregroundStyle(RecallPalette.accent)
-                        .background(RecallPalette.selected, in: Capsule())
-                    }
-                    .buttonStyle(.plain)
-                    .help(t("点击修改或切换关联主题", "Click to edit or switch topic"))
+                if quick {
+                    Picker(t("保存为", "Save as"), selection: $intent) {
+                        Text(t("随手记", "Note")).tag(Intent.note)
+                        Text(t("主题进展", "Progress")).tag(Intent.progress)
+                        Text(t("我的想法", "Thought")).tag(Intent.thought)
+                        Text(t("待想的问题", "Question")).tag(Intent.question)
+                        Text(t("引用资料", "Reference")).tag(Intent.reference)
+                    }.fixedSize()
                 }
             }
-
-            if !draft.lockedTopic || isEditingLockedTopic {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text(t("哪件事", "Topic")).font(.subheadline.weight(.semibold))
-                    TextField(t("例如：Atlas 问答改造（3–80 字）", "e.g. Atlas Q&A redesign (3–80 chars)"), text: $title)
-                        .textFieldStyle(.roundedBorder)
-                    if !recentTopics.isEmpty {
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 6) {
-                                ForEach(recentTopics, id: \.self) { recent in
-                                    Button(recent) { title = recent }
-                                        .buttonStyle(.plain)
-                                        .font(.caption)
-                                        .padding(.horizontal, 8)
-                                        .padding(.vertical, 3)
-                                        .foregroundStyle(title == recent ? RecallPalette.accent : RecallPalette.secondary)
-                                        .background(title == recent ? RecallPalette.selected : RecallPalette.border.opacity(0.28), in: Capsule())
-                                }
-                            }
+            TextEditor(text: $detail)
+                .font(.system(size: 15))
+                .focused($writing)
+                .scrollContentBackground(.hidden)
+                .frame(height: 128)
+                .padding(10)
+                .background(RecallPalette.surface, in: RoundedRectangle(cornerRadius: 10))
+                .overlay(RoundedRectangle(cornerRadius: 10).stroke(writing ? RecallPalette.accent : RecallPalette.border))
+                .accessibilityLabel(t("记录正文", "Note text"))
+            if intent == .reference {
+                ReferenceFields(draft: $reference)
+            } else {
+                if intent != .note { topicOptions }
+                if intent == .progress { progressOptions }
+                HStack {
+                    Toggle(t("补记时间", "Backdate"), isOn: $backdate).toggleStyle(.checkbox)
+                    if backdate {
+                        DatePicker(t("发生时间", "When"), selection: $date, in: ...Date.now).labelsHidden()
+                    }
+                    Spacer()
+                    if quick && intent == .note {
+                        if bodyText.hasSuffix("？") || bodyText.hasSuffix("?") {
+                            Button(t("作为问题跟进", "Track as question")) { intent = .question }
+                        } else if ManualMatterNote.extractedNextAction(from: bodyText) != nil {
+                            Button(t("关联主题进展", "Link to progress")) { intent = .progress }
+                        } else if !bodyText.isEmpty, let match = recentTopics.first(where: { $0.count >= 3 && bodyText.localizedCaseInsensitiveContains($0) }) {
+                            Button(t("记到「\(match)」", "Log under \(match)")) {
+                                title = match
+                                intent = .progress
+                            }.lineLimit(1)
                         }
                     }
+                }.font(.callout)
+                if backdate && intent == .note {
+                    Text(t("时间线和保留期限按所选时间计算。", "Timeline and retention use this date.")).font(.caption)
                 }
             }
-
-            VStack(alignment: .leading, spacing: 6) {
-                Text(t("状态", "Status")).font(.subheadline.weight(.semibold))
-                HStack(spacing: 8) {
-                    ForEach([WorkEpisodeStatus.progressed, .blocked, .completed], id: \.self) { item in
-                        RecallFilterChip(title: item.progressChoiceLabel, selected: status == item) {
-                            status = item
-                        }
-                    }
-                }
+            if let message = errorText ?? (bodyText.isEmpty ? nil : validation) {
+                Text(message).font(.callout).foregroundStyle(RecallPalette.danger)
             }
-
-            VStack(alignment: .leading, spacing: 6) {
-                Text(markAsNextStep
-                     ? t("下次接手先做什么", "Where to start next time")
-                     : t("这次做了什么 / 下次从哪开始", "What happened / where to start next"))
-                    .font(.subheadline.weight(.semibold))
-
-                ZStack(alignment: .topLeading) {
-                    TextEditor(text: $detail)
-                        .font(.body)
-                        .scrollContentBackground(.hidden)
-                        .frame(height: 112)
-                        .padding(8)
-                        .background(RecallPalette.surface, in: RoundedRectangle(cornerRadius: 10))
-                        .background(EditorCaretActivity { detailInputActive = $0 })
-                        .overlay(RoundedRectangle(cornerRadius: 10).stroke(RecallPalette.border, lineWidth: 1))
-
-                    // Marked IME text is drawn before it reaches `detail`. Hide the hint
-                    // once the caret is in the field so it does not sit on the composing text.
-                    if detail.isEmpty && !detailInputActive {
-                        Text(status == .completed
-                             ? t("写一句最终结果或验收结论…", "Jot down the final outcome or verification result…")
-                             : t("写下这次推进了什么、卡在哪，或写一句“下一步：…”留给下次接手…", "Write what moved forward, what blocked you, or “Next step: …” for next time…"))
-                            .font(.callout)
-                            .foregroundStyle(RecallPalette.secondary.opacity(0.75))
-                            .padding(.horizontal, 13)
-                            .padding(.vertical, 15)
-                            .allowsHitTesting(false)
-                    }
-                }
-
-                if status != .completed {
-                    Toggle(
-                        t("置顶为下次首办（排到「今天」第一位）", "Pin to top of Today for next time"),
-                        isOn: $markAsNextStep
-                    )
-                    .toggleStyle(.checkbox)
-                    .font(.caption)
-                    .foregroundStyle(RecallPalette.secondary)
-                    .padding(.top, 2)
-                }
-            }
-
-            if let saveError {
-                Text(saveError).font(.callout).foregroundStyle(RecallPalette.danger)
-            }
-
             HStack {
-                if let onOpenHistoricalForm, !draft.lockedTopic {
-                    Button(t("补记更早时间的记录…", "Backdate an earlier entry…")) {
-                        dismiss()
-                        onOpenHistoricalForm()
-                    }
-                    .buttonStyle(.plain)
-                    .font(.caption)
-                    .foregroundStyle(RecallPalette.accent)
-                } else {
-                    Text(t("仅保存在本机，可在时间线追溯或删除", "Saved locally only; traceable and deletable in Timeline"))
-                        .font(.caption)
-                        .foregroundStyle(RecallPalette.secondary)
+                if quick && intent == .note {
+                    Button(t("标为引用资料", "Mark as reference")) { intent = .reference }
+                        .buttonStyle(.borderless)
+                        .help(t("保留正文，按外部资料保存", "Keep the text and save as external material"))
                 }
                 Spacer()
-                Button(t("取消", "Cancel")) { dismiss() }
-                    .keyboardShortcut(.cancelAction)
-                    .disabled(isSaving)
-                Button(isSaving ? t("正在保存…", "Saving…") : t("保存", "Save")) {
-                    isSaving = true
-                    saveError = nil
-                    let submitted = note
-                    Task { @MainActor in
-                        if await save(submitted) { dismiss() }
-                        else { saveError = t("未能保存，请检查字数后重试。", "Could not save. Check length and try again.") }
-                        isSaving = false
+                Button(t("取消", "Cancel")) {
+                    if bodyText.isEmpty { dismiss() } else { confirmDiscard = true }
+                }.keyboardShortcut(.cancelAction)
+                Button(saving ? t("保存中…", "Saving…") : action) { submit() }
+                    .keyboardShortcut(.return, modifiers: .command)
+                    .buttonStyle(.borderedProminent)
+                    .disabled(bodyText.isEmpty || validation != nil)
+                    .help(t("按 ⌘ Return 保存", "Save with ⌘ Return"))
+            }
+        }
+        .padding(22).frame(width: 560)
+        .disabled(saving).interactiveDismissDisabled(saving || !bodyText.isEmpty)
+        .confirmationDialog(t("放弃这条记录？", "Discard this entry?"), isPresented: $confirmDiscard, titleVisibility: .visible) {
+            Button(t("放弃记录", "Discard"), role: .destructive) { dismiss() }
+            Button(t("继续编辑", "Keep editing"), role: .cancel) {}
+        }
+        .onAppear { writing = true }
+        .onChange(of: intent) { old, new in
+            errorText = nil
+            if new == .reference {
+                reference.hasDate = backdate
+                reference.date = date
+                if !topic.isEmpty { reference.topicID = model.matterFiles.first { $0.title == topic }?.id }
+            } else if old == .reference {
+                backdate = reference.hasDate
+                date = min(reference.date, .now)
+            }
+        }
+    }
+
+    private var topicOptions: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            TextField(intent == .progress ? t("主题名称（必填）", "Topic (required)") : t("关联主题（可选）", "Topic (optional)"), text: $title)
+                .textFieldStyle(.roundedBorder)
+            if !recentTopics.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack {
+                        ForEach(recentTopics, id: \.self) { recent in
+                            RecallFilterChip(title: recent, selected: topic == recent) { title = recent }
+                        }
                     }
                 }
-                .buttonStyle(.borderedProminent)
-                .keyboardShortcut(.defaultAction)
-                .disabled(isSaving || !note.isValid)
             }
         }
-        .padding(24)
-        .frame(width: 540)
-        .disabled(isSaving)
-        .interactiveDismissDisabled(isSaving)
-    }
-}
-
-/// Reports when the nearest text view owns the caret or is composing marked text.
-private struct EditorCaretActivity: NSViewRepresentable {
-    var onChange: (Bool) -> Void
-
-    func makeNSView(context: Context) -> Probe {
-        let probe = Probe()
-        probe.onChange = onChange
-        return probe
     }
 
-    func updateNSView(_ nsView: Probe, context: Context) {
-        nsView.onChange = onChange
-    }
-
-    final class Probe: NSView {
-        var onChange: ((Bool) -> Void)?
-        private var last = false
-        private var observing = false
-
-        override func viewDidMoveToWindow() {
-            super.viewDidMoveToWindow()
-            guard window != nil, !observing else { return }
-            observing = true
-            let center = NotificationCenter.default
-            center.addObserver(self, selector: #selector(refresh), name: NSText.didBeginEditingNotification, object: nil)
-            center.addObserver(self, selector: #selector(refresh), name: NSText.didEndEditingNotification, object: nil)
-            center.addObserver(self, selector: #selector(refresh), name: NSText.didChangeNotification, object: nil)
-            center.addObserver(self, selector: #selector(refresh), name: NSTextView.didChangeSelectionNotification, object: nil)
-        }
-
-        @objc private func refresh() {
-            guard let editor = nearestTextView() else { return }
-            let active = editor.window?.firstResponder === editor || editor.hasMarkedText()
-            guard active != last else { return }
-            last = active
-            let report = onChange
-            DispatchQueue.main.async { report?(active) }
-        }
-
-        private func nearestTextView() -> NSTextView? {
-            var ancestor: NSView? = self
-            var depth = 0
-            while let current = ancestor, depth < 8 {
-                if let text = Self.findTextView(in: current, skip: self) { return text }
-                ancestor = current.superview
-                depth += 1
+    private var progressOptions: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                ForEach([WorkEpisodeStatus.progressed, .pending, .blocked, .completed, .explored], id: \.self) { item in
+                    RecallFilterChip(title: item.progressChoiceLabel, selected: status == item) { status = item }
+                }
             }
-            return nil
-        }
-
-        private static func findTextView(in view: NSView, skip: NSView) -> NSTextView? {
-            if view !== skip, let text = view as? NSTextView { return text }
-            for child in view.subviews where child !== skip {
-                if let found = findTextView(in: child, skip: skip) { return found }
+            if status != .completed {
+                Toggle(t("把这句话作为下一步", "Use this note as the next step"), isOn: $markAsNextStep)
+                    .toggleStyle(.checkbox)
             }
-            return nil
+            if backdate {
+                Picker(t("回顾分类", "Review category"), selection: $category) {
+                    ForEach(ReviewCategory.allCases) { Text($0.title).tag($0) }
+                }
+            }
+        }
+    }
+
+    private func submit() {
+        guard !saving, !bodyText.isEmpty, validation == nil else { return }
+        saving = true
+        errorText = nil
+        let eventTime = backdate ? date : Date.now
+        Task { @MainActor in
+            defer { saving = false }
+            do {
+                switch intent {
+                case .note:
+                    try await model.saveQuickNote(bodyText, recordedAt: eventTime)
+                case .reference:
+                    var item = reference
+                    item.text = bodyText
+                    let record = try await model.saveReference(item)
+                    await model.refresh()
+                    model.showSavedFeedback(record, target: nil)
+                case .progress:
+                    let next: String? = markAsNextStep ? (ManualMatterNote.extractedNextAction(from: bodyText) ?? LocalBriefing.firstClause(bodyText)) : nil
+                    let note = ManualMatterNote(title: topic, detail: bodyText, status: status, eventAt: eventTime,
+                                                reviewCategory: backdate ? category : nil, nextAction: next)
+                    guard await save(note) else { throw WorkflowError.changed }
+                case .question, .thought:
+                    let input = CognitionThoughtInput(mode: intent == .question ? .openQuestion : .thoughtOrStance,
+                                                      text: bodyText, topicTitle: topic.isEmpty ? nil : topic)
+                    guard await model.submitCognitionThought(input, occurredAt: eventTime) else { throw WorkflowError.changed }
+                }
+                dismiss()
+            } catch { errorText = error.localizedDescription }
         }
     }
 }

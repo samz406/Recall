@@ -48,13 +48,14 @@ package struct RecallRootView: View {
                     ToolbarItem(id: "recall-record", placement: .automatic) {
                         Menu {
                             if let target = model.lastExternalTarget, let rule = model.state.rules.first(where: { $0.template == .manualMoment && $0.isEnabled }) {
-                                Button(RecallLocalization.both("记录：", "Record: ") + target.appName) { model.record(rule: rule, targetOverride: target) }.disabled(model.isRecording || model.state.privacy.screenCapturePaused)
+                                Button(RecallLocalization.both("记录当前窗口 · ", "Capture window · ") + target.appName) { model.record(rule: rule, targetOverride: target) }.disabled(model.isRecording || model.state.privacy.screenCapturePaused)
+                            } else {
+                                Button(RecallLocalization.both("记录当前窗口", "Capture window")) {}.disabled(true)
                             }
-                            Button(RecallLocalization.both("快速记一句…", "Quick capture…")) { model.showsTextEntry = true }
-                            Button(RecallLocalization.both("保存剪贴板文字", "Save clipboard text")) { model.saveClipboard() }
-                            Button(RecallLocalization.both("导入文件…", "Import files…")) { importFilesPanel() }
+                            Button(RecallLocalization.both("快速记录…", "Quick note…")) { model.showsTextEntry = true }
+                            Button(RecallLocalization.both("添加资料…", "Add reference…")) { model.referenceRequest = ReferenceRequest() }
                         } label: { Label(RecallLocalization.text("记录此刻"), systemImage: "camera.viewfinder") }
-                            .help(RecallLocalization.both("截屏、快速记一句、保存剪贴板文字或导入文件", "Capture a window, write a note, save clipboard text or import files"))
+                            .help(RecallLocalization.both("记录当前窗口、快速记录或添加资料", "Capture a window, write a note or add a reference"))
                     }
                     ToolbarItem(id: "recall-search", placement: .automatic) {
                         Button { model.showsGlobalSearch = true } label: { Label(RecallLocalization.text("搜索记忆"), systemImage: "magnifyingglass") }
@@ -102,6 +103,9 @@ package struct RecallRootView: View {
         .sheet(isPresented: $model.showsOnboarding) { FirstMomentView().environmentObject(model) }
         .sheet(isPresented: $model.showsModelConnectionSheet) { QuickModelSetupSheet().environmentObject(model) }
         .sheet(isPresented: $model.showsTextEntry) { TextEvidenceEntrySheet().environmentObject(model) }
+        .sheet(item: $model.referenceRequest) { request in
+            ReferenceImportSheet(request: request).environmentObject(model)
+        }
         .sheet(isPresented: $model.showsHistoricalRecordSheet) {
             ManualMatterSheet { await model.saveManualMatter($0) }
         }
@@ -180,14 +184,6 @@ package struct RecallRootView: View {
         }
         .modifier(RecallNoticeAndUndoModifier())
         .modifier(RecallCaptureEntryPoints())
-    }
-
-    private func importFilesPanel() {
-        let panel = NSOpenPanel(); panel.allowsMultipleSelection = true; panel.canChooseDirectories = false
-        panel.allowedContentTypes = [.image, .pdf, .plainText, .text]
-        panel.message = RecallLocalization.both("选择图片、PDF 或文本文件。只保存识别出的文字，不复制原文件。", "Choose images, PDFs or text files. Only extracted text is kept; the file is not copied.")
-        guard panel.runModal() == .OK else { return }
-        model.importFiles(panel.urls)
     }
 
     @ToolbarContentBuilder
@@ -541,7 +537,7 @@ private struct RecallCaptureEntryPoints: ViewModifier {
     func body(content: Content) -> some View {
         content
             .onDrop(of: [.fileURL], isTargeted: nil) { providers in
-            // Dropped files become text records; Recall never keeps a copy of the file.
+            guard !model.showsTextEntry, model.referenceRequest == nil, !model.showsOnboarding else { return false }
             Task { @MainActor in
                 var urls: [URL] = []
                 for provider in providers {
@@ -554,7 +550,11 @@ private struct RecallCaptureEntryPoints: ViewModifier {
                     }
                     if let url { urls.append(url) }
                 }
-                model.importFiles(urls)
+                if !urls.isEmpty, model.referenceRequest == nil {
+                    model.referenceRequest = ReferenceRequest(urls: urls)
+                } else if urls.isEmpty {
+                    model.noticeMessage = RecallLocalization.both("无法读取拖入的文件。", "Could not read the dropped files.")
+                }
             }
             return true
         }

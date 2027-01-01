@@ -209,13 +209,16 @@ struct CaptureDetailSheet: View {
 
                     GroupBox(RecallLocalization.both("来源与保留设置", "Source & retention")) {
                         VStack(alignment: .leading, spacing: 10) {
-                            metadata("应用", liveCapture.sourceAppName ?? "未知应用")
+                            metadata(liveCapture.importMetadata == nil ? RecallLocalization.text("应用") : RecallLocalization.both("资料来源", "Source"), liveCapture.sourceAppName ?? "未知应用")
                             if let window = cleanWindowTitle {
-                                metadata("窗口", window)
+                                metadata(liveCapture.importMetadata == nil ? RecallLocalization.text("窗口") : RecallLocalization.both("资料标题", "Title"), window)
                             }
-                            metadata("记录方式", liveCapture.eventTemplate.title)
+                            if liveCapture.importMetadata == nil { metadata("记录方式", liveCapture.eventTemplate.title) }
                             if let imported = liveCapture.importMetadata {
                                 metadata(RecallLocalization.both("文字来源", "Text origin"), RecallLocalization.both("导入资料（非本人承诺）", "Imported reference, not a personal commitment"))
+                                if let topic = imported.topicID, let file = model.matterFileLookupTable()[model.state.canonicalTopicID(topic)] {
+                                    metadata(RecallLocalization.both("关联主题", "Topic"), file.title)
+                                }
                                 if let author = imported.author { metadata(RecallLocalization.both("原作者", "Original author"), author) }
                                 if let original = imported.occurredAt {
                                     metadata(RecallLocalization.both("原始时间", "Original date"), original.formatted(.dateTime.locale(RecallLocalization.locale).year().month().day().hour().minute()))
