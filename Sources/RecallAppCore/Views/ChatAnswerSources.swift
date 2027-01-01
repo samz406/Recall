@@ -38,6 +38,14 @@ struct ChatAnswerSources: View {
         let personalTotal = appliedClaims.count + (styleBadges.isEmpty ? 0 : 1)
 
         VStack(alignment: .leading, spacing: 8) {
+            if let citedNumbers, !citedNumbers.isEmpty,
+               !citedNumbers.isSubset(of: Set(clusters.flatMap(\.citationNumbers))) {
+                Label(RecallLocalization.both("部分引用已无法查看，请核对相关结论。", "Some citations are unavailable. Verify the affected claims."), systemImage: "exclamationmark.triangle")
+                    .font(.caption).foregroundStyle(RecallPalette.warning)
+            } else if citedNumbers?.isEmpty == true, !clusters.isEmpty, !content.hasPrefix("已记住：") {
+                Text(RecallLocalization.both("以下是参考记录，回答未逐条标注出处。", "These are reference records. Individual claims have no inline citations."))
+                    .font(.caption).foregroundStyle(RecallPalette.secondary)
+            }
             if personalTotal > 0 {
                 Button { showsPersonalContext.toggle() } label: {
                     HStack(spacing: 6) {

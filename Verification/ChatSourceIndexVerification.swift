@@ -112,6 +112,12 @@ enum ChatSourceIndexVerification {
         let entryA = AnswerGrounding.testEntry(text: "为知笔记：借鉴 Agent 遇到问题立即转向。", sourceIDs: [a1, a2, a3, a4])
         let entryB = AnswerGrounding.testEntry(text: "Recall 周回顾已完成本地验证，待真机验收。", sourceIDs: [b1, b2])
         let silent = ScriptedNoopVerifier()
+        for text in ["支付模块已经上线了吗？", "计划明天上线支付模块"] {
+            let check = try await AnswerGrounding.verify(
+                draft: "支付模块已上线[1]。", question: "支付模块的状态",
+                entries: [AnswerGrounding.testEntry(text: text, sourceIDs: [a1])], responder: silent)
+            try expect(check.removedCount > 0, "提问和计划不能作为已上线的证据")
+        }
         let verified = try await AnswerGrounding.verify(
             draft: "- **个人成长**：借鉴 Agent 遇到问题立即转向。[1]\n\n- **周回顾**：已完成本地验证，待真机验收。[2]",
             question: "梳理核心结论",

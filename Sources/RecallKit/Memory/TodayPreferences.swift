@@ -26,7 +26,7 @@ struct TodayDecision: Codable, Equatable, Sendable {
 
 extension LocalBriefing.ResumeItem {
     var decisionKey: String {
-        CognitionHash.sha256(id + "|" + evidenceIDs.map(\.uuidString).sorted().joined(separator: ","))
+        inheritedDecisionKey ?? CognitionHash.sha256(id + "|" + evidenceIDs.map(\.uuidString).sorted().joined(separator: ","))
     }
     var topicHash: String { CognitionHash.sha256(topicID ?? topicTitle ?? id) }
     public var compactTitle: String {

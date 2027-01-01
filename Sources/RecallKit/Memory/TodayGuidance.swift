@@ -190,6 +190,14 @@ extension LocalBriefing {
                 score += 5
                 reasons.append(RecallLocalization.both("你在这个时段多次完成同主题事项", "You often finish this topic around this time"))
             }
+            // A repeated explicit dismissal is a weak, reversible preference. Never hide a new task.
+            if item.vote == nil, !item.hasUserNextStep, !item.isBlocked {
+                let dismissedDays = Set(observations.compactMap { event -> Date? in
+                    guard event.disposition == .dropped, now.timeIntervalSince(event.updated) < 21 * 86400 else { return nil }
+                    return calendar.startOfDay(for: event.updated)
+                })
+                if dismissedDays.count >= 2 { score -= min(6, dismissedDays.count * 2) }
+            }
             let learned = observations.reduce(0) { $0 + ($1.vote == .prefer ? 1 : $1.vote == .demote ? -1 : 0) }
             score += min(8, max(-8, learned * 2))
             if item.vote == .prefer || (learned > 0 && item.vote != .demote) { reasons.append(RecallLocalization.both("你倾向优先处理这类事", "You preferred this topic")) }
@@ -221,7 +229,7 @@ extension LocalBriefing {
 }
 
 extension LocalBriefing {
-    static func feature(_ title: String, topic: String?) -> String {
+    package static func feature(_ title: String, topic: String?) -> String {
         let key = DailyKnowledgeEngine.topicKey(title)
         let name = DailyKnowledgeEngine.topicKey(topic ?? "")
         let stem = key.replacingOccurrences(of: #"^(?:我将|计划|实施|推进|完成|修复)|(?:已完成|已提交|已发布|已上线|已修复|待验收|待处理|已取消|进行中|待实现|受阻|暂缓|待开发|已解决|已合并|仍未完成)+$"#, with: "", options: .regularExpression)

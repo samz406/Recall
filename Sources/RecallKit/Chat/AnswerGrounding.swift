@@ -127,8 +127,10 @@ public struct AnswerGrounding: Sendable {
         return result
     }
 
+    private static let citationPattern = try? NSRegularExpression(pattern: #"\[(\d+)\]"#)
+
     static func citationNumbers(_ sentence: String) -> [Int] {
-        guard let regex = try? NSRegularExpression(pattern: #"\[(\d+)\]"#) else { return [] }
+        guard sentence.contains("["), let regex = citationPattern else { return [] }
         let ns = sentence as NSString
         return regex.matches(in: sentence, range: NSRange(location: 0, length: ns.length)).compactMap { Int(ns.substring(with: $0.range(at: 1))) }
     }
@@ -141,7 +143,7 @@ public struct AnswerGrounding: Sendable {
         userSuppliedText: String = ""
     ) -> Bool {
         let cited = unit.citations.compactMap { $0 >= 1 && $0 <= entries.count ? entries[$0 - 1] : nil }
-        if !unit.citations.isEmpty && cited.isEmpty { return false }
+        guard cited.count == unit.citations.count else { return false }
         let support = cited.isEmpty ? entries : cited
         var corpus = support.map(\.text).joined(separator: "\n") + " " + support.map { recordedDateText($0.day) }.joined(separator: " ")
         let claim = stripStructuralPrefix(unit.text.replacingOccurrences(of: #"\[\d+\]"#, with: "", options: .regularExpression))
@@ -190,9 +192,14 @@ public struct AnswerGrounding: Sendable {
     /// a missing step only supports it when the item itself is marked done — OR when the sentence explicitly qualifies
     /// that a sub-step (such as code merge) finished while overall deployment/verification is still pending.
     private static func supportsOutcome(_ rule: OutcomeRule, claim: String, in text: String) -> Bool {
-        guard text.range(of: #"(?<![未没不待])(?:"# + rule.evidence + ")", options: [.regularExpression, .caseInsensitive]) != nil else { return false }
+        // A question or a planned release does not establish an outcome.
+        let assertions = text.components(separatedBy: CharacterSet(charactersIn: "。！!\n；;"))
+            .filter { clause in
+                clause.range(of: #"[？?]|是否|能否|了吗|(?:计划|准备|预计|打算|尚未|没有|还没|明天|下周).{0,12}(?:上线|发布|部署|完成)|\b(?:will|plan to|should|not|never)\s+(?:be\s+)?(?:deploy|release|complete|done)"#, options: [.regularExpression, .caseInsensitive]) == nil
+            }.joined(separator: "\n")
+        guard assertions.range(of: #"(?<![未没不待])(?:"# + rule.evidence + ")", options: [.regularExpression, .caseInsensitive]) != nil else { return false }
         let uncertain = #"尚未|未完成|未上线|没有完成|还没|待确认|如果|若|等.{0,20}后|not yet|pending|waiting"#
-        if text.range(of: uncertain, options: [.regularExpression, .caseInsensitive]) == nil || text.contains("（已完成") {
+        if assertions.range(of: uncertain, options: [.regularExpression, .caseInsensitive]) == nil || assertions.contains("（已完成") {
             return true
         }
         guard rule.allowsQualifiedSubstepCompletion else { return false }

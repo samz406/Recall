@@ -80,6 +80,20 @@ enum TodayGuidanceVerification {
         let after = await reopened.snapshot()
         try check(overview(after, now).brief.actionItems.map(\.title) == ["阅读器缓存待验收"] &&
                   after.topicRegistry.topic(id: reader.id)?.manualLifecycle == nil, "完成一项误关主题")
+        var regenerated = after
+        if let di = regenerated.dailySummaries.firstIndex(where: { $0.items.contains { $0.title == "阅读器录音" } }),
+           let ri = regenerated.dailySummaries[di].items.firstIndex(where: { $0.title == "阅读器录音" }),
+           let extra = regenerated.captures.first(where: { $0.createdAt < now && !recording.evidenceIDs.contains($0.id) }) {
+            regenerated.dailySummaries[di].items[ri].evidenceIDs.append(extra.id)
+            let refreshed = overview(regenerated, now).brief
+            try check(refreshed.setAside.contains { $0.id == recording.id }, "重新整理旧证据不应复活已完成的分支")
+            let fresh = CaptureRecord(eventTemplate: .workCheckpoint, createdAt: now.addingTimeInterval(10),
+                                      contentHash: UUID().uuidString, ocrText: "录音有新进展", textOrigin: .userInput)
+            regenerated.captures.append(fresh)
+            regenerated.dailySummaries[di].items[ri].evidenceIDs.append(fresh.id)
+            try check(overview(regenerated, now.addingTimeInterval(20)).brief.actionItems.contains { $0.id == recording.id },
+                      "完成后的新进展应允许重新展示")
+        }
         try await reopened.updateToday(recording, choice: .restore, now: now, calendar: calendar)
         try check(overview(await reopened.snapshot(), now).brief.actionItems.count == 2, "恢复单项失败")
         try await reopened.updateToday(recording, choice: .nextWeek, now: now, calendar: calendar)

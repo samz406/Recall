@@ -153,6 +153,7 @@ public enum LocalBriefing {
         public var disposition: TodayChoice?
         public var until: LocalDay?
         var category: String?
+        var inheritedDecisionKey: String? = nil
         var score = 0
         public var canonicalTopic: String { topicID ?? topicTitle ?? id }
         public var suggestedAction: String { LocalBriefing.suggestion(self) }
@@ -868,7 +869,25 @@ public enum LocalBriefing {
 
         var open: [ResumeItem] = [], waiting: [ResumeItem] = [], checks: [ResumeItem] = [], hidden: [ResumeItem] = []
         let todayDayKey = LocalDay(today, timeZone: calendar.timeZone).sortKey
+        // A regenerated review can change the evidence set without a new event.
+        // Match the original feature hash, never a topic alone. Preserve its key for Undo.
+        let prior = Dictionary(grouping: state.todayDecisions.filter { pair in
+            let d = pair.value
+            return d.isHidden(now: now, calendar: calendar) && d.updated <= now &&
+                !d.sources.isEmpty && d.sources.isSubset(of: usableIDs)
+        }, by: { $0.value.topicHash })
         for var item in openItems + waitingItems {
+            if state.todayDecisions[item.decisionKey] == nil,
+               let candidates = prior[item.topicHash], !item.evidenceIDs.isEmpty {
+                let ids = Set(item.evidenceIDs)
+                item.inheritedDecisionKey = candidates.filter { pair in
+                    let d = pair.value
+                    guard !ids.isDisjoint(with: d.sources),
+                          ids.allSatisfy({ (usableByID[$0]?.createdAt ?? .distantFuture) <= d.updated }) else { return false }
+                    let suffix = d.sources.map(\.uuidString).sorted().joined(separator: ",")
+                    return CognitionHash.sha256(item.id + "|" + suffix) == pair.key
+                }.max { $0.value.updated < $1.value.updated }?.key
+            }
             let age = calendar.dateComponents([.day], from: item.date, to: today).day ?? 0
             let decision = state.todayDecisions[item.decisionKey]
             let keptOpenToday = decision?.keptOpenDay?.sortKey == todayDayKey
