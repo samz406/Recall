@@ -22,10 +22,8 @@ struct DailyReviewContentView: View {
     var showsCoverageNotice = true
     @State private var pendingCorrection: (evidenceIDs: [UUID], kind: MatterCorrectionKind)?
     @State private var inspectingEvidence: DailyEvidenceInspection?
-    /// Direct daily reviews already cap featured highlights at 7; only collapse
-    /// unusually long legacy or edited sections so overview items stay visible.
     @State private var expandedGroups: Set<String> = []
-    static let visiblePerSection = 7
+    static let visiblePerSection = 3
 
     var body: some View {
         let prepared = snapshot ?? model.dailySummaryDetailSnapshot(for: summary)
@@ -51,7 +49,8 @@ struct DailyReviewContentView: View {
                     VStack(alignment: .leading, spacing: 14) {
                         sectionHeading(group, count: sectionRows.count)
                         let expanded = expandedGroups.contains(group.id)
-                        let visible = expanded ? sectionRows : Array(sectionRows.prefix(Self.visiblePerSection))
+                        let limit = group.section == .insights ? 1 : Self.visiblePerSection
+                        let visible = expanded ? sectionRows : Array(sectionRows.prefix(limit))
                         VStack(alignment: .leading, spacing: 16) {
                             // A hairline between items gives the eye a stopping point;
                             // spacing alone made long items run together.
@@ -63,8 +62,8 @@ struct DailyReviewContentView: View {
                                     liveSourceCount: prepared.liveEvidenceCounts[item.id] ?? 0
                                 )
                             }
-                            if sectionRows.count > Self.visiblePerSection {
-                                let remaining = sectionRows.count - Self.visiblePerSection
+                            if sectionRows.count > limit {
+                                let remaining = sectionRows.count - limit
                                 let sectionName = group.title
                                 Button {
                                     withAnimation(.easeInOut(duration: 0.16)) {
@@ -187,7 +186,7 @@ struct DailyReviewContentView: View {
     }
 
     private func sectionTitle(_ section: DailySummarySection) -> String {
-        RecallLocalization.text(section == .progress ? "主线进展" : (section == .insights ? "值得留意" : "接下来要处理"))
+        RecallLocalization.both(section == .progress ? "主要进展" : (section == .insights ? "值得留意" : "下一步"), section == .progress ? "Highlights" : (section == .insights ? "Worth noting" : "Next steps"))
     }
 
     private func displayGroups(_ rowsBySection: [DailySummarySection: [DailySummaryItem]]) -> [DisplayGroup] {
@@ -513,18 +512,12 @@ private struct DailySupplementaryLedgerCard: View {
                         .foregroundStyle(RecallPalette.secondary)
                     VStack(alignment: .leading, spacing: 2) {
                         Text(RecallLocalization.both(
-                            "未归入主线的其余记录（\(entries.count) 条）",
-                            "Other recorded items (\(entries.count))"
+                            "更多记录（\(entries.count) 条）",
+                            "Other records (\(entries.count))"
                         ))
                         .font(.system(size: 14.5, weight: .semibold))
                         .foregroundStyle(RecallPalette.text)
-                        Text(RecallLocalization.both(
-                            "支线操作与参考线索，未计入上方概览，可按需展开核对",
-                            "Secondary activities and references kept separate from the overview above"
-                        ))
-                        .font(.caption)
-                        .foregroundStyle(RecallPalette.secondary)
-                    }
+                }
                     Spacer(minLength: 8)
                     Image(systemName: expanded ? "chevron.up" : "chevron.down")
                         .font(.caption.weight(.semibold))

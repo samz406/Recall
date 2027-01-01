@@ -101,6 +101,7 @@ extension RecallAppModel {
     func setChatScope(_ scope: MemoryQueryScope) {
         guard !isThinking else { return }
         chatScope = scope
+        guard !startsSeparateDiscussion else { return }
         Task {
             do {
                 try await store.updateConversationScope(
@@ -117,6 +118,7 @@ extension RecallAppModel {
     }
 
     func startNewChat() {
+        startsSeparateDiscussion = false
         pendingReflection = nil
         reflectionChat = nil
         pendingChatContinuation = nil
@@ -146,6 +148,7 @@ extension RecallAppModel {
 
     func selectChatSession(_ session: ConversationSessionSummary) {
         guard !isThinking else { return }
+        startsSeparateDiscussion = false
         pendingReflection = nil
         reflectionChat = nil
         pendingChatContinuation = nil
@@ -358,7 +361,8 @@ extension RecallAppModel {
         let reflection = pendingReflection
         pendingReflection = nil
         let fromThinking = reflection?.prompt == question && !ChatCommand.isCommandInput(question)
-        let startingNewSession = startingNewSession || fromThinking
+        let startingNewSession = startingNewSession || fromThinking || (startsSeparateDiscussion && !isClear)
+        startsSeparateDiscussion = false
         if startingNewSession || isClear { reflectionChat = nil }
         if fromThinking { chatScope = .all }
         chatTask?.cancel()
@@ -390,7 +394,7 @@ extension RecallAppModel {
         chatTask = Task {
             do {
                 if startingNewSession {
-                    _ = try? await store.startNewConversation(
+                    _ = try await store.startNewConversation(
                         topicID: requestScope.topicID,
                         recentDays: requestScope.recentDays,
                         category: requestScope.category,

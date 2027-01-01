@@ -12,6 +12,12 @@ extension RecallLayoutPreviews {
                           sourceAppName: offset.isMultiple(of: 2) ? "Synthetic Chat" : "Synthetic Browser",
                           contentHash: String(offset), ocrText: "合成验收记录 Atlas \(offset)")
         }
+        var query = TimelineQuery(day: day)
+        query.interval = DateInterval(start: day.addingTimeInterval(85_980), end: day.addingTimeInterval(86_000))
+        let selection = try TimelineIndex(captures: records, calendar: calendar).result(for: query)
+        guard selection.captures.count == 2, selection.activities.reduce(0, { $0 + $1.count }) == 2 else {
+            throw TimelineLoadingFailure.failed("跨日期范围应包含起点、排除终点，活动分组不能丢失记录")
+        }
         let workspace = TimelineWorkspace(), start = Date.now
         workspace.update(captures: records)
         try await waitForTimeline(workspace)

@@ -10,10 +10,23 @@ public struct TimelineQuery: Hashable, Sendable {
     public var day: Date
     public var searchText = ""
     public var searchAllDates = false
+    public var interval: DateInterval?
+    public var rangeLabel: String?
+    public var interpretedText: String?
     public var source = ""
     public var collapseDuplicates = true
     public var isSearching: Bool { !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
     public init(day: Date = Calendar.current.startOfDay(for: .now)) { self.day = day }
+}
+
+public struct TimelineActivity: Identifiable, Sendable {
+    public let id: UUID
+    public let title: String
+    public let app: String
+    public let start: Date
+    public let end: Date
+    public let clusters: [TimelineRecordCluster]
+    public let count: Int
 }
 
 public struct TimelineHour: Identifiable, Sendable {
@@ -27,6 +40,7 @@ public struct TimelineQueryResult: Sendable {
     public let hours: [TimelineHour]
     public let clusterCount: Int
     public let sourceSummary: String
+    public var activities: [TimelineActivity] = []
     public static let empty = Self(captures: [], hours: [], clusterCount: 0, sourceSummary: "")
 }
 
@@ -61,11 +75,17 @@ public struct TimelineIndex: Sendable {
 
     public func result(for query: TimelineQuery) throws -> TimelineQueryResult {
         try Task.checkCancellation()
-        let pool = query.searchAllDates && query.isSearching ? records : (byDay[calendar.startOfDay(for: query.day)] ?? [])
+        let pool: [CaptureRecord]
+        if let interval = query.interval {
+            pool = records.filter { $0.createdAt >= interval.start && $0.createdAt < interval.end }
+        } else {
+            pool = query.searchAllDates ? records : (byDay[calendar.startOfDay(for: query.day)] ?? [])
+        }
+        let terms = query.interpretedText ?? query.searchText
         let scoped = query.source.isEmpty ? pool : pool.filter { $0.sourceAppName == query.source }
         // Search preserves the established matching semantics; browsing preserves time order.
-        let matches = query.isSearching
-            ? MemorySearchEngine().search(MemorySearchQuery(text: query.searchText), in: scoped, limit: Int.max).map(\.capture)
+        let matches = !terms.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? MemorySearchEngine().search(MemorySearchQuery(text: terms), in: scoped, limit: Int.max).map(\.capture)
             : scoped
         try Task.checkCancellation()
         let ordered = query.isSearching ? matches.sorted { $0.createdAt > $1.createdAt } : matches
@@ -84,6 +104,36 @@ public struct TimelineIndex: Sendable {
         let labels: [String] = ranked.prefix(4).map { entry in "\(entry.name) \(entry.count)" }
         let summary = labels.joined(separator: " · ")
         try Task.checkCancellation()
-        return TimelineQueryResult(captures: matches, hours: hours, clusterCount: clusters.count, sourceSummary: summary)
+        var result = TimelineQueryResult(captures: matches, hours: hours, clusterCount: clusters.count, sourceSummary: summary)
+        if query.collapseDuplicates {
+            result.activities = try activities(clusters)
+        }
+        return result
+    }
+    private func activities(_ clusters: [TimelineRecordCluster]) throws -> [TimelineActivity] {
+        var result: [TimelineActivity] = []
+        var run: [TimelineRecordCluster] = []
+        func flush() {
+            guard let first = run.first?.records.first, let last = run.last?.records.last else { return }
+            result.append(TimelineActivity(id: first.id, title: first.windowTitle ?? "",
+                app: first.sourceAppName ?? "", start: last.createdAt, end: first.createdAt,
+                clusters: run, count: run.reduce(0) { $0 + $1.records.count }))
+            run.removeAll(keepingCapacity: true)
+        }
+        for cluster in clusters {
+            try Task.checkCancellation()
+            guard let current = cluster.records.first else { continue }
+            if let previous = run.last?.records.last,
+               current.windowTitle?.isEmpty != false || previous.windowTitle != current.windowTitle
+                || previous.sourceAppName != current.sourceAppName
+                || previous.sourceBundleIdentifier != current.sourceBundleIdentifier
+                || !calendar.isDate(previous.createdAt, inSameDayAs: current.createdAt)
+                || previous.createdAt.timeIntervalSince(current.createdAt) > 15 * 60 {
+                flush()
+            }
+            run.append(cluster)
+        }
+        flush()
+        return result
     }
 }

@@ -143,6 +143,16 @@ struct MatterWorkspaceView: View {
             }
         }
         .onAppear {
+            if let prior = model.topicBrowserReturn {
+                search = prior.search
+                filter = TopicListFilter(rawValue: prior.filter) ?? .active
+                order = Order(rawValue: prior.order) ?? .smart
+                scope = Scope(rawValue: prior.scope) ?? .any
+                selectedTopicID = prior.selection
+                limit = prior.limit
+                collapsedProjectIDs = prior.collapsed
+                model.topicBrowserReturn = nil
+            }
             if model.openThinkingTabRequested {
                 tab = .thinking
                 model.openThinkingTabRequested = false
@@ -152,6 +162,9 @@ struct MatterWorkspaceView: View {
                 model.openAboutMeTabRequested = false
             }
             syncSelectionAndDestination()
+        }
+        .onDisappear {
+            model.topicBrowserReturn = (search, filter.rawValue, order.rawValue, scope.rawValue, selectedTopicID, limit, collapsedProjectIDs)
         }
         .onChange(of: model.openThinkingTabRequested) { _, requested in
             if requested {
@@ -262,16 +275,6 @@ struct MatterWorkspaceView: View {
 
             Spacer(minLength: 12)
 
-            if tab == .topics {
-                Button {
-                    quickProgressDraft = QuickProgressDraft(topicTitle: "", lockedTopic: false)
-                } label: {
-                    Label(t("记下进展", "Log progress"), systemImage: "plus")
-                        .font(.system(size: 13, weight: .medium))
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.regular)
-            }
         }
         .padding(.horizontal, 24)
         .padding(.vertical, 6)
@@ -372,13 +375,21 @@ struct MatterWorkspaceView: View {
                 .padding(.horizontal, 14)
             }
 
-            ScrollView {
-                topicsListBody(splitMode: splitMode, projection: projection)
-                    .padding(.horizontal, 10)
-                    .padding(.bottom, 18)
-                    .background(RecallThinScrollerConfigurator())
+            ScrollViewReader { proxy in
+                ScrollView {
+                    topicsListBody(splitMode: splitMode, projection: projection)
+                        .padding(.horizontal, 10)
+                        .padding(.bottom, 18)
+                        .background(RecallThinScrollerConfigurator())
+                }
+                .clipped()
+                .onAppear {
+                    if let id = selectedTopicID { proxy.scrollTo(id, anchor: .center) }
+                }
+                .onChange(of: selectedTopicID) { _, id in
+                    if let id { proxy.scrollTo(id) }
+                }
             }
-            .clipped()
         }
         .background(RecallPalette.background)
     }
@@ -780,6 +791,7 @@ struct MatterWorkspaceView: View {
                     AnyView(topicContextMenu(file, lifecycle: lifecycle))
                 }
             )
+            .id(file.id)
             .accessibilityIdentifier("open-topic-" + file.id)
             .contextMenu {
                 topicContextMenu(file, lifecycle: lifecycle)
@@ -1202,14 +1214,6 @@ private struct TopicDetailContentView: View {
                                 summaryProgressRow
                             }
 
-                            if let mergeSuggestion = TopicListPresentation.suggestedMergePartner(
-                                for: file,
-                                in: model.matterFiles,
-                                state: model.state
-                            ), !model.state.topicRegistry.dismissed(mergeSuggestion.id) {
-                                similarTopicMergeBanner(file: file, suggestion: mergeSuggestion)
-                            }
-
                             topicSummaryCard(
                                 file: file,
                                 reading: reading,
@@ -1229,7 +1233,13 @@ private struct TopicDetailContentView: View {
                                     Label(t("查看关联资料（\(references.count)）", "View references (\(references.count))"), systemImage: "paperclip")
                                 }.buttonStyle(.borderless)
                             }
-
+                            if let mergeSuggestion = TopicListPresentation.suggestedMergePartner(
+                                for: file,
+                                in: model.matterFiles,
+                                state: model.state
+                            ), !model.state.topicRegistry.dismissed(mergeSuggestion.id) {
+                                similarTopicMergeBanner(file: file, suggestion: mergeSuggestion)
+                            }
                             let agreements = topicAgreements(for: file)
                             if !agreements.isEmpty {
                                 agreementsBanner(agreements)
@@ -1267,17 +1277,6 @@ private struct TopicDetailContentView: View {
                                 scrollProxy.scrollTo("topic-detail-top", anchor: .top)
                             }
                         }
-                    }
-                }
-                .overlay(alignment: .bottom) {
-                    if !embedded {
-                        LinearGradient(
-                            colors: [RecallPalette.background.opacity(0), RecallPalette.background.opacity(0.92)],
-                            startPoint: .top,
-                            endPoint: .bottom
-                        )
-                        .frame(height: 18)
-                        .allowsHitTesting(false)
                     }
                 }
 
@@ -1829,22 +1828,22 @@ private struct TopicDetailContentView: View {
     // MARK: - Layer 2: 「经过」 (De-duplicated Reverse Timeline with Adaptive Folding)
 
     private func storyTimelineSection(file: MatterFile, reading: TopicReading, dossier: TopicDossier) -> some View {
-        let shouldFoldOlder = !milestonesOnly && reading.collapsesHistoryByDefault && !showsOlderEntries
+        let shouldFoldOlder = !milestonesOnly && !showsOlderEntries
         let visibleEntries = milestonesOnly ? dossier.milestones.reversed().map(TopicTimelineEntry.init) :
-            (shouldFoldOlder ? Array(reading.timelineEntries.prefix(1)) : reading.timelineEntries)
-        let olderEntries = Array(reading.timelineEntries.dropFirst())
+            (shouldFoldOlder ? Array(reading.timelineEntries.prefix(3)) : reading.timelineEntries)
+        let olderEntries = Array(reading.timelineEntries.dropFirst(3))
 
         let lastVisibleID = (!shouldFoldOlder || olderEntries.isEmpty) ? visibleEntries.last?.id : nil
 
         return VStack(alignment: .leading, spacing: 14) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Text(t("经过", "Timeline"))
+                Text(t("最近变化", "Recent changes"))
                     .font(.system(size: 14.5, weight: .semibold))
                     .foregroundStyle(RecallPalette.text)
                 if reading.timelineEntries.count > 1 {
                     Picker("范围", selection: $milestonesOnly) {
                         Text("全部 \(reading.timelineEntries.count)").tag(false)
-                        Text("演化脉络 \(dossier.milestones.count)").tag(true)
+                        Text(t("关键节点 \(dossier.milestones.count)", "Milestones \(dossier.milestones.count)")).tag(true)
                     }.labelsHidden().pickerStyle(.segmented).fixedSize()
                 }
                 Spacer()
@@ -1879,7 +1878,7 @@ private struct TopicDetailContentView: View {
                 }
             }
 
-            if !milestonesOnly && reading.collapsesHistoryByDefault && !olderEntries.isEmpty {
+            if !milestonesOnly && !olderEntries.isEmpty {
                 Button {
                     withAnimation(.easeInOut(duration: 0.16)) {
                         showsOlderEntries.toggle()
@@ -2276,20 +2275,12 @@ private struct TopicDetailActionFooter: View {
     let onScheduleReminder: () -> Void
     let onAsk: (String, String?) -> Void
 
-    @State private var quickQuestion = ""
-    @State private var isAskExpanded = false
-    @FocusState private var askFieldFocused: Bool
-
     var body: some View {
         let kind = model.state.topicRegistry.kind(for: file)
         let prompts = lifecycle == .active && kind != .general && kind != .engineering
             ? [kind.prompt, "梳理关键决定与变化"] : Array(reading.suggestedPrompts(for: file).prefix(3))
-        let hasTypedQuestion = !quickQuestion.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        let prefersCompactAsk = !embedded && file.evidenceIDs.count <= 2
-        let showsAskBar = !prefersCompactAsk || isAskExpanded || hasTypedQuestion
         let showsShelveError = shelvingFailed && lifecycle == .active
-
-        if !isComposerPresented || showsAskBar || showsShelveError {
+        if !isComposerPresented || showsShelveError {
             VStack(spacing: 0) {
                 Divider()
                 VStack(alignment: .leading, spacing: 10) {
@@ -2301,48 +2292,25 @@ private struct TopicDetailActionFooter: View {
                             .buttonStyle(.borderedProminent)
                             .controlSize(.regular)
 
-                            if lifecycle == .active {
-                                markDoneButton
-                                shelveButton
-                            } else {
-                                Button {
-                                    Task { await model.reopenTopic(file) }
-                                } label: {
-                                    Label(t("恢复跟进", "Resume"), systemImage: "arrow.uturn.backward")
+                            Button { onAsk(file.id, nil) } label: {
+                                Label(t("与 AI 讨论", "Discuss with AI"), systemImage: "bubble.left")
+                            }.buttonStyle(.bordered).disabled(model.isThinking)
+                            Spacer()
+                            RecallOverflowMenu(accessibilityLabel: t("更多操作", "More actions"), helpText: t("更多操作", "More actions")) {
+                                if !prompts.isEmpty {
+                                    Menu(t("快捷提问", "Suggested questions")) {
+                                        ForEach(prompts, id: \.self) { prompt in
+                                            Button(prompt) { onAsk(file.id, prompt) }
+                                        }
+                                    }.disabled(model.isThinking)
                                 }
-                                .buttonStyle(.bordered)
-                                .controlSize(.regular)
-
-                                if lifecycle == .dormant {
-                                    markDoneButton
+                                if !file.latest.evidenceIDs.isEmpty {
+                                    Button(t("设置提醒…", "Set reminder…"), action: onScheduleReminder)
                                 }
-                            }
-
-                            Spacer(minLength: 0)
-
-                            if !showsAskBar {
-                                Button {
-                                    withAnimation(.easeInOut(duration: 0.16)) {
-                                        isAskExpanded = true
-                                    }
-                                    DispatchQueue.main.async {
-                                        askFieldFocused = true
-                                    }
-                                } label: {
-                                    Label(t("问一问", "Ask"), systemImage: "bubble.left")
-                                }
-                                .buttonStyle(.bordered)
-                                .controlSize(.regular)
-                                .help(t("围绕这个主题提问", "Ask about this topic"))
-                            }
-
-                            if !file.latest.evidenceIDs.isEmpty {
-                                Button(action: onScheduleReminder) {
-                                    Image(systemName: "bell.badge")
-                                }
-                                .buttonStyle(.bordered)
-                                .controlSize(.regular)
-                                .help(t("设为提醒", "Set reminder"))
+                                Divider()
+                                if lifecycle == .active { shelveButton }
+                                else { Button(t("恢复跟进", "Resume")) { Task { await model.reopenTopic(file) } } }
+                                if lifecycle == .active || lifecycle == .dormant { markDoneButton }
                             }
                         }
                     }
@@ -2353,52 +2321,6 @@ private struct TopicDetailActionFooter: View {
                             .foregroundStyle(RecallPalette.warning)
                     }
 
-                    if showsAskBar {
-                        HStack(spacing: 8) {
-                            if !prompts.isEmpty {
-                                Menu {
-                                    ForEach(prompts, id: \.self) { prompt in
-                                        Button(prompt) {
-                                            askFieldFocused = false
-                                            quickQuestion = ""
-                                            onAsk(file.id, prompt)
-                                        }
-                                    }
-                                } label: {
-                                    Label(t("快捷提问", "Quick questions"), systemImage: "bubble.left")
-                                        .font(RecallTypography.annotation)
-                                }
-                                .menuStyle(.borderlessButton)
-                                .fixedSize()
-                                Divider().frame(height: 16)
-                            } else {
-                                Image(systemName: "bubble.left").foregroundStyle(RecallPalette.secondary)
-                            }
-                            TextField(t("问一问这件事…", "Ask about this…"), text: $quickQuestion)
-                                .textFieldStyle(.plain)
-                                .font(.callout)
-                                .focused($askFieldFocused)
-                                .onSubmit(submitQuickQuestion)
-                            Button(action: submitQuickQuestion) {
-                                Image(systemName: "arrow.up")
-                                    .font(.system(size: 11, weight: .bold))
-                                    .foregroundStyle(hasTypedQuestion ? RecallPalette.text : RecallPalette.secondary)
-                                    .frame(width: 22, height: 22)
-                                    .background(RecallPalette.border.opacity(hasTypedQuestion ? 0.55 : 0.28), in: Circle())
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel(hasTypedQuestion ? t("提问", "Ask") : t("打开对话", "Open chat"))
-                            .help(hasTypedQuestion ? t("提问", "Ask") : t("打开对话", "Open chat"))
-                        }
-                        .padding(.leading, 12)
-                        .padding(.trailing, 6)
-                        .padding(.vertical, 7)
-                        .background(RecallPalette.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                .stroke(RecallPalette.border.opacity(askFieldFocused ? 0.95 : 0.65), lineWidth: 1)
-                        )
-                    }
                 }
                 .padding(.horizontal, 24)
                 .padding(.vertical, 10)
@@ -2428,12 +2350,6 @@ private struct TopicDetailActionFooter: View {
         .disabled(isShelving || model.completingMatterIDs.contains(file.id))
     }
 
-    private func submitQuickQuestion() {
-        let submitted = quickQuestion.trimmingCharacters(in: .whitespacesAndNewlines)
-        quickQuestion = ""
-        askFieldFocused = false
-        onAsk(file.id, submitted.isEmpty ? nil : submitted)
-    }
 }
 
 struct MatterCorrectionHistorySheet: View {

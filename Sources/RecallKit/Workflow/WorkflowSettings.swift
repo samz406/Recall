@@ -65,6 +65,7 @@ public struct WorkflowSettings: Codable, Hashable, Sendable {
     public var identityBindings: [IdentityBinding] = []
     public var meetings: [MeetingSession] = []
     public var mcpGrant: MCPGrant?
+    public var linkedTopics: [String: String]?
     public init() {}
 }
 public enum WorkflowError: LocalizedError {
@@ -78,6 +79,22 @@ public extension ReminderStatus {
     var needsNotification: Bool { self == .scheduled || self == .snoozed }
 }
 public extension FileMemoryStore {
+    func linkReference(_ captureID: UUID, to topicID: String?) throws {
+        guard let record = state.captures.first(where: { $0.id == captureID }),
+              record.memoryDirective == nil, record.isMemoryEvidenceArchive != true,
+              !state.privacy.excludedBundleIdentifiers.contains(record.sourceBundleIdentifier ?? ""),
+              !state.matterCorrections.contains(where: {
+                  ($0.kind == .inaccurate || $0.kind == .notMine) && $0.evidenceIDs.contains(captureID)
+              }) else { throw WorkflowError.changed }
+        var workflow = state.workflow
+        var links = workflow.linkedTopics ?? [:]
+        let live = Set(state.captures.map { $0.id.uuidString })
+        links = links.filter { live.contains($0.key) }
+        links[captureID.uuidString] = topicID
+        workflow.linkedTopics = links
+        try updateWorkflow(workflow)
+    }
+
     func updateWorkflow(_ workflow: WorkflowSettings) throws {
         let before = state; state.workflow = workflow
         if before.workflow.identityBindings != workflow.identityBindings {

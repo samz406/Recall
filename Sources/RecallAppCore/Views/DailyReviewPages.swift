@@ -520,7 +520,7 @@ private struct DailySummaryCard: View {
 private struct DailyOverviewCard: View {
     let overview: String
     let coverageNotice: String?
-
+    @State private var showAll = false
     private var bulletPoints: [String] {
         let chunks = overview.split { $0 == "；" || $0 == ";" }.map { chunk -> String in
             var text = chunk.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -533,12 +533,12 @@ private struct DailyOverviewCard: View {
     var body: some View {
         let points = bulletPoints
         VStack(alignment: .leading, spacing: 9) {
-            Text(RecallLocalization.text("当天概览"))
+            Text(RecallLocalization.both("当天重点", "Highlights"))
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(RecallPalette.accent)
             if !points.isEmpty {
                 VStack(alignment: .leading, spacing: 6) {
-                    ForEach(Array(points.enumerated()), id: \.offset) { _, point in
+                    ForEach(Array(points.prefix(showAll ? points.count : 3).enumerated()), id: \.offset) { _, point in
                         HStack(alignment: .firstTextBaseline, spacing: 8) {
                             Text("·")
                                 .font(.system(size: 14, weight: .bold))
@@ -552,6 +552,10 @@ private struct DailyOverviewCard: View {
                     }
                 }
                 .textSelection(.enabled)
+                if points.count > 3 {
+                    Button(showAll ? RecallLocalization.text("收起") : RecallLocalization.both("其余 \(points.count - 3) 条", "Show \(points.count - 3) more")) { showAll.toggle() }
+                        .buttonStyle(.borderless)
+                }
             } else {
                 Text(overview)
                     .font(.system(size: 14))
@@ -728,7 +732,8 @@ private struct DailyBriefingView: View {
     let routineStates: [UUID: LearnedRoutineStatus]
     let onReviewInsight: (PersonalInsight, InsightFeedbackRating) -> Void
     let onUpdateRoutine: (LearnedRoutine, LearnedRoutineStatus) -> Void
-
+    @State private var showProgress = false
+    @State private var showInsights = false
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             HStack(alignment: .top, spacing: 12) {
@@ -741,7 +746,10 @@ private struct DailyBriefingView: View {
                 }
             }
             if !briefing.progress.isEmpty {
-                briefingSection("具体进展", icon: "checkmark.seal.fill", color: RecallPalette.accent, items: briefing.progress, empty: "")
+                briefingSection("具体进展", icon: "checkmark.seal.fill", color: RecallPalette.accent, items: Array(briefing.progress.prefix(showProgress ? briefing.progress.count : 3)), empty: "")
+                if briefing.progress.count > 3 {
+                    Button(showProgress ? RecallLocalization.text("收起") : RecallLocalization.both("查看更多进展", "More progress")) { showProgress.toggle() }
+                }
             }
             if !actionItems.isEmpty {
                 briefingSection("接下来要处理", icon: "checklist", color: RecallPalette.warning, items: actionItems, empty: "")
@@ -751,7 +759,7 @@ private struct DailyBriefingView: View {
             if !visibleInsights.isEmpty {
                 VStack(alignment: .leading, spacing: 10) {
                     sectionTitle("值得留意", icon: "sparkles", color: RecallPalette.accent)
-                    ForEach(visibleInsights) { insight in
+                    ForEach(visibleInsights.prefix(showInsights ? visibleInsights.count : 1)) { insight in
                         VStack(alignment: .leading, spacing: 7) {
                             Text(clean(insight.title))
                                 .font(.system(size: 15, weight: .semibold))
@@ -765,6 +773,9 @@ private struct DailyBriefingView: View {
                         }
                         .padding(12)
                         .background(RecallPalette.selected, in: RoundedRectangle(cornerRadius: 12))
+                    }
+                    if visibleInsights.count > 1 {
+                        Button(showInsights ? RecallLocalization.text("收起") : RecallLocalization.both("更多发现", "More observations")) { showInsights.toggle() }
                     }
                 }
             }

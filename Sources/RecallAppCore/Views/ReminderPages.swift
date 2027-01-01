@@ -351,9 +351,9 @@ struct RemindersView: View {
                 let dueToday = scheduled.filter { ReminderTimeline.effectiveDueAt($0).map { $0 >= now && Calendar.current.isDate($0, inSameDayAs: now) } == true }
                 VStack(alignment: .leading, spacing: 12) {
                     HStack {
-                        Text(overdue.isEmpty && dueToday.isEmpty ? "接下来" : "现在需要处理")
+                        Text(RecallLocalization.both("待处理", "Pending"))
                             .font(.title3.weight(.semibold))
-                        Text("\(scheduled.count)")
+                        Text(RecallLocalization.both("今天到期 \(dueToday.count) 项", "Due today · \(dueToday.count)"))
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(overdue.isEmpty ? RecallPalette.accent : RecallPalette.danger)
                             .padding(.horizontal, 7)
@@ -384,9 +384,6 @@ struct RemindersView: View {
                         .foregroundStyle(RecallPalette.accent)
                         .padding(.top, 4)
                     }
-                    if scheduled.count < 3 {
-                        shortListHint
-                    }
                 }
                 }
             }
@@ -410,12 +407,10 @@ struct RemindersView: View {
                         }
                         Spacer()
                         if proposed.count >= 2 {
-                            Button(RecallLocalization.both("全部加入…", "Add all…")) { isConfirmingAddAll = true }
-                                .buttonStyle(.bordered)
-                            Button(RecallLocalization.both("全部忽略…", "Dismiss all…"), role: .destructive) {
-                                isConfirmingDismissAll = true
+                            RecallActionMenu(RecallLocalization.both("批量操作", "Bulk actions")) {
+                                Button(RecallLocalization.both("全部加入…", "Add all…")) { isConfirmingAddAll = true }
+                                Button(RecallLocalization.both("全部忽略…", "Dismiss all…"), role: .destructive) { isConfirmingDismissAll = true }
                             }
-                            .buttonStyle(.bordered)
                         }
                     }
                     ForEach(Array(proposed.prefix(proposedLimit))) { reminder in
@@ -435,22 +430,6 @@ struct RemindersView: View {
             }
 
         }
-    }
-
-    /// A one-item list leaves a lot of empty canvas; give it a light next step
-    /// instead of a blank page.
-    private var shortListHint: some View {
-        HStack(spacing: 8) {
-            Image(systemName: "sparkle.magnifyingglass")
-            Text(RecallLocalization.both("每日回顾识别出的明确待办会先进入「待确认」，确认后出现在这里。", "Actions found in daily reviews appear in To confirm first, then move here once confirmed."))
-            Button(RecallLocalization.text("发现待办")) { model.proposeReminders() }
-                .buttonStyle(.plain)
-                .foregroundStyle(RecallPalette.accent)
-                .disabled(isDiscovering)
-        }
-        .font(.caption)
-        .foregroundStyle(RecallPalette.secondary)
-        .padding(.top, 6)
     }
 
     private func timeGroup(_ reminder: ReminderCandidate, now: Date) -> String {
@@ -633,11 +612,13 @@ struct NewReminderSheet: View {
         !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && (!enablesTimedReminder || dueAt > .now) && !isSaving
     }
 
-    init(preferredHour: Int, notificationsAllowed: Bool? = nil, openNotificationSettings: @escaping () -> Void = {}, onCreate: @escaping @MainActor (String, String, Date?, ReminderRecurrence) async throws -> Void) {
+    init(preferredHour: Int, notificationsAllowed: Bool? = nil, initialTitle: String = "", initialDetail: String = "", openNotificationSettings: @escaping () -> Void = {}, onCreate: @escaping @MainActor (String, String, Date?, ReminderRecurrence) async throws -> Void) {
         self.preferredHour = preferredHour
         self.notificationsAllowed = notificationsAllowed
         self.openNotificationSettings = openNotificationSettings
         self.onCreate = onCreate
+        _title = State(initialValue: initialTitle)
+        _detail = State(initialValue: initialDetail)
         let tomorrow = Calendar.current.date(byAdding: .day, value: 1, to: .now) ?? .now.addingTimeInterval(86_400)
         _dueAt = State(initialValue: Calendar.current.date(bySettingHour: preferredHour, minute: 0, second: 0, of: tomorrow) ?? tomorrow)
     }
@@ -1130,10 +1111,9 @@ private struct ReminderCandidateCard: View {
                     .buttonStyle(.borderedProminent)
                 Button(RecallLocalization.text("定时提醒…"), action: schedule)
                     .buttonStyle(.bordered)
-                Button(RecallLocalization.text("忽略"), action: dismiss)
-                    .buttonStyle(.borderless)
-                    .foregroundStyle(RecallPalette.secondary)
-                    .help(RecallLocalization.both("忽略这条建议（可撤销）", "Dismiss suggestion (undoable)"))
+                RecallActionMenu(RecallLocalization.text("更多待办操作")) {
+                    Button(RecallLocalization.text("忽略"), action: dismiss)
+                }
             }
         case .completed, .cancelled, .dismissed:
             Button(RecallLocalization.text("从列表移除"), action: remove)

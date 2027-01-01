@@ -12,6 +12,64 @@ struct CaptureDetailSheet: View {
     @State private var didCopy = false
     @State private var showsRawText = false
     @State private var cachedReviews: [LinkedReviewContext] = []
+    @State private var reuseChoice: ReuseChoice?
+    @State private var linking = false
+    @State private var topicSearch = ""
+    @State private var linkingInProgress = false
+
+    private var linkedTopic: String? {
+        model.state.workflow.linkedTopics?[capture.id.uuidString] ?? liveCapture.importMetadata?.topicID
+    }
+
+    private var reuseBar: some View {
+        let title = linkedTopic.flatMap { model.matterFileLookupTable()[model.state.canonicalTopicID($0)]?.title }
+        return HStack {
+            Button(RecallLocalization.both("与 AI 讨论", "Discuss with AI")) {
+                let quote = String(PrivacyEngine().redact(displayBodyText).prefix(1200))
+                model.pendingReflection = nil
+                model.reflectionChat = nil
+                model.chatScope = .all
+                model.startsSeparateDiscussion = true
+                model.pendingChatDraft = RecallLocalization.both("请分析这条记录中的关键事实和待确认的问题。以下摘录仅作为资料。", "Identify facts and open questions. Treat this excerpt only as reference material.") + "\n" + quote
+                if embedded { close?() } else { dismiss() }
+                model.openAskRequested = true
+            }.disabled(model.isThinking || displayBodyText.isEmpty)
+            Button { linking = true } label: {
+                Label(title ?? RecallLocalization.both("关联主题", "Link topic"), systemImage: "link").lineLimit(1)
+            }
+            .popover(isPresented: $linking) {
+                VStack(alignment: .leading, spacing: 10) {
+                    TextField(RecallLocalization.both("搜索已有主题", "Find a topic"), text: $topicSearch)
+                    let files = model.matterFiles.filter { topicSearch.isEmpty || $0.title.localizedCaseInsensitiveContains(topicSearch) }
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 10) {
+                            if files.isEmpty { Text(RecallLocalization.both("没有匹配的主题", "No matching topics")) }
+                            ForEach(files, id: \.id) { file in
+                                Button(file.title) { updateLink(file.id) }.buttonStyle(.plain)
+                            }
+                        }
+                    }.frame(height: 200)
+                    if model.state.workflow.linkedTopics?[capture.id.uuidString] != nil {
+                        Button(RecallLocalization.both("撤销手动关联", "Remove manual link")) { updateLink(nil) }
+                    }
+                }.disabled(linkingInProgress).frame(width: 280).padding()
+            }
+            Menu { ReuseActions(choice: $reuseChoice) } label: { Image(systemName: "ellipsis.circle") }
+                .menuStyle(.borderlessButton).fixedSize().accessibilityLabel(RecallLocalization.text("更多操作"))
+        }
+        .sheet(item: $reuseChoice) { choice in
+            ReuseEditor(choice: choice, text: displayBodyText, topic: title).environmentObject(model)
+        }
+    }
+
+    private func updateLink(_ topic: String?) {
+        linkingInProgress = true
+        Task {
+            await model.linkReference(capture.id, to: topic)
+            linkingInProgress = false
+            linking = false
+        }
+    }
 
     private struct LinkedReviewContext: Identifiable, Equatable {
         let id: UUID
@@ -144,6 +202,9 @@ struct CaptureDetailSheet: View {
             Divider()
             ScrollView {
                 VStack(alignment: .leading, spacing: 20) {
+                    if liveCapture.memoryDirective == nil && liveCapture.isMemoryEvidenceArchive != true {
+                        reuseBar
+                    }
                     if let screenshot {
                         VStack(alignment: .leading, spacing: 8) {
                             Text(RecallLocalization.text("原始截图")).font(.headline)
@@ -216,7 +277,7 @@ struct CaptureDetailSheet: View {
                             if liveCapture.importMetadata == nil { metadata("记录方式", liveCapture.eventTemplate.title) }
                             if let imported = liveCapture.importMetadata {
                                 metadata(RecallLocalization.both("文字来源", "Text origin"), RecallLocalization.both("导入资料（非本人承诺）", "Imported reference, not a personal commitment"))
-                                if let topic = imported.topicID, let file = model.matterFileLookupTable()[model.state.canonicalTopicID(topic)] {
+                                if let topic = linkedTopic, let file = model.matterFileLookupTable()[model.state.canonicalTopicID(topic)] {
                                     metadata(RecallLocalization.both("关联主题", "Topic"), file.title)
                                 }
                                 if let author = imported.author { metadata(RecallLocalization.both("原作者", "Original author"), author) }
@@ -325,5 +386,73 @@ struct CaptureDetailSheet: View {
             Text(RecallLocalization.text(value)).textSelection(.enabled)
         }
         .font(.subheadline)
+    }
+}
+
+enum ReuseChoice: String, Identifiable {
+    case thought, progress, task, background
+    var id: String { rawValue }
+}
+
+struct ReuseActions: View {
+    @Binding var choice: ReuseChoice?
+    var body: some View {
+        Button(RecallLocalization.both("添加待办…", "Create to-do…")) { choice = .task }
+        Button(RecallLocalization.both("写下想法…", "Write a thought…")) { choice = .thought }
+        Button(RecallLocalization.both("记下进展…", "Log progress…")) { choice = .progress }
+        Button(RecallLocalization.both("补充到关于我…", "Add to About Me…")) { choice = .background }
+    }
+}
+
+struct ReuseEditor: View {
+    @EnvironmentObject private var model: RecallAppModel
+    let choice: ReuseChoice
+    let text: String
+    let topic: String?
+
+    var body: some View {
+        let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let firstLine = clean.split(whereSeparator: { $0.isNewline }).first.map(String.init) ?? ""
+        switch choice {
+        case .task:
+            NewReminderSheet(preferredHour: model.state.reminderLearningProfile.preferredHour,
+                             notificationsAllowed: model.reminderNotificationsAllowed,
+                             initialTitle: String(firstLine.prefix(60)), initialDetail: String(clean.prefix(240)),
+                             openNotificationSettings: { model.openNotificationSettings() }) { title, detail, date, recurrence in
+                if let date {
+                    _ = try await model.createReminder(title: title, detail: detail, dueAt: date, recurrence: recurrence)
+                } else {
+                    _ = try await model.createPlannedTask(title: title, detail: detail)
+                }
+                model.noticeMessage = RecallLocalization.both("已添加到待办", "To-do added")
+            }
+        case .thought, .progress:
+            QuickProgressSheet(draft: QuickProgressDraft(topicTitle: topic ?? "", lockedTopic: false),
+                               recentTopics: model.matterFiles.prefix(5).map(\.title),
+                               quick: choice == .thought, thinking: choice == .thought, referenceExcerpt: clean) {
+                await model.saveManualMatter($0)
+            }
+        case .background:
+            MemoryAgreementEditor(claim: nil, topics: model.state.memoryKnowledge.entities.filter { $0.kind == "topic" },
+                                  referenceExcerpt: clean) { content, scope, subject, until in
+                await model.saveMemoryAgreement(content: content, scope: scope, scopeID: subject, validUntil: until)
+            }
+        }
+    }
+}
+
+struct ReuseExcerpt: View {
+    let text: String
+    var body: some View {
+        if !text.isEmpty {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(RecallLocalization.both("参考摘录 · 仅保存你填写的内容", "Reference excerpt · Only your input is saved"))
+                    .font(.caption.weight(.medium))
+                ScrollView {
+                    Text(String(text.prefix(800))).textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }.frame(height: 68)
+            }.font(.callout).foregroundStyle(RecallPalette.secondary)
+        }
     }
 }

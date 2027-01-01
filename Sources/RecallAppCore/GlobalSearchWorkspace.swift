@@ -14,7 +14,7 @@ extension RecallState {
         let invalid = Set(matterCorrections.filter { $0.kind == .notMine || $0.kind == .inaccurate }.flatMap(\.evidenceIDs))
         var groups: [String: [UUID]] = [:]
         for record in captures {
-            guard let id = record.importMetadata?.topicID, record.textOrigin == .importedText,
+            guard let id = workflow.linkedTopics?[record.id.uuidString] ?? (record.textOrigin == .importedText ? record.importMetadata?.topicID : nil),
                   !privacy.excludedBundleIdentifiers.contains(record.sourceBundleIdentifier ?? ""),
                   !invalid.contains(record.id), record.memoryDirective == nil,
                   record.isMemoryEvidenceArchive != true else { continue }
@@ -29,6 +29,7 @@ extension RecallState {
 package final class GlobalSearchWorkspace: ObservableObject {
     private struct Input: Equatable {
         var captures: [CaptureRecord]
+        var linkedTopics: [String: String]?
         var daily: [DailySummary]
         var weekly: [WeeklyReport]
         var reminders: [ReminderCandidate]
@@ -42,6 +43,7 @@ package final class GlobalSearchWorkspace: ObservableObject {
         var timeZone: String
         init(_ state: RecallState, matters: [MatterFile]) {
             registry = state.topicRegistry
+            linkedTopics = state.workflow.linkedTopics
             captures = state.captures; daily = state.dailySummaries; weekly = state.weeklyReports
             reminders = state.reminders; claims = state.memoryKnowledge.claims; corrections = state.matterCorrections
             feedback = state.summaryFeedback; excluded = state.privacy.excludedBundleIdentifiers; self.matters = matters

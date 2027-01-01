@@ -481,16 +481,24 @@ package extension RecallAppModel {
 
     /// 打开围绕指定主题的会话；传入 `question` 时直接发送用户自己的问题，不传则只切入该主题已有会话而不强制自动发话。
     func openTopicConversation(_ topicID: String, question: String? = nil, fallbackEvidenceIDs: [UUID] = []) {
+        guard !isThinking else {
+            noticeMessage = RecallLocalization.both("上一个回答还在生成，请稍后再打开主题讨论。", "Wait for the current answer before starting a topic discussion.")
+            return
+        }
+        pendingReflection = nil
+        reflectionChat = nil
         let file = matterFiles.first { state.canonicalTopicID($0.id) == state.canonicalTopicID(topicID) || $0.id == topicID }
-        let evidence = Set(file?.evidenceIDs ?? fallbackEvidenceIDs)
+        let evidence = Set(file?.evidenceIDs ?? fallbackEvidenceIDs).union(referenceIDs(for: file?.id ?? topicID))
         let resolvedID = file?.id ?? topicID
         let scope = MemoryQueryScope(topicID: resolvedID, topicEvidenceIDs: evidence.isEmpty ? nil : evidence)
         openAskRequested = true
         if let trimmed = question?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty {
             chatScope = scope
-            ask(trimmed)
+            ask(trimmed, startingNewSession: true)
         } else {
-            setChatScope(scope)
+            chatScope = scope
+            startsSeparateDiscussion = true
+            pendingChatDraft = ""
         }
     }
 

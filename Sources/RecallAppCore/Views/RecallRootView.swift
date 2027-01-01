@@ -664,6 +664,10 @@ private struct TimelineContentView: View {
     @State private var deletionRequest: CaptureDeletionRequest?
     @State private var captureShowingDetail: CaptureRecord?
     @State private var recordToScroll: UUID?
+    @State private var choosingRange = false
+    @State private var rangeStart = Date.now
+    @State private var rangeEnd = Date.now
+    @AppStorage("recall.timeline.activity") private var byActivity = true
 
     private var selectedDay: Date {
         get { workspace.query.day }
@@ -671,7 +675,7 @@ private struct TimelineContentView: View {
     }
     private var searchText: String {
         get { workspace.query.searchText }
-        nonmutating set { workspace.query.searchText = newValue }
+        nonmutating set { search(newValue) }
     }
     private var searchAllDates: Bool {
         get { workspace.query.searchAllDates }
@@ -714,8 +718,8 @@ private struct TimelineContentView: View {
             .clipped()
         }
         .onAppear {
-            openRequestedRecord()
             updateGrouping()
+            openRequestedRecord()
             visibleDayCount = max(visibleDayCount, (availableDayOptions.firstIndex { $0.day == selectedDay } ?? 0) + 1)
         }
         .onChange(of: model.navigationRevision) { _, _ in openRequestedRecord() }
@@ -744,7 +748,10 @@ private struct TimelineContentView: View {
 
     private var timeline: some View {
         VStack(spacing: 0) {
-            toolbar.padding(.horizontal, 24).padding(.top, 14).padding(.bottom, 14)
+            VStack(spacing: 10) {
+                toolbar
+                scopeBar
+            }.padding(.horizontal, 24).padding(.vertical, 12)
             if model.isLoadingSavedState {
                 ProgressView("正在读取记录…").frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if model.state.captures.isEmpty { timelineEmptyState }
@@ -760,16 +767,21 @@ private struct TimelineContentView: View {
                             ScrollView {
                                 LazyVStack(alignment: .leading, spacing: 20) {
                                     resultsHeading
-                                    ForEach(workspace.result.hours) { group in
-                                        VStack(alignment: .leading, spacing: 10) {
-                                            Text(group.date.formatted(.dateTime.hour().minute())).font(.caption.weight(.semibold)).foregroundStyle(RecallPalette.secondary)
-                                            LazyVStack(spacing: 0) {
-                                                ForEach(group.clusters) { cluster in
-                                                    TimelineClusterRow(cluster: cluster, isManaging: isManaging, selectedIDs: selectedCaptureIDs,
-                                                        detailed: detailed, hideTitles: hideTitles, onSelect: toggleSelection, onDelete: requestDeletion, onOpen: { captureShowingDetail = $0 })
-                                                }
-                                            }.padding(.horizontal, 14).background(RecallPalette.surface, in: RoundedRectangle(cornerRadius: 12))
-                                                .overlay(RoundedRectangle(cornerRadius: 12).stroke(RecallPalette.border, lineWidth: 1))
+                                    if byActivity && collapseDuplicates && !isManaging && !workspace.result.activities.isEmpty {
+                                        ForEach(workspace.result.activities) { activity in
+                                            if activity.clusters.count > 1 {
+                                                activityRow(activity)
+                                            } else {
+                                                clusterRows(activity.clusters)
+                                            }
+                                        }
+                                    } else {
+                                        ForEach(workspace.result.hours) { group in
+                                            VStack(alignment: .leading, spacing: 10) {
+                                                Text(group.date.formatted(date: .abbreviated, time: .shortened))
+                                                    .font(.caption.weight(.semibold)).foregroundStyle(RecallPalette.secondary)
+                                                clusterRows(group.clusters)
+                                            }
                                         }
                                     }
                                 }.padding(.bottom, 24)
@@ -796,8 +808,11 @@ private struct TimelineContentView: View {
         query.day = Calendar.current.startOfDay(for: capture.createdAt)
         query.source = ""
         query.searchText = ""
+        query.interval = nil
+        query.rangeLabel = nil
+        query.interpretedText = nil
+        query.searchAllDates = false
         query.collapseDuplicates = false
-        collapseDuplicates = false
         workspace.query = query
         captureShowingDetail = capture
         recordToScroll = id
@@ -808,16 +823,141 @@ private struct TimelineContentView: View {
         recordToScroll = nil
         DispatchQueue.main.async { proxy.scrollTo(id, anchor: .center) }
     }
+    private var rangeTitle: String {
+        if let label = workspace.query.rangeLabel { return label }
+        if searchAllDates { return RecallLocalization.both("全部日期", "All dates") }
+        if Calendar.current.isDateInToday(selectedDay) { return RecallLocalization.both("今天", "Today") }
+        return selectedDay.formatted(.dateTime.year().month().day())
+    }
+
+    private func applyRange(_ interval: DateInterval?, label: String? = nil, all: Bool = false, day: Date? = nil) {
+        var q = workspace.query
+        q.searchText = q.interpretedText ?? q.searchText
+        q.interpretedText = nil
+        q.day = Calendar.current.startOfDay(for: day ?? selectedDay)
+        q.interval = interval
+        q.rangeLabel = label
+        q.searchAllDates = all
+        workspace.query = q
+        selectedCaptureIDs.removeAll()
+    }
+
+    private func search(_ raw: String) {
+        var q = workspace.query
+        q.searchText = raw
+        if q.interpretedText != nil {
+            q.interpretedText = nil
+            q.interval = nil
+            q.rangeLabel = nil
+            q.searchAllDates = true
+        }
+        let calendar = Calendar.current
+        let today = calendar.startOfDay(for: .now)
+        let end = calendar.date(byAdding: .day, value: 1, to: today) ?? Date.now
+        let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        for prefix in ["上周", "本周", "昨天", "今天", "近7天", "最近7天", "last week ", "yesterday ", "today "] where clean.lowercased().hasPrefix(prefix) {
+            let span: DateInterval?
+            switch prefix {
+            case "上周", "last week ", "本周":
+                var week = calendar
+                if prefix != "last week " { week.firstWeekday = 2 }
+                let anchor = week.date(byAdding: .day, value: prefix == "本周" ? 0 : -7, to: today) ?? today
+                span = week.dateInterval(of: .weekOfYear, for: anchor)
+            case "昨天", "yesterday ":
+                span = calendar.date(byAdding: .day, value: -1, to: today).map { DateInterval(start: $0, end: today) }
+            case "今天", "today ": span = DateInterval(start: today, end: end)
+            default: span = calendar.date(byAdding: .day, value: -6, to: today).map { DateInterval(start: $0, end: end) }
+            }
+            guard let span else { break }
+            var terms = String(clean.dropFirst(prefix.count)).trimmingCharacters(in: .whitespaces)
+            for filler in ["讨论过的", "讨论的", "提到的", "关于", "的"] where terms.hasPrefix(filler) {
+                terms.removeFirst(filler.count)
+                break
+            }
+            q.interval = span
+            q.rangeLabel = prefix
+            q.searchAllDates = false
+            q.interpretedText = terms
+            break
+        }
+        workspace.query = q
+    }
+
+    private var scopeBar: some View {
+        HStack(spacing: 12) {
+            Menu {
+                Button(RecallLocalization.both("全部日期", "All dates")) { applyRange(nil, all: true) }
+                Button(RecallLocalization.both("今天", "Today")) { selectDay(.now) }
+                Button(RecallLocalization.both("近 7 天", "Last 7 days")) {
+                    let cal = Calendar.current
+                    let today = cal.startOfDay(for: .now)
+                    if let start = cal.date(byAdding: .day, value: -6, to: today),
+                       let end = cal.date(byAdding: .day, value: 1, to: today) {
+                        applyRange(DateInterval(start: start, end: end), label: RecallLocalization.both("近 7 天", "Last 7 days"))
+                    }
+                }
+                Button(RecallLocalization.both("自定义日期…", "Custom range…")) { choosingRange = true }
+            } label: { Label(rangeTitle, systemImage: "calendar") }
+            .menuStyle(.borderlessButton).fixedSize()
+            .popover(isPresented: $choosingRange) {
+                VStack(alignment: .leading) {
+                    DatePicker(RecallLocalization.both("从", "From"), selection: $rangeStart, in: ...Date.now, displayedComponents: .date)
+                    DatePicker(RecallLocalization.both("到", "Through"), selection: $rangeEnd, in: ...Date.now, displayedComponents: .date)
+                    Button(RecallLocalization.both("应用", "Apply")) {
+                        let cal = Calendar.current
+                        let start = cal.startOfDay(for: rangeStart)
+                        if let end = cal.dateInterval(of: .day, for: rangeEnd)?.end, start < end {
+                            applyRange(DateInterval(start: start, end: end), label: start.formatted(date: .numeric, time: .omitted) + " – " + rangeEnd.formatted(date: .numeric, time: .omitted))
+                            choosingRange = false
+                        }
+                    }.disabled(Calendar.current.startOfDay(for: rangeStart) > rangeEnd)
+                }.padding()
+            }
+            if let terms = workspace.query.interpretedText, !terms.isEmpty {
+                Text(terms).lineLimit(1).foregroundStyle(RecallPalette.secondary)
+            }
+            Spacer()
+            if collapseDuplicates && !isManaging {
+                Toggle(RecallLocalization.both("按活动分组", "Group activity"), isOn: $byActivity).toggleStyle(.checkbox)
+            }
+        }.font(.callout)
+    }
+
+    private func clusterRows(_ clusters: [TimelineRecordCluster]) -> some View {
+        LazyVStack(spacing: 0) {
+            ForEach(clusters) { cluster in
+                TimelineClusterRow(cluster: cluster, isManaging: isManaging, selectedIDs: selectedCaptureIDs,
+                    detailed: detailed, hideTitles: hideTitles, onSelect: toggleSelection,
+                    onDelete: requestDeletion, onOpen: { captureShowingDetail = $0 })
+            }
+        }.padding(.horizontal, 14).background(RecallPalette.surface, in: RoundedRectangle(cornerRadius: 12))
+    }
+
+    private func activityRow(_ activity: TimelineActivity) -> some View {
+        DisclosureGroup {
+            clusterRows(activity.clusters)
+        } label: {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(hideTitles ? activity.app : activity.title).lineLimit(1).font(.headline)
+                Text(activity.start.formatted(date: .abbreviated, time: .shortened) + " – " +
+                     activity.end.formatted(date: .omitted, time: .shortened) + " · " + activity.app +
+                     RecallLocalization.both(" · \(activity.count) 条", " · \(activity.count) records"))
+                    .font(.caption).foregroundStyle(RecallPalette.secondary)
+            }
+        }.recallSurface(padding: 12)
+    }
+
     private var toolbar: some View {
         HStack(spacing: 10) {
-            TextField(RecallLocalization.text(searchAllDates ? "搜索全部日期的记录" : "搜索当天记录"), text: $workspace.query.searchText).textFieldStyle(.roundedBorder).frame(minWidth: 150)
+            TextField(RecallLocalization.both("搜索记录，例如「上周讨论的支付方案」", "Search notes, e.g. last week payments"),
+                      text: Binding(get: { searchText }, set: { search($0) }))
+                .textFieldStyle(.roundedBorder).frame(minWidth: 130)
             Menu {
-                Toggle(RecallLocalization.text("搜索全部日期"), isOn: $workspace.query.searchAllDates)
                 Toggle(RecallLocalization.text("合并相同内容"), isOn: $collapseDuplicates)
                 Toggle(RecallLocalization.text("隐藏记录标题"), isOn: $hideTitles)
             } label: {
                 HStack(spacing: 4) {
-                    Image(systemName: searchAllDates ? "calendar.badge.magnifyingglass" : "line.3.horizontal.decrease")
+                    Image(systemName: "slider.horizontal.3")
                     Image(systemName: "chevron.down").font(.system(size: 8.5, weight: .semibold)).foregroundStyle(RecallPalette.secondary)
                 }
                 .font(.system(size: 12, weight: .medium))
@@ -830,8 +970,8 @@ private struct TimelineContentView: View {
             .menuStyle(.borderlessButton)
             .menuIndicator(.hidden)
             .fixedSize()
-            .accessibilityLabel(RecallLocalization.text("搜索范围与显示选项"))
-            .help(RecallLocalization.text("搜索范围与显示选项"))
+            .accessibilityLabel(RecallLocalization.both("显示选项", "Display options"))
+            .help(RecallLocalization.both("显示选项", "Display options"))
             Picker(RecallLocalization.text("来源"), selection: $workspace.query.source) {
                 Text(RecallLocalization.text("全部来源")).tag("")
                 ForEach(workspace.sources, id: \.self) { Text($0).tag($0) }
@@ -846,7 +986,7 @@ private struct TimelineContentView: View {
                 Button { showsCalendar = true } label: { Label(RecallLocalization.text("选择日期"), systemImage: "calendar") }.padding(.bottom, 8)
                     .popover(isPresented: $showsCalendar) { TimelineCalendarPopover(selectedDay: selectedDay) { day in selectDay(day); searchAllDates = false; showsCalendar = false } }
                 ForEach(Array(availableDayOptions.prefix(visibleDayCount))) { option in
-                    let selected = Calendar.current.isDate(option.day, inSameDayAs: selectedDay)
+                    let selected = workspace.query.interval == nil && !searchAllDates && Calendar.current.isDate(option.day, inSameDayAs: selectedDay)
                     Button { selectDay(option.day); searchAllDates = false } label: {
                         VStack(spacing: 7) {
                             HStack {
@@ -871,7 +1011,7 @@ private struct TimelineContentView: View {
     private var resultsHeading: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 10) {
-                Text(searchAllDates && isSearching ? "全部日期" : selectedDay.formatted(.dateTime.month().day().weekday())).font(.system(size: 16, weight: .semibold))
+                Text(rangeTitle).font(.system(size: 16, weight: .semibold))
                 Text(RecallLocalization.both("\(captures.count) 条记录", "\(captures.count) records") + (captures.count > workspace.result.clusterCount ? RecallLocalization.both(" · 已合并 \(captures.count - workspace.result.clusterCount) 条重复", " · \(captures.count - workspace.result.clusterCount) duplicates grouped") : "")).font(.caption).foregroundStyle(RecallPalette.secondary)
                 Spacer()
             }
@@ -889,7 +1029,7 @@ private struct TimelineContentView: View {
                 VStack(alignment: .leading, spacing: 6) {
                     Text(RecallLocalization.text("从第一条本地记录开始"))
                         .font(.title3.weight(.semibold))
-                    Text(RecallLocalization.text("完成屏幕录制授权后，启用的记录管理产生的内容会显示在这里。所有截图、OCR 和索引默认保存在这台 Mac 上。"))
+                    Text(RecallLocalization.both("手动记录、导入的资料和启用屏幕采集后保存的内容会出现在这里。", "Notes, imported references and enabled screen captures appear here."))
                         .font(.subheadline)
                         .foregroundStyle(RecallPalette.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -950,7 +1090,7 @@ private struct TimelineContentView: View {
             Text(isSearching || !sourceFilter.isEmpty ? "没有符合筛选条件的记录" : "当天没有记录")
                 .font(.headline)
             if isSearching && !searchAllDates {
-                Button(RecallLocalization.both("在全部日期中搜索", "Search all dates")) { searchAllDates = true }
+                Button(RecallLocalization.both("在全部日期中搜索", "Search all dates")) { applyRange(nil, all: true) }
                     .buttonStyle(.borderedProminent)
             }
             if !sourceFilter.isEmpty {
@@ -975,8 +1115,7 @@ private struct TimelineContentView: View {
         let calendar = Calendar.current
         let today = calendar.startOfDay(for: .now)
         let normalizedDay = min(calendar.startOfDay(for: day), today)
-        selectedDay = normalizedDay
-        selectedCaptureIDs.removeAll()
+        applyRange(nil, day: normalizedDay)
     }
 
     private func dayTitle(for day: Date) -> String {
@@ -1232,7 +1371,7 @@ private struct CaptureRow: View {
                             .foregroundStyle(RecallPalette.secondary)
                         }
                         HStack(spacing: 8) {
-                            Text(capture.createdAt.formatted(date: .omitted, time: .shortened))
+                            Text(capture.createdAt.formatted(date: .abbreviated, time: .shortened))
                             if let source = capture.sourceAppName { Text(source) }
                             if detailed { Text(capture.eventTemplate.title) }
                         }
@@ -1429,6 +1568,11 @@ private struct ChatView: View {
         _focusTrigger = State(initialValue: initiallyFocused ? 1 : 0)
     }
 
+    private var draftKey: String {
+        if model.startsSeparateDiscussion { return "new-" + (model.chatScope.topicID ?? "record") }
+        return model.chatSessions.first(where: \.isActive).map { String(describing: $0.id) } ?? "new"
+    }
+
     private var scopeTitle: String {
         var parts: [String] = []
         if let id = model.chatScope.topicID {
@@ -1436,6 +1580,7 @@ private struct ChatView: View {
         } else if let days = model.chatScope.recentDays {
             parts.append(days == 1 ? RecallLocalization.both("今天", "Today") : RecallLocalization.both("最近\(days)天", "Last \(days) days"))
         }
+        if let category = model.chatScope.category { parts.append(category.title) }
         if let appName = model.chatScope.appName, !appName.isEmpty {
             parts.append(appName)
         }
@@ -1600,7 +1745,9 @@ private struct ChatView: View {
                             isDisabled: model.isThinking,
                             topicTitle: { id in model.matterFiles.first { $0.id == id }?.title ?? RecallLocalization.both("主题对话", "Topic chat") },
                             onSelect: { session in
-                                model.selectChatSession(session)
+                                if !question.isEmpty { model.unsentQuestions[draftKey] = question }
+                        question = model.unsentQuestions.removeValue(forKey: String(describing: session.id)) ?? ""
+                        model.selectChatSession(session)
                             },
                             onDelete: { session in
                                 model.deleteChatSession(session)
@@ -1626,7 +1773,15 @@ private struct ChatView: View {
                     VStack(spacing: 0) {
                         chatTopBar(canUseInlineSidebar: canUseInlineSidebar, showingInlineSidebar: showingInlineSidebar)
                         Divider().opacity(0.45)
-
+                    if (model.chatScope.isRestricted || model.startsSeparateDiscussion) && model.pendingReflection == nil {
+                        HStack {
+                            Label((model.startsSeparateDiscussion ? RecallLocalization.both("新讨论 · ", "New discussion · ") : "") + scopeTitle, systemImage: "scope").lineLimit(1)
+                            Spacer()
+                            Button(RecallLocalization.both("切换到全部记忆", "Use all memories")) {
+                                model.setChatScope(.all)
+                            }.buttonStyle(.borderless).disabled(model.isThinking || !model.chatScope.isRestricted)
+                        }.font(.caption).padding(.horizontal, 16).padding(.vertical, 6)
+                    }
                         if model.pendingReflection != nil {
                         HStack {
                             Label(RecallLocalization.both("发送后新开讨论，可将结论存回思考", "Start a new discussion and save your conclusion back to Thoughts"), systemImage: "link")
@@ -1635,7 +1790,7 @@ private struct ChatView: View {
                                 .buttonStyle(.borderless)
                         }.font(.caption).foregroundStyle(RecallPalette.secondary).padding(10)
                     }
-                    if !hasChatMessages && !model.isThinking {
+                    if (!hasChatMessages || model.startsSeparateDiscussion) && !model.isThinking {
                             emptyStateWorkspace
                         } else {
                             messageTimeline
@@ -1658,16 +1813,24 @@ private struct ChatView: View {
         }
         .onAppear {
             if let draft = model.pendingChatDraft {
-                question = draft
+                question = draft.isEmpty ? (model.unsentQuestions.removeValue(forKey: draftKey) ?? "") : draft
                 model.pendingChatDraft = nil
+                focusTrigger += 1
+            } else if question.isEmpty, let saved = model.unsentQuestions.removeValue(forKey: draftKey) {
+                question = saved
                 focusTrigger += 1
             } else if !hasChatMessages {
                 focusTrigger += 1
             }
         }
+        .onDisappear {
+            if !question.isEmpty && model.pendingReflection == nil {
+                model.unsentQuestions[draftKey] = question
+            }
+        }
         .onChange(of: model.pendingChatDraft) { _, draft in
             if let draft {
-                question = draft
+                question = draft.isEmpty ? (model.unsentQuestions.removeValue(forKey: draftKey) ?? "") : draft
                 model.pendingChatDraft = nil
                 focusTrigger += 1
             }
@@ -1730,7 +1893,9 @@ private struct ChatView: View {
                         topicTitle: { id in model.matterFiles.first { $0.id == id }?.title ?? RecallLocalization.both("主题对话", "Topic chat") },
                         onSelect: { session in
                             showsSessionHistory = false
-                            model.selectChatSession(session)
+                            if !question.isEmpty { model.unsentQuestions[draftKey] = question }
+                        question = model.unsentQuestions.removeValue(forKey: String(describing: session.id)) ?? ""
+                        model.selectChatSession(session)
                         },
                         onDelete: { session in
                             model.deleteChatSession(session)
@@ -2072,7 +2237,7 @@ private struct ChatView: View {
 
     private func submitQuestion() {
         let text = question.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else { return }
+        guard !text.isEmpty, !model.isThinking || ChatCommand.parse(text) == .clear else { return }
         if let link = model.pendingReflection { model.pendingReflection = (text, link.target) }
         question = ""
         scrollRequest += 1
@@ -2587,6 +2752,7 @@ private struct RecallMessageCard: View {
     var isLatestAssistant: Bool = false
     var userMaxWidth: CGFloat = ChatLayout.readingWidth * 0.7
 
+    @State private var reuseChoice: ReuseChoice?
     @State private var isHovered = false
     @State private var copiedFeedback = false
     @State private var isEditingUserMessage = false
@@ -2722,7 +2888,7 @@ private struct RecallMessageCard: View {
 
     private var assistantMessageView: some View {
         let showsActions = isLatestAssistant || isHovered || copiedFeedback || message.helpful != nil || message.versionCount > 1
-        let actionableItems = isLatestAssistant ? ChatActionableExtractor.extract(from: message, limit: 2) : []
+        let actionableItems = isLatestAssistant ? ChatActionableExtractor.extract(from: message, limit: 1) : []
         let liveMissingDays = ChatMissingReviewPresentation.liveMissingDays(from: message.missingReviewDays, in: model.state)
         let syncedContent = ChatMissingReviewPresentation.synchronizedContent(
             message.content,
@@ -2920,16 +3086,22 @@ private struct RecallMessageCard: View {
                     .foregroundStyle(copiedFeedback ? RecallPalette.accent : RecallPalette.secondary)
                 }
                 Menu {
-                    Button(RecallLocalization.text("复制并附来源")) { model.exportAnswer(message, toFile: false) }
+                    Button(RecallLocalization.text("复制并附来源")) { model.exportAnswer(message, toFile: false) }.disabled(message.citations.isEmpty)
                     Button(RecallLocalization.text("导出 Markdown")) { model.exportAnswer(message, toFile: true) }
+                Divider()
+                ReuseActions(choice: $reuseChoice)
                 } label: {
-                    Image(systemName: "square.and.arrow.up")
+                    Image(systemName: "ellipsis.circle")
                         .foregroundStyle(RecallPalette.secondary)
                 }
                 .menuStyle(.borderlessButton)
                 .menuIndicator(.hidden)
                 .fixedSize()
-                .disabled(message.citations.isEmpty)
+                .help(RecallLocalization.both("保存、导出或继续处理", "Save, export or follow up"))
+                .sheet(item: $reuseChoice) { choice in
+                    ReuseEditor(choice: choice, text: message.content, topic: model.chatScope.topicID.flatMap { model.matterFileLookupTable()[$0]?.title })
+                        .environmentObject(model)
+                }
                 Button(RecallLocalization.text("重新回答")) { model.regenerateChatAnswer(message) }.disabled(model.isThinking)
                 Button { model.rateChatMessage(message, helpful: true) } label: {
                     Image(systemName: message.helpful == true ? "hand.thumbsup.fill" : "hand.thumbsup")

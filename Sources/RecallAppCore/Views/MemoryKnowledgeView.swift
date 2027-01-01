@@ -28,7 +28,8 @@ struct MemoryKnowledgeView: View {
     @State private var forgetting: MemoryClaim?
     @State private var showsDiagnostics = false
     @State private var confirmsPersonaClear = false
-
+    @State private var dismissing: [AboutMeCandidate] = []
+    @State private var showAllCandidates = false
     private var candidates: [AboutMeCandidate] {
         AboutMePortraitEngine.build(in: model.state).candidates
     }
@@ -62,6 +63,17 @@ struct MemoryKnowledgeView: View {
 
     var body: some View {
         content
+            .confirmationDialog(RecallLocalization.both("忽略这 \(dismissing.count) 条建议？", "Dismiss these \(dismissing.count) suggestions?"),
+                                isPresented: Binding(get: { !dismissing.isEmpty }, set: { if !$0 { dismissing = [] } }),
+                                titleVisibility: .visible, presenting: dismissing) { batch in
+                Button(RecallLocalization.both("忽略建议", "Dismiss suggestions"), role: .destructive) {
+                    expandedEvidenceKeys.removeAll()
+                    Task { await model.updatePersonaProfile(.dismissCandidates(batch)) }
+                }
+                Button(RecallLocalization.text("取消"), role: .cancel) {}
+            } message: { _ in
+                Text(RecallLocalization.both("包括未展开的建议。已保存的信息和原始记录会保留。", "Includes collapsed suggestions. Your saved information and sources are kept."))
+            }
             .onChange(of: query) { _, _ in visibleCount = 20 }
             .onChange(of: filter) { _, _ in visibleCount = 20 }
             .onChange(of: includeHistory) { _, _ in visibleCount = 20 }
@@ -119,10 +131,9 @@ struct MemoryKnowledgeView: View {
             LazyVStack(alignment: .leading, spacing: 16) {
                 HStack(alignment: .center, spacing: 12) {
                     Text(RecallLocalization.both(
-                        "写下你的角色方向、人物与术语含义或做事原则，提问与回顾时无需反复交代背景。",
-                        "Record your role, people, terminology, and rules so you never have to repeat context."
+                        "Recall 对我的理解", "How Recall understands me"
                     ))
-                    .font(.subheadline)
+                    .font(.title3.weight(.semibold))
                     .foregroundStyle(RecallPalette.secondary)
                     .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -134,8 +145,6 @@ struct MemoryKnowledgeView: View {
                     pausedBanner
                 }
 
-                responsePreferencesCompactCard
-
                 personalBackgroundCard(pendingCount: pendingCandidates.count) {
                     withAnimation(.easeInOut(duration: 0.2)) {
                         proxy.scrollTo("about-me-inbox", anchor: .top)
@@ -146,6 +155,7 @@ struct MemoryKnowledgeView: View {
                     unifiedInboxCard(candidates: pendingCandidates)
                         .id("about-me-inbox")
                 }
+                responsePreferencesCompactCard
             }
             .frame(maxWidth: 960)
             .frame(maxWidth: .infinity)
@@ -211,12 +221,6 @@ struct MemoryKnowledgeView: View {
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 12)
-            .contentShape(Rectangle())
-            .onTapGesture {
-                withAnimation(.easeInOut(duration: 0.16)) {
-                    showsPreferencesEditor.toggle()
-                }
-            }
 
             if showsPreferencesEditor {
                 Divider().padding(.horizontal, 16)
@@ -230,7 +234,7 @@ struct MemoryKnowledgeView: View {
         return VStack(alignment: .leading, spacing: 0) {
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 8) {
-                    Text(RecallLocalization.both("待你确认", "Suggested to remember"))
+                    Text(RecallLocalization.both("近期发现 · 待确认", "Recent observations · unconfirmed"))
                         .font(.system(size: 15, weight: .semibold))
                     Text(RecallLocalization.both("\(candidates.count) 条", "\(candidates.count)"))
                         .font(.caption.weight(.semibold))
@@ -240,9 +244,8 @@ struct MemoryKnowledgeView: View {
                         .background(RecallPalette.selected, in: Capsule())
                     Spacer()
                     if candidates.count >= 2 {
-                        Button(RecallLocalization.both("全部忽略", "Dismiss all")) {
-                            expandedEvidenceKeys.removeAll()
-                            Task { await model.updatePersonaProfile(.dismissCandidates(candidates)) }
+                        Button(RecallLocalization.both("全部忽略…", "Dismiss all…")) {
+                            dismissing = candidates
                         }
                         .buttonStyle(.plain)
                         .font(.caption.weight(.medium))
@@ -251,8 +254,8 @@ struct MemoryKnowledgeView: View {
                     }
                 }
                 Text(RecallLocalization.both(
-                    "从近期回顾与思考记录中提炼出的候选背景或做法，逐条确认后才会记入「关于我」。",
-                    "Candidate context and practices extracted from your reviews and notes. Saved only after confirmation."
+                    "根据近期记录提出，只有确认后才会记住。",
+                    "Based on recent notes. Only confirmed suggestions will be saved."
                 ))
                 .font(RecallTypography.annotation)
                 .foregroundStyle(RecallPalette.secondary)
@@ -263,11 +266,16 @@ struct MemoryKnowledgeView: View {
             Divider().padding(.horizontal, 16)
 
             VStack(alignment: .leading, spacing: 0) {
-                ForEach(Array(candidates.enumerated()), id: \.element.id) { index, candidate in
+                let visible = showAllCandidates ? candidates : Array(candidates.prefix(3))
+                ForEach(Array(visible.enumerated()), id: \.element.id) { index, candidate in
                     if index > 0 {
                         Divider().padding(.horizontal, 16)
                     }
                     candidateRow(candidate)
+                }
+                if candidates.count > 3 {
+                    Button(showAllCandidates ? RecallLocalization.text("收起") : RecallLocalization.both("查看其余 \(candidates.count - 3) 条", "Show \(candidates.count - 3) more")) { showAllCandidates.toggle() }
+                        .buttonStyle(.borderless).padding(12)
                 }
             }
         }
@@ -431,7 +439,7 @@ struct MemoryKnowledgeView: View {
     private func candidateRow(_ candidate: AboutMeCandidate) -> some View {
         let expanded = expandedEvidenceKeys.contains(candidate.key)
         let records = candidate.sourceIDs.compactMap { id in
-            model.memoryWorkspace?.sources[id] ?? model.state.captures.first { $0.id == id }
+            model.memoryWorkspace?.sources[id] ?? model.captureRecord(id: id)
         }
         return VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .top, spacing: 14) {
@@ -477,7 +485,7 @@ struct MemoryKnowledgeView: View {
                     .controlSize(.small)
                     .disabled(model.isUpdatingPersonaProfile)
 
-                    Button(RecallLocalization.both("微调", "Edit")) {
+                    Button(RecallLocalization.both("修改后记住", "Edit first")) {
                         refiningCandidate = candidate
                     }
                     .buttonStyle(.plain)
@@ -530,11 +538,12 @@ struct MemoryKnowledgeView: View {
     }
 
     private func personalBackgroundCard(pendingCount: Int, onShowPending: @escaping () -> Void) -> some View {
+        let rows = self.rows
         let showsFilterControls = active.count >= 2 || !query.isEmpty || filter != .all || includeHistory
         return VStack(alignment: .leading, spacing: 0) {
             VStack(alignment: .leading, spacing: 12) {
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
-                    Text(RecallLocalization.both("关于我的背景", "Personal background & terms"))
+                    Text(RecallLocalization.both("已保存的信息", "Saved context"))
                         .font(.system(size: 15, weight: .semibold))
                     if !active.isEmpty {
                         Text(RecallLocalization.both("\(active.count) 条生效", "\(active.count) active"))
@@ -647,8 +656,8 @@ struct MemoryKnowledgeView: View {
                         .foregroundStyle(RecallPalette.accent)
                     } else {
                         Text(RecallLocalization.both(
-                            "建议只记跨项目长期有用的信息：你正在负责的大方向、常见同事/缩写含义、或明确的做事红线。也可在「问一问」直接发送「记住：…」。",
-                            "Save durable, cross-project context: your active role, recurring people or acronyms, and clear redlines. You can also type “Remember: …” in Ask."
+                            "可以从一个长期目标开始，例如「今年想独立做出第一个付费产品」。",
+                            "Start with a goal, such as shipping your first paid product this year."
                         ))
                         .font(.caption)
                         .foregroundStyle(RecallPalette.secondary)
@@ -660,11 +669,21 @@ struct MemoryKnowledgeView: View {
                 Divider().padding(.horizontal, 16)
                 let displayed = Array(rows.prefix(visibleCount))
                 VStack(alignment: .leading, spacing: 0) {
-                    ForEach(Array(displayed.enumerated()), id: \.element.id) { index, claim in
-                        if index > 0 {
-                            Divider().padding(.horizontal, 16)
+                    if filter == .all && query.isEmpty && search.isEmpty {
+                        let goals = displayed.filter { $0.kind == .goal }
+                        let background = displayed.filter { $0.kind != .goal }
+                        if !goals.isEmpty {
+                            Text(RecallLocalization.both("目标与方向", "Goals and priorities")).font(.headline)
+                                .frame(maxWidth: .infinity, alignment: .leading).padding(16)
+                            ForEach(goals) { claim in memoryRow(claim) }
                         }
-                        memoryRow(claim)
+                        if !background.isEmpty {
+                            Text(RecallLocalization.both("个人背景与做事原则", "Background and principles")).font(.headline)
+                                .frame(maxWidth: .infinity, alignment: .leading).padding(16)
+                            ForEach(background) { claim in memoryRow(claim) }
+                        }
+                    } else {
+                        ForEach(displayed) { claim in memoryRow(claim) }
                     }
                 }
                 if rows.count > visibleCount {
@@ -881,7 +900,7 @@ struct MemoryKnowledgeView: View {
                        let entity = model.state.memoryKnowledge.entities.first(where: { $0.id == claim.subjectID && $0.kind == "person" && $0.name.count <= 16 }) {
                         Button(RecallLocalization.text("管理人物别名")) { aliases = entity }
                     }
-                    let claimRecords = claim.sourceIDs.compactMap { id in model.memoryWorkspace?.sources[id] ?? model.state.captures.first { $0.id == id } }
+                    let claimRecords = claim.sourceIDs.compactMap { id in model.memoryWorkspace?.sources[id] ?? model.captureRecord(id: id) }
                     if !claimRecords.isEmpty {
                         Menu(RecallLocalization.both("查看来源", "View sources")) {
                             ForEach(claimRecords) { record in
@@ -1146,6 +1165,7 @@ struct MemoryAgreementEditor: View {
     let claim: MemoryClaim?
     let topics: [MemoryEntity]
     var initialTopic: MemoryEntity? = nil
+    var referenceExcerpt = ""
     var expandAdvancedInitially: Bool = false
     let save: (String, MemoryScope, String?, Date?) async -> Bool
     @State private var content = ""
@@ -1165,6 +1185,7 @@ struct MemoryAgreementEditor: View {
             Text(claim == nil ? "记住一件事" : "更正记忆").font(.title2.bold())
             Text(RecallLocalization.both("写下一句以后希望参考的信息，适用范围可按需调整。", "Write something to remember for later. Adjust the scope if needed."))
                 .foregroundStyle(RecallPalette.secondary)
+            ReuseExcerpt(text: referenceExcerpt)
             TextEditor(text: $content).font(.body).scrollContentBackground(.hidden).frame(height: 150).padding(10)
                 .background(RecallPalette.surface, in: RoundedRectangle(cornerRadius: 12))
             DisclosureGroup(RecallLocalization.both("适用范围与有效期", "Scope and expiry"), isExpanded: $advanced) {

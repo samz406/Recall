@@ -87,7 +87,8 @@ package final class RecallAppModel: ObservableObject {
         didSet {
             cachedOfflineDay = nil
             let capturesChanged = oldValue.captures != state.captures
-            if capturesChanged || oldValue.topicRegistry != state.topicRegistry || oldValue.topicGroups != state.topicGroups ||
+            if capturesChanged || oldValue.workflow.linkedTopics != state.workflow.linkedTopics ||
+                oldValue.topicRegistry != state.topicRegistry || oldValue.topicGroups != state.topicGroups ||
                 oldValue.matterCorrections != state.matterCorrections || oldValue.privacy != state.privacy {
                 cachedReferenceIDs = nil
             }
@@ -151,6 +152,14 @@ package final class RecallAppModel: ObservableObject {
     private var cachedCapturesByID: [UUID: CaptureRecord]?
     private var cachedReferenceIDs: [String: [UUID]]?
 
+    func linkReference(_ id: UUID, to topic: String?) async {
+        do {
+            try await store.linkReference(id, to: topic)
+            state = await store.snapshot()
+            noticeMessage = RecallLocalization.both("已更新主题关联", "Topic link updated")
+        } catch { noticeMessage = error.localizedDescription }
+    }
+
     func referenceIDs(for topic: String) -> [UUID] {
         if cachedReferenceIDs == nil { cachedReferenceIDs = state.referenceIDsByTopic() }
         return cachedReferenceIDs?[state.canonicalTopicID(topic)] ?? []
@@ -210,6 +219,9 @@ package final class RecallAppModel: ObservableObject {
     @Published var shortcutsReady = false
     @Published package var openAskRequested = false
     @Published var pendingChatDraft: String?
+    var unsentQuestions: [String: String] = [:]
+    var topicBrowserReturn: (search: String, filter: Int, order: String, scope: String, selection: String?, limit: Int, collapsed: Set<UUID>)?
+    @Published var startsSeparateDiscussion = false
     enum ReflectionTarget {
         case thread(UUID)
         case judgment(UUID)
