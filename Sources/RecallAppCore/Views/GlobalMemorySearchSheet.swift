@@ -27,9 +27,10 @@ struct GlobalMemorySearchContent: View {
     }
     private var request: GlobalMemorySearchQuery {
         let calendar = Calendar.current
-        return GlobalMemorySearchQuery(text: query,
-            start: usesDates ? calendar.startOfDay(for: start) : nil,
-            end: usesDates ? calendar.date(byAdding: .day, value: 1, to: calendar.startOfDay(for: end)) : nil,
+        let parsed = TimelineQuery.datedSearch(query)
+        return GlobalMemorySearchQuery(text: parsed?.text ?? query,
+            start: usesDates ? calendar.startOfDay(for: start) : parsed?.span.start,
+            end: usesDates ? calendar.date(byAdding: .day, value: 1, to: calendar.startOfDay(for: end)) : parsed?.span.end,
             app: app.isEmpty ? nil : app,
             topicSources: topicID.isEmpty ? nil : workspace.topics.first(where: { $0.id == topicID })?.sourceIDs ?? [])
     }
@@ -41,7 +42,7 @@ struct GlobalMemorySearchContent: View {
                 Button(RecallLocalization.text("关闭")) { dismiss() }
                     .keyboardShortcut(.cancelAction)
             }
-            TextField(RecallLocalization.text("关键词、主题或人名"), text: $query)
+            TextField(RecallLocalization.both("搜索关键词，或试试「上个月讨论的支付方案」", "Search keywords or try ‘last month payments’"), text: $query)
                 .font(.system(size: 16)).textFieldStyle(.plain).focused($queryFocused)
                 .padding(.horizontal, 14).padding(.vertical, 12).frame(minHeight: 52)
                 .background(RecallPalette.surface, in: RoundedRectangle(cornerRadius: 10))
@@ -83,6 +84,11 @@ struct GlobalMemorySearchContent: View {
                     Text(RecallLocalization.both("正在搜索…", "Searching…")).font(.callout).foregroundStyle(RecallPalette.secondary)
                 }
             }
+            if let parsed = TimelineQuery.datedSearch(query) {
+                Text((usesDates ? RecallLocalization.both("使用自选日期", "Custom dates") : parsed.label) + " · " +
+                     (parsed.text.isEmpty ? RecallLocalization.both("全部记录", "All records") : parsed.text))
+                    .font(.caption).foregroundStyle(RecallPalette.secondary)
+            }
             if let message = workspace.message {
                 HStack {
                     Text(message)
@@ -92,7 +98,18 @@ struct GlobalMemorySearchContent: View {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 12) {
                     if !workspace.isLoading, request.hasCriteria, workspace.hits.isEmpty, workspace.message == nil {
-                        Text(hasFilters
+                        let parts = Self.shorterQueries(request.text)
+                    if !parts.isEmpty {
+                        HStack {
+                            Text(RecallLocalization.both("单独搜索", "Try one keyword"))
+                            ForEach(Array(parts.prefix(4).enumerated()), id: \.offset) { _, token in
+                                Button(String(token)) {
+                                    query = (TimelineQuery.datedSearch(query)?.label ?? "") + String(token)
+                                }
+                            }
+                        }
+                    }
+                    Text(hasFilters
                             ? RecallLocalization.both("当前范围内没有结果。试试清除筛选，保留关键词。", "No matches in this scope. Clear filters to keep searching with the same keywords.")
                             : RecallLocalization.both("没有匹配的记忆。试试更短的关键词。", "No matches. Try fewer words."))
                     }
@@ -125,6 +142,17 @@ struct GlobalMemorySearchContent: View {
             .onChange(of: request) { _, value in workspace.setQuery(value) }
             .onChange(of: start) { _, value in if end < value { end = value } }
     }
+    private static func shorterQueries(_ text: String) -> [String] {
+        let words = text.split(whereSeparator: \.isWhitespace).map(String.init)
+        if words.count > 1 { return words }
+        var options: [String] = []
+        let sample = String(text.prefix(120))
+        sample.enumerateSubstrings(in: sample.startIndex..<sample.endIndex, options: .byWords) { word, _, _, _ in
+            if let word, word.count >= 2, word != text, !options.contains(word) { options.append(word) }
+        }
+        return options
+    }
+
     private func dateLabel(_ hit: MemorySearchHit) -> String {
         let first = hit.date.formatted(date: .abbreviated, time: .omitted)
         guard let end = hit.endDate else { return first }
@@ -132,7 +160,8 @@ struct GlobalMemorySearchContent: View {
     }
     private func highlight(_ text: String) -> AttributedString {
         var value = AttributedString(text)
-        for term in query.split(whereSeparator: \.isWhitespace) {
+        let terms = TimelineQuery.datedSearch(query)?.text ?? query
+        for term in terms.split(whereSeparator: \.isWhitespace) {
             if let range = value.range(of: String(term), options: [.caseInsensitive, .diacriticInsensitive]) {
                 value[range].foregroundColor = RecallPalette.accent
                 value[range].font = .body.bold()

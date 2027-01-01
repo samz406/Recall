@@ -56,7 +56,11 @@ struct DailyReviewContentView: View {
                             // spacing alone made long items run together.
                             ForEach(Array(visible.enumerated()), id: \.element.id) { index, item in
                                 if index > 0 { Divider().opacity(0.45) }
-                                itemRow(
+                                if let change = prepared.changes[item.id] {
+                                Label(change, systemImage: "arrow.triangle.branch")
+                                    .font(.caption.weight(.medium)).foregroundStyle(RecallPalette.accent)
+                            }
+                            itemRow(
                                     item,
                                     highlighted: prepared.highlightedDetails[item.id],
                                     liveSourceCount: prepared.liveEvidenceCounts[item.id] ?? 0

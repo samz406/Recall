@@ -1131,11 +1131,13 @@ extension FileMemoryStore {
         now: Date = .now,
         calendar: Calendar = .current
     ) throws -> ReentryBrief? {
-        guard state.cognition.settings.enabled else { return nil }
+        guard state.cognition.settings.enabled, !state.cognition.settings.paused else { return nil }
         guard let topic = state.topicRegistry.resolvedTopic(id: topicID) else { return nil }
         let before = state
         let key = topic.id.uuidString
         let previous = state.cognition.topicLastOpenedAt[key]
+        // The visit is used at day granularity. Avoid repeated archive writes on navigation.
+        if let previous, calendar.isDate(previous, inSameDayAs: now) { return nil }
         let referenceDate = previous ?? topic.lastEventAt
         var brief: ReentryBrief?
 
@@ -1143,7 +1145,7 @@ extension FileMemoryStore {
             guard let ref = referenceDate else { return 0 }
             return max(0, calendar.dateComponents([.day], from: calendar.startOfDay(for: ref), to: calendar.startOfDay(for: now)).day ?? 0)
         }()
-        if topic.manualLifecycle == .dormant || topic.lifecycle == .dormant || idleDays >= 7 {
+        if topic.manualLifecycle == .dormant || topic.lifecycle == .dormant || idleDays >= 3 {
             brief = CognitionDetectors.buildReentryBrief(
                 for: topic.id,
                 idleDays: idleDays,

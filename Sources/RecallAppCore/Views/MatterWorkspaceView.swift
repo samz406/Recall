@@ -1191,7 +1191,7 @@ private struct TopicDetailContentView: View {
                 let dossier = model.dossierContext(for: file).dossier
 
                 dossierHeader(file: file, reading: reading, lifecycle: lifecycle, registered: registered, parentProject: parentProject)
-                    .onAppear { model.checkReentryBrief(for: file.id) }
+                    .task(id: file.id) { model.checkReentryBrief(for: file.id) }
                 Divider()
 
                 ScrollViewReader { scrollProxy in
@@ -1748,12 +1748,30 @@ private struct TopicDetailContentView: View {
                 }
             }
 
-            if model.state.cognition.settings.enabled, let brief = model.reentryBriefByTopicID[file.id],
+            if model.state.cognition.settings.enabled, !model.state.cognition.settings.paused,
+               lifecycle == .active || lifecycle == .dormant,
+               let brief = model.reentryBriefByTopicID[file.id],
                brief.lastStoppedDate == nil || brief.lastStoppedDate == file.latest.date,
                Set(brief.sourceIDs).isSubset(of: Set(EvidenceAccess.records(model.state).map(\.id))) {
-                DisclosureGroup(t("上次跟进", "Previous context")) {
+                VStack(alignment: .leading, spacing: 8) {
                     TopicReentryBriefCard(topicID: file.id, brief: brief)
                         .padding(.top, 6)
+                    HStack {
+                        if !file.latest.evidenceIDs.isEmpty {
+                            Button(t("查看上次记录", "Last records")) {
+                                sourcesSheet = TopicSourcesSheetRequest(
+                                    title: file.title, evidenceIDs: file.latest.evidenceIDs, quotes: [],
+                                    context: file.latest.date.formatted(date: .abbreviated, time: .omitted)
+                                )
+                            }
+                        }
+                        Button(t("讨论下一步", "Discuss next step")) {
+                            model.openTopicConversation(file.id, question: t(
+                                "结合最近的原始记录，说明上次停在哪里、还有哪些阻碍。把我明确留下的下一步和你的建议分开，标注来源。",
+                                "Where did I leave off? Cite recent records, identify blockers and separate my stated next step from your suggestions."
+                            ))
+                        }.disabled(model.isThinking)
+                    }.buttonStyle(.borderless)
                     if let decision = dossier.decisions.first, let line = decision.decisionSentence, !summary.contains(line) {
                         Text(t("上次决定 · ", "Previous decision · ") + TopicText.excerpt(line)).font(.callout)
                     }

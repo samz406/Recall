@@ -851,34 +851,11 @@ private struct TimelineContentView: View {
             q.rangeLabel = nil
             q.searchAllDates = true
         }
-        let calendar = Calendar.current
-        let today = calendar.startOfDay(for: .now)
-        let end = calendar.date(byAdding: .day, value: 1, to: today) ?? Date.now
-        let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        for prefix in ["上周", "本周", "昨天", "今天", "近7天", "最近7天", "last week ", "yesterday ", "today "] where clean.lowercased().hasPrefix(prefix) {
-            let span: DateInterval?
-            switch prefix {
-            case "上周", "last week ", "本周":
-                var week = calendar
-                if prefix != "last week " { week.firstWeekday = 2 }
-                let anchor = week.date(byAdding: .day, value: prefix == "本周" ? 0 : -7, to: today) ?? today
-                span = week.dateInterval(of: .weekOfYear, for: anchor)
-            case "昨天", "yesterday ":
-                span = calendar.date(byAdding: .day, value: -1, to: today).map { DateInterval(start: $0, end: today) }
-            case "今天", "today ": span = DateInterval(start: today, end: end)
-            default: span = calendar.date(byAdding: .day, value: -6, to: today).map { DateInterval(start: $0, end: end) }
-            }
-            guard let span else { break }
-            var terms = String(clean.dropFirst(prefix.count)).trimmingCharacters(in: .whitespaces)
-            for filler in ["讨论过的", "讨论的", "提到的", "关于", "的"] where terms.hasPrefix(filler) {
-                terms.removeFirst(filler.count)
-                break
-            }
-            q.interval = span
-            q.rangeLabel = prefix
+        if let parsed = TimelineQuery.datedSearch(raw) {
+            q.interval = parsed.span
+            q.rangeLabel = parsed.label
             q.searchAllDates = false
-            q.interpretedText = terms
-            break
+            q.interpretedText = parsed.text
         }
         workspace.query = q
     }

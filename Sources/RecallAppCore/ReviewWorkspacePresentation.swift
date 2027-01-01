@@ -40,6 +40,7 @@ package final class ReviewPresentationCache {
         package let dayTitle: String
         package let updatedStamp: String
         package let cleanedOverview: String?
+        package let changes: [UUID: String]
         package let rowsBySection: [DailySummarySection: [DailySummaryItem]]
         package let hasRows: Bool
         package let completedActions: [DailySummaryItem]
@@ -206,6 +207,43 @@ extension RecallAppModel {
         return snapshot
     }
 
+    // Compare only unambiguous, owned items from adjacent local days.
+    private func dayChanges(_ rows: [DailySummaryItem], summary: DailySummary,
+                            summaries: [DailySummary], live: Set<UUID>) -> [UUID: String] {
+        let calendar = Calendar.current
+        guard let day = calendar.date(byAdding: .day, value: -1, to: summary.day),
+              let prior = summaries.first(where: { calendar.isDate($0.day, inSameDayAs: day) }) else { return [:] }
+        let labels = [
+            "blocked": RecallLocalization.both("受阻", "Blocked"),
+            "pending": RecallLocalization.both("待处理", "Pending"),
+            "progressed": RecallLocalization.both("推进中", "In progress"),
+            "waiting": RecallLocalization.both("等待中", "Waiting"),
+            "completed": RecallLocalization.both("已完成", "Done")
+        ]
+        func keyed(_ items: [DailySummaryItem]) -> [String: [DailySummaryItem]] {
+            var result = [String: [DailySummaryItem]]()
+            for row in items where row.section == .progress && !row.evidenceIDs.isEmpty && row.evidenceIDs.allSatisfy(live.contains) {
+                let item = DailyReviewPresentation.resolvingStatus(row, in: state)
+                guard let info = item.knowledge, info.ownedByUser, labels[info.status] != nil else { continue }
+                let topic = info.topicID?.uuidString ?? DailyKnowledgeEngine.topicKey(info.topic ?? "")
+                let feature = LocalBriefing.feature(item.title, topic: info.topic)
+                guard !topic.isEmpty, !feature.isEmpty else { continue }
+                result[topic + "|" + feature, default: []].append(item)
+            }
+            return result
+        }
+        let previous = keyed(DailyReviewPresentation.items(in: prior, state: state, liveCaptureIDs: live))
+        var changes = [UUID: String]()
+        for (key, group) in keyed(rows) where group.count == 1 {
+            guard let old = previous[key], old.count == 1,
+                  let before = old[0].knowledge.flatMap({ labels[$0.status] }),
+                  let after = group[0].knowledge.flatMap({ labels[$0.status] }),
+                  before != after, Set(old[0].evidenceIDs).isDisjoint(with: group[0].evidenceIDs) else { continue }
+            changes[group[0].id] = RecallLocalization.both("较前一天  ", "Previous day  ") + before + " → " + after
+        }
+        return changes
+    }
+
     func dailySummaryDetailSnapshot(for summary: DailySummary) -> ReviewPresentationCache.DailyDetailSnapshot {
         let listSnapshot = dailyReviewsListSnapshot()
         let key = ReviewPresentationCache.StateKey(
@@ -219,11 +257,12 @@ extension RecallAppModel {
 
         let live = listSnapshot.liveCaptureIDs
         let rows = DailyReviewPresentation.items(in: summary, state: state, liveCaptureIDs: live)
+        let changes = dayChanges(rows, summary: summary, summaries: listSnapshot.summaries, live: live)
         var rowsBySection: [DailySummarySection: [DailySummaryItem]] = [:]
         for section in DailySummarySection.displaySections {
             let filtered = rows.filter { $0.section == section }
             if !filtered.isEmpty {
-                rowsBySection[section] = filtered
+                rowsBySection[section] = filtered.filter { changes[$0.id] != nil } + filtered.filter { changes[$0.id] == nil }
             }
         }
 
@@ -301,6 +340,7 @@ extension RecallAppModel {
                 + " · "
                 + RecallLocalization.text("已保存"),
             cleanedOverview: cleanedOverview,
+            changes: changes,
             rowsBySection: rowsBySection,
             hasRows: !rows.isEmpty,
             completedActions: completed,

@@ -129,6 +129,23 @@ enum GlobalSearchVerification {
         try expect(index.search("SecondDayToken", topicSources: [a.id]).isEmpty, "主题来源筛选没有生效")
     }
     private static func largeArchiveAndCancellation() async throws {
+        // Optional stress fixtures keep the routine verifier lightweight.
+        if ProcessInfo.processInfo.environment["RECALL_LARGE_SEARCH"] == "1" {
+            for count in [10_000, 100_000] {
+                let anchor = Date.now
+                let archive = (0..<count).map { offset in
+                    record("Project \(offset)", at: anchor.addingTimeInterval(-Double(offset)))
+                }
+                let started = Date.now
+                let engine = GlobalMemorySearch(state: RecallState(captures: archive), matters: [])
+                let queried = Date.now
+                let top = engine.search("Project", limit: 50)
+                try expect(top.map(\.destination) == archive.prefix(50).map { .record($0.id) }, "大存档排序或上限错误")
+                let last = engine.search("Project \(count - 1)", limit: 1)
+                try expect(last.first?.sourceIDs == [archive[count - 1].id], "大存档末尾记录漏检")
+                print("PERF: \(count) records, index \(queried.timeIntervalSince(started))s, queries \(Date.now.timeIntervalSince(queried))s")
+            }
+        }
         let body = String(repeating: "合成正文，不应为打开搜索反复概括。", count: 500)
         var records = (0..<6_351).map { i in
             var r = record(body); r.summary = "合成记录 \(i)"; return r

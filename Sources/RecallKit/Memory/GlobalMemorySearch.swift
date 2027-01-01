@@ -104,11 +104,12 @@ public struct GlobalMemorySearch: Sendable {
         }
     }
     private let documents: [Document]
+    private let expirations: [Date]
     private let applications: [UUID: String]
     private let capturesByID: [UUID: CaptureRecord]
     private let versions: Versions
     public func nextExpiry(after now: Date = .now) -> Date? {
-        documents.compactMap(\.validUntil).filter { $0 > now }.min()
+        expirations.first { $0 > now }
     }
 
     public init(state: RecallState, matters: [MatterFile], now: Date = .now) {
@@ -147,9 +148,10 @@ public struct GlobalMemorySearch: Sendable {
         // Topic matches use each event's own date and text, rather than its latest activity date.
         for file in matters {
             if Task.isCancelled { break }
+            let aliases = state.topicRegistry.resolvedTopic(for: file)?.aliases.filter { $0 != file.title }.joined(separator: " ") ?? ""
             for event in file.events where permitted(Set(event.evidenceIDs)) {
                 rows.append(Document(hit: .init(id: "topic:" + file.id, title: file.title, detail: "", kind: "记忆主题",
-                    date: event.date, sourceIDs: Set(event.evidenceIDs), destination: .topic(file.id)), text: event.detail))
+                    date: event.date, sourceIDs: Set(event.evidenceIDs), destination: .topic(file.id)), text: aliases.isEmpty ? event.detail : event.detail + "\n" + aliases))
             }
         }
         for report in state.dailySummaries {
@@ -190,7 +192,10 @@ public struct GlobalMemorySearch: Sendable {
                 date: claim.date, sourceIDs: Set(claim.sourceIDs), destination: .knowledge(claim.id)),
                 text: claim.content, signatures: signatures, validUntil: claim.validUntil))
         }
-        documents = rows
+        expirations = rows.compactMap(\.validUntil).sorted()
+        documents = rows.sorted {
+            $0.hit.date == $1.hit.date ? $0.hit.id < $1.hit.id : $0.hit.date > $1.hit.date
+        }
     }
 
     public func search(_ text: String, start: Date? = nil, end: Date? = nil, app: String? = nil, topicSources: Set<UUID>? = nil, limit: Int = 50) -> [MemorySearchHit] {
@@ -201,42 +206,40 @@ public struct GlobalMemorySearch: Sendable {
         guard query.hasCriteria, limit > 0, query.start == nil || query.end == nil || query.start! < query.end! else { return [] }
         let terms = query.text.split(whereSeparator: \.isWhitespace).map(String.init)
         let needles = terms.map(Term.init), phrase = Term(query.text)
-        var matched: [(Document, Bool)] = []
-        for document in documents {
-            try Task.checkCancellation()
-            let row = document.hit
-            guard document.validUntil.map({ $0 > now }) ?? true else { continue }
-            if let last = row.endDate {
-                guard (query.start == nil || last > query.start!) && (query.end == nil || row.date < query.end!) else { continue }
-            } else {
-                guard (query.start == nil || row.date >= query.start!) && (query.end == nil || row.date < query.end!) else { continue }
-            }
-            guard query.app == nil || row.sourceIDs.contains(where: { applications[$0] == query.app! }),
-                  query.topicSources == nil || !row.sourceIDs.isDisjoint(with: query.topicSources!),
-                  needles.allSatisfy({ $0.matches(row.title) || $0.matches(document.text) }) else { continue }
-            matched.append((document, !query.text.isEmpty && phrase.matches(row.title)))
-        }
-        matched.sort {
-            if $0.1 != $1.1 { return $0.1 }
-            let a = $0.0.hit, b = $1.0.hit
-            return a.date == b.date ? a.id < b.id : a.date > b.date
-        }
+        // Scan cheap title matches first. The index already has the tie-break order.
         var seen = Set<String>(), hits: [MemorySearchHit] = []
-        for (document, _) in matched {
-            try Task.checkCancellation()
-            guard !seen.contains(document.hit.id), document.signatures.allSatisfy(versions.matches) else { continue }
-            seen.insert(document.hit.id)
-            var row = document.hit
-            if terms.isEmpty, row.kind == "原始记录",
-               let captureID = row.sourceIDs.first,
-               let capture = capturesByID[captureID],
-               let clean = SourceEvidenceExcerpt.text(for: capture, context: row.title, limit: 240) {
-                row.detail = clean
-            } else {
-                row.detail = Self.snippet(document.text, terms: terms)
+        for titlesOnly in (terms.isEmpty ? [false] : [true, false]) {
+            for document in documents {
+                try Task.checkCancellation()
+                let row = document.hit
+                guard document.validUntil.map({ $0 > now }) ?? true else { continue }
+                if let last = row.endDate {
+                    guard (query.start == nil || last > query.start!) && (query.end == nil || row.date < query.end!) else { continue }
+                } else {
+                    guard (query.start == nil || row.date >= query.start!) && (query.end == nil || row.date < query.end!) else { continue }
+                }
+                guard !seen.contains(row.id),
+                      query.app == nil || row.sourceIDs.contains(where: { applications[$0] == query.app! }),
+                      query.topicSources == nil || !row.sourceIDs.isDisjoint(with: query.topicSources!) else { continue }
+                if titlesOnly {
+                    guard phrase.matches(row.title) else { continue }
+                } else if !needles.allSatisfy({ $0.matches(row.title) || $0.matches(document.text) }) {
+                    continue
+                }
+                guard document.signatures.allSatisfy(versions.matches) else { continue }
+                seen.insert(document.hit.id)
+                var result = document.hit
+                if terms.isEmpty, row.kind == "原始记录",
+                   let captureID = row.sourceIDs.first,
+                   let capture = capturesByID[captureID],
+                   let clean = SourceEvidenceExcerpt.text(for: capture, context: row.title, limit: 240) {
+                    result.detail = clean
+                } else {
+                    result.detail = Self.snippet(document.text, terms: terms)
+                }
+                hits.append(result)
+                if hits.count >= limit { return hits }
             }
-            hits.append(row)
-            if hits.count >= limit { break }
         }
         try Task.checkCancellation()
         return hits

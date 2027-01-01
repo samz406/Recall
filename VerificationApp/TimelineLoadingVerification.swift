@@ -12,6 +12,13 @@ extension RecallLayoutPreviews {
                           sourceAppName: offset.isMultiple(of: 2) ? "Synthetic Chat" : "Synthetic Browser",
                           contentHash: String(offset), ocrText: "合成验收记录 Atlas \(offset)")
         }
+        guard let month = TimelineQuery.datedSearch("上个月讨论的支付方案", now: day),
+              month.text == "支付方案", month.span.end == calendar.dateInterval(of: .month, for: day)?.start,
+              let recent = TimelineQuery.datedSearch("最近30天", now: day),
+              calendar.dateComponents([.day], from: recent.span.start, to: recent.span.end).day == 30,
+              TimelineQuery.datedSearch("支付方案") == nil else {
+            throw TimelineLoadingFailure.failed("自然日期搜索应保留关键词，按日历计算范围")
+        }
         var query = TimelineQuery(day: day)
         query.interval = DateInterval(start: day.addingTimeInterval(85_980), end: day.addingTimeInterval(86_000))
         let selection = try TimelineIndex(captures: records, calendar: calendar).result(for: query)
