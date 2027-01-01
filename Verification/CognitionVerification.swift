@@ -1739,6 +1739,14 @@ enum CognitionVerification {
         let journal = ThinkingHistory(in: base, now: now)
         try expect(journal.questions.count == 1 && journal.timeline(thread).first?.evidence.captureID == caps[0].id,
                    "多日脉络需要按照原始发生时间排列")
+            try expect(journal.pendingQuestions.map(\.id) == [thread.id], "顶部推荐的问题也必须计入待思考")
+            base.cognition.threads[0].state = .parked
+            base.cognition.threads[0].parkedUntil = now.addingTimeInterval(60)
+            let parked = ThinkingHistory(in: base, now: now)
+            try expect(parked.pendingQuestions.isEmpty && parked.questions.count == 1, "暂缓保留历史，未到期不推荐")
+            try expect(ThinkingHistory(in: base, now: now.addingTimeInterval(61)).pendingQuestions.count == 1, "暂缓到期重新进入待思考")
+            base.cognition.threads[0].state = .answered
+            try expect(ThinkingHistory(in: base, now: now.addingTimeInterval(61)).pendingQuestions.isEmpty, "已解决的问题不再推荐")
     }
 
     private static func independentThinkingDiscovery() async throws {

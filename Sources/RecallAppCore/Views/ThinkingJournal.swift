@@ -15,8 +15,6 @@ struct ThinkingJournal: View {
     @EnvironmentObject private var model: RecallAppModel
     let history: ThinkingHistory
     var snapshotDiff: CognitiveSnapshotDiff? = nil
-    var featuredJudgmentID: UUID? = nil
-    var featuredThreadID: UUID? = nil
     var useTwoColumnLayout: Bool = false
     let compose: (ThinkingSheetContext.ActionType) -> Void
 
@@ -27,36 +25,43 @@ struct ThinkingJournal: View {
     @State private var selectedFocus: ThinkingFocusFilter? = nil
     @State private var showsExcludedPopover = false
 
-    private var reviewedJudgments: [StanceSnapshot] {
-        let base = history.judgments.filter { history.review(for: $0) != nil }
-        guard let selectedFocus else { return base }
-        return base.filter { selectedFocus.matches(stance: $0, registry: model.state.topicRegistry) }
+    private enum Entry: Identifiable {
+        case question(CognitiveThread)
+        case judgment(StanceSnapshot)
+
+        var id: UUID {
+            switch self {
+            case .question(let q): return q.id
+            case .judgment(let j): return j.id
+            }
+        }
+
+        var date: Date {
+            switch self {
+            case .question(let q): return q.lastMentionDate ?? q.updatedAt
+            case .judgment(let j): return j.day.date
+            }
+        }
     }
 
-    private var orderedJudgments: [StanceSnapshot] {
-        let readyIDs = Set(history.ready.map(\.id))
-        let all = history.ready + history.judgments.filter { !readyIDs.contains($0.id) }
-        if let selectedFocus {
-            return all.filter { selectedFocus.matches(stance: $0, registry: model.state.topicRegistry) }
+    private var entries: [Entry] {
+        let registry = model.state.topicRegistry
+        let questions = history.questions.filter { selectedFocus?.matches(thread: $0, registry: registry) ?? true }
+        let judgments = history.journalJudgments.filter { selectedFocus?.matches(stance: $0, registry: registry) ?? true }
+        let routine = history.routineIDs
+        return (questions.map(Entry.question) + judgments.map(Entry.judgment)).sorted {
+            if routine.contains($0.id) != routine.contains($1.id) { return !routine.contains($0.id) }
+            return $0.date > $1.date
         }
-        guard let featuredJudgmentID else { return all }
-        return all.filter { $0.id != featuredJudgmentID }
-    }
-
-    private var visibleQuestions: [CognitiveThread] {
-        if let selectedFocus {
-            return history.questions.filter { selectedFocus.matches(thread: $0, registry: model.state.topicRegistry) }
-        }
-        guard let featuredThreadID else { return history.questions }
-        return history.questions.filter { $0.id != featuredThreadID }
     }
 
     private var hasFocusCard: Bool {
-        snapshotDiff != nil || history.latestChange != nil
+        snapshotDiff != nil || history.latestChange != nil || history.pendingQuestions.contains {
+            $0.mentionDays.count > 1 && ($0.lastMentionDate ?? $0.updatedAt) >= Date.now.addingTimeInterval(-30 * 86400)
+        }
     }
 
     var body: some View {
-        PersonalReviewView(review: { compose(.review($0)) }, includeArchive: false)
 
         if hasFocusCard {
             if useTwoColumnLayout {
@@ -69,6 +74,7 @@ struct ThinkingJournal: View {
                         selectedFocus: selectedFocus,
                         onSelectFocus: { next in
                             selectedFocus = next
+                            selectedTab = .judgments
                             showAllInTab = false
                         }
                     )
@@ -83,6 +89,7 @@ struct ThinkingJournal: View {
                         selectedFocus: selectedFocus,
                         onSelectFocus: { next in
                             selectedFocus = next
+                            selectedTab = .judgments
                             showAllInTab = false
                         }
                     )
@@ -91,16 +98,29 @@ struct ThinkingJournal: View {
         } else {
             ledgerCard
         }
+        PersonalReviewView(review: { compose(.review($0)) }, includeArchive: false)
     }
 
     private var ledgerCard: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(alignment: .center, spacing: 10) {
-                Label(t("我的思考账本", "My thinking journal"), systemImage: "book.pages")
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(RecallPalette.text)
-                Spacer(minLength: 8)
-                ledgerTabs
+        let all = entries
+        let pending = Set(history.pendingQuestions.map(\.id))
+        let open = all.filter { pending.contains($0.id) }
+        let reviewed = all.filter { entry in
+            if case .judgment(let stance) = entry { return history.review(for: stance) != nil }
+            return false
+        }
+        let shown = selectedTab == .judgments ? all : (selectedTab == .questions ? open : reviewed)
+        return VStack(alignment: .leading, spacing: 10) {
+            ViewThatFits(in: .horizontal) {
+                HStack {
+                    Text(t("我的思考", "My thoughts")).font(.headline).fixedSize()
+                    Spacer()
+                    ledgerTabs(all.count, open.count, reviewed.count).fixedSize()
+                }
+                VStack(alignment: .leading) {
+                    Text(t("我的思考", "My thoughts")).font(.headline)
+                    ledgerTabs(all.count, open.count, reviewed.count)
+                }
             }
 
             if let selectedFocus {
@@ -126,23 +146,22 @@ struct ThinkingJournal: View {
                 .background(RecallPalette.selected.opacity(0.6), in: RoundedRectangle(cornerRadius: 8))
             }
 
-            switch selectedTab {
-            case .judgments:
-                judgmentsList(items: orderedJudgments, isReviewedFilter: false)
-            case .questions:
-                questionsList
-            case .reviewed:
-                judgmentsList(items: reviewedJudgments, isReviewedFilter: true)
+            if shown.isEmpty {
+                Text(selectedFocus != nil ? t("这个主题下暂无匹配记录", "No matches for this topic") :
+                     selectedTab == .questions ? t("没有待思考的问题", "No open questions") :
+                     selectedTab == .reviewed ? t("复盘后，原判断和结论会一起出现在这里。", "Reviewed judgments will appear here.") :
+                     t("写下一个问题或想法，以后可以在这里接着想。", "Write a thought to return to it here."))
+                    .font(.callout).foregroundStyle(RecallPalette.secondary).padding(.vertical, 16)
+            } else {
+                ForEach(Array(shown.prefix(showAllInTab ? shown.count : 6))) { entry in
+                    Divider().opacity(0.55)
+                    switch entry {
+                    case .question(let thread): questionRow(thread)
+                    case .judgment(let stance): judgmentRow(stance)
+                    }
+                }
+                if shown.count > 6 { expandToggleButton(totalCount: shown.count) }
             }
-
-            Divider()
-                .opacity(0.6)
-
-            HStack(spacing: 10) {
-                Text(t("长期原则与价值取向已归入「关于我」", "Long-term principles & values live in About Me"))
-                    .font(.caption2)
-                    .foregroundStyle(RecallPalette.secondary)
-                Spacer(minLength: 4)
                 let excluded = model.state.cognition.excludedQuotes
                 if !excluded.isEmpty {
                     Button {
@@ -157,19 +176,6 @@ struct ThinkingJournal: View {
                         excludedQuotesPopover(excluded)
                     }
                 }
-                Button {
-                    model.openAboutMeWorkspace()
-                } label: {
-                    HStack(spacing: 3) {
-                        Text(t("前往查看", "Open"))
-                        Image(systemName: "arrow.right")
-                            .font(.system(size: 9, weight: .semibold))
-                    }
-                    .font(.caption2.weight(.medium))
-                    .foregroundStyle(RecallPalette.accent)
-                }
-                .buttonStyle(.plain)
-            }
         }
         .recallSurface(padding: 16)
     }
@@ -207,11 +213,11 @@ struct ThinkingJournal: View {
         .frame(width: 320)
     }
 
-    private var ledgerTabs: some View {
+    private func ledgerTabs(_ total: Int, _ pending: Int, _ reviewed: Int) -> some View {
         HStack(spacing: 3) {
-            tabPill(.judgments, title: t("历史判断", "Judgments"), count: orderedJudgments.count)
-            tabPill(.questions, title: t("未决问题", "Questions"), count: visibleQuestions.count)
-            tabPill(.reviewed, title: t("已复盘", "Reviewed"), count: reviewedJudgments.count)
+            tabPill(.judgments, title: t("全部", "All"), count: total)
+            tabPill(.questions, title: t("待思考", "Open"), count: pending)
+            tabPill(.reviewed, title: t("已复盘", "Reviewed"), count: reviewed)
         }
         .padding(3)
         .background(RecallPalette.background, in: RoundedRectangle(cornerRadius: 8))
@@ -248,47 +254,6 @@ struct ThinkingJournal: View {
         .buttonStyle(.plain)
     }
 
-    @ViewBuilder
-    private var questionsList: some View {
-        if visibleQuestions.isEmpty {
-            HStack(spacing: 12) {
-                let emptyCopy: String = {
-                    if let selectedFocus {
-                        return t("「\(selectedFocus.title)」下还没有记录未决问题。", "No open questions under \(selectedFocus.title) yet.")
-                    }
-                    if featuredThreadID != nil {
-                        return t("当前唯一一个未决问题已在上方展示，记下结论或新增问题后会归档在这里。", "Your only open question is highlighted above. Additional questions will collect here.")
-                    }
-                    return t("还没有持续跟进的问题。记下一件还没想明白的事，之后有新记录时会自动接上思路。", "No open questions yet. Save something you are still working through to pick it up later.")
-                }()
-                Text(emptyCopy)
-                    .font(.callout)
-                    .foregroundStyle(RecallPalette.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                Spacer(minLength: 8)
-                Button(t("记个问题", "Add question")) {
-                    compose(.newThought)
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-            }
-            .padding(.vertical, 6)
-        } else {
-            let visible = showAllInTab ? visibleQuestions : Array(visibleQuestions.prefix(4))
-            VStack(alignment: .leading, spacing: 0) {
-                ForEach(Array(visible.enumerated()), id: \.element.id) { index, thread in
-                    if index > 0 {
-                        Divider().opacity(0.55)
-                    }
-                    questionRow(thread)
-                }
-            }
-            if visibleQuestions.count > 4 {
-                expandToggleButton(totalCount: visibleQuestions.count)
-            }
-        }
-    }
-
     private func questionRow(_ thread: CognitiveThread) -> some View {
         let isExpanded = expandedQuestionID == thread.id
         let count = thread.mentionDays.count
@@ -317,7 +282,15 @@ struct ThinkingJournal: View {
                             .lineLimit(1)
                     }
                     Spacer(minLength: 8)
-                    statusBadge(thread.state.title, highlighted: thread.isActiveOpen())
+                    if thread.isActiveOpen() {
+                        statusBadge(t("待思考", "Open"), highlighted: true)
+                    } else if thread.parkedUntil == Date.distantFuture {
+                    statusBadge(t("已停止推荐", "Hidden"), highlighted: false)
+                } else if thread.state == .parked, let until = thread.parkedUntil {
+                        statusBadge(until.formatted(.dateTime.month().day()) + t(" 再看", " revisit"), highlighted: false)
+                    } else {
+                        statusBadge(thread.state.title, highlighted: false)
+                    }
                 }
                 .contentShape(Rectangle())
             }
@@ -333,7 +306,6 @@ struct ThinkingJournal: View {
 
     private func questionDetail(_ thread: CognitiveThread) -> some View {
         let steps = history.timeline(thread)
-        let style = ThinkingQuestionStyle(thread.question)
         return VStack(alignment: .leading, spacing: 9) {
             ForEach(steps) { step in
                 VStack(alignment: .leading, spacing: 3) {
@@ -356,32 +328,12 @@ struct ThinkingJournal: View {
                         .font(.callout)
                         .foregroundStyle(RecallPalette.accent)
                 }
-            } else {
-                Text(style.prompt)
-                    .font(.caption)
-                    .foregroundStyle(RecallPalette.secondary)
             }
             HStack(spacing: 8) {
-                Button(t("接着聊", "Continue in Ask")) {
-                    model.continueThinking(thread, steps: steps)
-                }
-                .buttonStyle(.bordered)
                 if thread.isActiveOpen() {
-                    Button(style.action) { compose(.threadNote(thread)) }
-                        .buttonStyle(.bordered)
-                    if style == .decision {
-                        Button(t("记下决定", "Record decision")) { compose(.answerThread(thread)) }
-                            .buttonStyle(.bordered)
-                    } else {
-                        RecallActionMenu(t("更多", "More"), size: .small) {
-                            Button(t("记下结论并结束", "Record conclusion and close")) { compose(.answerThread(thread)) }
-                        }
-                    }
-                    Button(t("放一放", "Park")) { model.parkCognitiveThread(thread.id) }
-                        .buttonStyle(.borderless)
-                        .foregroundStyle(RecallPalette.secondary)
-                } else if thread.state == .parked {
-                    Button(t("恢复关注", "Resume")) { model.reopenCognitiveThread(thread.id) }
+                    ThinkingThreadActions(thread: thread, steps: steps, compose: compose)
+                } else {
+                    Button(t("重新关注", "Reopen")) { model.reopenCognitiveThread(thread.id) }
                         .buttonStyle(.bordered)
                 }
                 Spacer()
@@ -390,44 +342,6 @@ struct ThinkingJournal: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.top, 2)
-    }
-
-    @ViewBuilder
-    private func judgmentsList(items: [StanceSnapshot], isReviewedFilter: Bool) -> some View {
-        if items.isEmpty {
-            let emptyText: String = {
-                if let selectedFocus {
-                    return isReviewedFilter
-                        ? t("「\(selectedFocus.title)」下还没有已复盘的判断。", "No reviewed judgments under \(selectedFocus.title) yet.")
-                        : t("「\(selectedFocus.title)」下还没有沉淀的历史判断，点击上方「记一笔」可随时记录。", "No judgments under \(selectedFocus.title) yet. Capture one anytime above.")
-                }
-                if isReviewedFilter {
-                    return t("还没有复盘记录。在「历史判断」中展开任意一条，即可记下当时的结果与经验。", "No reviews yet. Expand any judgment to record how it turned out.")
-                }
-                if featuredJudgmentID != nil {
-                    return t("当前唯一一条待复盘判断已在上方展示，完成复盘或写下新判断后会归档在这里。", "Your only unreviewed judgment is highlighted above. More judgments and reviews will collect here.")
-                }
-                return t("写下明确的个人判断或方案取舍后，会沉淀在这里供日后对照复盘。", "Your explicit judgments and tradeoffs will be collected here for later review.")
-            }()
-            Text(emptyText)
-                .font(.callout)
-                .foregroundStyle(RecallPalette.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-                .padding(.vertical, 6)
-        } else {
-            let visible = showAllInTab ? items : Array(items.prefix(4))
-            VStack(alignment: .leading, spacing: 0) {
-                ForEach(Array(visible.enumerated()), id: \.element.id) { index, stance in
-                    if index > 0 {
-                        Divider().opacity(0.55)
-                    }
-                    judgmentRow(stance)
-                }
-            }
-            if items.count > 4 {
-                expandToggleButton(totalCount: items.count)
-            }
-        }
     }
 
     private func judgmentRow(_ stance: StanceSnapshot) -> some View {
@@ -488,7 +402,9 @@ struct ThinkingJournal: View {
                                 }
                             }
                             Spacer(minLength: 8)
-                            statusBadge(badgeText, highlighted: badgeHighlighted)
+                            if stance.isDeferred() {
+                            statusBadge(stance.deferredUntil == Date.distantFuture ? t("已停止推荐", "Hidden") : t("稍后再看", "Later"), highlighted: false)
+                        } else if badgeHighlighted { statusBadge(badgeText, highlighted: true) }
                         }
                         .contentShape(Rectangle())
                     }
@@ -592,19 +508,17 @@ struct ThinkingJournal: View {
 
             HStack(spacing: 8) {
                 if review == nil {
-                    Button(t("记下复盘", "Record review")) { compose(.review(stance)) }
+                    if stance.isDeferred() {
+                        Button(t("恢复推荐", "Resume")) { model.deferThinkingJudgment(stance, days: 0) }
+                            .buttonStyle(.borderless)
+                    }
+                    Button(t("写下复盘", "Write a review")) { compose(.review(stance)) }
                         .buttonStyle(.bordered)
                 }
-                Button(t("找找反例", "Look for counterexamples")) {
-                    let context = ([stance.statement] + later.suffix(3).map(\.quote)).joined(separator: "\n")
-                    model.openAskWithPrompt(
-                        t("对照当初判断和后续记录，找出支持证据、反例和缺失信息。证据不足时保留判断。",
-                          "Compare the judgment and later notes. Identify support, counterexamples and gaps without assuming a verdict.")
-                            + "\n" + context,
-                        topicID: stance.topicID.map { "topic:\($0.uuidString)" }
-                    )
+                if review == nil {
+                    Button(t("与 AI 讨论", "Discuss with AI")) { model.discussJudgment(stance, later: later) }
+                        .buttonStyle(.bordered)
                 }
-                .buttonStyle(.bordered)
                 if let original = stance.evidence.first {
                     Button(t("非本人观点", "Not my words")) {
                         model.rejectThinkingAttribution(original)

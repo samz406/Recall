@@ -117,6 +117,8 @@ extension RecallAppModel {
     }
 
     func startNewChat() {
+        pendingReflection = nil
+        reflectionChat = nil
         pendingChatContinuation = nil
         chatController.failedAskTurn = nil
         chatTask?.cancel()
@@ -144,6 +146,8 @@ extension RecallAppModel {
 
     func selectChatSession(_ session: ConversationSessionSummary) {
         guard !isThinking else { return }
+        pendingReflection = nil
+        reflectionChat = nil
         pendingChatContinuation = nil
         chatController.failedAskTurn = nil
         Task {
@@ -234,6 +238,7 @@ extension RecallAppModel {
     }
 
     func openAskWithPrompt(_ prompt: String, topicID: String? = nil) {
+        pendingReflection = nil
         if let topicID {
             startTopicConversation(topicID)
         }
@@ -350,6 +355,12 @@ extension RecallAppModel {
         let isClear = ChatCommand.parse(question) == .clear
         let isCompact = ChatCommand.compactFocus(question) != nil
         guard isClear || !isThinking else { return }
+        let reflection = pendingReflection
+        pendingReflection = nil
+        let fromThinking = reflection?.prompt == question && !ChatCommand.isCommandInput(question)
+        let startingNewSession = startingNewSession || fromThinking
+        if startingNewSession || isClear { reflectionChat = nil }
+        if fromThinking { chatScope = .all }
         chatTask?.cancel()
         chatController.failedAskTurn = nil
         let requestID = UUID()
@@ -361,6 +372,7 @@ extension RecallAppModel {
             ? RecallLocalization.both("正在压缩当前对话上下文…", "Compacting conversation context…")
             : RecallLocalization.both("正在理解这个问题…", "Reading the question…")
         let userMessage = ConversationMessage(role: .user, content: question)
+        if fromThinking, let reflection { reflectionChat = (userMessage.id, reflection.target) }
         let isCommand = ChatCommand.isCommandInput(question)
         let isSystemCommand = isCommand && !ChatReminderParser.isSlashRemindCommand(question)
         let requestScope = chatScope

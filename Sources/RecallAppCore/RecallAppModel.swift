@@ -210,6 +210,13 @@ package final class RecallAppModel: ObservableObject {
     @Published var shortcutsReady = false
     @Published package var openAskRequested = false
     @Published var pendingChatDraft: String?
+    enum ReflectionTarget {
+        case thread(UUID)
+        case judgment(UUID)
+        case signal(UUID)
+    }
+    @Published var pendingReflection: (prompt: String, target: ReflectionTarget)?
+    @Published var reflectionChat: (messageID: UUID, target: ReflectionTarget)?
     @Published var reviewsRequested = false
     @Published var openWeeklyComposerRequested = false
     @Published var pendingEvidenceURL: URL?

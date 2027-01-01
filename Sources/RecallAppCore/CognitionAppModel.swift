@@ -23,7 +23,7 @@ extension RecallAppModel {
         }
     }
 
-    func deferThinkingJudgment(_ stance: StanceSnapshot, days: Int = 3) {
+    func deferThinkingJudgment(_ stance: StanceSnapshot, days: Int? = 3) {
         Task {
             do {
                 try await store.deferJudgment(stance.id, days: days)
@@ -315,10 +315,53 @@ extension RecallAppModel {
 
     func continueThinking(_ thread: CognitiveThread, steps: [ThinkingHistory.Step]) {
         trackThinking(.revisited, id: thread.id)
-        let context = steps.suffix(5).map(\.text).joined(separator: "\n")
-        let instruction = RecallLocalization.both("回顾这个问题的变化，区分我的观点和猜想。", "Trace this question, separating views and hypotheses. ")
-        let prompt = [instruction + ThinkingQuestionStyle(thread.question).prompt, thread.question, context, thread.resolution ?? ""]
-        openAskWithPrompt(prompt.filter { !$0.isEmpty }.joined(separator: "\n"))
+        let context = steps.suffix(5).map { step in
+            let date = (step.evidence.eventAt ?? step.evidence.recordedAt).formatted(date: .abbreviated, time: .omitted)
+            return date + " · " + step.text
+        }.joined(separator: "\n")
+        let instruction = RecallLocalization.both("对照以下记录，哪些新证据会改变我的选择？请区分原话与推测，列出反例和一个可验证的下一步。", "Compare these notes. Separate quotes from hypotheses, identify counterexamples and suggest one test.")
+        prepareReflection([instruction, thread.question, context].joined(separator: "\n"), target: .thread(thread.id))
+    }
+
+    func resolveThinkingThread(_ id: UUID) {
+        Task {
+            do {
+                try await store.resolveThinkingThread(id: id)
+                state = await store.snapshot()
+            } catch {
+                recordError(error, source: "Cognition", message: "标记已解决失败")
+            }
+        }
+    }
+
+    private func prepareReflection(_ text: String, target: ReflectionTarget) {
+        let prompt = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        pendingReflection = (prompt, target)
+        pendingChatDraft = prompt
+        openAskRequested = true
+    }
+
+    func discussJudgment(_ stance: StanceSnapshot, later: [MemoryEvidence]) {
+        let instruction = RecallLocalization.both("对照原判断和后续记录，列出支持证据、反例和尚未验证的预期。证据不足时不要下结论。", "Check the original judgment against later notes. Separate evidence, counterexamples and unresolved predictions.")
+        let lines = [instruction, stance.statement] + later.suffix(4).map { $0.quote }
+        prepareReflection(lines.joined(separator: "\n"), target: .judgment(stance.id))
+    }
+
+    // Resolve IDs against current, privacy-filtered records only when the user chooses to save.
+    func reflectionComposer() -> ThinkingSheetContext? {
+        guard let chat = reflectionChat, state.cognition.settings.enabled else { return nil }
+        switch chat.target {
+        case .thread(let id):
+            guard let thread = ThinkingHistory(in: state).pendingQuestions.first(where: { $0.id == id }) else { return nil }
+            return ThinkingSheetContext(action: .answerThread(thread))
+        case .judgment(let id):
+            let history = ThinkingHistory(in: state)
+            guard let stance = history.judgments.first(where: { $0.id == id && $0.reviewSourceID == nil }) else { return nil }
+            return ThinkingSheetContext(action: .review(stance))
+        case .signal(let id):
+            guard let signal = state.cognition.signals.first(where: { $0.id == id && $0.isVisible(at: .now) }) else { return nil }
+            return ThinkingSheetContext(action: .answerSignal(signal))
+        }
     }
 
     func openAskWithSignalContext(_ signal: CognitiveSignal) {
@@ -333,8 +376,7 @@ extension RecallAppModel {
             "请结合这些历史记录分析。区分事实与推测，给出能推翻当前解释的反例，再提出一次最小验证。\n\(context)",
             "Use these records to separate facts from hypotheses, look for counterexamples and suggest a small test.\n\(context)"
         )
-        let topicID = signal.topicIDs.count == 1 ? signal.topicIDs.first.map { "topic:\($0.uuidString)" } : nil
-        openAskWithPrompt(prompt, topicID: topicID)
+        prepareReflection(prompt, target: .signal(signal.id))
     }
 
     func reflectionContext(for draft: String) -> ThoughtReflectionContext {
@@ -360,7 +402,7 @@ extension RecallAppModel {
         )
     }
 
-    func parkCognitiveThread(_ id: UUID, days: Int = 30) {
+    func parkCognitiveThread(_ id: UUID, days: Int? = 30) {
         Task {
             do {
                 try await store.parkThread(id: id, days: days)

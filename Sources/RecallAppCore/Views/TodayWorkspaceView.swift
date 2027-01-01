@@ -2459,6 +2459,7 @@ struct QuickProgressSheet: View {
     let draft: QuickProgressDraft
     let recentTopics: [String]
     let quick: Bool
+    let thinking: Bool
     let save: (ManualMatterNote) async -> Bool
 
     private enum Intent: Hashable { case note, progress, thought, question, reference }
@@ -2476,13 +2477,14 @@ struct QuickProgressSheet: View {
     @FocusState private var writing: Bool
     @State private var confirmDiscard = false
 
-    init(draft: QuickProgressDraft, recentTopics: [String] = [], quick: Bool = false,
+    init(draft: QuickProgressDraft, recentTopics: [String] = [], quick: Bool = false, thinking: Bool = false,
          save: @escaping (ManualMatterNote) async -> Bool) {
         self.draft = draft
         self.recentTopics = recentTopics
         self.quick = quick
         self.save = save
-        _intent = State(initialValue: quick ? .note : .progress)
+        self.thinking = thinking
+        _intent = State(initialValue: thinking ? .thought : (quick ? .note : .progress))
         _title = State(initialValue: draft.topicTitle)
         _markAsNextStep = State(initialValue: draft.markAsNextStep)
         _status = State(initialValue: draft.defaultStatus == .pending ? .progressed : draft.defaultStatus)
@@ -2523,16 +2525,18 @@ struct QuickProgressSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
-                Text(quick ? t("快速记录", "Quick note") : (draft.markAsNextStep ? t("留给下次", "Next step") : t("记下进展", "Log progress")))
+                Text(thinking ? t("写下想法", "Write a thought") : quick ? t("快速记录", "Quick note") : (draft.markAsNextStep ? t("留给下次", "Next step") : t("记下进展", "Log progress")))
                     .font(.title2.bold())
                 Spacer()
                 if quick {
                     Picker(t("保存为", "Save as"), selection: $intent) {
-                        Text(t("随手记", "Note")).tag(Intent.note)
-                        Text(t("主题进展", "Progress")).tag(Intent.progress)
+                        if !thinking {
+                            Text(t("随手记", "Note")).tag(Intent.note)
+                            Text(t("主题进展", "Progress")).tag(Intent.progress)
+                        }
                         Text(t("我的想法", "Thought")).tag(Intent.thought)
                         Text(t("待想的问题", "Question")).tag(Intent.question)
-                        Text(t("引用资料", "Reference")).tag(Intent.reference)
+                        if !thinking { Text(t("引用资料", "Reference")).tag(Intent.reference) }
                     }.fixedSize()
                 }
             }
@@ -2556,7 +2560,9 @@ struct QuickProgressSheet: View {
                         DatePicker(t("发生时间", "When"), selection: $date, in: ...Date.now).labelsHidden()
                     }
                     Spacer()
-                    if quick && intent == .note {
+                    if thinking && intent == .thought && (bodyText.hasSuffix("？") || bodyText.hasSuffix("?")) {
+                        Button(t("作为问题跟进", "Track as question")) { intent = .question }
+                    } else if quick && intent == .note {
                         if bodyText.hasSuffix("？") || bodyText.hasSuffix("?") {
                             Button(t("作为问题跟进", "Track as question")) { intent = .question }
                         } else if ManualMatterNote.extractedNextAction(from: bodyText) != nil {

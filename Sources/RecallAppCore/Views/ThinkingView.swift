@@ -23,13 +23,53 @@ struct ThinkingSheetContext: Identifiable, Equatable {
     var initialText: String = ""
 }
 
+struct ThinkingThreadActions: View {
+    @EnvironmentObject private var model: RecallAppModel
+    let thread: CognitiveThread
+    let steps: [ThinkingHistory.Step]
+    let compose: (ThinkingSheetContext.ActionType) -> Void
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Button(t("与 AI 讨论", "Discuss with AI")) { model.continueThinking(thread, steps: steps) }
+                .buttonStyle(.borderedProminent)
+            Button(t("写下想法", "Write a thought")) { compose(.threadNote(thread)) }
+                .buttonStyle(.bordered)
+            RecallActionMenu(t("更多", "More"), size: .small) {
+                Button(t("3 天后再看", "Revisit in 3 days")) { model.parkCognitiveThread(thread.id, days: 3) }
+                Button(t("一周后再看", "Revisit in a week")) { model.parkCognitiveThread(thread.id, days: 7) }
+                Button(t("标记已解决", "Mark resolved")) { model.resolveThinkingThread(thread.id) }
+                Button(t("不再推荐", "Stop suggesting")) { model.parkCognitiveThread(thread.id, days: nil) }
+                if let ev = steps.first?.evidence ?? thread.evidence.first {
+                    Button(t("查看原始记录", "View original")) { model.openEvidenceRecord(id: ev.captureID) }
+                }
+            }
+        }
+    }
+}
+
 // MARK: - Main Thinking Workspace ("思考" Tab)
 
 struct ThinkingView: View {
     @EnvironmentObject private var model: RecallAppModel
     @State private var sheetContext: ThinkingSheetContext?
     @State private var showsBench = false
-    @State private var deferredJudgmentIDs: Set<UUID> = []
+    @State private var writing = false
+    @State private var spotlightID: UUID?
+
+    private enum Spotlight: Identifiable {
+        case signal(CognitiveSignal)
+        case thread(CognitiveThread)
+        case judgment(StanceSnapshot)
+
+        var id: UUID {
+            switch self {
+            case .signal(let signal): return signal.id
+            case .thread(let thread): return thread.id
+            case .judgment(let stance): return stance.id
+            }
+        }
+    }
 
     private var settings: CognitionSettings {
         model.state.cognition.settings
@@ -45,7 +85,11 @@ struct ThinkingView: View {
                         if settings.paused {
                             pausedBanner
                         }
-                        activeWorkspace(viewportWidth: proxy.size.width)
+                        SwiftUI.TimelineView(.explicit(refreshDates)) { tick in
+                            VStack(alignment: .leading, spacing: 18) {
+                                    activeWorkspace(viewportWidth: proxy.size.width, now: max(tick.date, Date.now))
+                                }
+                        }
                     }
                 }
                 .padding(.horizontal, 24)
@@ -55,19 +99,16 @@ struct ThinkingView: View {
                 .frame(maxWidth: .infinity)
             }
             .clipped()
-            .overlay(alignment: .top) {
-                LinearGradient(
-                    colors: [RecallPalette.background, RecallPalette.background.opacity(0)],
-                    startPoint: .top,
-                    endPoint: .bottom
-                )
-                .frame(height: 12)
-                .allowsHitTesting(false)
-            }
         }
         .sheet(item: $sheetContext) { ctx in
             ThoughtComposerSheet(context: ctx)
                 .environmentObject(model)
+        }
+        .sheet(isPresented: $writing) {
+            QuickProgressSheet(draft: QuickProgressDraft(topicTitle: "", lockedTopic: false),
+                               recentTopics: model.matterFiles.prefix(5).map(\.title), quick: true, thinking: true) {
+                await model.saveManualMatter($0)
+            }.environmentObject(model)
         }
         .onAppear {
             model.trackThinking(.visit)
@@ -139,23 +180,65 @@ struct ThinkingView: View {
         .recallSurface(padding: 14)
     }
 
-    @ViewBuilder
-    private func activeWorkspace(viewportWidth: CGFloat) -> some View {
-        let signals = ThinkingDigest.selection(in: model.state)
-        let history = ThinkingHistory(in: model.state)
-        let snapshotDiff = CognitionDetectors.snapshotDiff(in: model.state)
-        let historicalSignal = signals.isEmpty ? ThinkingDigest.selection(in: model.state, history: true).first : nil
-        let activeThread = (signals.isEmpty && historicalSignal == nil) ? history.questions.first(where: { $0.isActiveOpen() }) : nil
-        let featuredStance = (signals.isEmpty && historicalSignal == nil && activeThread == nil) ? heroJudgment(in: history) : nil
+    private var refreshDates: [Date] {
+        let now = Date.now
+        let cognition = model.state.cognition
+        var dates = cognition.threads.compactMap(\.parkedUntil)
+        dates += cognition.stances.compactMap(\.deferredUntil)
+        dates += cognition.signals.compactMap(\.deferredUntil)
+        dates += cognition.signals.map(\.expiresAt)
+        let midnight = Calendar.current.dateInterval(of: .day, for: now)?.end ?? now.addingTimeInterval(86400)
+        let today = Calendar.current.startOfDay(for: now)
+        return [today] + Set(dates.filter { $0 > now && $0 < midnight } + [midnight]).sorted()
+    }
 
-        HStack(alignment: .firstTextBaseline, spacing: 12) {
-            Text(t("最近值得你思考的事", "Worth thinking about"))
-                .font(.title3.weight(.semibold))
-                .foregroundStyle(RecallPalette.text)
-            Spacer(minLength: 12)
-            ThinkingQuietStatusBar()
+    private func suggestions(_ history: ThinkingHistory, now: Date) -> [Spotlight] {
+        let pending = Set(history.pendingQuestions.map(\.id))
+        let excluded = Set(model.state.cognition.threads.filter { !$0.isActiveOpen(at: now) }.map(\.id))
+        let muted = Set(model.state.cognition.stances.filter { $0.isDeferred(at: now) || $0.reviewSourceID != nil }.map(\.id)).union(history.routineIDs)
+        let signals = ThinkingDigest.selection(in: model.state, now: now).filter { signal in
+            excluded.isDisjoint(with: signal.threadIDs) && muted.isDisjoint(with: signal.stanceIDs)
+                && (signal.kind != .openLoop || !pending.isDisjoint(with: signal.threadIDs))
         }
+        let sleeping = model.state.cognition.signals.filter { ($0.deferredUntil ?? .distantPast) > now }
+        let represented = Set((signals + sleeping).flatMap(\.threadIDs))
+        let featured = Set((signals + sleeping).flatMap(\.stanceIDs))
+        let threads = history.pendingQuestions.filter { !represented.contains($0.id) }
+        let judgments = history.reviewCandidates.filter { !featured.contains($0.id) }
+        let due = threads.filter { $0.state == .parked }
+        let fresh = judgments.filter { !history.followUps(for: $0).isEmpty }
+        let rest = judgments.filter { history.followUps(for: $0).isEmpty }
+        var cards = due.map(Spotlight.thread)
+        cards += signals.map(Spotlight.signal)
+        cards += fresh.map(Spotlight.judgment)
+        cards += threads.filter { $0.state != .parked }.map(Spotlight.thread)
+        cards += rest.map(Spotlight.judgment)
+        return cards
+    }
 
+    @ViewBuilder
+    private func activeWorkspace(viewportWidth: CGFloat, now: Date) -> some View {
+        let history = ThinkingHistory(in: model.state, now: now)
+        let cards = suggestions(history, now: now)
+        let index = cards.firstIndex(where: { $0.id == spotlightID }) ?? 0
+        HStack(spacing: 12) {
+            Text(t("值得回看", "Worth revisiting")).font(.title3.weight(.semibold))
+            if cards.count > 1 {
+                Button(t("换一个", "Next")) {
+                    spotlightID = cards[(index + 1) % cards.count].id
+                }.buttonStyle(.borderless).font(.callout)
+            }
+            Spacer()
+            ThinkingQuietStatusBar()
+            Menu {
+                Button(t("对照历史记录推敲想法", "Compare with past notes")) { showsBench = true }
+            } label: {
+                Label(t("写下想法", "Write a thought"), systemImage: "plus")
+            } primaryAction: {
+                writing = true
+            }
+            .fixedSize()
+        }
         if showsBench {
             ActiveThinkingBenchCard(
                 onCollapse: { showsBench = false },
@@ -163,94 +246,24 @@ struct ThinkingView: View {
                     sheetContext = ThinkingSheetContext(action: .newThought, initialText: draft)
                 }
             )
-        } else {
-            composerEntryBar
         }
 
-        if signals.isEmpty {
-            if let old = historicalSignal {
-                VStack(alignment: .leading, spacing: 8) {
-                    Text(t("回看之前的发现", "Revisit an earlier finding"))
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(RecallPalette.secondary)
-                    CognitiveSignalCard(signal: old, compact: false, onExpandToSheet: { action, draft in
-                        sheetContext = ThinkingSheetContext(action: action, initialText: draft)
-                    })
-                }
-            } else if let thread = activeThread {
-                revisit(thread, history: history)
-            } else if let stance = featuredStance {
-                revisitJudgment(stance, history: history)
-            } else {
-                emptySignalsCard(readiness: CognitionDetectors.sparseDataReadiness(in: model.state))
-            }
+        if cards.isEmpty {
+            emptySignalsCard(readiness: CognitionDetectors.sparseDataReadiness(in: model.state))
         } else {
-            ForEach(signals) { signal in
+            switch cards[index] {
+            case .signal(let signal):
                 CognitiveSignalCard(signal: signal, compact: false, onExpandToSheet: { action, draft in
                     sheetContext = ThinkingSheetContext(action: action, initialText: draft)
-                })
+                }).id(signal.id)
+            case .thread(let thread): revisit(thread, history: history).id(thread.id)
+            case .judgment(let stance): revisitJudgment(stance, history: history).id(stance.id)
             }
         }
-        ThinkingJournal(
-            history: history,
-            snapshotDiff: snapshotDiff,
-            featuredJudgmentID: featuredStance?.id,
-            featuredThreadID: activeThread?.id,
-            useTwoColumnLayout: viewportWidth >= 840
-        ) { action in
+        ThinkingJournal(history: history, snapshotDiff: CognitionDetectors.snapshotDiff(in: model.state),
+                        useTwoColumnLayout: viewportWidth >= 840) { action in
             sheetContext = ThinkingSheetContext(action: action)
         }
-    }
-
-    private var composerEntryBar: some View {
-        HStack(spacing: 10) {
-            Image(systemName: "square.and.pencil")
-                .font(.subheadline)
-                .foregroundStyle(RecallPalette.accent)
-            Text(t("写下正在纠结的问题、判断或此刻想法（实时对照本地过往原话）…", "Jot down an open question, judgment, or thought (mirrors your local notes)…"))
-                .font(.callout)
-                .foregroundStyle(RecallPalette.secondary)
-                .lineLimit(1)
-            Spacer(minLength: 8)
-            Text(t("记一笔", "Write"))
-                .font(.caption.weight(.medium))
-                .foregroundStyle(RecallPalette.text)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 4)
-                .background(RecallPalette.background, in: RoundedRectangle(cornerRadius: 6))
-                .overlay(RoundedRectangle(cornerRadius: 6).stroke(RecallPalette.border, lineWidth: 1))
-        }
-        .contentShape(Rectangle())
-        .onTapGesture {
-            withAnimation(.easeInOut(duration: 0.18)) {
-                showsBench = true
-            }
-        }
-        .accessibilityElement(children: .combine)
-        .accessibilityAddTraits(.isButton)
-        .accessibilityLabel(t("写下想法或问题", "Write a thought or question"))
-        .recallSurface(padding: 13)
-    }
-
-    private func heroJudgment(in history: ThinkingHistory) -> StanceSnapshot? {
-        let now = Date()
-        if let ready = history.ready.first(where: { !$0.isDeferred(at: now) && !deferredJudgmentIDs.contains($0.id) }) {
-            return ready
-        }
-        let unreviewed = history.judgments.filter {
-            history.review(for: $0) == nil
-                && !$0.isDeferred(at: now)
-                && !deferredJudgmentIDs.contains($0.id)
-                && !ThinkingEvidence.display($0.statement).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        }
-        let today = Calendar.current.startOfDay(for: now)
-        if let matured = unreviewed.first(where: { stance in
-            let days = Calendar.current.dateComponents([.day], from: stance.day.date, to: today).day ?? 0
-            return days >= 7
-        }) {
-            return matured
-        }
-        return unreviewed.first
     }
 
     private func revisitJudgment(_ stance: StanceSnapshot, history: ThinkingHistory) -> some View {
@@ -277,7 +290,7 @@ struct ThinkingView: View {
                         model.openEvidenceRecord(id: original.captureID)
                     } label: {
                         HStack(spacing: 4) {
-                            Text(stance.day.date.formatted(date: .abbreviated, time: .omitted) + t(" 原文", " source"))
+                            Text(stance.day.date.formatted(.dateTime.month().day()) + t(" · 查看来源", " · Source"))
                             Image(systemName: "arrow.up.right")
                                 .font(.system(size: 9, weight: .semibold))
                         }
@@ -296,7 +309,10 @@ struct ThinkingView: View {
 
             VStack(alignment: .leading, spacing: 4) {
                 if let latest = later.last {
-                    Text(t("后续线索 · ", "Later clue · ") + ThinkingEvidence.display(latest.quote))
+                    Button { model.openEvidenceRecord(id: latest.captureID) } label: {
+                        Text(t("后续记录 · ", "Later note · ") + ThinkingEvidence.display(latest.quote))
+                            .multilineTextAlignment(.leading)
+                    }.buttonStyle(.plain)
                         .font(.callout)
                         .foregroundStyle(RecallPalette.secondary)
                         .lineLimit(2)
@@ -317,38 +333,20 @@ struct ThinkingView: View {
             }
 
             HStack(spacing: 8) {
-                Button(t("记下复盘", "Record review")) {
-                    sheetContext = ThinkingSheetContext(action: .review(stance))
-                }
-                .buttonStyle(.borderedProminent)
-
-                Button(t("仍成立", "Still holds")) {
-                    model.quickReviewJudgment(stance, verdict: t("复盘结论：仍成立", "Review: Still holds"))
-                }
-                .buttonStyle(.bordered)
-                .help(t("一键记为「仍成立」，无需弹窗填写", "One-click review as 'Still holds'"))
-
-                Button(t("去问一问", "Ask")) {
-                    let contextLines = ([stance.statement] + later.suffix(3).map(\.quote)).joined(separator: "\n")
-                    model.openAskWithPrompt(
-                        t("对照我当时写下的判断和后续记录，帮我梳理支持证据、反例以及还缺哪些关键信息：",
-                          "Compare my original judgment with later notes and highlight support, counterexamples, and missing facts:")
-                            + "\n" + contextLines,
-                        topicID: stance.topicID.map { "topic:\($0.uuidString)" }
-                    )
-                }
-                .buttonStyle(.bordered)
-
-                Button(t("暂不回看", "Skip 3d")) {
-                    withAnimation(.easeInOut(duration: 0.16)) {
-                        _ = deferredJudgmentIDs.insert(stance.id)
+                Button(t("与 AI 讨论", "Discuss with AI")) { model.discussJudgment(stance, later: later) }
+                    .buttonStyle(.borderedProminent)
+                Button(t("写下复盘", "Write a review")) { sheetContext = ThinkingSheetContext(action: .review(stance)) }
+                    .buttonStyle(.bordered)
+                RecallActionMenu(t("更多", "More"), size: .small) {
+                    Button(t("3 天后再看", "Revisit in 3 days")) { model.deferThinkingJudgment(stance) }
+                    Button(t("不再推荐", "Stop suggesting")) { model.deferThinkingJudgment(stance, days: nil) }
+                    Button(t("确认判断仍成立", "Confirm still valid")) {
+                        model.quickReviewJudgment(stance, verdict: t("复盘结论：仍成立", "Review: Still holds"))
                     }
-                    model.deferThinkingJudgment(stance)
+                    if let original = stance.evidence.first {
+                        Button(t("这不是我的观点", "Not my words")) { model.rejectThinkingAttribution(original) }
+                    }
                 }
-                .buttonStyle(.borderless)
-                .foregroundStyle(RecallPalette.secondary)
-                .help(t("3 天内不再置于顶部回看，仍可在下方账本查看", "Hide from top spotlight for 3 days; stays in your journal"))
-
                 Spacer()
             }
             .controlSize(.small)
@@ -357,10 +355,6 @@ struct ThinkingView: View {
         .padding(18)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(RecallPalette.surface, in: RoundedRectangle(cornerRadius: 12))
-        .overlay(
-            RoundedRectangle(cornerRadius: 12)
-                .stroke(RecallPalette.accent.opacity(0.32), lineWidth: 1)
-        )
         .onAppear {
             if let id = stance.evidence.first?.captureID {
                 model.trackThinking(.viewShown, id: id)
@@ -369,22 +363,17 @@ struct ThinkingView: View {
     }
 
     private func revisit(_ thread: CognitiveThread, history: ThinkingHistory) -> some View {
-        let style = ThinkingQuestionStyle(thread.question)
         let steps = history.timeline(thread)
         let displayQuestion = ThinkingEvidence.display(thread.question)
         let topicTitle = thread.topicIDs.first.flatMap { model.state.topicRegistry.topic(id: $0)?.title }
-        let eyebrow = topicTitle.map { t("回看未决问题 · ", "Revisit open question · ") + $0 }
-            ?? t("回看未决问题", "Revisit open question")
-        let latestStep: ThinkingHistory.Step? = {
-            guard let last = steps.last else { return nil }
-            if steps.count > 1 { return last }
-            let qCore = DailyKnowledgeEngine.topicKey(displayQuestion)
-            let sCore = DailyKnowledgeEngine.topicKey(last.text)
-            if sCore == qCore || (!qCore.isEmpty && sCore.contains(qCore)) {
-                return nil
-            }
-            return last
-        }()
+        let count = thread.mentionDays.count
+        let label = thread.origin == .userAdded ? t("待思考", "Open question") : t("可能值得继续思考", "Worth exploring")
+        let eyebrow = topicTitle.map { label + " · " + $0 } ?? label
+        let key = DailyKnowledgeEngine.topicKey(displayQuestion)
+        let clues = steps.dropFirst().filter {
+            let text = DailyKnowledgeEngine.topicKey($0.text)
+            return !text.isEmpty && text != key && !key.contains(text)
+        }
 
         return VStack(alignment: .leading, spacing: 11) {
             HStack(spacing: 6) {
@@ -400,7 +389,7 @@ struct ThinkingView: View {
                         model.openEvidenceRecord(id: sourceEv.captureID)
                     } label: {
                         HStack(spacing: 4) {
-                            Text((sourceEv.eventAt ?? sourceEv.recordedAt).formatted(date: .abbreviated, time: .omitted) + t(" 原文", " source"))
+                            Text((sourceEv.eventAt ?? sourceEv.recordedAt).formatted(.dateTime.month().day()) + t(" · 查看来源", " · Source"))
                             Image(systemName: "arrow.up.right")
                                 .font(.system(size: 9, weight: .semibold))
                         }
@@ -417,56 +406,35 @@ struct ThinkingView: View {
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: 740, alignment: .leading)
 
-            if let last = latestStep {
+            if let last = clues.last {
                 Button { model.openEvidenceRecord(id: last.evidence.captureID) } label: {
-                    Text(last.label + " · " + last.text)
+                    Text((last.evidence.eventAt ?? last.evidence.recordedAt).formatted(.dateTime.month().day()) + " · " + last.label + " · " + last.text)
                         .lineLimit(2)
                         .multilineTextAlignment(.leading)
                 }
                 .buttonStyle(.plain)
                 .font(.callout)
                 .foregroundStyle(RecallPalette.secondary)
+            } else if count > 1 {
+                Text(t("你在 \(count) 个不同的日子提过这个问题。", "You raised this question on \(count) different days."))
+                    .font(.callout).foregroundStyle(RecallPalette.secondary)
             }
-
-            Text(style.prompt)
-                .font(.callout)
-                .foregroundStyle(RecallPalette.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-                .padding(.leading, 10)
-                .overlay(alignment: .leading) {
-                    Rectangle().fill(RecallPalette.accent.opacity(0.45)).frame(width: 2)
-                }
-
-            HStack(spacing: 8) {
-                Button(t("去问一问", "Continue in Ask")) {
-                    model.continueThinking(thread, steps: steps)
-                }
-                .buttonStyle(.borderedProminent)
-                Button(t("记下结论", "Record conclusion")) {
-                    sheetContext = ThinkingSheetContext(action: .answerThread(thread))
-                }
-                .buttonStyle(.bordered)
-                Button(style.action) {
-                    sheetContext = ThinkingSheetContext(action: .threadNote(thread))
-                }
-                .buttonStyle(.bordered)
-                Button(t("放一放", "Park")) {
-                    model.parkCognitiveThread(thread.id)
-                }
-                .buttonStyle(.borderless)
-                .foregroundStyle(RecallPalette.secondary)
-                Spacer()
+            if steps.count > 1 {
+                DisclosureGroup(t("相关记录 · \(steps.count)", "Related notes · \(steps.count)")) {
+                    ForEach(steps) { step in
+                        Button { model.openEvidenceRecord(id: step.evidence.captureID) } label: {
+                            Text((step.evidence.eventAt ?? step.evidence.recordedAt).formatted(date: .abbreviated, time: .omitted) + " · " + step.text)
+                                .multilineTextAlignment(.leading).frame(maxWidth: .infinity, alignment: .leading)
+                        }.buttonStyle(.plain).padding(.vertical, 3)
+                    }
+                }.font(.caption).foregroundStyle(RecallPalette.secondary)
             }
-            .controlSize(.small)
-            .padding(.top, 2)
+            ThinkingThreadActions(thread: thread, steps: steps) { sheetContext = ThinkingSheetContext(action: $0) }
+                .padding(.top, 4)
         }
         .padding(18)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(RecallPalette.surface, in: RoundedRectangle(cornerRadius: 12))
-        .overlay(
-            RoundedRectangle(cornerRadius: 12)
-                .stroke(RecallPalette.accent.opacity(0.32), lineWidth: 1)
-        )
     }
 
     private func emptySignalsCard(readiness: (isReady: Bool, recordedDays: Int, estimatedDaysRemaining: Int)) -> some View {
@@ -878,14 +846,10 @@ struct CognitiveSignalCard: View {
             )
 
             HStack(spacing: 8) {
-                Button(t("和我聊聊", "Discuss")) { model.openAskWithSignalContext(signal) }
+                Button(t("与 AI 讨论", "Discuss with AI")) { model.openAskWithSignalContext(signal) }
                     .buttonStyle(.borderedProminent)
-                Button(t("记下想法", "Add a thought")) { beginInlineReply(.note(signal)) }
+                Button(t("写下想法", "Write a thought")) { beginInlineReply(.note(signal)) }
                     .buttonStyle(.bordered)
-                Button(t("暂时放下", "Set aside")) { model.deferThinkingSignal(signal) }
-                    .buttonStyle(.borderless)
-                    .help(t("三天内不再展示，原来的到期时间不变", "Hide for three days without extending expiry"))
-                Spacer()
                 cardMenu
             }
             .controlSize(.small)
@@ -907,6 +871,7 @@ struct CognitiveSignalCard: View {
 
     private var cardMenu: some View {
         Menu {
+            Button(t("3 天内不再显示", "Hide for 3 days")) { model.deferThinkingSignal(signal) }
             Button(t("记下结论", "Record conclusion")) { beginInlineReply(.answerSignal(signal)) }
             if signal.kind == .stanceShift {
                 Button(t("确认变化并记下原因", "Confirm change")) { beginInlineReply(.confirmStanceShift(signal)) }
@@ -1209,7 +1174,11 @@ struct ThoughtComposerSheet: View {
     @EnvironmentObject private var model: RecallAppModel
     @Environment(\.dismiss) private var dismiss
     var context: ThinkingSheetContext = ThinkingSheetContext(action: .newThought)
-
+    var discussion: String? = nil
+    var onSaved: (() -> Void)? = nil
+    @State private var closesThread = false
+    @State private var saveFailed = false
+    @FocusState private var writing: Bool
     @State private var noteMode: CognitionThoughtInput.Mode = .openQuestion
     @State private var topicTitle = ""
     @State private var selectedVerdict: ReviewVerdict? = nil
@@ -1247,7 +1216,7 @@ struct ThoughtComposerSheet: View {
         case .confirmStanceShift: return t("记下改变判断的原因", "Record Why Your View Changed")
         case .updateGoal: return t("更新当前主线目标", "Update Primary Goal")
         case .promotePrinciple: return t("收入「关于我」原则与经验", "Save to About Me")
-        case .threadNote: return t("补充当前看法", "Add my current view")
+        case .threadNote: return t("写下想法", "Write a thought")
         case .answerThread: return t("记下问题结论", "Record Conclusion")
         }
     }
@@ -1282,7 +1251,22 @@ struct ThoughtComposerSheet: View {
             Text(promptSubtitle)
                 .font(.callout)
                 .foregroundStyle(RecallPalette.secondary)
+                .lineLimit(4)
                 .fixedSize(horizontal: false, vertical: true)
+                if let discussion {
+                    Text(t("AI 回复摘录 · 仅供参考", "AI excerpt · for reference")).font(.caption.weight(.medium))
+                    ScrollView {
+                        Text(discussion).font(.callout).textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }.frame(height: 82)
+                }
+                if case .threadNote = context.action {
+                    Toggle(t("作为结论保存并标记已解决", "Save as conclusion and resolve"), isOn: $closesThread)
+                }
+                if case .answerThread = context.action {
+                    Text(t("保存后将标记为已解决，可在「全部」中回看。", "Saving resolves this question. Find it in All."))
+                        .font(.caption).foregroundStyle(RecallPalette.secondary)
+                }
 
             if case .newThought = context.action {
                 Picker(t("类型", "Type"), selection: $noteMode) {
@@ -1297,7 +1281,7 @@ struct ThoughtComposerSheet: View {
 
             if isReviewAction {
                 VStack(alignment: .leading, spacing: 6) {
-                    Text(t("先选一个结论（可选，点选后即可直接保存）", "Pick a quick verdict (optional — saves right away)"))
+                    Text(t("现在怎么看？可选", "Your verdict (optional)"))
                         .font(.caption)
                         .foregroundStyle(RecallPalette.secondary)
                     HStack(spacing: 8) {
@@ -1331,6 +1315,7 @@ struct ThoughtComposerSheet: View {
 
             ZStack(alignment: .topLeading) {
                 TextEditor(text: $text)
+                    .focused($writing)
                     .font(.body)
                     .frame(minHeight: isReviewAction ? 92 : 120)
                     .padding(6)
@@ -1348,10 +1333,15 @@ struct ThoughtComposerSheet: View {
 
             HStack {
                 Spacer()
+                if saveFailed {
+                    Text(t("保存失败，请检查内容后重试", "Could not save. Check your text and retry."))
+                        .font(.caption).foregroundStyle(RecallPalette.warning)
+                }
                 Button(isReviewAction ? t("保存复盘", "Save review") : t("保存记录", "Save")) {
                     save()
                 }
                 .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.return, modifiers: .command)
                 .disabled(!canSave)
             }
         }
@@ -1359,6 +1349,7 @@ struct ThoughtComposerSheet: View {
         .frame(width: 520)
         .background(RecallPalette.background)
         .onAppear {
+            writing = true
             if text.isEmpty && !context.initialText.isEmpty {
                 text = context.initialText
             }
@@ -1406,7 +1397,7 @@ struct ThoughtComposerSheet: View {
                 ok = await model.promotePrincipleFromSignal(sig, statement: text)
             case .threadNote(let thread):
                 ok = await model.submitCognitionThought(CognitionThoughtInput(
-                    mode: .thoughtOrStance, text: text, topicID: thread.topicIDs.first, threadID: thread.id))
+                    mode: closesThread ? .signalAnswer : .thoughtOrStance, text: text, topicID: thread.topicIDs.first, threadID: thread.id))
             case .answerThread(let thread):
                 ok = await model.submitCognitionThought(CognitionThoughtInput(
                     mode: .signalAnswer,
@@ -1416,7 +1407,11 @@ struct ThoughtComposerSheet: View {
                 ))
             }
             isSaving = false
-            if ok { dismiss() }
+            saveFailed = !ok
+            if ok {
+                onSaved?()
+                dismiss()
+            }
         }
     }
 }
@@ -1637,7 +1632,7 @@ struct RollingFocusShiftCard: View {
             VStack(alignment: .leading, spacing: 12) {
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
                     Label(
-                        t("近 30 天记录重心", "30-day record focus"),
+                        t("近期发现", "Recent findings"),
                         systemImage: "chart.bar.xaxis"
                     )
                     .font(.system(size: 14, weight: .semibold))
@@ -1650,7 +1645,8 @@ struct RollingFocusShiftCard: View {
                         .foregroundStyle(RecallPalette.secondary)
                 }
 
-                if let practice = history.recentPractice {
+                repeatedQuestion
+                if let practice = history.recentPractice, practice.thread.id != repeated?.id {
                     VStack(alignment: .leading, spacing: 4) {
                         Text(t("你又回到了这个问题", "You returned to this question"))
                             .font(.caption.weight(.semibold))
@@ -1675,6 +1671,13 @@ struct RollingFocusShiftCard: View {
                     change(before: comparison.before, after: comparison.after)
                 }
 
+                            if let top = items.first, top.currentShare > 0 {
+                                let pct = Int((top.currentShare * 100).rounded())
+                                let delta = pct - Int((top.previousShare * 100).rounded())
+                                Text(t("近 30 天，「\(top.title)」占记录的 \(pct)%。", "In the past 30 days, \(top.title) accounted for \(pct)% of notes.") +
+                                     (hasReliablePrevious && delta != 0 ? t("较前 30 天\(delta > 0 ? "增加" : "减少")了 \(abs(delta)) 个百分点。", " \(abs(delta)) percentage points \(delta > 0 ? "higher" : "lower") than the previous period.") : ""))
+                                    .font(.callout).fixedSize(horizontal: false, vertical: true)
+                            }
                 VStack(alignment: .leading, spacing: 8) {
                     ForEach(visibleItems) { item in
                         focusRow(item, hasPrevious: hasReliablePrevious, scaleCeiling: scaleCeiling, showsSubtopics: showAll)
@@ -1699,8 +1702,8 @@ struct RollingFocusShiftCard: View {
 
                 HStack(alignment: .center, spacing: 8) {
                     Text(hasReliablePrevious
-                         ? t("点选可筛选账本 · 涨跌对比前 30 天", "Click to filter journal · vs. prior 30d")
-                         : t("点选可筛选账本 · 按记录条数统计", "Click to filter journal · by note count"))
+                         ? t("占比变化对比前 30 天", "Compared with prior 30 days")
+                         : t("近 30 天 · 按记录条数", "Last 30 days · by note count"))
                         .font(.caption2)
                         .foregroundStyle(RecallPalette.secondary)
                         .lineLimit(1)
@@ -1724,10 +1727,34 @@ struct RollingFocusShiftCard: View {
                 }
             }
             .recallSurface(padding: 16)
-        } else if let comparison {
-            change(before: comparison.before, after: comparison.after).recallSurface(padding: 16)
+        } else if comparison != nil || repeated != nil {
+            VStack(alignment: .leading, spacing: 12) {
+                Text(t("近期发现", "Recent findings")).font(.headline)
+                repeatedQuestion
+                if let comparison { change(before: comparison.before, after: comparison.after) }
+            }.recallSurface(padding: 16)
         }
-    }
+        }
+
+        private var repeated: CognitiveThread? {
+            history.pendingQuestions.first {
+            $0.mentionDays.count > 1 && ($0.lastMentionDate ?? $0.updatedAt) >= Date.now.addingTimeInterval(-30 * 86400)
+        }
+        }
+
+        @ViewBuilder private var repeatedQuestion: some View {
+            if let thread = repeated, let ev = thread.evidence.last {
+                let days = thread.mentionDays.count
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(t("在 \(days) 个不同的日子提过", "Mentioned on \(days) days"))
+                        .font(.caption.weight(.semibold)).foregroundStyle(RecallPalette.accent)
+                    Button { model.openEvidenceRecord(id: ev.captureID) } label: {
+                        Label(ThinkingEvidence.display(thread.question), systemImage: "arrow.up.right")
+                            .font(.callout).multilineTextAlignment(.leading).lineLimit(3)
+                    }.buttonStyle(.plain)
+                }
+            }
+        }
 
     private func change(before: StanceSnapshot, after: StanceSnapshot) -> some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -1774,8 +1801,8 @@ struct RollingFocusShiftCard: View {
 
     private func reflectionSummary(for filter: ThinkingFocusFilter, share: Double) -> String? {
         let registry = model.state.topicRegistry
-        let jCount = history.judgments.filter { filter.matches(stance: $0, registry: registry) }.count
-        let qCount = history.questions.filter { filter.matches(thread: $0, registry: registry) }.count
+        let jCount = history.journalJudgments.filter { filter.matches(stance: $0, registry: registry) }.count
+        let qCount = history.pendingQuestions.filter { filter.matches(thread: $0, registry: registry) }.count
         if jCount > 0 && qCount > 0 {
             return t("\(jCount) 条判断 · \(qCount) 个问题", "\(jCount) judgments · \(qCount) open")
         }
@@ -1784,9 +1811,6 @@ struct RollingFocusShiftCard: View {
         }
         if qCount > 0 {
             return t("\(qCount) 个未决问题", "\(qCount) open questions")
-        }
-        if share >= 0.15 {
-            return t("尚无思考沉淀", "No reflections yet")
         }
         return nil
     }
@@ -1835,7 +1859,7 @@ struct RollingFocusShiftCard: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .help(t("点击按「\(item.title)」筛选左侧思考账本", "Click to filter journal by \(item.title)"))
+                .help(t("按「\(item.title)」筛选我的思考", "Filter thoughts by \(item.title)"))
 
                 if let topicID = item.targetTopicID {
                     Button {
@@ -2240,10 +2264,10 @@ private struct ThinkingQuietStatusBar: View {
                 ProgressView()
                     .controlSize(.mini)
             }
-            Text(label(report, settings))
-                .font(.caption)
-                .foregroundStyle(RecallPalette.secondary)
-                .monospacedDigit()
+            if report.status == .failed && !model.isRunningCognition {
+                Text(t("整理失败，可重试", "Update failed · retry"))
+                    .font(.caption).foregroundStyle(RecallPalette.warning)
+            }
 
             Button {
                 model.runCognitionIfNeeded(forceDetectors: true, forceDiscovery: true)
@@ -2256,7 +2280,8 @@ private struct ThinkingQuietStatusBar: View {
             }
             .buttonStyle(.plain)
             .disabled(!settings.isRunningAllowed || model.isRunningCognition)
-            .help(t("重新整理思考脉络（详细诊断可在「设置 → 记忆整理」查看）", "Refresh thinking signals (detailed diagnostics are in Settings)"))
+            .accessibilityLabel(t("重新整理", "Refresh"))
+            .help(label(report, settings) + t(" · 重新整理", " · Refresh"))
         }
     }
 }

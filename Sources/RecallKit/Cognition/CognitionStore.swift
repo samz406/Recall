@@ -592,22 +592,38 @@ extension FileMemoryStore {
         do { try persistReviewState(invalidateAnalysis: false) } catch { state = before; throw error }
     }
 
-    public func deferJudgment(_ id: UUID, days: Int = 3, now: Date = .now) throws {
+    public func deferJudgment(_ id: UUID, days: Int? = 3, now: Date = .now) throws {
         guard let idx = state.cognition.stances.firstIndex(where: { $0.id == id }) else { return }
         let before = state
-        state.cognition.stances[idx].deferredUntil = now.addingTimeInterval(Double(max(1, days)) * 86_400)
+        state.cognition.stances[idx].deferredUntil = days == 0 ? nil : (days.map { now.addingTimeInterval(Double(max(1, $0)) * 86_400) } ?? Date.distantFuture)
         state.cognition.revision = UUID()
         do { try persistReviewState(invalidateAnalysis: false) } catch { state = before; throw error }
     }
 
-    public func parkThread(id: UUID, days: Int = 30, now: Date = .now) throws {
+    public func parkThread(id: UUID, days: Int? = 30, now: Date = .now) throws {
         guard let idx = state.cognition.threads.firstIndex(where: { $0.id == id }) else { return }
         let before = state
-        let until = now.addingTimeInterval(Double(max(1, days)) * 86_400)
+        let until = days.map { now.addingTimeInterval(Double(max(1, $0)) * 86_400) } ?? Date.distantFuture
         state.cognition.threads[idx].state = .parked
         state.cognition.threads[idx].parkedUntil = until
         state.cognition.threads[idx].updatedAt = now
-        state.cognition.signals.removeAll { $0.threadIDs.contains(id) && $0.isVisible(at: now) }
+        let linked = Set(state.cognition.signals.filter { $0.threadIDs.contains(id) }.map(\.id))
+        state.cognition.signals.removeAll { linked.contains($0.id) }
+        state.attentionInbox.removeAll { item in item.kind == .cognition && linked.contains(where: { item.signalID == $0 }) }
+        state.cognition.revision = UUID()
+        do { try persistReviewState(invalidateAnalysis: false) } catch { state = before; throw error }
+    }
+
+    public func resolveThinkingThread(id: UUID, now: Date = .now) throws {
+        guard let idx = state.cognition.threads.firstIndex(where: { $0.id == id }),
+              state.cognition.threads[idx].isActiveOpen(at: now) else { return }
+        let before = state
+        state.cognition.threads[idx].state = .answered
+        state.cognition.threads[idx].parkedUntil = nil
+        state.cognition.threads[idx].updatedAt = now
+        let linked = Set(state.cognition.signals.filter { $0.threadIDs.contains(id) }.map(\.id))
+        state.cognition.signals.removeAll { linked.contains($0.id) }
+        state.attentionInbox.removeAll { item in item.kind == .cognition && linked.contains(where: { item.signalID == $0 }) }
         state.cognition.revision = UUID()
         do { try persistReviewState(invalidateAnalysis: false) } catch { state = before; throw error }
     }
@@ -628,6 +644,8 @@ extension FileMemoryStore {
         let before = state
         state.cognition.threads[idx].state = .open
         state.cognition.threads[idx].parkedUntil = nil
+        state.cognition.threads[idx].resolution = nil
+        state.cognition.threads[idx].resolutionSourceID = nil
         state.cognition.threads[idx].updatedAt = now
         state.cognition.revision = UUID()
         do { try persistReviewState(invalidateAnalysis: false) } catch { state = before; throw error }
@@ -775,6 +793,7 @@ extension FileMemoryStore {
                         for stanceID in sig.stanceIDs {
                             if let stIdx = state.cognition.stances.firstIndex(where: { $0.id == stanceID }) {
                                 state.cognition.stances[stIdx].verifiedAt = now
+                                state.cognition.stances[stIdx].reviewSourceID = record.id
                                 state.cognition.stances[stIdx].verificationNote = String(trimmed.prefix(160))
                             }
                         }
@@ -783,6 +802,7 @@ extension FileMemoryStore {
                 for tid in targetThreadIDs {
                     if let tIdx = state.cognition.threads.firstIndex(where: { $0.id == tid }) {
                         state.cognition.threads[tIdx].state = .answered
+                        state.cognition.threads[tIdx].parkedUntil = nil
                         state.cognition.threads[tIdx].resolution = String(trimmed.prefix(180))
                         state.cognition.threads[tIdx].resolutionSourceID = record.id
                         state.cognition.threads[tIdx].evidence.append(evidence)

@@ -12,12 +12,31 @@ public struct ThinkingHistory {
     private let links: [[MemoryEvidence]]
     public let latestChange: (before: StanceSnapshot, after: StanceSnapshot)?
 
+// Keep manually written thoughts visible immediately, but never ask for a same-day review.
+public let routineIDs: Set<UUID>
+    public let journalJudgments: [StanceSnapshot]
+public let pendingQuestions: [CognitiveThread]
+public let reviewCandidates: [StanceSnapshot]
+
+private static func routine(_ stance: StanceSnapshot, records: [UUID: CaptureRecord]) -> Bool {
+    guard !ThinkingAnalysis.isExplicitThinkingEntry(stance, records: records),
+          stance.reviewSourceID == nil, stance.supersededBy == nil else { return false }
+    let text = stance.statement.lowercased()
+    let reasoning = ["我认为", "我倾向", "我判断", "因为", "代价", "风险", "假设", "预计", "取舍", "i think", "because", "trade-off", "expect"]
+    let operations = ["控件", "按钮", "点选", "输入框", "弹框", "生成路径", "只用它生成", "提交代码", "编译通过", "构建成功", "单元测试通过", "build passed", "pushed to"]
+    return operations.contains { text.contains($0) } && !reasoning.contains { text.contains($0) }
+}
+
     public init(in state: RecallState, now: Date = .now, calendar: Calendar = .current) {
         let live = Dictionary(uniqueKeysWithValues: EvidenceAccess.records(state).map { ($0.id, $0) })
         records = live
 
         guard state.cognition.settings.enabled else {
             questions = []
+            routineIDs = []
+            journalJudgments = []
+            pendingQuestions = []
+            reviewCandidates = []
             allViews = []
             ready = []
             links = []
@@ -48,7 +67,7 @@ public struct ThinkingHistory {
             var thread = original
             if thread.origin == .statedQuestion {
                 thread.evidence = thread.evidence.filter { ev in
-                    if live[ev.captureID]?.tags.contains(CognitionThoughtInput.Mode.thoughtOrStance.rawValue) == true { return true }
+                    if ev.captureID == thread.resolutionSourceID || live[ev.captureID]?.tags.contains(CognitionThoughtInput.Mode.thoughtOrStance.rawValue) == true { return true }
                     return state.cognition.analysis.permitsQuestion(ev)
                 }
                 thread.mentionDays = Array(Set(thread.evidence.map { LocalDay($0.eventAt ?? $0.recordedAt) }))
@@ -65,6 +84,7 @@ public struct ThinkingHistory {
             if $0.mentionDays.count != $1.mentionDays.count { return $0.mentionDays.count > $1.mentionDays.count }
             return $0.updatedAt > $1.updatedAt
         }
+        pendingQuestions = questions.filter { $0.isActiveOpen(at: now) }
         let today = calendar.startOfDay(for: now)
         let views = state.cognition.stances.filter {
             $0.kind != .principle && $0.day.date <= today && state.cognition.analysis.permits($0, records: live)
@@ -76,7 +96,7 @@ public struct ThinkingHistory {
         let byID = Dictionary(views.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         let cutoff = calendar.date(byAdding: .day, value: -29, to: today) ?? today
         recentPractice = questions.compactMap { thread -> (thread: CognitiveThread, evidence: MemoryEvidence)? in
-            guard thread.mentionDays.count >= 2, let note = thread.evidence.filter({ ev in
+            guard thread.isActiveOpen(at: now), thread.mentionDays.count >= 2, let note = thread.evidence.filter({ ev in
                 live[ev.captureID]?.tags.contains(CognitionThoughtInput.Mode.thoughtOrStance.rawValue) == true
                     && (ev.eventAt ?? ev.recordedAt) >= cutoff && (ev.eventAt ?? ev.recordedAt) <= now
                     && ThinkingEvidence.display(ev.quote) != ThinkingEvidence.display(thread.question)
@@ -94,6 +114,10 @@ public struct ThinkingHistory {
             return $0.id.uuidString < $1.id.uuidString
         }
         judgments = past
+        let todayNotes = views.filter { $0.day.date == today && ThinkingAnalysis.isExplicitThinkingEntry($0, records: live) }
+        let routineSet = Set(past.filter { Self.routine($0, records: live) }.map(\.id))
+        routineIDs = routineSet
+        journalJudgments = todayNotes + past
         let evidence = Self.indexProgress(past: past, views: views, state: state, records: live,
                                           links: confirmedLinks, now: now)
         progress = evidence
@@ -103,6 +127,12 @@ public struct ThinkingHistory {
         }
         ready = past.filter { $0.reviewSourceID == nil && evidence[$0.id]?.isEmpty == false }
             .sorted { latestProgress($0) > latestProgress($1) }
+            let mature = calendar.date(byAdding: .day, value: -7, to: today) ?? today
+            reviewCandidates = past.filter {
+                $0.reviewSourceID == nil && $0.verifiedAt == nil && !$0.isDeferred(at: now)
+                    && ($0.day.date <= mature || evidence[$0.id]?.isEmpty == false || $0.deferredUntil != nil)
+                    && !routineSet.contains($0.id)
+            }.sorted { latestProgress($0) > latestProgress($1) }
     }
 
     static func permits(_ stance: StanceSnapshot, in state: RecallState) -> Bool {
@@ -116,7 +146,7 @@ public struct ThinkingHistory {
 
     public func review(for stance: StanceSnapshot) -> CaptureRecord? {
         guard let id = stance.reviewSourceID, let record = records[id],
-              record.tags.contains(CognitionThoughtInput.Mode.decisionReview.rawValue) else { return nil }
+              (record.tags.contains(CognitionThoughtInput.Mode.decisionReview.rawValue) || record.tags.contains(CognitionThoughtInput.Mode.signalAnswer.rawValue)) else { return nil }
         return record
     }
 

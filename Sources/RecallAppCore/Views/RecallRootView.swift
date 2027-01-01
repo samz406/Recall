@@ -220,6 +220,8 @@ package struct RecallRootView: View {
                 .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
                 .filter { !$0.isEmpty }
                 .joined(separator: " · ")
+        } else if failed {
+            RecallLocalization.both("有后台任务失败，点击查看详情", "A background task failed. Show details.")
         } else {
             RecallLocalization.text("查看处理进度和结果")
         }
@@ -228,7 +230,7 @@ package struct RecallRootView: View {
             .help(helpText)
             .accessibilityLabel(status)
             .popover(isPresented: $model.showsTaskHistory) { RecallTaskHistory().environmentObject(model) }
-        if running || failed {
+        if running {
             button.labelStyle(.titleAndIcon)
         } else {
             button.labelStyle(.iconOnly)
@@ -1410,6 +1412,7 @@ private struct ChatReadingColumn<Content: View>: View {
 private struct ChatView: View {
     @EnvironmentObject private var model: RecallAppModel
     @State private var question: String
+    @State private var reflectionSheet: ThinkingSheetContext?
     private let initiallyFocused: Bool
     @State private var scrollRequest = 0
     @State private var focusTrigger: Int
@@ -1624,7 +1627,15 @@ private struct ChatView: View {
                         chatTopBar(canUseInlineSidebar: canUseInlineSidebar, showingInlineSidebar: showingInlineSidebar)
                         Divider().opacity(0.45)
 
-                        if !hasChatMessages && !model.isThinking {
+                        if model.pendingReflection != nil {
+                        HStack {
+                            Label(RecallLocalization.both("发送后新开讨论，可将结论存回思考", "Start a new discussion and save your conclusion back to Thoughts"), systemImage: "link")
+                            Spacer()
+                            Button(RecallLocalization.both("取消关联", "Unlink")) { model.pendingReflection = nil }
+                                .buttonStyle(.borderless)
+                        }.font(.caption).foregroundStyle(RecallPalette.secondary).padding(10)
+                    }
+                    if !hasChatMessages && !model.isThinking {
                             emptyStateWorkspace
                         } else {
                             messageTimeline
@@ -1900,6 +1911,25 @@ private struct ChatView: View {
                                 )
                                 .id(message.id)
                             }
+                            if let chat = model.reflectionChat, model.pendingReflection == nil, !model.isThinking,
+                               displayed.first(where: { $0.role == .user })?.id == chat.messageID,
+                               let reply = displayed.last, reply.role == .assistant {
+                                Button {
+                                    reflectionSheet = model.reflectionComposer()
+                                    if reflectionSheet == nil {
+                                    model.reflectionChat = nil
+                                    model.noticeMessage = RecallLocalization.both("原记录已更新，请回到思考页查看。", "The original note changed. Reopen Thoughts.")
+                                }
+                                } label: {
+                                    Label(RecallLocalization.both("写下我的结论", "Write my conclusion"), systemImage: "square.and.pencil")
+                                }
+                                .buttonStyle(.bordered)
+                                .sheet(item: $reflectionSheet) { context in
+                                    ThoughtComposerSheet(context: context, discussion: String(reply.content.prefix(600))) {
+                                        model.reflectionChat = nil
+                                    }.environmentObject(model)
+                                }
+                            }
                             let followUps = contextualFollowUpItems(in: displayed)
                             if !followUps.isEmpty {
                                 HStack(spacing: 8) {
@@ -2043,6 +2073,7 @@ private struct ChatView: View {
     private func submitQuestion() {
         let text = question.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
+        if let link = model.pendingReflection { model.pendingReflection = (text, link.target) }
         question = ""
         scrollRequest += 1
         model.ask(text)
