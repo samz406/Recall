@@ -151,7 +151,10 @@ struct MemoryKnowledgeView: View {
                     }
                 }
 
-                if !pendingCandidates.isEmpty {
+                if query.isEmpty, search.isEmpty {
+                GoalReviewCard { editing = $0 }
+            }
+            if !pendingCandidates.isEmpty {
                     unifiedInboxCard(candidates: pendingCandidates)
                         .id("about-me-inbox")
                 }
@@ -1268,5 +1271,51 @@ struct MemoryAliasEditor: View {
                     .buttonStyle(.borderedProminent).disabled(saving)
             }
         }.padding(28).frame(width: 560).onAppear { text = entity.aliases.joined(separator: "，") }
+    }
+}
+
+private struct GoalReviewCard: View {
+    @EnvironmentObject private var model: RecallAppModel
+    let edit: (MemoryClaim) -> Void
+
+    private var current: CognitiveSignal? {
+        let state = model.state
+        guard state.memoryKnowledgeSettings.referencesEnabled,
+              state.cognition.settings.enabled, !state.cognition.settings.paused,
+              state.cognition.signals.contains(where: { $0.targetGoalClaimID != nil }) else { return nil }
+        return ThinkingDigest.selection(in: state).first {
+            $0.kind == .attentionDrift && $0.targetGoalClaimID != nil
+        }
+    }
+
+    var body: some View {
+        if let signal = current, let id = signal.targetGoalClaimID,
+           let goal = model.state.memoryKnowledge.claims.first(where: { $0.id == id && $0.explicit && $0.usable() && $0.scope != .conversation }) {
+            VStack(alignment: .leading, spacing: 10) {
+                Text(RecallLocalization.both("目标与近期记录", "Goals and recent records")).font(.headline)
+                Text(signal.body).fixedSize(horizontal: false, vertical: true)
+                DisclosureGroup(RecallLocalization.both("查看依据", "See evidence")) {
+                    ForEach(Array((signal.evidence + signal.counterEvidence).enumerated()), id: \.offset) { _, evidence in
+                        Button {
+                            model.openEvidenceRecord(id: evidence.captureID)
+                        } label: {
+                            Text((evidence.eventAt ?? evidence.recordedAt).formatted(date: .abbreviated, time: .omitted)
+                                 + " · " + ThinkingEvidence.display(evidence.quote))
+                                .lineLimit(2).frame(maxWidth: .infinity, alignment: .leading)
+                        }.buttonStyle(.plain)
+                    }
+                }.font(.callout)
+                HStack {
+                    Button(RecallLocalization.both("修改目标", "Edit goal")) { edit(goal) }
+                    Button(RecallLocalization.both("暂时收起", "Snooze")) { model.deferThinkingSignal(signal) }
+                    Menu(RecallLocalization.both("更多", "More")) {
+                        Button(RecallLocalization.both("与目标无关", "Unrelated")) { model.submitSignalFeedback(signal, choice: .unrelated) }
+                        Button(RecallLocalization.both("暂停参考此目标", "Pause this goal")) { model.setMemoryReference(goal, enabled: false) }
+                    }.fixedSize()
+                }.controlSize(.small)
+            }
+            .recallSurface(padding: 16)
+            .onAppear { if signal.presentedAt == nil { model.markCognitiveSignalSeen(signal.id) } }
+        }
     }
 }

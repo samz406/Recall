@@ -344,6 +344,9 @@ enum CognitionVerification {
 
         let drifts = after.cognition.signals.filter { $0.kind == .attentionDrift }
         try expect(drifts.count == 1, "主线目标占比从 100% 降至 0% 应生成 attentionDrift，实际 \(drifts.count)")
+        var pausedGoal = after
+        pausedGoal.memoryKnowledgeSettings.referenceInChat = false
+        try expect(!CognitionDetectors.passesAdmissionGates(drifts[0], in: pausedGoal), "暂停参考后不应继续展示旧目标对比")
         try expect(drifts[0].body.contains("记录分布") && !drifts[0].body.contains("时间分配"), "注意力偏离文案必须使用“记录分布”而非“时间分配”")
         try expect(drifts[0].body.contains("客厅家装选材"), "应指出近期增长最多的非目标主题")
 
@@ -420,6 +423,14 @@ enum CognitionVerification {
         let fallbackOutcome = try await store.processCognition(responder: failingResponder, forceDetectors: true, now: now)
         try expect(fallbackOutcome.modelFallbackUsed, "模型调用失败时应标记并启用本地回退")
         let afterFallback = await store.snapshot()
+        if var first = afterFallback.cognition.stances.first {
+            var second = first
+            first.statement = "我认为本地验证暂时不可行"
+            second.statement = "本地验证当前仍然不可行"
+            try expect(CognitionDetectors.detectLocalStanceRelation(old: first, new: second) == nil, "不可行不能同时匹配可行")
+            second.statement = "本地验证现在可行吗？"
+            try expect(CognitionDetectors.detectLocalStanceRelation(old: first, new: second) == nil, "提问不能算改变判断")
+        }
         let shifts = afterFallback.cognition.signals.filter { $0.kind == .stanceShift }
         try expect(shifts.count == 1, "本人前后相反判断在模型失败回退下仍应由本地检测出 stanceShift")
         try expect(!afterFallback.cognition.stances.contains(where: { $0.statement.contains("对方认为") }), "非 user 发言不得进入观点快照")
@@ -621,6 +632,8 @@ enum CognitionVerification {
 
         // 重新进入简报（100% 本地）
         let reentry = try await store.recordTopicOpenedForReentry(topicID: "topic:\(topicOnboarding.id.uuidString)", now: now)
+        let repeatVisit = try await store.recordTopicOpenedForReentry(topicID: "topic:\(topicOnboarding.id.uuidString)", now: now)
+        try expect(repeatVisit == nil, "同日重复访问不应再次生成简报")
         try expect(reentry != nil && !reentry!.openThreads.isEmpty, "搁置且超过 7 天的主题打开时应生成本地重新进入简报")
 
         // 会前简报附带未决问题线

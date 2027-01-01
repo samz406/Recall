@@ -315,6 +315,12 @@ public enum CognitionDetectors {
 
     public static func passesAdmissionGates(_ signal: CognitiveSignal, in state: RecallState) -> Bool {
         if state.cognition.settings.disabledKinds.contains(signal.kind) { return false }
+        if let id = signal.targetGoalClaimID {
+            guard state.memoryKnowledgeSettings.referencesEnabled,
+                  state.memoryKnowledge.claims.contains(where: {
+                      $0.id == id && $0.explicit && $0.kind == .goal && $0.scope != .conversation && state.memoryKnowledgeSettings.references($0)
+                  }) else { return false }
+        }
         if state.cognition.isSuppressed(subjectKey: signal.subjectKey) { return false }
         if CognitionExtractor.containsPromptInjection(signal.headline + " " + signal.body + " " + signal.question) {
             return false
@@ -776,12 +782,15 @@ public enum CognitionDetectors {
 
         let allEntries = context.userEntries
         let baselineEntries = allEntries.filter { $0.day >= baselineStart && $0.day < recentStart }
-        let recentEntries = allEntries.filter { $0.day >= recentStart && $0.day <= now.addingTimeInterval(86_400) }
+        let recentEntries = allEntries.filter { $0.day >= recentStart && $0.day <= now }
 
-        guard baselineEntries.count >= 4, recentEntries.count >= 2 else { return [] }
+        guard baselineEntries.count >= 4, recentEntries.count >= 3,
+              Set(baselineEntries.map { calendar.startOfDay(for: $0.day) }).count >= 3,
+              Set(recentEntries.map { calendar.startOfDay(for: $0.day) }).count >= 2 else { return [] }
 
         let explicitGoals = state.memoryKnowledge.claims.filter {
-            $0.kind == .goal && $0.explicit && $0.usable(at: now)
+            $0.kind == .goal && $0.explicit && $0.scope != .conversation && $0.usable(at: now) &&
+                state.memoryKnowledgeSettings.referencesEnabled && state.memoryKnowledgeSettings.references($0)
         }
 
         // 1. 优先对比已确认的显式目标
@@ -793,7 +802,7 @@ public enum CognitionDetectors {
 
             let baseMatched = baselineEntries.filter { matchesGoalEntry($0, goalTerms: goalTerms) }
             let recentMatched = recentEntries.filter { matchesGoalEntry($0, goalTerms: goalTerms) }
-            guard baseMatched.count >= 2 else { continue }
+            guard Set(baseMatched.map { calendar.startOfDay(for: $0.day) }).count >= 2 else { continue }
 
             let baseShare = Double(baseMatched.count) / Double(baselineEntries.count)
             let recentShare = Double(recentEntries.isEmpty ? 0 : recentMatched.count) / Double(max(1, recentEntries.count))
@@ -829,12 +838,12 @@ public enum CognitionDetectors {
             let basePct = Int((baseShare * 100).rounded())
             let risingClause = rising.map { "；增长最多的是「\($0.title)」" } ?? ""
             let body = RecallLocalization.both(
-                "记录里你的目标是「\(String(goalLabel.prefix(18)))」。近两周记录分布里它占 \(recentPct)%（此前四周为 \(basePct)%）\(risingClause)。",
-                "Your stated goal '\(String(goalLabel.prefix(20)))' accounted for \(recentPct)% of recent 2-week records vs \(basePct)% over the prior 4 weeks."
+                "「\(String(goalLabel.prefix(18)))」近两周记录分布为 \(recentMatched.count)/\(recentEntries.count) 条本人记录（\(recentPct)%），此前四周为 \(baseMatched.count)/\(baselineEntries.count) 条（\(basePct)%）\(risingClause)。记录多少不代表实际投入时间。",
+                "Your stated goal '\(String(goalLabel.prefix(20)))' matched \(recentMatched.count)/\(recentEntries.count) records in two weeks (\(recentPct)%) vs \(baseMatched.count)/\(baselineEntries.count) over the prior four (\(basePct)%). Counts do not measure time spent."
             )
             let question = RecallLocalization.both(
-                "这是有意调整近期重心，还是主线被其他事务挤占了？",
-                "Is this an intentional shift in focus, or was your main goal crowded out?"
+                "最近调整了方向，还是有些进展没记下来？",
+                "Has your focus changed, or is some progress missing from your records?"
             )
             let why = RecallLocalization.both(
                 "对比已确认的目标与最近两周及前四周的记录分布占比计算得出（仅统计记录分布，不代表实际花费时间）。",
@@ -1052,8 +1061,8 @@ public enum CognitionDetectors {
                 "On \(oldDay) you wrote '\(shortOld)'; on \(newDay) you wrote '\(shortNew)'."
             )
             let question = RecallLocalization.both(
-                "是什么让你改变了这个判断？记下来可留作决策脉络。",
-                "What prompted you to change this judgment?"
+                "两次判断的前提一样吗？如果确实改变了想法，可以记下原因。",
+                "Were the assumptions the same? If your view changed, what prompted it?"
             )
             let why = RecallLocalization.both(
                 "同一主题「\(newStance.subjectLabel)」下前后两条本人判断出现\(finalRelation.title)。",
@@ -1065,7 +1074,7 @@ public enum CognitionDetectors {
             results.append(CognitiveSignal(
                 kind: .stanceShift,
                 subjectKey: "stance:\(subjectKey):\(oldStance.id.uuidString):\(newStance.id.uuidString)",
-                headline: RecallLocalization.both("关于「\(String(newStance.subjectLabel.prefix(16)))」的判断变化", "Shift on '\(String(newStance.subjectLabel.prefix(18)))'"),
+                headline: RecallLocalization.both("关于「\(String(newStance.subjectLabel.prefix(16)))」的两次判断", "Two views on '\(String(newStance.subjectLabel.prefix(18)))'"),
                 body: body,
                 question: question,
                 whyShown: why,
@@ -1086,6 +1095,8 @@ public enum CognitionDetectors {
         let a = old.statement.lowercased()
         let b = new.statement.lowercased()
 
+        guard !a.contains("?"), !a.contains("？"), !b.contains("?"), !b.contains("？"),
+              DailyKnowledgeEngine.topicKey(a) != DailyKnowledgeEngine.topicKey(b) else { return nil }
         let explicitReverseMarkers = ["放弃", "不再", "改为", "改用", "推翻", "转向", "其实不需要", "原来不", "取消"]
         let polarityPairs: [([String], [String])] = [
             (["不够用", "不够", "不行", "不可行", "没法", "不能用"], ["足够", "够用", "可行", "完全可以", "能胜任"]),
@@ -1095,9 +1106,17 @@ public enum CognitionDetectors {
         ]
 
         for (negGroup, posGroup) in polarityPairs {
-            let aNeg = negGroup.contains(where: a.contains), aPos = posGroup.contains(where: a.contains)
-            let bNeg = negGroup.contains(where: b.contains), bPos = posGroup.contains(where: b.contains)
-            if (aNeg && bPos) || (aPos && bNeg) {
+            // Match longer phrases first so “不可行” never counts as “可行” too.
+            func direction(_ text: String) -> Int {
+                var remaining = text
+                var signs = Set<Int>()
+                for phrase in (negGroup + posGroup).sorted(by: { $0.count > $1.count }) where remaining.contains(phrase) {
+                    signs.insert(negGroup.contains(phrase) ? -1 : 1)
+                    remaining = remaining.replacingOccurrences(of: phrase, with: "")
+                }
+                return signs.count == 1 ? (signs.first ?? 0) : 0
+            }
+            if direction(a) * direction(b) == -1 {
                 return .reverse
             }
         }
@@ -1472,9 +1491,10 @@ public enum CognitionDetectors {
         guard state.cognition.settings.enabled,
               let topic = state.topicRegistry.topic(id: topicUUID) else { return nil }
         let allowedRecords = Dictionary(uniqueKeysWithValues: EvidenceAccess.records(state).map { ($0.id, $0) })
+        let validIDs = Set(allowedRecords.keys)
         let file = MatterMemoryEngine().files(in: state).first {
             state.topicRegistry.resolvedTopic(for: $0)?.id == topicUUID &&
-                Set($0.evidenceIDs).isSubset(of: Set(allowedRecords.keys))
+                !$0.evidenceIDs.isEmpty && $0.evidenceIDs.allSatisfy(validIDs.contains)
         }
         let lastSummary = file.map { file in
             TopicText.summary(file, reading: TopicReading(file: file, review: state.topicReviews.first { $0.id == file.id }))
@@ -1482,13 +1502,13 @@ public enum CognitionDetectors {
 
         let openThreads = state.cognition.threads.filter {
             $0.isActiveOpen(at: now) && $0.topicIDs.contains(topicUUID)
-                && $0.evidence.contains(where: { allowedRecords[$0.captureID] != nil })
+                && !$0.evidence.isEmpty && $0.evidence.allSatisfy { $0.speaker == "user" && validIDs.contains($0.captureID) }
         }
         let priorStances = state.cognition.stances
             .filter {
                 $0.supersededBy == nil
                     && ($0.topicID == topicUUID || $0.subjectKey == "topic:\(topicUUID.uuidString)")
-                    && $0.evidence.contains(where: { allowedRecords[$0.captureID] != nil })
+                    && !$0.evidence.isEmpty && $0.evidence.allSatisfy { $0.speaker == "user" && validIDs.contains($0.captureID) }
             }
             .sorted { $0.day.sortKey > $1.day.sortKey }
 
@@ -2537,7 +2557,7 @@ public enum CognitionDetectors {
 
     private static func activeGoalTerms(in state: RecallState) -> Set<String> {
         var terms = Set<String>()
-        for claim in state.memoryKnowledge.claims where claim.kind == .goal && claim.explicit && claim.usable() {
+        for claim in state.memoryKnowledge.claims where claim.kind == .goal && claim.explicit && claim.scope != .conversation && claim.usable() && state.memoryKnowledgeSettings.references(claim) {
             terms.formUnion(QuestionTerms.topicTerms(claim.content))
         }
         for project in state.topicRegistry.topics where project.isProject {

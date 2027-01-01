@@ -1450,7 +1450,9 @@ struct TopicReentryBriefCard: View {
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(RecallPalette.secondary)
                     ForEach(brief.openThreads) { thread in
-                        Text("• " + thread.question)
+                        Button("• " + thread.question) {
+                            if let id = thread.evidence.first?.captureID { model.openEvidenceRecord(id: id) }
+                        }.buttonStyle(.plain)
                             .font(.caption)
                             .foregroundStyle(RecallPalette.text)
                     }
@@ -1463,7 +1465,9 @@ struct TopicReentryBriefCard: View {
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(RecallPalette.secondary)
                     ForEach(brief.priorStances) { stance in
-                        Text("• [\(stance.day.month)/\(stance.day.day)] " + stance.statement)
+                        Button("• [\(stance.day.month)/\(stance.day.day)] " + stance.statement) {
+                            if let id = stance.evidence.first?.captureID { model.openEvidenceRecord(id: id) }
+                        }.buttonStyle(.plain)
                             .font(.caption)
                             .foregroundStyle(RecallPalette.text)
                             .lineLimit(2)
@@ -1480,17 +1484,20 @@ struct TopicStanceTimelineCard: View {
     let topicUUID: UUID?
     let topicTitle: String
 
+    @State private var expandedTopic: String?
+
     private var stances: [StanceSnapshot] {
         guard model.state.cognition.settings.enabled, !model.state.cognition.stances.isEmpty else { return [] }
         let normTitle = DailyKnowledgeEngine.topicKey(topicTitle)
         let matching = model.state.cognition.stances.filter { stance in
-            if let topicUUID, stance.topicID == topicUUID { return true }
+            if let topicUUID, let linked = stance.topicID { return linked == topicUUID }
             return DailyKnowledgeEngine.topicKey(stance.subjectLabel) == normTitle
         }
         guard !matching.isEmpty else { return [] }
         let allowedIDs = Set(EvidenceAccess.records(model.state).map(\.id))
         return matching.filter { stance in
-            Set(stance.sourceIDs).isSubset(of: allowedIDs) && ThinkingEvidence.isDisplayableStance(stance)
+            !stance.evidence.isEmpty && stance.evidence.allSatisfy { $0.speaker == "user" } &&
+                Set(stance.sourceIDs).isSubset(of: allowedIDs) && ThinkingEvidence.isDisplayableStance(stance)
         }.sorted { $0.day.sortKey == $1.day.sortKey ? $0.createdAt > $1.createdAt : $0.day.sortKey > $1.day.sortKey }
     }
 
@@ -1500,10 +1507,16 @@ struct TopicStanceTimelineCard: View {
             VStack(alignment: .leading, spacing: 8) {
                 Text(items.count == 1
                      ? t("观点记录 · 1", "Key judgment · 1")
-                     : t("观点演进 · \(items.count)", "Viewpoint evolution · \(items.count)"))
+                     : t("历次判断 · \(items.count)", "Judgments · \(items.count)"))
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(RecallPalette.secondary)
-                ForEach(items.prefix(8)) { stance in
+                let key = topicUUID?.uuidString ?? topicTitle
+                if items.count > 3 {
+                    Button(expandedTopic == key ? t("收起", "Show less") : t("查看全部 \(items.count) 条判断", "All \(items.count) judgments")) {
+                        expandedTopic = expandedTopic == key ? nil : key
+                    }.buttonStyle(.borderless).font(.caption)
+                }
+                ForEach(items.prefix(expandedTopic == key ? items.count : 3)) { stance in
                     VStack(alignment: .leading, spacing: 4) {
                         HStack(alignment: .firstTextBaseline, spacing: 8) {
                             Text(verbatim: String(format: "%04d-%02d-%02d", stance.day.year, stance.day.month, stance.day.day))
