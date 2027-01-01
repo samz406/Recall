@@ -150,7 +150,7 @@ extension RecallAppModel {
                 self.finishTask(taskID, state: .cancelled, message: RecallLocalization.both("已取消重新分析", "Cancelled"))
             } catch {
                 self.recordError(error, source: "Cognition", message: "重建认知层失败")
-                self.finishTask(taskID, state: .failed, message: error.localizedDescription)
+                self.finishTask(taskID, state: .failed, message: error.localizedDescription, error: error)
             }
         }
     }

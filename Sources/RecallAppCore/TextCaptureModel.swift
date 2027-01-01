@@ -130,7 +130,7 @@ extension RecallAppModel {
     }
 
     /// Feedback after any save: what was kept, how much text, plus Undo and pure-keyboard Add note.
-    func showSavedFeedback(_ record: CaptureRecord, target: CaptureTarget?) {
+    func showSavedFeedback(_ record: CaptureRecord, target: CaptureTarget?, suggestion: ReminderCandidate? = nil) {
         let binding = GlobalShortcutBinding.load("record", fallback: .record)
         let shortcutHint = binding.enabled ? binding.label : nil
         let appLabel = record.sourceAppName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -146,6 +146,23 @@ extension RecallAppModel {
             subtitle: subtitle,
             shortcutHint: shortcutHint,
             target: target,
+            reminderTitle: suggestion.map { item in
+                if let date = item.dueAt, Calendar.current.isDateInTomorrow(date) {
+                    return RecallLocalization.both("设为明天提醒…", "Remind tomorrow…")
+                }
+                return RecallLocalization.both("设置提醒…", "Set reminder…")
+            },
+            reviewReminder: suggestion.map { item in
+                { [weak self] in
+                    guard let self, self.reminderDraft == nil,
+                          self.state.captures.contains(where: { $0.id == record.id && $0.ocrText == record.ocrText }) else { return }
+                    if self.reminder(for: item.title, sourceIDs: [record.id]) != nil {
+                        self.prepareReminder(title: item.title, detail: item.detail, sourceIDs: [record.id])
+                    } else {
+                        self.reminderDraft = item
+                    }
+                }
+            },
             undo: { [weak self] in self?.deleteCapture(record) },
             addNote: { [weak self] note in self?.setNote(record.id, note: note) }
         )

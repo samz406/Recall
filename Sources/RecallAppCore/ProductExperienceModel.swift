@@ -2,14 +2,9 @@ import Foundation
 import RecallKit
 
 struct TodayUndoNotice: Identifiable, Equatable {
-    struct SyncedTopicCompletion: Equatable {
-        let topicID: String
-        let fallbackTitle: String
-        let correctionID: UUID?
-        let previousLifecycle: Topic.Lifecycle?
-    }
+
     enum Kind: Equatable {
-        case items([LocalBriefing.ResumeItem], syncedTopic: SyncedTopicCompletion? = nil)
+        case items([LocalBriefing.ResumeItem])
         case keptOpen(LocalBriefing.ResumeItem)
         case unblocked(LocalBriefing.ResumeItem)
         case hint(LocalBriefing.Hint, focus: LocalBriefing.ResumeItem?)
@@ -208,67 +203,16 @@ package extension RecallAppModel {
         }
     }
 
-    private func sharesCanonicalTopic(_ lhs: LocalBriefing.ResumeItem, _ rhs: LocalBriefing.ResumeItem) -> Bool {
-        if let leftID = lhs.topicID, let rightID = rhs.topicID {
-            return state.canonicalTopicID(leftID) == state.canonicalTopicID(rightID)
-        }
-        if let leftTitle = lhs.topicTitle?.trimmingCharacters(in: .whitespacesAndNewlines), !leftTitle.isEmpty,
-           let rightTitle = rhs.topicTitle?.trimmingCharacters(in: .whitespacesAndNewlines), !rightTitle.isEmpty {
-            return DailyKnowledgeEngine.topicKey(leftTitle) == DailyKnowledgeEngine.topicKey(rightTitle)
-        }
-        return false
-    }
-
-    func otherOpenCountInSameTopic(for item: LocalBriefing.ResumeItem, in brief: LocalBriefing.TodayBrief) -> Int {
-        guard item.kind == .openMatter || item.kind == .waitingOnOthers else { return 0 }
-        let pool = brief.actionItems + brief.waitingItems + brief.checks
-        return pool.filter { $0.id != item.id && ($0.kind == .openMatter || $0.kind == .waitingOnOthers) && sharesCanonicalTopic($0, item) }.count
-    }
-
-    /// Finishing one item stays reversible from a bottom bar; the underlying records are untouched.
-    /// When this was the last open item under its topic, the topic itself is synced to Done (and undone together).
+    /// A Today action never changes the lifecycle of its parent topic.
     @discardableResult
     func finishTodayItem(_ item: LocalBriefing.ResumeItem) async -> Bool {
-        let brief = todayOverviewSnapshot().overviewData.brief
-        let siblingOpenCount = otherOpenCountInSameTopic(for: item, in: brief)
         guard await completeResumeItem(item) else { return false }
         if item.kind == .openMatter || item.kind == .waitingOnOthers {
-            var syncedTopic: TodayUndoNotice.SyncedTopicCompletion?
-            if siblingOpenCount == 0,
-               let file = resolveMatterFile(for: item),
-               TopicListPresentation.lifecycle(for: file, registry: state.topicRegistry) != .done {
-                let previousLifecycle = state.topicRegistry.resolvedTopic(for: file)?.manualLifecycle
-                do {
-                    try await store.saveMatterCorrection(
-                        MatterCorrection(evidenceIDs: file.evidenceIDs, kind: .completed, text: file.title, topicID: file.id)
-                    )
-                    state = await store.snapshot()
-                    applyTopicOverlayInPlace()
-                    let savedCorrectionID = state.matterCorrections.last(where: {
-                        $0.isTopicCompletion && state.canonicalTopicID($0.topicID ?? "") == state.canonicalTopicID(file.id)
-                    })?.id
-                    syncedTopic = TodayUndoNotice.SyncedTopicCompletion(
-                        topicID: file.id,
-                        fallbackTitle: file.title,
-                        correctionID: savedCorrectionID,
-                        previousLifecycle: previousLifecycle
-                    )
-                } catch {
-                    recordError(error, source: "Today", message: "同步主题完成状态失败")
-                }
-            }
-            let displayName = item.topicTitle?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
-                ? (item.topicTitle ?? item.compactTitle)
-                : item.compactTitle
-            let label = siblingOpenCount > 0
-                ? RecallLocalization.both("已完成这一步（「\(displayName)」另有 \(siblingOpenCount) 项待续）",
-                                          "Completed this step (\(siblingOpenCount) more open in “\(displayName)”)")
-                : RecallLocalization.both("已标记「\(displayName)」完成", "Marked “\(displayName)” done")
             addedTodayUndo = nil
             todayUndo = TodayUndoNotice(
-                label: label,
-                kind: .items([item], syncedTopic: syncedTopic),
-                completionNoteTopicTitle: displayName
+                label: RecallLocalization.both("已完成这一步：\(item.displayHeadline)", "Step completed: \(item.displayHeadline)"),
+                kind: .items([item]),
+                completionNoteTopicTitle: item.displayHeadline
             )
         }
         return true
@@ -299,7 +243,7 @@ package extension RecallAppModel {
         case .nextWeek:
             label = RecallLocalization.both("已将「\(displayName)」推迟到下周一", "Moved “\(displayName)” to Monday")
         case .dropped:
-            label = RecallLocalization.both("已不再跟进「\(displayName)」", "Stopped following “\(displayName)”")
+            label = RecallLocalization.both("已忽略这条事项「\(displayName)」", "Ignored “\(displayName)”")
         default:
             return true
         }
@@ -367,44 +311,26 @@ package extension RecallAppModel {
         }
     }
 
-    /// Appends an optional final result note from the completion undo bar into Timeline & Topic Detail.
+    /// A step outcome is a note, not a manual completion of the entire topic.
     @discardableResult
     func appendCompletionResultNote(topicTitle: String, detail: String) async -> Bool {
         let trimmed = detail.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.count >= 2 else { return false }
-        let title = topicTitle.count < 3 ? topicTitle + RecallLocalization.both("事项", " task") : String(topicTitle.prefix(80))
-        let note = ManualMatterNote(title: title, detail: String(trimmed.prefix(4000)), status: .completed, eventAt: .now)
-        let saved = await saveManualMatter(note)
-        if saved {
+        do {
+            _ = try await store.saveText(String(trimmed.prefix(4000)), title: PrivacyEngine().redact(topicTitle), recordedAt: .now)
+            await refresh()
             todayUndo = nil
-            noticeMessage = RecallLocalization.both("已补记结果，可在时间线追溯或删除。", "Outcome saved to Timeline.")
+            noticeMessage = RecallLocalization.both("已补记结果，可在时间线查看。", "Outcome saved to Timeline.")
+            return true
+        } catch {
+            noticeMessage = RecallLocalization.both("结果未保存，请重试。", "Could not save the outcome. Try again.")
+            return false
         }
-        return saved
     }
 
-    /// Restores a handled/paused item from "已处理与暂放", reopening its topic if completing it synced the topic to Done.
     @discardableResult
     func restoreTodayItem(_ item: LocalBriefing.ResumeItem) async -> Bool {
-        guard await changeToday(item, .restore) else { return false }
-        if item.disposition == .finished,
-           let file = resolveMatterFile(for: item),
-           TopicListPresentation.lifecycle(for: file, registry: state.topicRegistry) == .done {
-            let canonical = state.canonicalTopicID(file.id)
-            let completionCorrections = state.matterCorrections.filter {
-                $0.isTopicCompletion && state.canonicalTopicID($0.topicID ?? "") == canonical
-            }
-            do {
-                for correction in completionCorrections {
-                    try await store.removeMatterCorrection(id: correction.id)
-                }
-                try await store.setTopicLifecycle(id: file.id, fallbackTitle: file.title, lifecycle: .active)
-                state = await store.snapshot()
-                applyTopicOverlayInPlace()
-            } catch {
-                recordError(error, source: "Today", message: "恢复主题状态失败")
-            }
-        }
-        return true
+        await changeToday(item, .restore)
     }
 
     @discardableResult
@@ -447,19 +373,8 @@ package extension RecallAppModel {
         Task {
             do {
                 switch undo.kind {
-                case .items(let items, let syncedTopic):
+                case .items(let items):
                     try await store.restoreTodayChecks(items)
-                    if let syncedTopic {
-                        if let correctionID = syncedTopic.correctionID {
-                            try await store.removeMatterCorrection(id: correctionID)
-                        }
-                        if syncedTopic.previousLifecycle != nil {
-                            try await store.setTopicLifecycle(id: syncedTopic.topicID, fallbackTitle: syncedTopic.fallbackTitle, lifecycle: syncedTopic.previousLifecycle)
-                        }
-                        state = await store.snapshot()
-                        applyTopicOverlayInPlace()
-                        return
-                    }
                 case .keptOpen(let item):
                     try await store.updateToday(item, choice: .restore)
                 case .unblocked(let item):
@@ -479,7 +394,7 @@ package extension RecallAppModel {
         }
     }
 
-    /// 打开围绕指定主题的会话；传入 `question` 时直接发送用户自己的问题，不传则只切入该主题已有会话而不强制自动发话。
+    /// Prepare a scoped draft. Only the composer sends the question.
     func openTopicConversation(_ topicID: String, question: String? = nil, fallbackEvidenceIDs: [UUID] = []) {
         guard !isThinking else {
             noticeMessage = RecallLocalization.both("上一个回答还在生成，请稍后再打开主题讨论。", "Wait for the current answer before starting a topic discussion.")
@@ -491,15 +406,11 @@ package extension RecallAppModel {
         let evidence = Set(file?.evidenceIDs ?? fallbackEvidenceIDs).union(referenceIDs(for: file?.id ?? topicID))
         let resolvedID = file?.id ?? topicID
         let scope = MemoryQueryScope(topicID: resolvedID, topicEvidenceIDs: evidence.isEmpty ? nil : evidence)
+        chatScope = scope
+        startsSeparateDiscussion = true
+        draftSourceID = nil
+        pendingChatDraft = question?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         openAskRequested = true
-        if let trimmed = question?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty {
-            chatScope = scope
-            ask(trimmed, startingNewSession: true)
-        } else {
-            chatScope = scope
-            startsSeparateDiscussion = true
-            pendingChatDraft = ""
-        }
     }
 
     func openTopicInWorkspace(_ topicID: String) {
@@ -554,12 +465,56 @@ package extension RecallAppModel {
               let retry = taskRetryActions.removeValue(forKey: id) else { return }
         retry()
     }
-    func finishTask(_ id: UUID, state: RecallTaskState, message: String, destination: MemorySearchDestination? = nil, detail: String? = nil) {
+    private func requiredTaskAction(_ error: Error?) -> String? {
+        guard let error else { return nil }
+        if (error as? LLMResponseFailure)?.reason == .authentication || error is CredentialError {
+            return RecallLocalization.both("请检查模型凭据和访问权限", "Check model credentials and permissions")
+        }
+        if let failure = error as? LLMError, case .missingAPIKey = failure {
+            return RecallLocalization.both("请在设置中填写 API Key", "Add an API key in Settings")
+        }
+        let ns = error as NSError
+        if ns.domain == NSCocoaErrorDomain {
+            switch ns.code {
+            case NSFileReadNoPermissionError, NSFileWriteNoPermissionError:
+                return RecallLocalization.both("请检查文件访问权限", "Check file permissions")
+            case NSFileWriteOutOfSpaceError, NSFileWriteVolumeReadOnlyError, NSFileWriteUnknownError, NSFileReadCorruptFileError:
+                return RecallLocalization.both("请检查本地存储", "Check local storage")
+            default: break
+            }
+        }
+        return nil
+    }
+
+    func finishTask(_ id: UUID, state: RecallTaskState, message: String, destination: MemorySearchDestination? = nil,
+                    detail: String? = nil, error: Error? = nil) {
         guard let i = tasks.firstIndex(where: { $0.id == id && $0.isRunning }) else { return }
         tasks[i].state = state; tasks[i].phase = message; tasks[i].destination = destination
         tasks[i].detail = detail
         if state == .succeeded || state == .partial { taskRetryActions[id] = nil }
-        recordReviewMetric(tasks[i])
+        if state == .failed { tasks[i].actionRequired = requiredTaskAction(error) }
+        let finished = tasks[i]
+        recordReviewMetric(finished)
+        guard state == .succeeded || state == .failed else { return }
+        // The newest attempt wins even when two runs finish in reverse order.
+        func matches(_ task: RecallTaskStatus) -> Bool {
+            guard task.kind == finished.kind else { return false }
+            if let day = finished.reviewDay {
+                return task.reviewDay.map { Calendar.current.isDate(day, inSameDayAs: $0) } == true
+            }
+            if let version = finished.weeklyVersionKey { return task.weeklyVersionKey == version }
+            return task.reviewDay == nil && task.weeklyVersionKey == nil && task.target == finished.target
+        }
+        let obsolete: Set<UUID>
+        if state == .succeeded {
+            obsolete = Set(tasks.dropFirst(i + 1).filter { $0.state == .failed && matches($0) }.map(\.id))
+        } else {
+            obsolete = tasks.prefix(i).contains { $0.state == .succeeded && matches($0) } ? [id] : []
+        }
+        if !obsolete.isEmpty {
+            tasks.removeAll { obsolete.contains($0.id) }
+            for old in obsolete { taskRetryActions[old] = nil }
+        }
     }
 
     /// Outcome and duration of every daily and period review, for the reliability card in Settings.

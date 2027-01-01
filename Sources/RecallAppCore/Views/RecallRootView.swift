@@ -26,7 +26,7 @@ package struct RecallRootView: View {
                 case .today: TodayWorkspaceView()
                 case .matters: MatterWorkspaceView { topicID in
                     model.startTopicConversation(topicID)
-                    section = .chat
+
                 }
                 case .chat: ChatView()
                 case .privacy: PrivacyAndModelView()
@@ -206,26 +206,27 @@ package struct RecallRootView: View {
         let runningTasks = model.tasks.filter(\.isRunning)
         let activeTask = runningTasks.first
         let running = activeTask != nil
-        let failed = !running && model.tasks.contains { $0.state == .failed }
+        let warning = model.tasks.first { $0.state == .failed && $0.actionRequired != nil }?.actionRequired
+        let failed = warning != nil
         let name = RecallLocalization.text("后台进度")
-        let status: String = if let activeTask {
+        let status: String = if let warning {
+            warning
+        } else if let activeTask {
             runningActivityTitle(for: activeTask, count: runningTasks.count)
-        } else if failed {
-            name + RecallLocalization.both(" · 有失败", " · Failed")
         } else {
             name
         }
-        let helpText: String = if let activeTask {
+        let helpText: String = if let warning {
+            warning
+        } else if let activeTask {
             [activeTask.kind, activeTask.target, activeTask.phase]
                 .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
                 .filter { !$0.isEmpty }
                 .joined(separator: " · ")
-        } else if failed {
-            RecallLocalization.both("有后台任务失败，点击查看详情", "A background task failed. Show details.")
         } else {
             RecallLocalization.text("查看处理进度和结果")
         }
-        let icon = running ? "clock.badge" : failed ? "exclamationmark.triangle" : "clock"
+        let icon = failed ? "exclamationmark.triangle" : running ? "clock.badge" : "clock"
         let button = Button { model.showsTaskHistory.toggle() } label: { Label(status, systemImage: icon) }
             .help(helpText)
             .accessibilityLabel(status)
@@ -1528,6 +1529,8 @@ private struct ChatReadingColumn<Content: View>: View {
 private struct ChatView: View {
     @EnvironmentObject private var model: RecallAppModel
     @State private var question: String
+    @State private var draftOwner: String?
+    @State private var alternateDrafts: [String] = []
     @State private var reflectionSheet: ThinkingSheetContext?
     private let initiallyFocused: Bool
     @State private var scrollRequest = 0
@@ -1545,8 +1548,40 @@ private struct ChatView: View {
         _focusTrigger = State(initialValue: initiallyFocused ? 1 : 0)
     }
 
+    private func stashDraft() {
+        let key = draftOwner ?? draftKey
+        if !question.isEmpty { model.unsentQuestions[key] = question }
+        if !alternateDrafts.isEmpty { model.alternateQuestions[key] = alternateDrafts }
+    }
+
+    private func switchDraft(to key: String, suggestion: String = "") {
+        if draftOwner != nil || !question.isEmpty { stashDraft() }
+        draftOwner = key
+        let saved = model.unsentQuestions.removeValue(forKey: key) ?? ""
+        alternateDrafts = model.alternateQuestions.removeValue(forKey: key) ?? []
+        // Keep the user's text in front when a suggested question arrives for the same scope.
+        question = saved.isEmpty ? suggestion : saved
+        if !suggestion.isEmpty && !saved.isEmpty && saved != suggestion {
+            alternateDrafts.removeAll { $0 == suggestion }
+            alternateDrafts.insert(suggestion, at: 0)
+        }
+        focusTrigger += 1
+    }
+
+    private func acceptPendingDraft() {
+        guard let draft = model.pendingChatDraft else { return }
+        let key = draftKey
+        switchDraft(to: key, suggestion: draft)
+        model.pendingChatDraft = nil
+    }
+
     private var draftKey: String {
-        if model.startsSeparateDiscussion { return "new-" + (model.chatScope.topicID ?? "record") }
+        if let reflection = model.pendingReflection {
+            return "reflection-" + String(describing: reflection.target)
+        }
+        if model.startsSeparateDiscussion {
+            return "new-" + (model.chatScope.topicID ?? model.draftSourceID?.uuidString ?? "general")
+        }
         return model.chatSessions.first(where: \.isActive).map { String(describing: $0.id) } ?? "new"
     }
 
@@ -1722,8 +1757,7 @@ private struct ChatView: View {
                             isDisabled: model.isThinking,
                             topicTitle: { id in model.matterFiles.first { $0.id == id }?.title ?? RecallLocalization.both("主题对话", "Topic chat") },
                             onSelect: { session in
-                                if !question.isEmpty { model.unsentQuestions[draftKey] = question }
-                        question = model.unsentQuestions.removeValue(forKey: String(describing: session.id)) ?? ""
+                                switchDraft(to: String(describing: session.id))
                         model.selectChatSession(session)
                             },
                             onDelete: { session in
@@ -1767,7 +1801,19 @@ private struct ChatView: View {
                                 .buttonStyle(.borderless)
                         }.font(.caption).foregroundStyle(RecallPalette.secondary).padding(10)
                     }
-                    if (!hasChatMessages || model.startsSeparateDiscussion) && !model.isThinking {
+                    if let alternate = alternateDrafts.first {
+                    HStack {
+                        Text(alternate).lineLimit(1).truncationMode(.tail)
+                        Spacer()
+                        Button(RecallLocalization.both("切换草稿", "Switch drafts")) {
+                            alternateDrafts.removeFirst()
+                            if !question.isEmpty && question != alternate { alternateDrafts.append(question) }
+                            question = alternate
+                            focusTrigger += 1
+                        }.buttonStyle(.borderless)
+                    }.font(.caption).padding(.horizontal, 16).padding(.vertical, 6)
+                }
+                if (!hasChatMessages || model.startsSeparateDiscussion) && !model.isThinking {
                             emptyStateWorkspace
                         } else {
                             messageTimeline
@@ -1789,28 +1835,18 @@ private struct ChatView: View {
             }
         }
         .onAppear {
-            if let draft = model.pendingChatDraft {
-                question = draft.isEmpty ? (model.unsentQuestions.removeValue(forKey: draftKey) ?? "") : draft
-                model.pendingChatDraft = nil
-                focusTrigger += 1
-            } else if question.isEmpty, let saved = model.unsentQuestions.removeValue(forKey: draftKey) {
-                question = saved
-                focusTrigger += 1
-            } else if !hasChatMessages {
-                focusTrigger += 1
+            if model.pendingChatDraft != nil {
+                acceptPendingDraft()
+            } else if question.isEmpty {
+                switchDraft(to: draftKey)
+            } else {
+                draftOwner = draftKey
             }
         }
-        .onDisappear {
-            if !question.isEmpty && model.pendingReflection == nil {
-                model.unsentQuestions[draftKey] = question
-            }
-        }
-        .onChange(of: model.pendingChatDraft) { _, draft in
-            if let draft {
-                question = draft.isEmpty ? (model.unsentQuestions.removeValue(forKey: draftKey) ?? "") : draft
-                model.pendingChatDraft = nil
-                focusTrigger += 1
-            }
+        .onDisappear { stashDraft() }
+        .onChange(of: model.pendingChatDraft) { _, _ in acceptPendingDraft() }
+        .onChange(of: draftKey) { _, key in
+            if model.pendingChatDraft == nil && question.isEmpty { draftOwner = key }
         }
         .confirmationDialog(RecallLocalization.both("清空当前对话？", "Clear this chat?"), isPresented: $confirmsClear, titleVisibility: .visible) {
             Button(RecallLocalization.both("清空对话", "Clear chat"), role: .destructive) {
@@ -1870,8 +1906,7 @@ private struct ChatView: View {
                         topicTitle: { id in model.matterFiles.first { $0.id == id }?.title ?? RecallLocalization.both("主题对话", "Topic chat") },
                         onSelect: { session in
                             showsSessionHistory = false
-                            if !question.isEmpty { model.unsentQuestions[draftKey] = question }
-                        question = model.unsentQuestions.removeValue(forKey: String(describing: session.id)) ?? ""
+                            switchDraft(to: String(describing: session.id))
                         model.selectChatSession(session)
                         },
                         onDelete: { session in
@@ -1941,7 +1976,7 @@ private struct ChatView: View {
                     HStack(spacing: 8) {
                         ForEach(emptyStatePromptItems) { item in
                             ChatQuickPromptChip(label: item.label, symbol: "arrow.up.right") {
-                                sendPrompt(item.prompt)
+                                insertPrompt(item.prompt)
                             }
                         }
                     }
@@ -2077,7 +2112,7 @@ private struct ChatView: View {
                                 HStack(spacing: 8) {
                                     ForEach(followUps) { item in
                                         ChatQuickPromptChip(label: item.label, symbol: "arrow.turn.down.right") {
-                                            sendPrompt(item.prompt)
+                                            insertPrompt(item.prompt)
                                         }
                                     }
                                     Spacer(minLength: 0)
@@ -2191,17 +2226,19 @@ private struct ChatView: View {
     }
 
     private func startFreshChat() {
+        stashDraft()
+        draftOwner = nil
+        alternateDrafts = []
         question = ""
         focusTrigger += 1
         model.startNewChat()
     }
 
-    private func sendPrompt(_ prompt: String) {
+    private func insertPrompt(_ prompt: String) {
         let text = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard question.isEmpty, !text.isEmpty, !model.isThinking else { return }
-        question = ""
-        scrollRequest += 1
-        model.ask(text)
+        question = text
+        focusTrigger += 1
     }
 
     private func send() {
@@ -2216,6 +2253,13 @@ private struct ChatView: View {
         let text = question.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty, !model.isThinking || ChatCommand.parse(text) == .clear else { return }
         if let link = model.pendingReflection { model.pendingReflection = (text, link.target) }
+        if let first = alternateDrafts.first {
+            let key = draftOwner ?? draftKey
+            model.unsentQuestions[key] = first
+            model.alternateQuestions[key] = Array(alternateDrafts.dropFirst())
+        }
+        alternateDrafts = []
+        draftOwner = nil
         question = ""
         scrollRequest += 1
         model.ask(text)

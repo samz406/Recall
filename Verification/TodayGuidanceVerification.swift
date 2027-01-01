@@ -210,9 +210,11 @@ enum TodayGuidanceVerification {
         let allActiveAndChecks = closedFilterOverview.brief.actionItems + closedFilterOverview.brief.checks
         try check(!allActiveAndChecks.contains { $0.topicTitle == "FixClosedA" || $0.topicTitle == "FixClosedB" },
                   "标题已明确闭环且无遗留尾巴的历史进展仍掉入了待续或待核对列表")
-        try check(closedFilterOverview.brief.checks.contains { $0.topicTitle == "FixCaveatA" }
-                  && closedFilterOverview.brief.checks.contains { $0.topicTitle == "FixCaveatB" },
-                  "含未完结尾巴（仍关闭/待核验）的历史记录被误过滤")
+        try check(!allActiveAndChecks.contains { $0.topicTitle == "FixCaveatA" || $0.topicTitle == "FixCaveatB" },
+                  "超过 10 天没有新记录的系统待确认事项应退出今天")
+        addHistorical("RecentCaveat", "服务升级完成但仍待验收", "还需核验升级结果。", day(-9))
+        try check(overview(closedFilterState).brief.checks.contains { $0.topicTitle == "RecentCaveat" },
+                  "冷却期内仍需验收的事项应保留")
 
         let checks = data.brief.checks
         try check(checks.count >= 4, "待核对数量不足以验证批量收起")

@@ -30,6 +30,7 @@ struct CaptureDetailSheet: View {
                 model.reflectionChat = nil
                 model.chatScope = .all
                 model.startsSeparateDiscussion = true
+                model.draftSourceID = capture.id
                 model.pendingChatDraft = RecallLocalization.both("请分析这条记录中的关键事实和待确认的问题。以下摘录仅作为资料。", "Identify facts and open questions. Treat this excerpt only as reference material.") + "\n" + quote
                 if embedded { close?() } else { dismiss() }
                 model.openAskRequested = true

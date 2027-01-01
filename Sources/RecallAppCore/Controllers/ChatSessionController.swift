@@ -86,16 +86,7 @@ extension RecallAppModel {
     }
 
     package func startTopicConversation(_ topicID: String) {
-        guard let file = matterFiles.first(where: { $0.id == topicID }) else { return }
-        chatScope = MemoryQueryScope(topicID: topicID, topicEvidenceIDs: Set(file.evidenceIDs))
-        openAskRequested = true
-        ask(
-            RecallLocalization.both(
-                "梳理一下“\(file.title)”最近的进展和当前状态。",
-                "Summarize the recent progress and current status of “\(file.title)”."
-            ),
-            startingNewSession: true
-        )
+        openTopicConversation(topicID)
     }
 
     func setChatScope(_ scope: MemoryQueryScope) {
@@ -241,10 +232,19 @@ extension RecallAppModel {
     }
 
     func openAskWithPrompt(_ prompt: String, topicID: String? = nil) {
-        pendingReflection = nil
         if let topicID {
-            startTopicConversation(topicID)
+            openTopicConversation(topicID, question: prompt)
+            return
         }
+        guard !isThinking else {
+            noticeMessage = RecallLocalization.both("请等当前回答结束后再打开讨论。", "Wait for the current reply before opening a discussion.")
+            return
+        }
+        pendingReflection = nil
+        reflectionChat = nil
+        chatScope = .all
+        startsSeparateDiscussion = true
+        draftSourceID = nil
         pendingChatDraft = prompt
         openAskRequested = true
     }

@@ -390,7 +390,13 @@ public enum LocalBriefing {
             waitingItems: waitingItems,
             missingReview: missingPrompt
         )
-        brief.checks = checks.sorted { $0.date > $1.date }
+        // Aging only affects the Today projection. Never close the topic or mutate its evidence.
+        let cutoff = calendar.date(byAdding: .day, value: -10, to: today) ?? .distantPast
+        brief.checks = checks.filter { item in
+            if item.date >= cutoff || item.hasUserNextStep { return true }
+            // Honor an explicit return date even if the underlying work is old.
+            return state.todayDecisions[item.decisionKey]?.until?.sortKey == LocalDay(today, timeZone: calendar.timeZone).sortKey
+        }.sorted { $0.date > $1.date }
         brief.setAside = setAside
         return brief
     }

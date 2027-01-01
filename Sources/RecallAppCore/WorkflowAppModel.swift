@@ -107,10 +107,25 @@ extension RecallAppModel {
     func finishOnboarding() {
         Task { do { var workflow = state.workflow; workflow.onboardingCompleted = true; try await store.updateWorkflow(workflow); showsOnboarding = false; state = await store.snapshot() } catch { noticeMessage = error.localizedDescription } }
     }
-    func saveQuickNote(_ text: String, recordedAt: Date) async throws {
+    func saveQuickNote(_ text: String, recordedAt: Date, topicID: String? = nil,
+                       offerReminder: Bool = false, backdated: Bool = false) async throws {
         let record = try await store.saveText(text, title: nil, recordedAt: recordedAt)
         await refresh()
-        showSavedFeedback(record, target: nil)
+        if let topicID { await linkReference(record.id, to: topicID) }
+        var suggestion: ReminderCandidate?
+        if !backdated && record.ocrText.utf8.count <= 4096 {
+            suggestion = ReminderExtractor().candidates(
+                from: [record], existing: state.reminders, learningProfile: state.reminderLearningProfile
+            ).first { item in
+                guard let due = item.dueAt else { return false }
+                return due > Date.now && item.sourceCaptureIDs == [record.id]
+            }
+        }
+        if offerReminder && suggestion == nil {
+            suggestion = ReminderCandidate(title: String(record.ocrText.prefix(80)), detail: record.ocrText,
+                                           sourceCaptureIDs: [record.id], confidence: 1, origin: .manual)
+        }
+        showSavedFeedback(record, target: nil, suggestion: suggestion)
         runCognitionIfNeeded(forceDetectors: true)
     }
     func saveIdentity(captureID: UUID, sender: String) {

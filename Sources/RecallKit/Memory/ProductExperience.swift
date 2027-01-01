@@ -121,6 +121,7 @@ public struct RecallTaskStatus: Identifiable, Sendable {
     public var weeklyVersionKey: String? = nil
     public var replacingDailyReviewID: UUID? = nil
     public var phase: String
+    public var actionRequired: String? = nil
     public var detail: String? = nil
     public var state: RecallTaskState = .running
     public var startedAt = Date.now

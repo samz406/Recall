@@ -70,7 +70,7 @@ extension RecallAppModel {
             } catch {
                 let cancelled = ModelCallCancellation.isCancellation(error)
                 finishTask(taskID, state: cancelled ? .cancelled : .failed,
-                    message: cancelled ? "已停止更新，已有内容可继续阅读" : "更新未完成，已有内容可继续阅读", detail: (error as? ReviewPreparationFailure)?.detail)
+                    message: cancelled ? "已停止更新，已有内容可继续阅读" : "更新未完成，已有内容可继续阅读", detail: (error as? ReviewPreparationFailure)?.detail, error: error)
                 if !cancelled { recordError(error, source: "TopicReview", message: "主题小结未完成，原内容保留") }
             }
         }

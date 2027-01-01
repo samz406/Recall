@@ -17,13 +17,8 @@ extension RecallLayoutPreviews {
               model.chatScope.applying(to: model.state).captures.contains(where: { $0.id == note.id }) else {
             throw MemoryExperienceFailure(errorDescription: "继续问未携带主题")
         }
-        for _ in 0..<2_000 {
-            if !model.isThinking { break }
-            try await Task.sleep(for: .milliseconds(5))
-        }
-        guard model.state.messages.count >= messages.count + 2, !model.isThinking,
-              model.state.messages.last(where: { $0.role == .user })?.content.contains(topic.title) == true else {
-            throw MemoryExperienceFailure(errorDescription: "继续问没有自动发起带主题的提问")
+        guard model.state.messages.count == messages.count, !model.isThinking, model.pendingChatDraft == "" else {
+            throw MemoryExperienceFailure(errorDescription: "打开主题讨论不应发送模板或调用模型")
         }
         guard await model.completeMatter(topic), model.matterFiles.first?.latest.detail == topic.latest.detail,
               TopicReading(file: model.matterFiles[0]).overview == topic.resumeText else {
@@ -79,9 +74,9 @@ extension RecallLayoutPreviews {
         guard await model.shelveResumeItem(resumeItem),
               TopicListPresentation.lifecycle(for: model.matterFiles[0], registry: model.state.topicRegistry) == .active,
               await model.changeToday(resumeItem, .restore),
-              await model.completeResumeItem(resumeItem),
+              await model.finishTodayItem(resumeItem),
               TopicListPresentation.lifecycle(for: model.matterFiles[0], registry: model.state.topicRegistry) == .active,
-              await model.changeToday(resumeItem, .restore) else {
+              await model.restoreTodayItem(resumeItem) else {
             throw MemoryExperienceFailure(errorDescription: "概览的单项暂停或完成不能改变整个主题的生命周期")
         }
 
@@ -98,19 +93,28 @@ extension RecallLayoutPreviews {
         model.openTopicConversation(reopenedTopic.id, question: nil)
         try await Task.sleep(for: .milliseconds(50))
         guard model.state.messages.filter({ $0.role == .user }).count == userCountBeforeSilentOpen,
-              !model.state.messages.isEmpty,
               !model.isThinking else {
-            throw MemoryExperienceFailure(errorDescription: "不输入问题进入主题会话时不应机械自动发送模板提问，且应恢复原主题会话")
+            throw MemoryExperienceFailure(errorDescription: "进入主题会话不应自动发送模板问题")
         }
         model.openTopicConversation(reopenedTopic.id, question: "上次比较了哪两种方案？")
-        for _ in 0..<2_000 {
-            if !model.isThinking { break }
-            try await Task.sleep(for: .milliseconds(5))
-        }
-        guard model.state.messages.last(where: { $0.role == .user })?.content == "上次比较了哪两种方案？" else {
-            throw MemoryExperienceFailure(errorDescription: "主题内联自定义提问未发送用户自己的问题")
+        guard model.pendingChatDraft == "上次比较了哪两种方案？", !model.isThinking,
+              model.state.messages.filter({ $0.role == .user }).count == userCountBeforeSilentOpen else {
+            throw MemoryExperienceFailure(errorDescription: "主题讨论应只填入草稿，由用户决定何时发送")
         }
 
+        let old = model.beginTask("主题小结", target: "Atlas", phase: "开始")
+        model.finishTask(old, state: .failed, message: "临时失败")
+        let other = model.beginTask("主题小结", target: "Beta", phase: "开始")
+        model.finishTask(other, state: .failed, message: "凭据失效", error: LLMError.missingAPIKey)
+        guard model.tasks.first(where: { $0.id == old })?.actionRequired == nil,
+              model.tasks.first(where: { $0.id == other })?.actionRequired != nil else {
+            throw MemoryExperienceFailure(errorDescription: "普通失败和凭据问题应分级展示")
+        }
+        let latest = model.beginTask("主题小结", target: "Atlas", phase: "开始")
+        model.finishTask(latest, state: .succeeded, message: "已更新")
+        guard !model.tasks.contains(where: { $0.id == old }), model.tasks.contains(where: { $0.id == other }) else {
+            throw MemoryExperienceFailure(errorDescription: "成功后只清理同一目标的旧失败")
+        }
         print("PASS: native unified-memory actions: readable topic completion, undo, rename, shelve, custom topic ask, About me save/forget without source deletion or global task refresh")
     }
 }

@@ -218,8 +218,10 @@ package final class RecallAppModel: ObservableObject {
     @Published var credentialMaintenanceWarning: String?
     @Published var shortcutsReady = false
     @Published package var openAskRequested = false
-    @Published var pendingChatDraft: String?
+    @Published package var pendingChatDraft: String?
     var unsentQuestions: [String: String] = [:]
+    var alternateQuestions: [String: [String]] = [:]
+    var draftSourceID: UUID?
     var topicBrowserReturn: (search: String, filter: Int, order: String, scope: String, selection: String?, limit: Int, collapsed: Set<UUID>)?
     @Published var startsSeparateDiscussion = false
     enum ReflectionTarget {
@@ -976,7 +978,7 @@ package final class RecallAppModel: ObservableObject {
             catch {
                 guard !Task.isCancelled else { return }
                 isBuildingMatters = false
-                if let taskID { finishTask(taskID, state: .failed, message: "整理未完成，可重试") }
+                if let taskID { finishTask(taskID, state: .failed, message: "整理未完成，可重试", error: error) }
                 matterBuildMessage = "这次未能完成重新整理，原始记录仍然保留，请稍后重试。"
                 recordError(error, source: "Memory", message: "从原始记录重新整理主题失败")
             }

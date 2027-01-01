@@ -191,7 +191,7 @@ extension RecallAppModel {
                     : ((error as? ReminderDiscoveryError)?.errorDescription ?? "本次模型分析未完成，已有提醒和已完成进度已保留。请重试或检查模型连接。")
                 state = await store.snapshot()
                 reminderDiscoveryStatus = cancelled ? .cancelled(message) : .failed(message)
-                finishTask(taskID, state: cancelled ? .cancelled : .failed, message: message)
+                finishTask(taskID, state: cancelled ? .cancelled : .failed, message: message, error: error)
                 if announce { noticeMessage = message }
                 if !cancelled { recordError(error, source: "Reminders", message: "模型待办分析未完成，已有提醒保留") }
             }

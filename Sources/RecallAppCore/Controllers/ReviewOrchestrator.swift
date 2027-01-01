@@ -279,7 +279,7 @@ extension RecallAppModel {
                 let hint = (metrics.cacheHits == 0 && metrics.modelCalls > 0 && error is ModelReviewError)
                     ? RecallLocalization.both("重试会复用本次已核对的内容，只重做未通过的部分。", "Retrying reuses what was verified this time and redoes only the failed part.") : nil
                 finishTask(taskID, state: .failed, message: error.localizedDescription,
-                    detail: [trace, format, timing, hint].compactMap { $0 }.joined(separator: "\n"))
+                    detail: [trace, format, timing, hint].compactMap { $0 }.joined(separator: "\n"), error: error)
                 var metadata = metrics.diagnosticMetadata
                 metadata["generation"] = "period-from-daily-v4"
                 metadata["elapsedMs"] = String(Int(Date.now.timeIntervalSince(runStarted) * 1000))
@@ -822,7 +822,7 @@ extension RecallAppModel {
                 finishTask(taskID, state: cancelled ? .cancelled : .failed,
                     message: dailyReviewFailureMessage(error, cancelled: cancelled, hasSaved: saved != nil),
                     destination: saved.map { .daily($0.id) },
-                    detail: (error as? ReviewPreparationFailure)?.detail)
+                    detail: (error as? ReviewPreparationFailure)?.detail, error: error)
                 if !cancelled { recordError(error, source: "DailySummary", message: "回顾未完成，未用本地摘录替换") }
             }
         }

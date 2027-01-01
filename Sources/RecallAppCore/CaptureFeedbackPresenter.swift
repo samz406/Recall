@@ -53,6 +53,8 @@ private final class CaptureFeedbackState: ObservableObject {
         subtitle: String? = nil,
         shortcutHint: String? = nil,
         target: CaptureTarget?,
+        reminderTitle: String? = nil,
+        reviewReminder: (() -> Void)? = nil,
         undo: (() -> Void)? = nil,
         addNote: ((String) -> Void)? = nil
     ) {
@@ -89,6 +91,14 @@ private final class CaptureFeedbackState: ObservableObject {
                     action()
                 }
             },
+            reminderTitle: reminderTitle,
+            reviewReminder: reviewReminder.map { action in
+                { [weak self] in
+                    self?.dismiss()
+                    NSApp.activate(ignoringOtherApps: true)
+                    action()
+                }
+            },
             addNote: addNote.map { save in
                 { [weak self] note in
                     let trimmed = note.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -117,7 +127,7 @@ private final class CaptureFeedbackState: ObservableObject {
         panel = window
         window.orderFrontRegardless()
         dismissal = Task { [weak self] in
-            do { try await Task.sleep(for: .seconds(6)) } catch { return }
+            do { try await Task.sleep(for: .seconds(reviewReminder == nil ? 6 : 10)) } catch { return }
             self?.dismiss()
         }
     }
@@ -129,6 +139,8 @@ private struct CaptureFeedbackView: View {
     let subtitle: String?
     let shortcutHint: String?
     let undo: (() -> Void)?
+    let reminderTitle: String?
+    let reviewReminder: (() -> Void)?
     var addNote: ((String) -> Void)? = nil
     var onCancelWriting: () -> Void = {}
     var holdOpen: () -> Void = {}
@@ -187,7 +199,9 @@ private struct CaptureFeedbackView: View {
                         .buttonStyle(.plain)
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(RecallPalette.accent)
-                        if let shortcutHint, !shortcutHint.isEmpty {
+                        if let reminderTitle, let reviewReminder {
+                        Button(reminderTitle, action: reviewReminder).controlSize(.small)
+                    } else if let shortcutHint, !shortcutHint.isEmpty {
                             Text("·")
                                 .font(.caption)
                                 .foregroundStyle(RecallPalette.secondary.opacity(0.6))
