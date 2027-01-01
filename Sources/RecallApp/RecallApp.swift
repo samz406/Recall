@@ -224,16 +224,6 @@ private struct MenuBarPanel: View {
             }
             .buttonStyle(.plain)
 
-            Button {
-                dismiss()
-                openWindow(id: "main")
-                model.showsMeetingPanel = true
-                RecallAppDelegate.activateMainWindow()
-            } label: {
-                menuRow(title: RecallLocalization.both("会议记录", "Meeting moments"), shortcut: nil)
-            }
-            .buttonStyle(.plain)
-
             Divider()
 
             Button(RecallLocalization.text("退出 Recall")) { NSApplication.shared.terminate(nil) }

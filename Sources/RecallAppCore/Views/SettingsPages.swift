@@ -9,10 +9,11 @@ struct EventRulesView: View {
     @State private var selectedID: UUID?
     @State private var showsAdvanced = false
     var embedded = false
-    private var selected: EventRule? { model.state.rules.first { $0.id == selectedID } ?? model.state.rules.first }
-    /// Most people only need these three; the rest stay under "More templates".
+    private var selected: EventRule? { visibleRules.first { $0.id == selectedID } ?? visibleRules.first }
     private var visibleRules: [EventRule] {
-        model.state.rules.filter { showsAdvanced || $0.template.isEssential || $0.isEnabled || $0.id == selectedID }
+        model.state.rules.filter {
+            $0.template.isAvailableForCapture && (showsAdvanced || $0.template.isEssential || $0.isEnabled || $0.id == selectedID)
+        }
     }
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -67,7 +68,7 @@ struct EventRulesView: View {
         }
     }
     private func retention(images: Bool) -> String {
-        let values = model.state.rules.map { images ? $0.retainImageDays : $0.retainTextDays }
+        let values = model.state.rules.filter { $0.template.isAvailableForCapture }.map { images ? $0.retainImageDays : $0.retainTextDays }
         let low = values.min() ?? 0, high = values.max() ?? 0
         return low == high ? "\(low) 天" : "\(low)–\(high) 天"
     }
@@ -616,6 +617,7 @@ struct PrivacyAndModelView: View {
                 SensitiveContentSettings()
                 LocalArchiveSafetyCard().environmentObject(model)
                 memoryGovernanceSection
+                if !model.state.workflow.meetings.isEmpty { LegacyMeetingHistory() }
                 clearAllCard
             }
         }

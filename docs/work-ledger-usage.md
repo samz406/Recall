@@ -8,7 +8,7 @@ This change implements the international workflow plan except distribution packa
 - **Today:** Add to Today accepts a proposed action without inventing a due time or asking for notification permission. Undo is available; Remind me separately schedules a notification.
 - **Ask:** Copy with sources and Export Markdown validate sources again and include readable answer-level provenance. They do not imply sentence-by-sentence verification. Local file paths are omitted.
 - **Chat identity:** select a saved Slack/Teams app/window and confirm your exact visible sender name. Unknown/duplicate identities stay unknown. Revocation invalidates dependent interpretations; regenerate affected reviews.
-- **Meeting moments:** switch to your meeting window, return to Preferences, inspect Capture target, then Start & save. Finish & save takes another explicit frame. Paste/import UTF-8 .txt/.md notes as reference material, optionally linking their meeting and original date. No audio, bot or account integration. Delete a meeting's records as one group; 7-day recovery includes its grouping.
+- **Meeting notes** — Choose Quick capture → Reference / Notes to paste notes or import a UTF-8 .txt or .md file. You can specify the original date. Existing meeting groups remain manageable under Settings → Privacy & Capture → Legacy meeting records.
 - **Credentials:** a saved credential is reused without displaying it. New values go to Keychain, not the state file. Delete credential revokes the local saved key. Retry migration/cleanup in Preferences if Keychain is unavailable. A downgrade may require reconnecting the model; older applications cannot safely read the new planned action state.
 
 ## Local stdio MCP

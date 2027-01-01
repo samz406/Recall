@@ -14,15 +14,16 @@ public enum CaptureEventTemplate: String, CaseIterable, Codable, Identifiable, S
 
     public var id: String { rawValue }
 
-    /// The templates shown by default: record now, meetings, and to-dos. Others are advanced.
-    public var isEssential: Bool { self == .manualMoment || self == .meetingSession || self == .taskCommitment }
+    /// Keep meetingSession decodable for historical records and saved rules only.
+    public var isAvailableForCapture: Bool { self != .meetingSession }
+    public var isEssential: Bool { self == .manualMoment || self == .taskCommitment }
 
     public var title: String {
         switch self {
         case .manualMoment: "手动记录此刻"
         case .workCheckpoint: "当前窗口工作节点"
         case .webResearchClip: "网页研究摘录"
-        case .meetingSession: "会议开始与结束"
+        case .meetingSession: "旧版会议记录"
         case .taskCommitment: "待办或承诺创建"
         case .documentMilestone: "文件或文档里程碑"
         case .taskTransition: "任务切换复盘"
@@ -36,7 +37,7 @@ public enum CaptureEventTemplate: String, CaseIterable, Codable, Identifiable, S
         case .manualMoment: "通过菜单栏按钮或组合快捷键主动记录当前上下文。"
         case .workCheckpoint: "在白名单应用中，用组合快捷键保存一个工作节点。"
         case .webResearchClip: "主动保存当前网页或选区，用于后续研究检索。"
-        case .meetingSession: "以用户明确的开始与结束动作为会议建立可追溯记录。"
+        case .meetingSession: "旧版保存的会议截图和纪要。"
         case .taskCommitment: "保存用户确认的待办、承诺或截止事项。"
         case .documentMilestone: "记录文档、设计稿或代码工作中的阶段性版本。"
         case .taskTransition: "在切换任务时形成简短的工作复盘。"
@@ -132,7 +133,7 @@ public struct EventRule: Identifiable, Codable, Hashable, Sendable {
     }
 
     public static func defaults() -> [EventRule] {
-        CaptureEventTemplate.allCases.map { template in
+        CaptureEventTemplate.allCases.filter(\.isAvailableForCapture).map { template in
             EventRule(
                 template: template,
                 isEnabled: [.manualMoment, .workCheckpoint, .taskCommitment, .dailyReview].contains(template),
@@ -145,7 +146,6 @@ public struct EventRule: Identifiable, Codable, Hashable, Sendable {
                 participatesInReminders: [
                     .manualMoment,
                     .workCheckpoint,
-                    .meetingSession,
                     .taskCommitment,
                     .documentMilestone,
                     .taskTransition

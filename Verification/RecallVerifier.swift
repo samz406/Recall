@@ -480,8 +480,9 @@ struct RecallVerifier {
 
     private static func verifyDefaultEventTemplates() throws {
         let rules = EventRule.defaults()
-        try expect(rules.count == 9, "应提供 9 个事件模板")
-        try expect(Set(rules.map(\.template)) == Set(CaptureEventTemplate.allCases), "事件模板集合不完整")
+        try expect(rules.count == 8, "应提供 8 个事件模板")
+        try expect(Set(rules.map(\.template)) == Set(CaptureEventTemplate.allCases).subtracting([.meetingSession]), "事件模板集合不正确")
+        try expect(!CaptureEventTemplate.meetingSession.isAvailableForCapture, "旧版会议规则不能再触发截图")
         try expect(rules.contains(where: { $0.template == .manualMoment && $0.isEnabled }), "手动记录此刻应默认启用")
         try expect(rules.contains(where: { $0.template == .enterKeyTrigger && !$0.isEnabled }), "Enter 键触发记录必须默认关闭")
         try expect(rules.first(where: { $0.template == .manualMoment })?.participatesInReminders == true, "手动记录应默认参与提醒发现")

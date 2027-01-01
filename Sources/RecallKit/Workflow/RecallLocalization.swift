@@ -578,7 +578,7 @@ public enum RecallLocalization {
         "手动记录此刻": "Record a moment",
         "当前窗口工作节点": "Work checkpoint",
         "网页研究摘录": "Research clip",
-        "会议开始与结束": "Meeting start & end",
+        "旧版会议记录": "Legacy meeting records",
         "待办或承诺创建": "Task or commitment",
         "文件或文档里程碑": "Document milestone",
         "任务切换复盘": "Task transition",

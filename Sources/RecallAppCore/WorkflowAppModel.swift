@@ -107,11 +107,11 @@ extension RecallAppModel {
     func finishOnboarding() {
         Task { do { var workflow = state.workflow; workflow.onboardingCompleted = true; try await store.updateWorkflow(workflow); showsOnboarding = false; state = await store.snapshot() } catch { noticeMessage = error.localizedDescription } }
     }
-    func saveTextEntry(_ text: String, title: String, imported: Bool, source: String, author: String, occurredAt: Date?, meetingID: UUID?) {
+    func saveTextEntry(_ text: String, title: String, imported: Bool, source: String, author: String, occurredAt: Date?) {
         Task {
             do {
-                let metadata = imported ? TextImportMetadata(source: source, author: author.isEmpty ? nil : author, occurredAt: occurredAt, meetingSessionID: meetingID) : nil
-                let record = try await store.saveText(text, title: title.isEmpty ? nil : title, metadata: metadata, meetingID: meetingID)
+                let metadata = imported ? TextImportMetadata(source: source, author: author.isEmpty ? nil : author, occurredAt: occurredAt) : nil
+                let record = try await store.saveText(text, title: title.isEmpty ? nil : title, metadata: metadata)
                 showsTextEntry = false; await refresh(); sourceToOpen = record
             } catch { noticeMessage = error.localizedDescription }
         }
@@ -142,34 +142,6 @@ extension RecallAppModel {
     }
     func revokeMCP() {
         Task { do { var workflow = state.workflow; workflow.mcpGrant = nil; try await store.updateWorkflow(workflow); state = await store.snapshot() } catch { noticeMessage = error.localizedDescription } }
-    }
-    func startMeeting(_ title: String) {
-        guard !isRecording else { return }
-        captureFeedback.dismiss()
-        guard let target = lastExternalTarget else { noticeMessage = RecallLocalization.both("请先切换到会议窗口，再回到 Recall。", "Switch to the meeting window, then return to Recall."); return }
-        isRecording = true
-        Task {
-            defer { isRecording = false }
-            do {
-                let meeting = try await store.startMeeting(title: title)
-                var rule = EventRule.defaults().first { $0.template == .meetingSession }!; rule.isEnabled = true
-                _ = try await pipeline.record(using: rule, meetingID: meeting.id, targetOverride: target)
-                await refresh()
-            } catch { noticeMessage = error.localizedDescription; await refresh() }
-        }
-    }
-    func endMeeting(_ id: UUID) {
-        guard !isRecording, let target = lastExternalTarget else { return }
-        captureFeedback.dismiss()
-        isRecording = true
-        Task {
-            defer { isRecording = false }
-            do {
-                var rule = EventRule.defaults().first { $0.template == .meetingSession }!; rule.isEnabled = true
-                _ = try await pipeline.record(using: rule, meetingID: id, targetOverride: target)
-                try await store.finishMeeting(id: id); await refresh()
-            } catch { noticeMessage = error.localizedDescription }
-        }
     }
     func deleteMeeting(_ id: UUID) {
         Task {

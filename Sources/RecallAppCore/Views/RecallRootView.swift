@@ -53,10 +53,8 @@ package struct RecallRootView: View {
                             Button(RecallLocalization.both("快速记一句…", "Quick capture…")) { model.showsTextEntry = true }
                             Button(RecallLocalization.both("保存剪贴板文字", "Save clipboard text")) { model.saveClipboard() }
                             Button(RecallLocalization.both("导入文件…", "Import files…")) { importFilesPanel() }
-                            Divider()
-                            Button(RecallLocalization.both("会议记录", "Meeting moments")) { model.showsMeetingPanel = true }
                         } label: { Label(RecallLocalization.text("记录此刻"), systemImage: "camera.viewfinder") }
-                            .help(RecallLocalization.both("采集此刻：截屏记录、剪贴板、导入文件或会议片段", "Capture a moment: screenshot, clipboard, files, or meeting notes"))
+                            .help(RecallLocalization.both("截屏、快速记一句、保存剪贴板文字或导入文件", "Capture a window, write a note, save clipboard text or import files"))
                     }
                     ToolbarItem(id: "recall-search", placement: .automatic) {
                         Button { model.showsGlobalSearch = true } label: { Label(RecallLocalization.text("搜索记忆"), systemImage: "magnifyingglass") }
@@ -103,7 +101,6 @@ package struct RecallRootView: View {
         }
         .sheet(isPresented: $model.showsOnboarding) { FirstMomentView().environmentObject(model) }
         .sheet(isPresented: $model.showsModelConnectionSheet) { QuickModelSetupSheet().environmentObject(model) }
-        .sheet(isPresented: $model.showsMeetingPanel) { MeetingMomentsSheet().environmentObject(model) }
         .sheet(isPresented: $model.showsTextEntry) { TextEvidenceEntrySheet().environmentObject(model) }
         .sheet(isPresented: $model.showsHistoricalRecordSheet) {
             ManualMatterSheet { await model.saveManualMatter($0) }
@@ -608,7 +605,7 @@ private struct RecordSheet: View {
     @State private var note = ""
 
     private var rule: EventRule? {
-        model.state.rules.first { $0.template == selectedTemplate }
+        model.state.rules.first { $0.template.isAvailableForCapture && $0.template == selectedTemplate }
     }
 
     var body: some View {
@@ -618,7 +615,7 @@ private struct RecordSheet: View {
             Text(RecallLocalization.text("只有在你确认后才会采集。截图、OCR 与索引默认保存在本机。"))
                 .foregroundStyle(RecallPalette.secondary)
             Picker(RecallLocalization.text("事件模板"), selection: $selectedTemplate) {
-                ForEach(model.state.rules.filter(\.isEnabled)) { rule in
+                ForEach(model.state.rules.filter { $0.isEnabled && $0.template.isAvailableForCapture }) { rule in
                     Text(rule.template.title).tag(rule.template)
                 }
             }

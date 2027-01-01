@@ -110,32 +110,22 @@ public extension FileMemoryStore {
         state.reminders[i].status = .proposed; state.reminders[i].acceptedAt = nil; state.reminders[i].plannedForDay = nil; state.reminders[i].updatedAt = .now
         do { try persistReviewState() } catch { state = before; throw error }
     }
-    @discardableResult func saveText(_ text: String, title: String?, metadata: TextImportMetadata? = nil, meetingID: UUID? = nil) throws -> CaptureRecord {
+    @discardableResult func saveText(_ text: String, title: String?, metadata: TextImportMetadata? = nil) throws -> CaptureRecord {
         let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty, clean.utf8.count <= 250_000 else { throw WorkflowError.invalid }
         let safe = PrivacyEngine().redact(clean)
-        var record = CaptureRecord(eventTemplate: meetingID == nil ? .manualMoment : .meetingSession,
+        var record = CaptureRecord(eventTemplate: .manualMoment,
             sourceAppName: metadata?.source ?? "Recall", sourceBundleIdentifier: "im.recall.text",
             windowTitle: title, imageRelativePath: nil, contentHash: CaptureUnderstandingEngine.digest(safe),
             isRedacted: safe != clean, ocrText: safe, summary: title, tags: [], textOrigin: metadata == nil ? .userInput : .importedText)
-        record.importMetadata = metadata; record.meetingSessionID = meetingID ?? metadata?.meetingSessionID
+        record.importMetadata = metadata; record.meetingSessionID = metadata?.meetingSessionID
         let before = state; state.captures.append(record)
         do { try persistReviewState(indexChanged: true) } catch { state = before; throw error }
         return record
-    }
-    func startMeeting(title: String) throws -> MeetingSession {
-        guard !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw WorkflowError.invalid }
-        let session = MeetingSession(title: title)
-        var workflow = state.workflow; workflow.meetings.append(session); try updateWorkflow(workflow); return session
     }
     @discardableResult func deleteMeeting(id: UUID) throws -> RecentlyDeletedMemory? {
         let ids = Set(state.captures.filter { $0.meetingSessionID == id }.map(\.id))
         if !ids.isEmpty { return try moveCapturesToRecentlyDeleted(ids: ids, reason: .noLongerNeeded, suppressSimilar: false) }
         var workflow = state.workflow; workflow.meetings.removeAll { $0.id == id }; try updateWorkflow(workflow); return nil
-    }
-    func finishMeeting(id: UUID) throws {
-        var workflow = state.workflow
-        guard let i = workflow.meetings.firstIndex(where: { $0.id == id && $0.endedAt == nil }) else { throw WorkflowError.changed }
-        workflow.meetings[i].endedAt = .now; try updateWorkflow(workflow)
     }
 }

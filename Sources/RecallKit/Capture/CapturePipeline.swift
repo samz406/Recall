@@ -257,9 +257,9 @@ public final class CapturePipeline {
     }
 
     @discardableResult
-    public func record(using rule: EventRule, userText: String? = nil, meetingID: UUID? = nil, targetOverride: CaptureTarget? = nil) async throws -> CaptureRecord {
+    public func record(using rule: EventRule, userText: String? = nil, targetOverride: CaptureTarget? = nil) async throws -> CaptureRecord {
         let currentState = await store.snapshot()
-        guard rule.isEnabled else {
+        guard rule.template.isAvailableForCapture, rule.isEnabled else {
             throw CapturePipelineError.captureExcluded("该事件模板目前未启用。")
         }
         let target = targetOverride ?? screenCapturer.currentTarget()
@@ -311,8 +311,8 @@ public final class CapturePipeline {
         let normalizedText = CaptureTextFingerprint.normalized(redactedText)
         let digestSource = normalizedText.isEmpty ? (payload.imageData ?? Data()) : Data(normalizedText.utf8)
         let contentHash = SHA256.hash(data: digestSource).map { String(format: "%02x", $0) }.joined()
-        if meetingID == nil, await store.hasRecentHash(contentHash) { throw CapturePipelineError.duplicateCapture }
-        if meetingID == nil, userText == nil, await store.hasRecentNearDuplicate(text: redactedText, bundleIdentifier: payload.sourceBundleIdentifier) {
+        if await store.hasRecentHash(contentHash) { throw CapturePipelineError.duplicateCapture }
+        if userText == nil, await store.hasRecentNearDuplicate(text: redactedText, bundleIdentifier: payload.sourceBundleIdentifier) {
             throw CapturePipelineError.duplicateCapture
         }
 
@@ -339,7 +339,6 @@ public final class CapturePipeline {
             textOrigin: userText?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? .userInput : .screenOCR,
             recognition: recognition
         )
-        record.meetingSessionID = meetingID
         if currentState.privacy.recordPageAddress { record.pageURL = PrivacyEngine.sanitizedPageURL(context?.pageURL) }
         record.sourceMessages = SourceNormalizer.messages(for: record, bindings: currentState.workflow.identityBindings)
         let latest = await store.snapshot()

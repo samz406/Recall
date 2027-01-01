@@ -308,67 +308,29 @@ private final class ShortcutField: NSButton {
     }
 }
 
-struct MeetingMomentsSection: View {
+/// Old archives can contain grouped captures and notes, including unfinished sessions.
+struct LegacyMeetingHistory: View {
     @EnvironmentObject private var model: RecallAppModel
-    @State private var meetingTitle = ""
-    @State private var meetingToDelete: UUID?
-    @FocusState private var titleFocused: Bool
-    var body: some View {
-        SettingsCard(title: w("会议记录", "Meeting moments"), subtitle: w("只在你点击开始和结束时各记录一帧，不录音、不自动参会。先切到会议窗口，再回到这里。", "Save one frame when you start and one when you finish. No audio or meeting bot. Switch to the meeting window, then return here.")) {
-            if let target = model.lastExternalTarget {
-                SettingsStatusRow(symbol: "macwindow", title: w("将记录：", "Capture target: ") + target.appName, tone: .normal)
-                SettingsDivider()
-            }
-            VStack(alignment: .leading, spacing: 8) {
-                Text(w("会议名称", "Meeting title")).font(.system(size: 15, weight: .medium)).foregroundStyle(RecallPalette.text)
-                HStack(spacing: 8) {
-                    SettingsTextField(prompt: w("会议名称", "Meeting title"), text: $meetingTitle, focused: $titleFocused)
-                    Button(w("开始并记录", "Start & save")) { model.startMeeting(meetingTitle); meetingTitle = "" }
-                        .settingsSecondaryButton()
-                        .disabled(meetingTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || model.lastExternalTarget == nil || model.state.privacy.screenCapturePaused)
-                }
-                .frame(maxWidth: 600, alignment: .leading)
-            }
-            .padding(.vertical, 16)
-            ForEach(model.state.workflow.meetings) { meeting in
-                SettingsDivider()
-                SettingsRow(title: meeting.title, detail: meeting.startedAt.formatted() + (meeting.endedAt == nil ? "" : " · " + w("已结束", "Finished"))) {
-                    HStack(spacing: 8) {
-                        if meeting.endedAt == nil {
-                            Button(w("结束并记录", "Finish & save")) { model.endMeeting(meeting.id) }
-                                .settingsSecondaryButton()
-                                .disabled(model.lastExternalTarget == nil || model.state.privacy.screenCapturePaused || model.isRecording)
-                        }
-                        Button(role: .destructive) { meetingToDelete = meeting.id } label: { Image(systemName: "trash") }
-                            .settingsDangerButton()
-                            .accessibilityLabel(w("删除", "Delete"))
-                    }
-                }
-            }
-            SettingsDivider()
-            SettingsRow(title: w("会议纪要", "Meeting notes")) {
-                Button(w("粘贴或导入纪要", "Paste or import notes")) {
-                    if model.showsMeetingPanel { model.showsMeetingPanel = false; DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { model.showsTextEntry = true } }
-                    else { model.showsTextEntry = true }
-                }
-                .settingsLinkButton()
-            }
-        }
-        .confirmationDialog(w("删除这场会议的全部记录和纪要？", "Delete all records and notes for this meeting?"), isPresented: Binding(get: { meetingToDelete != nil }, set: { if !$0 { meetingToDelete = nil } }), titleVisibility: .visible) {
-            Button(w("移到最近删除", "Move to Recently Deleted"), role: .destructive) { if let id = meetingToDelete { model.deleteMeeting(id) }; meetingToDelete = nil }
-            Button(w("取消", "Cancel"), role: .cancel) { meetingToDelete = nil }
-        }
-    }
+    @State private var pending: MeetingSession?
 
-}
-struct MeetingMomentsSheet: View {
-    @EnvironmentObject private var model: RecallAppModel
-    @Environment(\.dismiss) private var dismiss
     var body: some View {
-        VStack(spacing: 18) {
-            HStack { Text(w("会议记录", "Meeting moments")).font(.title2.bold()); Spacer(); Button(w("完成", "Done")) { dismiss() } }
-            ScrollView { MeetingMomentsSection() }
-            if let message = model.noticeMessage { Text(message).font(.callout).foregroundStyle(RecallPalette.secondary) }
-        }.padding(26).frame(width: 740, height: 650).background(RecallPalette.background)
+        DisclosureGroup(w("旧版会议记录", "Legacy meeting records")) {
+            ForEach(model.state.workflow.meetings) { meeting in
+                SettingsRow(title: meeting.title, detail: meeting.startedAt.formatted()) {
+                    Button(w("删除整组…", "Delete group…"), role: .destructive) { pending = meeting }
+                        .settingsDangerButton()
+                }
+            }
+        }
+        .settingsSurface()
+        .confirmationDialog(w("删除这组会议记录？", "Delete this meeting group?"), isPresented: Binding(
+            get: { pending != nil }, set: { if !$0 { pending = nil } }
+        ), titleVisibility: .visible, presenting: pending) { meeting in
+            Button(w("删除整组", "Delete group"), role: .destructive) { model.deleteMeeting(meeting.id) }
+            Button(w("取消", "Cancel"), role: .cancel) {}
+        } message: { meeting in
+            Text(w("「\(meeting.title)」的关联记录和纪要将移到最近删除，7 天内可恢复。空分组会直接移除。",
+                   "Records and notes linked to “\(meeting.title)” can be restored from Recently Deleted for 7 days. Empty groups are removed immediately."))
+        }
     }
 }

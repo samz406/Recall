@@ -164,9 +164,12 @@ enum InternationalWorkflowVerification {
         try expect(SourceNormalizer.messages(for: ownUnknown, bindings: []).allSatisfy { $0.speaker == .unknown }, "Explicit unknown speaker was overwritten by a manual origin")
         let mismatched = [IdentityBinding(bundleIdentifier: "example.atlas", windowTitle: "Other workspace", sender: "Morgan")]
         try expect(SourceNormalizer.messages(for: chat, bindings: mismatched).first?.speaker == .unknown, "Identity leaked across windows")
-        let session = try await store.startMeeting(title: "Atlas planning")
+        // Simulate an archive from before the meeting capture UI was retired.
+        let session = MeetingSession(title: "Atlas planning")
+        workflow = await store.snapshot().workflow
+        workflow.meetings.append(session)
+        try await store.updateWorkflow(workflow)
         _ = try await store.saveText("Decision: ship the smaller release.", title: "Atlas notes", metadata: TextImportMetadata(source: "Granola", meetingSessionID: session.id))
-        try await store.finishMeeting(id: session.id)
         let deleted = try await store.deleteMeeting(id: session.id)
         try expect(deleted?.captures.count == 1 && deleted?.meetingSessions?.first?.id == session.id, "Meeting deletion lost its linked notes or grouping")
         if let deleted { _ = try await store.restoreRecentlyDeleted(id: deleted.id) }

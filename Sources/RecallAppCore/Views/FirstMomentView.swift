@@ -523,7 +523,6 @@ struct TextEvidenceEntrySheet: View {
     @State private var author = ""
     @State private var hasDate = false
     @State private var occurredAt = Date.now
-    @State private var meetingID: UUID?
     @State private var importError: String?
     @State private var isSaving = false
 
@@ -730,10 +729,6 @@ struct TextEvidenceEntrySheet: View {
                 TextField(t("原作者（选填）", "Original author (optional)"), text: $author)
                     .textFieldStyle(.roundedBorder)
             }
-            Picker(t("关联会议", "Related meeting"), selection: $meetingID) {
-                Text(t("不关联", "None")).tag(Optional<UUID>.none)
-                ForEach(model.state.workflow.meetings) { Text($0.title).tag(Optional($0.id)) }
-            }
             Toggle(t("指定原始时间", "Set original date"), isOn: $hasDate)
             if hasDate {
                 DatePicker(t("原始时间", "Original date"), selection: $occurredAt)
@@ -794,8 +789,7 @@ struct TextEvidenceEntrySheet: View {
                     imported: false,
                     source: "Plain text",
                     author: "",
-                    occurredAt: hasDate ? occurredAt : nil,
-                    meetingID: nil
+                    occurredAt: hasDate ? occurredAt : nil
                 )
             }
         case .thoughtOrQuestion:
@@ -818,8 +812,7 @@ struct TextEvidenceEntrySheet: View {
                 imported: true,
                 source: source,
                 author: author,
-                occurredAt: hasDate ? occurredAt : nil,
-                meetingID: meetingID
+                occurredAt: hasDate ? occurredAt : nil
             )
         }
     }

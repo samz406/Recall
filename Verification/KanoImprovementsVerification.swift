@@ -61,7 +61,7 @@ enum KanoImprovementsVerification {
             && old.privacy.excludedDomains.isEmpty && !old.privacy.recordPageAddress, "旧隐私设置未获得保护性默认值")
         try expect(old.reviewAttemptMetrics.isEmpty && old.attentionInbox.isEmpty, "旧存档解码新字段失败")
         let essentials = CaptureEventTemplate.allCases.filter(\.isEssential)
-        try expect(essentials == [.manualMoment, .meetingSession, .taskCommitment], "常用模板不是三个")
+        try expect(essentials == [.manualMoment, .taskCommitment], "常用模板应只包含手动记录和待办")
         try expect(ReviewPeriodKind.stableCases == [.currentWeek, .previousWeek, .recentSeven], "稳定回顾范围错误")
     }
 
