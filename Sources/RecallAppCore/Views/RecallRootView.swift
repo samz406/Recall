@@ -1600,20 +1600,7 @@ private struct ChatView: View {
         return parts.isEmpty ? RecallLocalization.text("全部记忆") : parts.joined(separator: " · ")
     }
 
-    private var hasChatMessages: Bool {
-        model.state.messages.contains { $0.role != .system }
-    }
-
-    private var visibleMessages: [ConversationMessage] {
-        let messages = model.state.messages
-        let lastID = messages.last?.id
-        return messages.filter {
-            $0.role != .system
-                || $0.id == lastID
-                || $0.content.hasPrefix("已将前")
-                || $0.content.hasPrefix("Compacted ")
-        }
-    }
+    private var hasChatMessages: Bool { model.chatHistory.hasConversation }
 
     private var activeSessionTitle: String {
         if !hasChatMessages {
@@ -1625,13 +1612,9 @@ private struct ChatView: View {
         }
         // When a later turn in the same session shifted to a brand-new topic, reflect the current topic in the header
         // so the top bar never lies by showing an unrelated first question.
-        let messages = model.state.messages
-        if let lastShiftIndex = messages.lastIndex(where: { $0.role == .assistant && $0.startedNewTopic == true }),
-           let shiftedUser = messages[..<lastShiftIndex].last(where: { $0.role == .user }) {
-            let trimmed = shiftedUser.content.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmed.isEmpty {
-                return trimmed.count > 34 ? String(trimmed.prefix(34)) + "…" : trimmed
-            }
+        let messages = model.chatHistory.messages
+        if let trimmed = model.chatHistory.shiftedTitle, !trimmed.isEmpty {
+            return trimmed.count > 34 ? String(trimmed.prefix(34)) + "…" : trimmed
         }
         if let activeSession, !activeSession.title.isEmpty {
             return activeSession.title
@@ -1661,14 +1644,7 @@ private struct ChatView: View {
         let prompt: String
     }
 
-    private var askedQuestionsSet: Set<String> {
-        Set(
-            model.state.messages
-                .lazy
-                .filter { $0.role == .user }
-                .map { $0.content.trimmingCharacters(in: .whitespacesAndNewlines) }
-        )
-    }
+    private var askedQuestionsSet: Set<String> { model.chatHistory.questions }
 
     private var emptyStatePromptItems: [QuickPromptItem] {
         let candidates: [QuickPromptItem]
@@ -1768,7 +1744,7 @@ private struct ChatView: View {
                             isCurrentDraft: !hasChatMessages,
                             currentScopeLabel: scopeTitle,
                             isDisabled: model.isThinking,
-                            topicTitle: { id in model.matterFiles.first { $0.id == id }?.title ?? RecallLocalization.both("主题对话", "Topic chat") },
+                            topicTitle: { id in model.matterFileLookupTable()[id]?.title ?? RecallLocalization.both("主题对话", "Topic chat") },
                             onSelect: { session in
                                 switchDraft(to: String(describing: session.id))
                         model.selectChatSession(session)
@@ -1917,7 +1893,7 @@ private struct ChatView: View {
                         isCurrentDraft: !hasChatMessages,
                         currentScopeLabel: scopeTitle,
                         isDisabled: model.isThinking,
-                        topicTitle: { id in model.matterFiles.first { $0.id == id }?.title ?? RecallLocalization.both("主题对话", "Topic chat") },
+                        topicTitle: { id in model.matterFileLookupTable()[id]?.title ?? RecallLocalization.both("主题对话", "Topic chat") },
                         onSelect: { session in
                             showsSessionHistory = false
                             switchDraft(to: String(describing: session.id))
@@ -2071,35 +2047,38 @@ private struct ChatView: View {
             ScrollViewReader { proxy in
                 ScrollView {
                     ChatReadingColumn {
-                        VStack(spacing: 16) {
-                            let displayed = visibleMessages
-                            let lastAssistant = displayed.last(where: { $0.role == .assistant })?.id
-                            ForEach(Array(displayed.enumerated()), id: \.element.id) { index, message in
+                        LazyVStack(spacing: 16) {
+                            let history = model.chatHistory
+                            let displayed = history.messages
+                            let lastAssistant = history.lastAssistantID
+                            ForEach(history.rows, id: \.element.id) { index, message in
                                 let startsFreshTopic = index > 0
                                     && message.role == .user
                                     && index + 1 < displayed.count
                                     && displayed[index + 1].role == .assistant
                                     && displayed[index + 1].startedNewTopic == true
-                                if startsFreshTopic {
-                                    HStack(spacing: 10) {
-                                        Rectangle()
-                                            .fill(RecallPalette.border.opacity(0.55))
-                                            .frame(height: 1)
-                                        Text(RecallLocalization.both("已按新话题独立检索", "Switched to a new topic"))
-                                            .font(.caption2)
-                                            .foregroundStyle(RecallPalette.secondary)
-                                            .fixedSize()
-                                        Rectangle()
-                                            .fill(RecallPalette.border.opacity(0.55))
-                                            .frame(height: 1)
+                                VStack(spacing: 16) {
+                                    if startsFreshTopic {
+                                        HStack(spacing: 10) {
+                                            Rectangle()
+                                                .fill(RecallPalette.border.opacity(0.55))
+                                                .frame(height: 1)
+                                            Text(RecallLocalization.both("已按新话题独立检索", "Switched to a new topic"))
+                                                .font(.caption2)
+                                                .foregroundStyle(RecallPalette.secondary)
+                                                .fixedSize()
+                                            Rectangle()
+                                                .fill(RecallPalette.border.opacity(0.55))
+                                                .frame(height: 1)
+                                        }
+                                        .padding(.vertical, 4)
                                     }
-                                    .padding(.vertical, 4)
+                                    RecallMessageCard(
+                                        message: message,
+                                        isLatestAssistant: message.id == lastAssistant,
+                                        userMaxWidth: min(ChatLayout.readingWidth, max(100, viewport.size.width - 2 * (ChatLayout.edgeInset + ChatLayout.avatarGutter))) * 0.7
+                                    )
                                 }
-                                RecallMessageCard(
-                                    message: message,
-                                    isLatestAssistant: message.id == lastAssistant,
-                                    userMaxWidth: min(ChatLayout.readingWidth, max(100, viewport.size.width - 2 * (ChatLayout.edgeInset + ChatLayout.avatarGutter))) * 0.7
-                                )
                                 .id(message.id)
                             }
                             if let chat = model.reflectionChat, model.pendingReflection == nil, !model.isThinking,
@@ -2206,6 +2185,9 @@ private struct ChatView: View {
                 }
                 .onChange(of: viewport.size.height) { _, height in
                     messageViewportHeight = height
+                }
+                .onChange(of: model.chatSessions.first(where: \.isActive)?.id) { _, _ in
+                    scrollToLatest(using: proxy, animated: false)
                 }
                 .onChange(of: model.state.messages.last?.id) { _, _ in
                     if isAtLatestMessage || model.state.messages.last?.role == .user || !hasChatMessages {

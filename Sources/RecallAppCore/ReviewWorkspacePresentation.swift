@@ -3,7 +3,7 @@ import RecallKit
 import SwiftUI
 
 /// Ephemeral @MainActor presentation snapshots for the Daily / Weekly review workspace.
-/// Keyed by `todayInputsRevision` so any state mutation (edit, correction, deletion, restore)
+/// Keyed by `todaySourceRevision` so any state mutation (edit, correction, deletion, restore)
 /// invalidates cached projections immediately on the next render, while switching between
 /// Daily and Weekly reuses prepared presentation data in O(1).
 @MainActor
@@ -136,7 +136,7 @@ extension RecallAppModel {
 
     package func dailyReviewsListSnapshot() -> ReviewPresentationCache.DailyListSnapshot {
         let key = ReviewPresentationCache.StateKey(
-            inputsRevision: todayInputsRevision,
+            inputsRevision: todaySourceRevision,
             language: currentLanguageKey
         )
         if let cached = reviewPresentationCache.dailyList, cached.key == key {
@@ -247,7 +247,7 @@ extension RecallAppModel {
     func dailySummaryDetailSnapshot(for summary: DailySummary) -> ReviewPresentationCache.DailyDetailSnapshot {
         let listSnapshot = dailyReviewsListSnapshot()
         let key = ReviewPresentationCache.StateKey(
-            inputsRevision: todayInputsRevision,
+            inputsRevision: todaySourceRevision,
             language: currentLanguageKey
         )
         if reviewPresentationCache.dailyDetailsKey == key,
@@ -356,7 +356,7 @@ extension RecallAppModel {
 
     package func weeklyReviewsListSnapshot() -> ReviewPresentationCache.WeeklyListSnapshot {
         let key = ReviewPresentationCache.StateKey(
-            inputsRevision: todayInputsRevision,
+            inputsRevision: todaySourceRevision,
             language: currentLanguageKey
         )
         if let cached = reviewPresentationCache.weeklyList, cached.key == key {
@@ -399,7 +399,7 @@ extension RecallAppModel {
 
     package func weeklyReportDetailSnapshot(for report: WeeklyReport, now: Date = .now) -> ReviewPresentationCache.WeeklyDetailSnapshot {
         let stateKey = ReviewPresentationCache.StateKey(
-            inputsRevision: todayInputsRevision,
+            inputsRevision: todaySourceRevision,
             language: currentLanguageKey
         )
         if reviewPresentationCache.weeklyBodiesKey != stateKey {
@@ -412,7 +412,7 @@ extension RecallAppModel {
         }
 
         let minuteKey = ReviewPresentationCache.MinuteStateKey(
-            inputsRevision: todayInputsRevision,
+            inputsRevision: todaySourceRevision,
             minuteBucket: Int(now.timeIntervalSince1970 / 60),
             language: currentLanguageKey
         )

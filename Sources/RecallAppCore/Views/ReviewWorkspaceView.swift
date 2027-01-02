@@ -47,7 +47,7 @@ struct ReviewWorkspaceView: View {
                 showWeekly: period,
                 mountDaily: mountDaily,
                 mountWeekly: mountWeekly,
-                dataRevision: model.todayInputsRevision,
+                dataRevision: model.todaySourceRevision,
                 colorScheme: colorScheme,
                 model: model,
                 bridge: bridge
@@ -131,7 +131,7 @@ private struct ReviewWorkspaceToolbar: View {
     var body: some View {
         HStack(spacing: 16) {
             ReviewPeriodPicker(isPeriod: $period) { weekly in
-                bridge.paneHost?.revealPreparedPane(showWeekly: weekly, dataRevision: model.todayInputsRevision)
+                bridge.paneHost?.revealPreparedPane(showWeekly: weekly, dataRevision: model.todaySourceRevision)
             }.fixedSize()
             Spacer()
             if period {

@@ -153,7 +153,8 @@ struct GlobalMemorySearchContent: View {
         }.padding(24).frame(minWidth: 720, idealWidth: 820, minHeight: 540, idealHeight: 670)
             .onAppear { queryFocused = true; workspace.activate(request) }
             .onDisappear { workspace.deactivate() }
-            .onChange(of: request) { _, value in workspace.setQuery(value) }
+            .onChange(of: workspace.sources) { _, _ in acceptSourcePrefix(query) }
+        .onChange(of: request) { _, value in workspace.setQuery(value) }
             .onChange(of: start) { _, value in if end < value { end = value } }
     }
     /// Only convert a complete source name followed by a space, never a partial app name.

@@ -2,7 +2,7 @@ import Foundation
 import Combine
 import RecallKit
 
-package struct GlobalSearchTopic: Identifiable, Equatable {
+package struct GlobalSearchTopic: Identifiable, Equatable, Sendable {
     package let id: String
     package let title: String
     package let sourceIDs: Set<UUID>
@@ -77,6 +77,7 @@ package final class GlobalSearchWorkspace: ObservableObject {
     private(set) var query = GlobalMemorySearchQuery()
     private var cache: [Cached] = []
     private var active = false
+    private var metadataTask: Task<Void, Never>?
     private var metadataNeedsRefresh = false
     private var revision = UUID()
     private var requestID = UUID()
@@ -95,6 +96,8 @@ package final class GlobalSearchWorkspace: ObservableObject {
         buildTask = nil; index = nil; cache.removeAll()
         // Withdraw old results synchronously on deletion, correction or privacy changes.
         partial = false; hits = []; sources = []; topics = []; isLoading = false; message = nil
+        metadataTask?.cancel()
+        metadataTask = nil
         metadataNeedsRefresh = true
         if active {
             refreshMetadataIfNeeded()
@@ -107,24 +110,50 @@ package final class GlobalSearchWorkspace: ObservableObject {
         setQuery(query, debounce: false)
     }
     private func refreshMetadataIfNeeded() {
-        guard metadataNeedsRefresh else { return }
-        metadataNeedsRefresh = false
-        sources = Array(Set(state.captures.filter {
-            !state.privacy.excludedBundleIdentifiers.contains($0.sourceBundleIdentifier ?? "")
-                && $0.isMemoryEvidenceArchive != true && $0.eventTemplate != .dailyReview && $0.memoryDirective == nil
-        }.compactMap(\.sourceAppName))).sorted()
-        let invalid = Set(state.matterCorrections.filter { $0.kind == .notMine || $0.kind == .inaccurate }.flatMap(\.evidenceIDs))
-        let allowed = Set(state.captures.filter { !state.privacy.excludedBundleIdentifiers.contains($0.sourceBundleIdentifier ?? "") }.map(\.id)).subtracting(invalid)
-        let references = state.referenceIDsByTopic()
-        let snapshot = state
-        topics = matters.compactMap { file in
-            var ids = Set(file.events.filter { !$0.evidenceIDs.isEmpty && Set($0.evidenceIDs).isSubset(of: allowed) }.flatMap(\.evidenceIDs))
-            ids.formUnion(references[snapshot.canonicalTopicID(file.id)] ?? [])
-            return ids.isEmpty ? nil : GlobalSearchTopic(id: file.id, title: file.title, sourceIDs: ids)
+        guard metadataNeedsRefresh, metadataTask == nil else { return }
+        let snapshot = state, files = matters, version = revision
+        metadataTask = Task { [weak self] in
+            let worker = Task.detached(priority: .userInitiated) {
+                Self.metadata(snapshot, files: files)
+            }
+            let result = await withTaskCancellationHandler { await worker.value } onCancel: { worker.cancel() }
+            guard let self, !Task.isCancelled, self.active, version == self.revision, let result else { return }
+            self.metadataNeedsRefresh = false
+            self.metadataTask = nil
+            self.sources = result.sources
+            self.topics = result.topics
         }
+    }
+
+    nonisolated private static func metadata(_ snapshot: RecallState, files: [MatterFile])
+        -> (sources: [String], topics: [GlobalSearchTopic])? {
+        let invalid = Set(snapshot.matterCorrections.filter { $0.kind == .notMine || $0.kind == .inaccurate }.flatMap(\.evidenceIDs))
+        let excluded = snapshot.privacy.excludedBundleIdentifiers
+        var allowed = Set<UUID>()
+        var names = Set<String>()
+        for record in snapshot.captures {
+            if Task.isCancelled { return nil }
+            guard !excluded.contains(record.sourceBundleIdentifier ?? "") else { continue }
+            if !invalid.contains(record.id) { allowed.insert(record.id) }
+            if record.isMemoryEvidenceArchive != true, record.eventTemplate != .dailyReview,
+               record.memoryDirective == nil, let name = record.sourceAppName { names.insert(name) }
+        }
+        let references = snapshot.referenceIDsByTopic()
+        var topics: [GlobalSearchTopic] = []
+        for file in files {
+            if Task.isCancelled { return nil }
+            var ids = Set(references[snapshot.canonicalTopicID(file.id)] ?? [])
+            for event in file.events where event.evidenceIDs.allSatisfy({ allowed.contains($0) }) {
+                ids.formUnion(event.evidenceIDs)
+            }
+            if !ids.isEmpty { topics.append(GlobalSearchTopic(id: file.id, title: file.title, sourceIDs: ids)) }
+        }
+        return (names.sorted(), topics)
     }
     package func deactivate() {
         active = false; requestID = UUID()
+        metadataTask?.cancel()
+        metadataTask = nil
         resultTask?.cancel(); buildTask?.cancel(); expiryTask?.cancel()
         resultTask = nil; buildTask = nil; isLoading = false
     }

@@ -38,11 +38,49 @@ struct MatterWorkspaceView: View {
     @State private var mergeInitialMemberID: String?
     let continueChat: (String) -> Void
 
-    private func matchesSearch(_ file: MatterFile) -> Bool {
-        let term = search.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !term.isEmpty else { return true }
+    private struct SearchKey: Equatable, Sendable {
+        let revision: UInt64
+        let term: String
+    }
+
+    @State private var matches: (key: SearchKey, ids: Set<String>)?
+    private var searchKey: SearchKey {
+        SearchKey(revision: model.mattersRevision, term: search.trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+
+    private var searching: Bool {
+        !searchKey.term.isEmpty && matches?.key != searchKey
+    }
+
+    private func findTopics(_ key: SearchKey) async {
+        guard !key.term.isEmpty else { matches = nil; return }
+        guard matches?.key != key else { return }
+        do {
+            try await Task.sleep(for: .milliseconds(120))
+            guard searchKey == key else { return }
+            let files = model.matterFiles
+            let registry = model.state.topicRegistry
+            let worker = Task.detached(priority: .userInitiated) {
+                var ids = Set<String>()
+                for file in files {
+                    try Task.checkCancellation()
+                    if Self.matchesSearch(file, term: key.term, registry: registry) { ids.insert(file.id) }
+                }
+                return ids
+            }
+            let ids = try await withTaskCancellationHandler { try await worker.value } onCancel: { worker.cancel() }
+            guard !Task.isCancelled, searchKey == key else { return }
+            matches = (key, ids)
+        } catch is CancellationError {
+            return
+        } catch {
+            assertionFailure("Unexpected topic search error: \(error)")
+        }
+    }
+
+    nonisolated private static func matchesSearch(_ file: MatterFile, term: String, registry: TopicRegistry) -> Bool {
         if file.title.localizedCaseInsensitiveContains(term) { return true }
-        let aliases = model.state.topicRegistry.resolvedTopic(for: file)?.aliases ?? []
+        let aliases = registry.resolvedTopic(for: file)?.aliases ?? []
         if aliases.contains(where: { $0.localizedCaseInsensitiveContains(term) }) { return true }
         if file.events.contains(where: { $0.detail.localizedCaseInsensitiveContains(term) }) { return true }
         // Preserve matches spanning field boundaries without joining every event for single words.
@@ -55,13 +93,45 @@ struct MatterWorkspaceView: View {
         let cooledIDs: Set<String>
         let totalCount: Int
         let filtered: [MatterFile]
-        let effectiveSelectedID: String?
+        let ids: Set<String>
+        let groups: [(project: Topic?, files: [MatterFile])]
+        let suggestion: TopicListPresentation.ProjectClusterSuggestion?
+        var effectiveSelectedID: String?
     }
+
+    private struct ListKey: Equatable {
+        let search: SearchKey
+        let scope: Scope
+        let order: Order
+        let filter: TopicListFilter
+        let limit: Int
+        let grouped: Bool
+        let day: Date
+        let opened: [String: Date]
+    }
+
+    // One entry per workspace. Changing the selected row never changes the list itself.
+    private final class ListCache {
+        var entry: (key: ListKey, value: TopicsProjection)?
+    }
+    @State private var listCache = ListCache()
 
     private func computeTopicsProjection() -> TopicsProjection {
         let registry = model.state.topicRegistry
+        let request = searchKey
+        // Keep the previous list during typing, but never reuse matches across data revisions.
+        let applied = !request.term.isEmpty && matches?.key.revision == request.revision ? matches : nil
+        let key = ListKey(search: applied?.key ?? SearchKey(revision: request.revision, term: ""),
+                          scope: scope, order: order, filter: filter, limit: limit, grouped: groupByProject,
+                          day: Calendar.current.startOfDay(for: .now),
+                          opened: order == .opened ? model.state.cognition.topicLastOpenedAt : [:])
+        if let cached = listCache.entry, cached.key == key {
+            var value = cached.value
+            value.effectiveSelectedID = selectedTopicID.flatMap { value.ids.contains($0) ? $0 : nil } ?? value.filtered.first?.id
+            return value
+        }
         let searched = model.matterFiles.filter { file in
-            guard search.isEmpty || matchesSearch(file) else { return false }
+            if let applied, !applied.ids.contains(file.id) { return false }
             switch scope {
             case .any: return true
             case .pinned: return registry.pinned(file.id)
@@ -101,19 +171,22 @@ struct MatterWorkspaceView: View {
         case .completed: split.done
         case .all: split.active + split.dormant + split.done
         }
-        let resolvedID: String?
-        if let selectedTopicID, filtered.contains(where: { $0.id == selectedTopicID }) {
-            resolvedID = selectedTopicID
-        } else {
-            resolvedID = filtered.first?.id
-        }
-        return TopicsProjection(
-            split: split,
-            cooledIDs: buckets.cooledIDs,
-            totalCount: totalCount,
-            filtered: filtered,
-            effectiveSelectedID: resolvedID
+        let visible = Array(filtered.prefix(limit))
+        let ids = Set(filtered.map(\.id))
+        let hasProjects = groupByProject && registry.topics.contains(where: \.isProject)
+        let suggestion = applied == nil
+            ? TopicListPresentation.suggestedProjectClusters(from: visible, registry: registry)
+                .first(where: { !registry.dismissed($0.dismissalKey) })
+            : nil
+        let projection = TopicsProjection(
+            split: split, cooledIDs: buckets.cooledIDs, totalCount: totalCount,
+            filtered: filtered, ids: ids,
+            groups: hasProjects ? TopicListPresentation.groupedByProject(visible, registry: registry) : [],
+            suggestion: suggestion,
+            effectiveSelectedID: selectedTopicID.flatMap { ids.contains($0) ? $0 : nil } ?? filtered.first?.id
         )
+        listCache.entry = (key, projection)
+        return projection
     }
 
     private var invitationExample: MatterFile? {
@@ -209,6 +282,9 @@ struct MatterWorkspaceView: View {
                 selectedTopicID = id
                 model.selectedWorkspaceTopicID = nil
             }
+        }
+        .onChange(of: tab) { _, value in
+            if value == .topics { syncTopicSelection() }
         }
         .onChange(of: search) { _, _ in limit = 30 }
         .onChange(of: scope) { _, _ in limit = 30 }
@@ -361,6 +437,7 @@ struct MatterWorkspaceView: View {
                 .clipped()
             }
         }
+        .task(id: searchKey) { await findTopics(searchKey) }
     }
 
     private func topicsMasterPane(splitMode: Bool, projection: TopicsProjection) -> some View {
@@ -425,6 +502,9 @@ struct MatterWorkspaceView: View {
             TextField(placeholder, text: $search)
                 .textFieldStyle(.plain)
                 .font(.system(size: 13))
+            if searching {
+                ProgressView().controlSize(.small)
+            }
             if !search.isEmpty {
                 Button {
                     search = ""
@@ -539,7 +619,9 @@ struct MatterWorkspaceView: View {
                 }
             }
 
-            if filteredFiles.isEmpty {
+            if searching && filteredFiles.isEmpty {
+                EmptyView()
+            } else if filteredFiles.isEmpty {
                 VStack(alignment: .leading, spacing: 10) {
                     Text(t(model.matterFiles.isEmpty ? "从一件事开始" : (filter == .active && search.isEmpty ? "最近 7 天没有跟进中的主题" : "没有匹配的主题"),
                            model.matterFiles.isEmpty ? "Start with a topic" : (filter == .active && search.isEmpty ? "No recently active topics" : "No matching topics")))
@@ -588,13 +670,14 @@ struct MatterWorkspaceView: View {
                 case .completed: .done
                 }
                 groupedTopicList(
-                    Array(filteredFiles.prefix(limit)),
+                    Array(filteredFiles.prefix(limit)), projection: projection,
                     splitMode: splitMode,
                     activeID: selectedIDForList,
                     lifecycleOverride: knownLifecycle,
                     showLifecycleBadges: filter == .all,
                     cooledShelvedIDs: filter == .dormant && search.isEmpty ? projection.cooledIDs : []
                 )
+                .disabled(searching)
             }
 
             if filteredFiles.count > limit {
@@ -612,21 +695,16 @@ struct MatterWorkspaceView: View {
 
     @ViewBuilder
     private func groupedTopicList(
-        _ items: [MatterFile],
+        _ items: [MatterFile], projection: TopicsProjection,
         splitMode: Bool,
         activeID: String?,
         lifecycleOverride: Topic.Lifecycle? = nil,
         showLifecycleBadges: Bool = false,
         cooledShelvedIDs: Set<String> = []
     ) -> some View {
-        let hasProjects = groupByProject && model.state.topicRegistry.topics.contains(where: \.isProject)
-        let groups = TopicListPresentation.groupedByProject(items, registry: model.state.topicRegistry)
-        let suggestion = search.isEmpty
-            ? TopicListPresentation.suggestedProjectClusters(from: items, registry: model.state.topicRegistry)
-                .first(where: { !model.state.topicRegistry.dismissed($0.dismissalKey) })
-            : nil
-
-        if !hasProjects || (groups.count == 1 && groups[0].project == nil) {
+        let groups = projection.groups
+        let suggestion = search.isEmpty ? projection.suggestion : nil
+        if groups.isEmpty || (groups.count == 1 && groups[0].project == nil) {
             if let suggestion {
                 projectSuggestionStrip(suggestion)
                     .padding(.bottom, 6)
@@ -937,20 +1015,31 @@ struct MatterWorkspaceView: View {
     }
 
     private func syncSelectionAndDestination() {
-        let buckets = TopicListPresentation.workspaceBuckets(model.matterFiles, registry: model.state.topicRegistry)
-        if filter == .active && buckets.active.isEmpty && !model.matterFiles.isEmpty {
-            filter = buckets.shelved.isEmpty ? .all : .dormant
-        }
         if let requestedID = model.selectedWorkspaceTopicID {
             tab = .topics
             search = ""; filter = .all; scope = .any
             selectedTopicID = requestedID
             model.selectedWorkspaceTopicID = nil
-        } else if selectedTopicID == nil {
-            selectedTopicID = computeTopicsProjection().effectiveSelectedID
         }
         if case .knowledge = model.destination { tab = .knowledge; model.destination = nil }
         if case .record = model.destination { tab = .timeline }
+        guard tab == .topics else { return }
+        syncTopicSelection()
+    }
+
+    private func syncTopicSelection() {
+        if filter == .active && !model.matterFiles.isEmpty {
+            if scope == .any && search.isEmpty {
+                let split = computeTopicsProjection().split
+                if split.active.isEmpty { filter = split.dormant.isEmpty ? .all : .dormant }
+            } else {
+                let buckets = TopicListPresentation.workspaceBuckets(model.matterFiles, registry: model.state.topicRegistry)
+                if buckets.active.isEmpty { filter = buckets.shelved.isEmpty ? .all : .dormant }
+            }
+        }
+        if selectedTopicID == nil {
+            selectedTopicID = computeTopicsProjection().effectiveSelectedID
+        }
     }
 }
 

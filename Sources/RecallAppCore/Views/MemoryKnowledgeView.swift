@@ -31,20 +31,48 @@ struct MemoryKnowledgeView: View {
     @State private var confirmsPersonaClear = false
     @State private var dismissing: [AboutMeCandidate] = []
     @State private var showAllCandidates = false
-    private var candidates: [AboutMeCandidate] {
-        let muted = Set(mutedKinds.split(separator: ",").map(String.init))
-        return AboutMePortraitEngine.build(in: model.state, excludingKinds: muted).candidates
+    private struct SuggestionKey: Equatable, Sendable {
+        let revision: UInt64
+        let cognition: UUID
+        let muted: String
+        let learnedRules: Bool
+        let language: String
+        let day: Date
+    }
+
+    private var suggestionKey: SuggestionKey {
+        SuggestionKey(revision: model.todaySourceRevision, cognition: model.state.cognition.revision,
+                      muted: mutedKinds, learnedRules: model.state.summaryFeedbackSettings.useLearnedRules,
+                      language: RecallLocalization.locale.identifier, day: Calendar.current.startOfDay(for: .now))
+    }
+
+    @State private var suggestions: (key: SuggestionKey, candidates: [AboutMeCandidate], goal: CognitiveSignal?)?
+
+    private func prepareSuggestions(_ key: SuggestionKey) async {
+        guard suggestions?.key != key else { return }
+        let state = model.state
+        let worker = Task.detached(priority: .userInitiated) { () -> ([AboutMeCandidate], CognitiveSignal?) in
+            guard !Task.isCancelled else { return ([], nil) }
+            let muted = Set(key.muted.split(separator: ",").map(String.init))
+            let candidates = AboutMePortraitEngine.build(in: state, excludingKinds: muted).candidates
+            guard !Task.isCancelled, state.memoryKnowledgeSettings.referencesEnabled,
+                  state.cognition.settings.enabled, !state.cognition.settings.paused,
+                  state.cognition.signals.contains(where: { $0.targetGoalClaimID != nil }) else { return (candidates, nil) }
+            let goal = ThinkingDigest.selection(in: state).first {
+                $0.kind == .attentionDrift && $0.targetGoalClaimID != nil
+            }
+            return (candidates, goal)
+        }
+        let result = await withTaskCancellationHandler { await worker.value } onCancel: { worker.cancel() }
+        guard !Task.isCancelled, suggestionKey == key else { return }
+        suggestions = (key, result.0, result.1)
     }
 
     private var personal: [MemoryClaim] {
         model.state.memoryKnowledge.claims.filter { $0.kind.isPersonal && $0.scope != .conversation }
     }
 
-    private var active: [MemoryClaim] {
-        personal.filter { $0.usable() }
-    }
-
-    private var rows: [MemoryClaim] {
+    private func filteredRows(_ personal: [MemoryClaim]) -> [MemoryClaim] {
         let effectiveQuery = query.isEmpty ? search : query
         return personal.filter {
             filter.includes($0) && ($0.usable() || includeHistory)
@@ -65,6 +93,7 @@ struct MemoryKnowledgeView: View {
 
     var body: some View {
         content
+            .task(id: suggestionKey) { await prepareSuggestions(suggestionKey) }
             .confirmationDialog(RecallLocalization.both("忽略这 \(dismissing.count) 条建议？", "Dismiss these \(dismissing.count) suggestions?"),
                                 isPresented: Binding(get: { !dismissing.isEmpty }, set: { if !$0 { dismissing = [] } }),
                                 titleVisibility: .visible, presenting: dismissing) { batch in
@@ -128,7 +157,8 @@ struct MemoryKnowledgeView: View {
     }
 
     private var content: some View {
-        let pendingCandidates = candidates
+        let snapshot = suggestions?.key == suggestionKey ? suggestions : nil
+        let pendingCandidates = snapshot?.candidates ?? []
         return ScrollViewReader { proxy in
             LazyVStack(alignment: .leading, spacing: 16) {
                 HStack(alignment: .center, spacing: 12) {
@@ -154,7 +184,7 @@ struct MemoryKnowledgeView: View {
                 }
 
                 if query.isEmpty, search.isEmpty {
-                GoalReviewCard { editing = $0 }
+                GoalReviewCard(current: snapshot?.goal) { editing = $0 }
             }
             if !pendingCandidates.isEmpty {
                     unifiedInboxCard(candidates: pendingCandidates)
@@ -544,7 +574,9 @@ struct MemoryKnowledgeView: View {
     }
 
     private func personalBackgroundCard(pendingCount: Int, onShowPending: @escaping () -> Void) -> some View {
-        let rows = self.rows
+        let personal = self.personal
+        let active = personal.filter { $0.usable() }
+        let rows = filteredRows(personal)
         let showsFilterControls = active.count >= 2 || !query.isEmpty || filter != .all || includeHistory
         return VStack(alignment: .leading, spacing: 0) {
             VStack(alignment: .leading, spacing: 12) {
@@ -1298,17 +1330,8 @@ struct GoalReviewActions: View {
 
 private struct GoalReviewCard: View {
     @EnvironmentObject private var model: RecallAppModel
+    let current: CognitiveSignal?
     let edit: (MemoryClaim) -> Void
-
-    private var current: CognitiveSignal? {
-        let state = model.state
-        guard state.memoryKnowledgeSettings.referencesEnabled,
-              state.cognition.settings.enabled, !state.cognition.settings.paused,
-              state.cognition.signals.contains(where: { $0.targetGoalClaimID != nil }) else { return nil }
-        return ThinkingDigest.selection(in: state).first {
-            $0.kind == .attentionDrift && $0.targetGoalClaimID != nil
-        }
-    }
 
     var body: some View {
         if let signal = current, let id = signal.targetGoalClaimID,

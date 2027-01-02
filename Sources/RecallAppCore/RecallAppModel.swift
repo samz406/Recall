@@ -91,6 +91,7 @@ package final class RecallAppModel: ObservableObject {
     @Published package var state = RecallState() {
         didSet {
             cachedOfflineDay = nil
+            if oldValue.messages != state.messages { cachedChatHistory = nil }
             let capturesChanged = oldValue.captures != state.captures
             if capturesChanged || oldValue.workflow.linkedTopics != state.workflow.linkedTopics ||
                 oldValue.topicRegistry != state.topicRegistry || oldValue.topicGroups != state.topicGroups ||
@@ -156,7 +157,7 @@ package final class RecallAppModel: ObservableObject {
 
     package private(set) var todayInputsRevision: UInt64 = 0
     private(set) var mattersRevision: UInt64 = 0
-    private var todaySourceRevision: UInt64 = 0
+    private(set) var todaySourceRevision: UInt64 = 0
     @Published private(set) var cachedTodayOverview: (key: TodayOverviewCacheKey, snapshot: TodayOverviewSnapshot)?
     @Published var pendingTodayIDs: Set<String> = []
     let reviewPresentationCache = ReviewPresentationCache()
@@ -178,6 +179,45 @@ package final class RecallAppModel: ObservableObject {
         if cachedReferenceIDs == nil { cachedReferenceIDs = state.referenceIDsByTopic() }
         return cachedReferenceIDs?[state.canonicalTopicID(topic)] ?? []
     }
+    // Keep transcript work independent of composer edits and scroll state.
+    struct ChatHistory {
+        let messages: [ConversationMessage]
+        let rows: [(offset: Int, element: ConversationMessage)]
+        let questions: Set<String>
+        let shiftedTitle: String?
+        let lastAssistantID: UUID?
+        let hasConversation: Bool
+
+        init(_ all: [ConversationMessage]) {
+            let lastID = all.last?.id
+            let visible = all.filter {
+                $0.role != .system || $0.id == lastID
+                    || $0.content.hasPrefix("已将前") || $0.content.hasPrefix("Compacted ")
+            }
+            messages = visible
+            rows = Array(visible.enumerated())
+            questions = Set(all.lazy.filter { $0.role == .user }.map {
+                $0.content.trimmingCharacters(in: .whitespacesAndNewlines)
+            })
+            lastAssistantID = visible.last(where: { $0.role == .assistant })?.id
+            hasConversation = visible.contains { $0.role != .system }
+            if let shift = all.lastIndex(where: { $0.role == .assistant && $0.startedNewTopic == true }) {
+                shiftedTitle = all[..<shift].last(where: { $0.role == .user })?.content
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+            } else {
+                shiftedTitle = nil
+            }
+        }
+    }
+
+    private var cachedChatHistory: ChatHistory?
+    var chatHistory: ChatHistory {
+        if let cachedChatHistory { return cachedChatHistory }
+        let history = ChatHistory(state.messages)
+        cachedChatHistory = history
+        return history
+    }
+
     private var cachedChatApps: [String]?
     private var cachedPendingScreens: (asOf: Date, validThrough: Date, count: Int)?
     private var cachedReminderLists: ReminderPageLists?
