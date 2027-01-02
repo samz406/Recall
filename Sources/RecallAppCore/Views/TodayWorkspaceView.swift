@@ -368,6 +368,19 @@ private struct TodayOverview: View {
     @State private var inlineIsBlocked = false
     @State private var inlinePinToTop = false
     @State private var isSavingInline = false
+    @State private var confirmDiscardInline = false
+
+    private var hasInlineText: Bool {
+        !inlineText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private func canStartEntry() -> Bool {
+        guard !isSavingInline else { return false }
+        guard let current = inlineComposer, hasInlineText else { return true }
+        focusedInlineField = .cardComposer(current.itemID)
+        model.noticeMessage = t("请先保存或取消正在写的进展。", "Save or cancel your current note first.")
+        return false
+    }
     @FocusState private var focusedInlineField: InlineFieldFocus?
 
     private enum InlineFieldFocus: Hashable {
@@ -416,6 +429,15 @@ private struct TodayOverview: View {
     var body: some View {
         TimelineView(.everyMinute) { context in
             overview(model.todayOverviewSnapshot(now: context.date), now: context.date)
+        }
+        .confirmationDialog(t("放弃正在写的内容？", "Discard this draft?"), isPresented: $confirmDiscardInline, titleVisibility: .visible) {
+            Button(t("放弃草稿", "Discard draft"), role: .destructive) {
+                guard let current = inlineComposer, !isSavingInline else { return }
+                inlineText = ""
+                if current.mode == .unblockedFollowUp { skipUnblockFollowUp(for: current.item) }
+                else { cancelInlineProgress() }
+            }
+            Button(t("继续编辑", "Keep editing"), role: .cancel) {}
         }
         .alert(t("结束整个主题？", "Finish the entire topic?"), isPresented: Binding(
             get: { finishingTopic != nil }, set: { if !$0 { finishingTopic = nil } }
@@ -715,7 +737,10 @@ private struct TodayOverview: View {
         // While the user is viewing the inline unblocked follow-up bar, hold that item in the Focus slot
         // so removing the blocked badge does not abruptly jump the card out from under their cursor.
         let orderedActionItems: [LocalBriefing.ResumeItem] = {
-            guard let composer = inlineComposer, composer.mode == .unblockedFollowUp else {
+            guard let composer = inlineComposer else {
+                return brief.actionItems
+            }
+            if composer.mode == .logProgress && brief.actionItems.contains(where: { $0.id == composer.itemID }) {
                 return brief.actionItems
             }
             if let held = fullBrief.actionItems.first(where: { $0.id == composer.itemID }) {
@@ -747,6 +772,21 @@ private struct TodayOverview: View {
                     .foregroundStyle(RecallPalette.secondary)
             }
 
+            if let composer = inlineComposer, !orderedActionItems.contains(where: { $0.id == composer.itemID }) {
+                // The task may have left Today while the editor was open.
+                HStack {
+                    Text(t("这条事项已移出今天。", "This item has left Today."))
+                    Spacer()
+                    if hasInlineText {
+                        Button(t("复制草稿", "Copy draft")) {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(inlineText, forType: .string)
+                            model.noticeMessage = t("草稿已复制", "Draft copied")
+                        }
+                    }
+                    Button(t("关闭", "Close")) { cancelInlineProgress() }
+                }.font(.callout).disabled(isSavingInline)
+            }
             if let focus = orderedActionItems.first {
                 focusMatterCard(focus, now: now)
 
@@ -756,6 +796,7 @@ private struct TodayOverview: View {
                         ForEach(Array(queueItems.enumerated()), id: \.element.id) { index, item in
                             if index > 0 { Divider().opacity(0.5) }
                             compactQueueRow(item, extraSameTopic: showsAllResume ? 0 : sameTopicExtra[item.id] ?? 0, now: now)
+                            .disabled(inlineComposer?.itemID == item.id)
                             if inlineComposer?.itemID == item.id {
                                 inlineComposerPanel(for: item)
                                     .padding(.horizontal, 8)
@@ -1135,7 +1176,7 @@ private struct TodayOverview: View {
                             }
                         }
                     }
-                }
+                }.disabled(inlineComposer?.itemID == item.id)
             }
 
             Button {
@@ -1172,13 +1213,13 @@ private struct TodayOverview: View {
             .buttonStyle(.plain)
             .focusEffectDisabled(false)
 
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 8) { focusControls(item) }
-                VStack(alignment: .leading, spacing: 6) { focusControls(item) }
-            }
-
             if inlineComposer?.itemID == item.id {
                 inlineComposerPanel(for: item)
+            } else {
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 8) { focusControls(item) }
+                    VStack(alignment: .leading, spacing: 6) { focusControls(item) }
+                }
             }
         }
         .padding(16)
@@ -1191,7 +1232,7 @@ private struct TodayOverview: View {
                 .stroke((isWarning ? RecallPalette.warning : RecallPalette.accent).opacity(0.28), lineWidth: 1)
         )
         .animation(.snappy(duration: 0.22, extraBounce: 0), value: inlineComposer)
-        .contextMenu { rowContextMenu(item) }
+        .contextMenu { if inlineComposer?.itemID != item.id { rowContextMenu(item) } }
     }
 
     /// Single-primary-button hierarchy:
@@ -1247,6 +1288,7 @@ private struct TodayOverview: View {
     }
 
     private func startUnblockFlow(for item: LocalBriefing.ResumeItem) {
+        guard canStartEntry() else { return }
         withAnimation(.snappy(duration: 0.22, extraBounce: 0)) {
             inlineComposer = InlineTodayComposer(itemID: item.id, item: item, mode: .unblockedFollowUp)
             inlineText = ""
@@ -1262,6 +1304,7 @@ private struct TodayOverview: View {
     }
 
     private func toggleInlineProgress(for item: LocalBriefing.ResumeItem) {
+        guard canStartEntry() else { return }
         let closing = inlineComposer?.itemID == item.id && inlineComposer?.mode == .logProgress
         withAnimation(.snappy(duration: 0.22, extraBounce: 0)) {
             if closing {
@@ -1294,6 +1337,8 @@ private struct TodayOverview: View {
     }
 
     private func skipUnblockFollowUp(for item: LocalBriefing.ResumeItem) {
+        guard !isSavingInline else { return }
+        if hasInlineText { confirmDiscardInline = true; return }
         let original = inlineComposer?.item ?? item
         focusedInlineField = nil
         withAnimation(.snappy(duration: 0.2, extraBounce: 0)) {
@@ -1308,6 +1353,8 @@ private struct TodayOverview: View {
     }
 
     private func cancelInlineProgress() {
+        guard !isSavingInline else { return }
+        if hasInlineText { confirmDiscardInline = true; return }
         focusedInlineField = nil
         withAnimation(.snappy(duration: 0.18, extraBounce: 0)) {
             inlineComposer = nil
@@ -1345,7 +1392,7 @@ private struct TodayOverview: View {
                     Image(systemName: "checkmark.circle.fill")
                         .font(.caption)
                         .foregroundStyle(RecallPalette.accent)
-                    Text(t("阻碍已解除，要顺手留一句接下来做什么吗？（可不填）", "Unblocked. Jot down a quick next step? (Optional)"))
+                    Text(t("阻碍已解除。下一步做什么？（选填）", "Unblocked. Jot down a quick next step? (Optional)"))
                         .font(.caption.weight(.medium))
                         .foregroundStyle(RecallPalette.text.opacity(0.85))
                 }
@@ -1367,7 +1414,7 @@ private struct TodayOverview: View {
                     .controlSize(.small)
                     .disabled(isSavingInline || trimmedCount < 2)
 
-                    Button(t("跳过", "Skip")) {
+                    Button(hasInlineText ? t("取消", "Cancel") : t("跳过", "Skip")) {
                         skipUnblockFollowUp(for: item)
                     }
                     .buttonStyle(.plain)
@@ -1390,7 +1437,7 @@ private struct TodayOverview: View {
                         .toggleStyle(.checkbox)
                         .font(.caption)
                         .foregroundStyle(RecallPalette.secondary)
-                    Toggle(t("置顶为首办", "Pin to top"), isOn: $inlinePinToTop)
+                    Toggle(t("排到最前", "Pin to top"), isOn: $inlinePinToTop)
                         .toggleStyle(.checkbox)
                         .font(.caption)
                         .foregroundStyle(RecallPalette.secondary)
@@ -1414,6 +1461,7 @@ private struct TodayOverview: View {
         .padding(10)
         .background(RecallPalette.surface, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).stroke(RecallPalette.border, lineWidth: 1))
+        .disabled(isSavingInline)
         .onExitCommand {
             if mode == .unblockedFollowUp {
                 skipUnblockFollowUp(for: item)
@@ -2140,9 +2188,7 @@ private struct TodayCompactQueueRow: View {
                         onStartInlineProgress()
                     }
                     Divider()
-                    Button(t("今天暂不跟进", "Pause for today")) {
-                        Task { await model.setAsideTodayItem(item, choice: .tomorrow) }
-                    }
+
                     setAsideMenuBuilder()
                     Divider()
                     Button(t("打开主题详情", "Open topic"), action: openItem)
@@ -2408,6 +2454,9 @@ struct QuickProgressSheet: View {
         _status = State(initialValue: draft.defaultStatus == .pending ? .progressed : draft.defaultStatus)
     }
 
+    private var hasDraft: Bool {
+        !bodyText.isEmpty || (!topic.isEmpty && title != draft.topicTitle) || !reference.reason.isEmpty
+    }
     private var bodyText: String { detail.trimmingCharacters(in: .whitespacesAndNewlines) }
     private var topic: String { title.trimmingCharacters(in: .whitespacesAndNewlines) }
     private var action: String {
@@ -2468,6 +2517,16 @@ struct QuickProgressSheet: View {
                 .padding(10)
                 .background(RecallPalette.surface, in: RoundedRectangle(cornerRadius: 10))
                 .overlay(RoundedRectangle(cornerRadius: 10).stroke(writing ? RecallPalette.accent : RecallPalette.border))
+                .overlay(alignment: .topLeading) {
+                    if detail.isEmpty {
+                        Text(intent == .progress ? t("进展如何？下次从哪里继续？", "What changed? Where should you pick up?") :
+                             intent == .question ? t("有什么问题想留着再想？", "What would you like to revisit?") :
+                             intent == .reference ? t("粘贴想保留的原文", "Paste the text to keep") :
+                             t("写下此刻的想法…", "What's on your mind?"))
+                            .foregroundStyle(RecallPalette.secondary).padding(15)
+                            .allowsHitTesting(false).accessibilityHidden(true)
+                    }
+                }
                 .accessibilityLabel(t("记录正文", "Note text"))
             if intent == .reference {
                 ReferenceFields(draft: $reference)
@@ -2497,7 +2556,7 @@ struct QuickProgressSheet: View {
                 if quick && intent == .note { noteOptions.controlSize(.small) }
                 Spacer()
                 Button(t("取消", "Cancel")) {
-                    if bodyText.isEmpty { dismiss() } else { confirmDiscard = true }
+                    if hasDraft { confirmDiscard = true } else { dismiss() }
                 }.keyboardShortcut(.cancelAction)
                 Button(saving ? t("保存中…", "Saving…") : action) { submit() }
                     .keyboardShortcut(.return, modifiers: .command)
@@ -2507,12 +2566,13 @@ struct QuickProgressSheet: View {
             }
         }
         .padding(22).frame(width: 560)
-        .disabled(saving).interactiveDismissDisabled(saving || !bodyText.isEmpty)
+        .disabled(saving).interactiveDismissDisabled(saving || hasDraft)
         .confirmationDialog(t("放弃这条记录？", "Discard this entry?"), isPresented: $confirmDiscard, titleVisibility: .visible) {
             Button(t("放弃记录", "Discard"), role: .destructive) { dismiss() }
             Button(t("继续编辑", "Keep editing"), role: .cancel) {}
         }
         .onAppear { writing = true }
+        .onChange(of: detail) { _, _ in if errorText != nil { errorText = nil } }
         .onChange(of: intent) { old, new in
             errorText = nil
             if new == .note {
@@ -2617,7 +2677,7 @@ struct QuickProgressSheet: View {
                     await model.refresh()
                     model.showSavedFeedback(record, target: nil)
                 case .progress:
-                    let next: String? = markAsNextStep ? (ManualMatterNote.extractedNextAction(from: bodyText) ?? LocalBriefing.firstClause(bodyText)) : nil
+                    let next: String? = status != .completed && markAsNextStep ? (ManualMatterNote.extractedNextAction(from: bodyText) ?? LocalBriefing.firstClause(bodyText)) : nil
                     let note = ManualMatterNote(title: topic, detail: bodyText, status: status, eventAt: eventTime,
                                                 reviewCategory: backdate ? category : nil, nextAction: next)
                     guard await save(note) else { throw WorkflowError.changed }

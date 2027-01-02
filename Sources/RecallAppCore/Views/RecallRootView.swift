@@ -1549,9 +1549,10 @@ private struct ChatView: View {
     }
 
     private func stashDraft() {
+        guard draftOwner != nil || !question.isEmpty || !alternateDrafts.isEmpty else { return }
         let key = draftOwner ?? draftKey
-        if !question.isEmpty { model.unsentQuestions[key] = question }
-        if !alternateDrafts.isEmpty { model.alternateQuestions[key] = alternateDrafts }
+        model.unsentQuestions[key] = question.isEmpty ? nil : question
+        model.alternateQuestions[key] = alternateDrafts.isEmpty ? nil : alternateDrafts
     }
 
     private func switchDraft(to key: String, suggestion: String = "") {
@@ -1815,9 +1816,10 @@ private struct ChatView: View {
                     }
                     if let alternate = alternateDrafts.first {
                     HStack {
-                        Text(alternate).lineLimit(1).truncationMode(.tail)
+                        Text(alternate).lineLimit(1).truncationMode(.tail).help(alternate)
                         Spacer()
                         Button(RecallLocalization.both("切换草稿", "Switch drafts")) {
+                            guard alternateDrafts.first == alternate else { return }
                             alternateDrafts.removeFirst()
                             if !question.isEmpty && question != alternate { alternateDrafts.append(question) }
                             question = alternate
@@ -1986,7 +1988,7 @@ private struct ChatView: View {
             Group {
                 ChatReadingColumn {
                     HStack(spacing: 8) {
-                        ForEach(emptyStatePromptItems) { item in
+                        ForEach(question.isEmpty ? emptyStatePromptItems : []) { item in
                             ChatQuickPromptChip(label: item.label, symbol: "arrow.up.right") {
                                 insertPrompt(item.prompt)
                             }
@@ -2265,11 +2267,9 @@ private struct ChatView: View {
         let text = question.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty, !model.isThinking || ChatCommand.parse(text) == .clear else { return }
         if let link = model.pendingReflection { model.pendingReflection = (text, link.target) }
-        if let first = alternateDrafts.first {
-            let key = draftOwner ?? draftKey
-            model.unsentQuestions[key] = first
-            model.alternateQuestions[key] = Array(alternateDrafts.dropFirst())
-        }
+        let key = draftOwner ?? draftKey
+        model.unsentQuestions[key] = alternateDrafts.first
+        model.alternateQuestions[key] = alternateDrafts.count > 1 ? Array(alternateDrafts.dropFirst()) : nil
         alternateDrafts = []
         draftOwner = nil
         question = ""

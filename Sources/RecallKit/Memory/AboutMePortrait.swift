@@ -300,6 +300,7 @@ public enum AboutMePortraitEngine {
     public static func build(
         in state: RecallState,
         files precomputedFiles: [MatterFile]? = nil,
+        excludingKinds: Set<String> = [],
         now: Date = .now,
         calendar: Calendar = .current
     ) -> AboutMePortrait {
@@ -317,6 +318,7 @@ public enum AboutMePortraitEngine {
         let candidates = buildCandidates(
             in: state,
             activePersonalClaims: activePersonalClaims,
+            excludingKinds: excludingKinds,
             allowedIDs: allowedIDs,
             now: now,
             calendar: calendar
@@ -327,6 +329,7 @@ public enum AboutMePortraitEngine {
     private static func buildCandidates(
         in state: RecallState,
         activePersonalClaims: [MemoryClaim],
+        excludingKinds: Set<String>,
         allowedIDs: Set<UUID>,
         now: Date,
         calendar: Calendar
@@ -338,7 +341,7 @@ public enum AboutMePortraitEngine {
         var candidates: [AboutMeCandidate] = []
 
         func appendIfNovel(_ item: AboutMeCandidate) {
-            guard !dismissedKeys.contains(item.key) else { return }
+            guard candidates.count < 4, !excludingKinds.contains(item.kind.rawValue), !dismissedKeys.contains(item.key) else { return }
             let cleaned = AboutMeStatementNormalizer.cleanUserStatement(item.directiveContent)
             guard !cleaned.isEmpty else { return }
             // Skip if already covered by structured ResponseStylePreferences
@@ -360,7 +363,7 @@ public enum AboutMePortraitEngine {
 
         // 1. Vetted personal claims extracted from structured Daily Reviews (never raw single-screenshot OCR guesses)
         let reviewTentativeClaims = state.memoryKnowledge.claims.filter { claim in
-            guard claim.kind.isPersonal,
+            guard !excludingKinds.contains(claim.kind.rawValue), claim.kind.isPersonal,
                   !claim.explicit,
                   claim.state == .tentative,
                   claim.scope != .conversation,
@@ -381,7 +384,8 @@ public enum AboutMePortraitEngine {
             )
         }.sorted { $0.updatedAt > $1.updatedAt }
 
-        for claim in reviewTentativeClaims.prefix(4) {
+        for claim in reviewTentativeClaims {
+            if candidates.count == 4 { return candidates }
             let quote = claim.evidence.first?.quote ?? claim.content
             let days = max(1, Set(claim.evidence.map { calendar.startOfDay(for: $0.recordedAt) }).count)
             appendIfNovel(AboutMeCandidate(
@@ -439,6 +443,7 @@ public enum AboutMePortraitEngine {
         }
 
         // 3. Reusable principles / environment gotchas distilled from Thinking history (same strict gatekeeper)
+        if candidates.count == 4 { return candidates }
         let principleSignals = ThinkingDigest.selection(in: state, principles: true, now: now, calendar: calendar)
         for signal in principleSignals {
             let raw = signal.suggestedPrinciple ?? signal.evidence.first?.quote ?? ""
@@ -456,7 +461,7 @@ public enum AboutMePortraitEngine {
                 scope: .global,
                 title: cleaned,
                 directiveContent: cleaned,
-                supportLabel: RecallLocalization.both("来自思考脉络提炼", "From thinking history"),
+                supportLabel: RecallLocalization.both("来自过去的思考记录", "From thinking history"),
                 effectLine: RecallLocalization.both(
                     "确认记住后，后续相关提问与回顾会参考这条原则。",
                     "Once remembered, future relevant answers and reviews will use this rule."

@@ -32,7 +32,8 @@ struct MemoryKnowledgeView: View {
     @State private var dismissing: [AboutMeCandidate] = []
     @State private var showAllCandidates = false
     private var candidates: [AboutMeCandidate] {
-        AboutMePortraitEngine.build(in: model.state).candidates
+        let muted = Set(mutedKinds.split(separator: ",").map(String.init))
+        return AboutMePortraitEngine.build(in: model.state, excludingKinds: muted).candidates
     }
 
     private var personal: [MemoryClaim] {
@@ -127,8 +128,7 @@ struct MemoryKnowledgeView: View {
     }
 
     private var content: some View {
-        let muted = Set(mutedKinds.split(separator: ",").map(String.init))
-        let pendingCandidates = candidates.filter { !muted.contains($0.kind.rawValue) }
+        let pendingCandidates = candidates
         return ScrollViewReader { proxy in
             LazyVStack(alignment: .leading, spacing: 16) {
                 HStack(alignment: .center, spacing: 12) {

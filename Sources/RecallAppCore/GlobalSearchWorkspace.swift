@@ -74,7 +74,7 @@ package final class GlobalSearchWorkspace: ObservableObject {
     private var state = RecallState()
     private var matters: [MatterFile] = []
     private var index: GlobalMemorySearch?
-    private var query = GlobalMemorySearchQuery()
+    private(set) var query = GlobalMemorySearchQuery()
     private var cache: [Cached] = []
     private var active = false
     private var metadataNeedsRefresh = false
@@ -144,10 +144,15 @@ package final class GlobalSearchWorkspace: ObservableObject {
             do {
                 if debounce && changedText { try await Task.sleep(for: .milliseconds(180)) }
                 try Task.checkCancellation()
-                let worker = Task.detached(priority: .userInitiated) { try index.suggestedResult(for: next) }
+                let started = Date.now
+                let worker = Task.detached(priority: .userInitiated) { try index.suggestedResult(for: next, now: started) }
                 let result = try await withTaskCancellationHandler { try await worker.value } onCancel: { worker.cancel() }
                 guard let self, !Task.isCancelled, self.active, self.requestID == request, self.revision == revision else { return }
-                let expiry = index.nextExpiry()
+                let expiry = index.nextExpiry(after: started)
+                if let expiry, expiry <= Date.now {
+                    self.setQuery(next, debounce: false)
+                    return
+                }
                 self.cache.insert(Cached(query: next, partial: result.partial, hits: result.hits, validUntil: expiry), at: 0)
                 self.cache = Array(self.cache.prefix(6))
                 self.resultBuildCount += 1; self.partial = result.partial; self.hits = result.hits; self.isLoading = false

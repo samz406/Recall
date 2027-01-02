@@ -220,6 +220,7 @@ public struct GlobalMemorySearch: Sendable {
         let terms = query.text.split(whereSeparator: \.isWhitespace).map(String.init)
         func variants(_ word: String) -> [String] {
             var names = [word]
+            guard word.count >= 2 else { return names }
             for entry in aliases where entry.expiry.map({ $0 > now }) ?? true {
                 guard entry.names.contains(where: { $0.caseInsensitiveCompare(word) == .orderedSame }) else { continue }
                 for name in entry.names where !names.contains(name) { names.append(name) }
@@ -228,7 +229,10 @@ public struct GlobalMemorySearch: Sendable {
             return names
         }
         try Task.checkCancellation()
-        let groups = terms.map(variants)
+        let groups = try terms.map { word in
+            try Task.checkCancellation()
+            return variants(word)
+        }
         if groups.contains(where: { $0.count > 1 }) {
             let matches = try scan(query, groups: groups, any: false, limit: limit, now: now)
             let seen = Set(exact.map(\.id))
@@ -236,14 +240,27 @@ public struct GlobalMemorySearch: Sendable {
             if !additional.isEmpty { return (Array((exact + additional).prefix(limit)), false) }
         }
         guard exact.isEmpty else { return (exact, false) }
-        var tokens = Array(terms.prefix(12))
-        query.text.enumerateSubstrings(in: query.text.startIndex..<query.text.endIndex, options: .byWords) { word, _, _, stop in
-            if let word, word.count >= 2, !tokens.contains(word) { tokens.append(word) }
-            if tokens.count >= 16 { stop = true }
-        }
-        guard tokens.count > 1 else { return ([], false) }
+        let tokens = Self.fallbackTerms(query.text)
+        guard !tokens.isEmpty, tokens.count > 1 || tokens != terms else { return ([], false) }
         let possible = try scan(query, groups: tokens.map(variants), any: true, limit: limit, now: now)
         return (possible, !possible.isEmpty)
+    }
+
+    public static func fallbackTerms(_ text: String) -> [String] {
+        var words: [String] = []
+        let sample = String(text.prefix(256))
+        func append(_ word: String) {
+            guard words.count < 12, word.count >= 2, !words.contains(where: { $0.caseInsensitiveCompare(word) == .orderedSame }),
+                  !["这个", "那个", "什么", "之前", "一下", "关于", "帮我", "好像", "the", "and", "for", "with"].contains(word.lowercased())
+            else { return }
+            words.append(word)
+        }
+        for token in sample.split(whereSeparator: \.isWhitespace).prefix(12) { append(String(token)) }
+        sample.enumerateSubstrings(in: sample.startIndex..<sample.endIndex, options: .byWords) { word, _, _, stop in
+            if let word { append(word) }
+            if words.count >= 12 { stop = true }
+        }
+        return words
     }
 
     private func scan(_ query: GlobalMemorySearchQuery, groups: [[String]], any: Bool, limit: Int, now: Date) throws -> [MemorySearchHit] {
@@ -253,6 +270,8 @@ public struct GlobalMemorySearch: Sendable {
         let needles = groups.map { $0.map(Term.init) }, phrase = Term(query.text)
         // Scan cheap title matches first. The index already has the tie-break order.
         var seen = Set<String>(), hits: [MemorySearchHit] = []
+        // Keep the best event per topic. Defer snippets until the top matches are known.
+        var ranked: [(document: Document, score: Int, terms: [String])] = []
         for titlesOnly in (terms.isEmpty || any ? [false] : [true, false]) {
             for document in documents {
                 try Task.checkCancellation()
@@ -263,16 +282,48 @@ public struct GlobalMemorySearch: Sendable {
                 } else {
                     guard (query.start == nil || row.date >= query.start!) && (query.end == nil || row.date < query.end!) else { continue }
                 }
-                guard !seen.contains(row.id),
-                      query.app == nil || row.sourceIDs.contains(where: { applications[$0] == query.app! }),
-                      query.topicSources == nil || !row.sourceIDs.isDisjoint(with: query.topicSources!) else { continue }
+                guard !seen.contains(row.id) else { continue }
+                if let app = query.app {
+                    guard row.sourceIDs.contains(where: { id in
+                        applications[id] == app && (query.topicSources?.contains(id) ?? true)
+                    }) else { continue }
+                } else if let scope = query.topicSources, row.sourceIDs.isDisjoint(with: scope) {
+                    continue
+                }
+                if any {
+                    var matched: [String] = []
+                    var titleMatch = false
+                    for (index, group) in needles.enumerated() {
+                        if ranked.count == limit, let last = ranked.last,
+                           (matched.count + needles.count - index) * 2 + 1 <= last.score { break }
+                        if let term = group.first(where: { $0.matches(row.title) }) {
+                            matched.append(term.text)
+                            titleMatch = true
+                        } else if let term = group.first(where: { $0.matches(document.text) }) {
+                            matched.append(term.text)
+                        }
+                    }
+                    guard !matched.isEmpty else { continue }
+                    let score = matched.count * 2 + (titleMatch ? 1 : 0)
+                    if ranked.count == limit, let last = ranked.last, score <= last.score { continue }
+                    guard document.signatures.allSatisfy(versions.matches) else { continue }
+                    if let prior = ranked.firstIndex(where: { $0.document.hit.id == row.id }) {
+                        guard ranked[prior].score < score else { continue }
+                        ranked.remove(at: prior)
+                    }
+                    let position = ranked.firstIndex { $0.score < score } ?? ranked.count
+                    ranked.insert((document, score, matched), at: position)
+                    if ranked.count > limit { ranked.removeLast() }
+                    if ranked.count == limit, ranked.last?.score == needles.count * 2 + 1 { break }
+                    continue
+                }
                 if titlesOnly {
                     guard phrase.matches(row.title) else { continue }
                 } else {
                     let matches: ([Term]) -> Bool = { group in
                         group.contains { $0.matches(row.title) || $0.matches(document.text) }
                     }
-                    guard (any ? needles.contains(where: matches) : needles.allSatisfy(matches)) else { continue }
+                    guard needles.allSatisfy(matches) else { continue }
                 }
                 guard document.signatures.allSatisfy(versions.matches) else { continue }
                 seen.insert(document.hit.id)
@@ -288,6 +339,12 @@ public struct GlobalMemorySearch: Sendable {
                 hits.append(result)
                 if hits.count >= limit { return hits }
             }
+        }
+        for entry in ranked {
+            try Task.checkCancellation()
+            var hit = entry.document.hit
+            hit.detail = Self.snippet(entry.document.text, terms: entry.terms)
+            hits.append(hit)
         }
         try Task.checkCancellation()
         return hits

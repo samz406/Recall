@@ -36,6 +36,16 @@ enum GlobalSearchVerification {
         try expect(relaxed.partial && relaxed.hits.map(\.id) == search.search("TailNeedleToken").map(\.id), "部分匹配未标明或返回无关记录")
         let scoped = try search.suggestedResult(for: .init(text: "TailNeedleToken AbsentTerm", app: "Synthetic Chat"))
         try expect(scoped.hits.isEmpty && !scoped.partial, "放宽关键词不应跨越来源限制")
+        let stronger = record("Atlas Mercury", at: Date.now.addingTimeInterval(-3600))
+        let recent = record("Atlas")
+        let ranked = try GlobalMemorySearch(state: RecallState(captures: [recent, stronger]), matters: [])
+            .suggestedResult(for: .init(text: "Atlas Mercury AbsentTerm"), limit: 1)
+        try expect(ranked.partial && ranked.hits.first?.sourceIDs == [stronger.id], "部分匹配应优先保留命中更多词的旧记录")
+        var mixed = state
+        mixed.reminders = [ReminderCandidate(title: "MixedScope", detail: "", sourceCaptureIDs: [other.id, tail.id], confidence: 1)]
+        let combined = GlobalMemorySearch(state: mixed, matters: [])
+        try expect(combined.search("MixedScope", app: "Synthetic Chat", topicSources: [tail.id]).isEmpty, "应用和主题条件不应由两条无关来源分别命中")
+        try expect(combined.search("MixedScope", app: "Synthetic Chat", topicSources: [other.id]).count == 1, "同一来源同时满足应用和主题时应保留")
         let found = search.search("tailneedletoken")
         try expect(found.count == 1 && found[0].sourceIDs == [tail.id] && found[0].detail.contains("TailNeedleToken")
             && found[0].detail.count <= 302, "长正文尾部漏搜，或摘要不包含命中位置/长度无界")

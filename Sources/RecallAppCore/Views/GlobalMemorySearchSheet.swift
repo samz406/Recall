@@ -51,6 +51,12 @@ struct GlobalMemorySearchContent: View {
                 .background(RecallPalette.surface, in: RoundedRectangle(cornerRadius: 10))
                 .overlay(RoundedRectangle(cornerRadius: 10).stroke(queryFocused ? RecallPalette.accent : RecallPalette.border, lineWidth: queryFocused ? 1.5 : 1))
                 .accessibilityIdentifier("global-memory-search-input")
+            .onSubmit {
+                guard workspace.query == request, !workspace.isLoading, !workspace.partial, workspace.hits.count == 1,
+                      let hit = workspace.hits.first else { return }
+                model.destination = hit.destination
+                dismiss()
+            }
             HStack {
                 Picker(RecallLocalization.text("来源"), selection: $app) {
                     Text(RecallLocalization.text("全部应用")).tag("")
@@ -63,11 +69,7 @@ struct GlobalMemorySearchContent: View {
                 Spacer()
                 if hasFilters {
                     Button(RecallLocalization.both("清除筛选", "Clear filters")) {
-                        app = ""
-                        topicID = ""
-                        usesDates = false
-                    query = request.text
-                        queryFocused = true
+                        clearFilters()
                     }
                     .help(RecallLocalization.both("保留关键词，移除来源、主题和日期限制", "Keep keywords and remove app, topic and date filters"))
                 }
@@ -82,17 +84,23 @@ struct GlobalMemorySearchContent: View {
                 Spacer(minLength: 0)
             }
             Divider()
-            if workspace.isLoading {
-                HStack(spacing: 8) {
-                    ProgressView().controlSize(.small)
-                    Text(RecallLocalization.both("正在搜索…", "Searching…")).font(.callout).foregroundStyle(RecallPalette.secondary)
-                }
-            }
             filterChips
-            if workspace.partial {
-                Text(RecallLocalization.both("没有完全匹配的记录，以下 \(workspace.hits.count) 条可能相关", "No exact matches. Showing \(workspace.hits.count) possible matches."))
-                    .font(.callout).foregroundStyle(RecallPalette.secondary)
-            }
+            HStack(spacing: 8) {
+                if workspace.isLoading {
+                    ProgressView().controlSize(.small)
+                    Text(RecallLocalization.both("正在搜索…", "Searching…"))
+                } else if !workspace.hits.isEmpty {
+                    let count = workspace.hits.count
+                    if workspace.partial {
+                        Text(RecallLocalization.both("没有完全匹配的记录，按相关程度显示 \(count) 条", "No exact matches. Showing \(count) results by relevance."))
+                    } else {
+                        Text(count >= 50
+                             ? RecallLocalization.both("已显示前 50 项，可添加筛选条件缩小范围", "Showing the first 50 results. Add filters to narrow them down.")
+                             : RecallLocalization.both("\(count) 项结果", "\(count) results"))
+                    }
+                }
+                Spacer()
+            }.font(.caption).foregroundStyle(RecallPalette.secondary).frame(height: 18)
             if let message = workspace.message {
                 HStack {
                     Text(message)
@@ -102,32 +110,28 @@ struct GlobalMemorySearchContent: View {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 12) {
                     if !workspace.isLoading, request.hasCriteria, workspace.hits.isEmpty, workspace.message == nil {
-                        let parts = Self.shorterQueries(request.text)
-                    if !parts.isEmpty {
-                        HStack {
-                            Text(RecallLocalization.both("单独搜索", "Try one keyword"))
-                            ForEach(Array(parts.prefix(4).enumerated()), id: \.offset) { _, token in
-                                Button(String(token)) {
-                                    query = (TimelineQuery.datedSearch(query)?.label ?? "") + String(token)
-                                }
-                            }
-                        }
+                    if hasFilters && !request.text.isEmpty {
+                        Button(RecallLocalization.both("当前范围内没找到，搜索全部记录", "No matches here. Search all records")) {
+                            clearFilters()
+                        }.buttonStyle(.borderless)
+                    } else {
+                        Text(hasFilters
+                             ? RecallLocalization.both("这个范围内还没有记录。", "No records in this scope.")
+                             : RecallLocalization.both("没有匹配的记忆。试试更短的关键词。", "No matches. Try fewer words."))
                     }
-                    Text(hasFilters
-                            ? RecallLocalization.both("当前范围内没有结果。试试清除筛选，保留关键词。", "No matches in this scope. Clear filters to keep searching with the same keywords.")
-                            : RecallLocalization.both("没有匹配的记忆。试试更短的关键词。", "No matches. Try fewer words."))
                     }
                     if !request.hasCriteria {
                         Text(RecallLocalization.both("输入关键词或选择筛选条件，在本机查找记录、主题、回顾、提醒和长期记忆。", "Type keywords or choose filters to search local records, topics, reviews, reminders and long-term memories."))
                             .foregroundStyle(RecallPalette.secondary)
                     }
-                    ForEach(workspace.hits) { hit in
+                    let words = highlightWords
+                ForEach(workspace.hits) { hit in
                         Button { model.destination = hit.destination; dismiss() } label: {
                             VStack(alignment: .leading, spacing: 6) {
                                 Text(RecallLocalization.text(hit.kind) + " · " + dateLabel(hit))
                                     .font(.caption).foregroundStyle(RecallPalette.secondary)
-                                Text(highlight(hit.title)).font(.headline)
-                                Text(highlight(hit.detail)).lineLimit(3).foregroundStyle(RecallPalette.secondary)
+                                Text(highlight(hit.title, words: words)).font(.headline)
+                                Text(highlight(hit.detail, words: words)).lineLimit(3).foregroundStyle(RecallPalette.secondary)
                             }.padding(14).frame(maxWidth: .infinity, alignment: .leading)
                                 .background(RecallPalette.surface, in: RoundedRectangle(cornerRadius: 12))
                         }.buttonStyle(.plain)
@@ -136,19 +140,16 @@ struct GlobalMemorySearchContent: View {
             }.clipped()
             if !workspace.isLoading, !request.text.isEmpty, workspace.message == nil,
                request.text.count > 10 || workspace.hits.count < 3 || workspace.partial {
-                Button(RecallLocalization.both("去「问一问」按大意帮我找 →", "Find by meaning in Ask →")) {
+                Button(RecallLocalization.both("带到「问一问」继续查找 →", "Find by meaning in Ask →")) {
                     let prompt = RecallLocalization.both("帮我找与以下描述相关的记录", "Find records related to")
                     let scope = [dateFilterLabel, app].filter { !$0.isEmpty }.joined(separator: " · ")
                     model.openAskWithPrompt([prompt, scope, request.text].filter { !$0.isEmpty }.joined(separator: "  "), topicID: topicID.isEmpty ? nil : topicID)
                     dismiss()
                 }.disabled(model.isThinking).buttonStyle(.plain).foregroundStyle(RecallPalette.accent)
+                .help(model.isThinking ? RecallLocalization.both("请等当前回答结束", "Wait for the current reply") :
+                    RecallLocalization.both("只填入草稿，由你决定是否发送", "Prepare a draft without sending it"))
             }
-            if !workspace.isLoading && !workspace.hits.isEmpty {
-                Text(workspace.hits.count >= 50
-                    ? RecallLocalization.both("仅显示前 50 项，添加关键词或筛选条件可缩小范围。", "Showing the first 50 results. Add keywords or filters to narrow the search.")
-                    : RecallLocalization.both("\(workspace.hits.count) 项结果", "\(workspace.hits.count) results"))
-                    .font(.caption).foregroundStyle(RecallPalette.secondary)
-            }
+
         }.padding(24).frame(minWidth: 720, idealWidth: 820, minHeight: 540, idealHeight: 670)
             .onAppear { queryFocused = true; workspace.activate(request) }
             .onDisappear { workspace.deactivate() }
@@ -208,15 +209,13 @@ struct GlobalMemorySearchContent: View {
         }.buttonStyle(.plain).accessibilityLabel(RecallLocalization.both("移除", "Remove") + " " + label)
     }
 
-    private static func shorterQueries(_ text: String) -> [String] {
-        let words = text.split(whereSeparator: \.isWhitespace).map(String.init)
-        if words.count > 1 { return words }
-        var options: [String] = []
-        let sample = String(text.prefix(120))
-        sample.enumerateSubstrings(in: sample.startIndex..<sample.endIndex, options: .byWords) { word, _, _, _ in
-            if let word, word.count >= 2, word != text, !options.contains(word) { options.append(word) }
-        }
-        return options
+    private func clearFilters() {
+        let words = request.text
+        app = ""
+        topicID = ""
+        usesDates = false
+        query = words
+        queryFocused = true
     }
 
     private func dateLabel(_ hit: MemorySearchHit) -> String {
@@ -224,10 +223,14 @@ struct GlobalMemorySearchContent: View {
         guard let end = hit.endDate else { return first }
         return first + " – " + end.addingTimeInterval(-1).formatted(date: .abbreviated, time: .omitted)
     }
-    private func highlight(_ text: String) -> AttributedString {
+    private var highlightWords: [String] {
+        let text = request.text
+        return workspace.partial ? GlobalMemorySearch.fallbackTerms(text) : text.split(whereSeparator: \.isWhitespace).map(String.init)
+    }
+
+    private func highlight(_ text: String, words: [String]) -> AttributedString {
         var value = AttributedString(text)
-        let terms = TimelineQuery.datedSearch(query)?.text ?? query
-        for term in terms.split(whereSeparator: \.isWhitespace) {
+        for term in words.prefix(16) {
             if let range = value.range(of: String(term), options: [.caseInsensitive, .diacriticInsensitive]) {
                 value[range].foregroundColor = RecallPalette.accent
                 value[range].font = .body.bold()
