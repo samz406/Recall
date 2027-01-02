@@ -218,14 +218,21 @@ package extension RecallAppModel {
         return true
     }
 
-    /// Moves a check item back into Today's active list when the user confirms "还没完".
+    /// Moves a check item back into Today's active list when the user confirms "还在做".
     @discardableResult
-    func keepTodayCheckOpen(_ item: LocalBriefing.ResumeItem) async -> Bool {
+    func keepTodayCheckOpen(_ item: LocalBriefing.ResumeItem, destinationTitle: String? = nil) async -> Bool {
         guard await changeToday(item, .keepOpen) else { return false }
         let displayName = item.displayHeadline
+        let target = destinationTitle?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let label: String
+        if let target, !target.isEmpty {
+            label = RecallLocalization.both("已将「\(displayName)」放回「\(target)」", "Returned “\(displayName)” to \(target)")
+        } else {
+            label = RecallLocalization.both("已将「\(displayName)」放回左侧待续", "Returned “\(displayName)” to your active list")
+        }
         addedTodayUndo = nil
         todayUndo = TodayUndoNotice(
-            label: RecallLocalization.both("已将「\(displayName)」放回「接着干」", "Returned “\(displayName)” to Resume"),
+            label: label,
             kind: .keptOpen(item)
         )
         return true

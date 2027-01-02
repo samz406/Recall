@@ -192,14 +192,18 @@ public struct AnswerGrounding: Sendable {
     /// a missing step only supports it when the item itself is marked done — OR when the sentence explicitly qualifies
     /// that a sub-step (such as code merge) finished while overall deployment/verification is still pending.
     private static func supportsOutcome(_ rule: OutcomeRule, claim: String, in text: String) -> Bool {
-        // A question or a planned release does not establish an outcome.
-        let assertions = text.components(separatedBy: CharacterSet(charactersIn: "。！!\n；;"))
+        // A question or a planned/deferred clause does not establish an outcome.
+        let declarative = text.components(separatedBy: CharacterSet(charactersIn: "。！!\n；;"))
+            .filter { sentence in
+                sentence.range(of: #"[？?]|是否|能否|了吗"#, options: [.regularExpression, .caseInsensitive]) == nil
+            }.joined(separator: "\n")
+        let assertions = declarative.components(separatedBy: CharacterSet(charactersIn: "\n，,"))
             .filter { clause in
-                clause.range(of: #"[？?]|是否|能否|了吗|(?:计划|准备|预计|打算|尚未|没有|还没|明天|下周).{0,12}(?:上线|发布|部署|完成)|\b(?:will|plan to|should|not|never)\s+(?:be\s+)?(?:deploy|release|complete|done)"#, options: [.regularExpression, .caseInsensitive]) == nil
+                clause.range(of: #"(?:计划|准备|预计|打算|尚未|没有|还没|明天|下周).{0,12}(?:上线|发布|部署|完成)|\b(?:will|plan to|should|not|never)\s+(?:be\s+)?(?:deploy|release|complete|done)"#, options: [.regularExpression, .caseInsensitive]) == nil
             }.joined(separator: "\n")
         guard assertions.range(of: #"(?<![未没不待])(?:"# + rule.evidence + ")", options: [.regularExpression, .caseInsensitive]) != nil else { return false }
         let uncertain = #"尚未|未完成|未上线|没有完成|还没|待确认|如果|若|等.{0,20}后|not yet|pending|waiting"#
-        if assertions.range(of: uncertain, options: [.regularExpression, .caseInsensitive]) == nil || assertions.contains("（已完成") {
+        if declarative.range(of: uncertain, options: [.regularExpression, .caseInsensitive]) == nil || declarative.contains("（已完成") {
             return true
         }
         guard rule.allowsQualifiedSubstepCompletion else { return false }

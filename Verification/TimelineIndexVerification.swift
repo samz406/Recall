@@ -28,7 +28,9 @@ enum TimelineIndexVerification {
         query.searchAllDates = true
         try expect(try index.result(for: query).captures.count == 3, "全部日期搜索遗漏历史内容")
         query.searchText = ""; query.day = next
-        try expect(try index.result(for: query).captures.map(\.id) == [c.id], "无关键词时错误展示全部日期")
+        try expect(try index.result(for: query).captures.count == 3, "显式选择全部日期时应展示跨天记录")
+        query.searchAllDates = false
+        try expect(try index.result(for: query).captures.map(\.id) == [c.id], "单日浏览时错误展示全部日期")
         let replaced = try TimelineIndex(captures: [c], calendar: calendar)
         try expect(try replaced.result(for: TimelineQuery(day: day)).captures.isEmpty, "删除后新索引仍包含旧记录")
         var shifted = calendar; shifted.timeZone = TimeZone(secondsFromGMT: 0)!

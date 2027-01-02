@@ -83,7 +83,7 @@ enum TodayGuidanceVerification {
         var regenerated = after
         if let di = regenerated.dailySummaries.firstIndex(where: { $0.items.contains { $0.title == "阅读器录音" } }),
            let ri = regenerated.dailySummaries[di].items.firstIndex(where: { $0.title == "阅读器录音" }),
-           let extra = regenerated.captures.first(where: { $0.createdAt < now && !recording.evidenceIDs.contains($0.id) }) {
+           let extra = regenerated.captures.first(where: { $0.createdAt < now && $0.memoryDirective == nil && !recording.evidenceIDs.contains($0.id) }) {
             regenerated.dailySummaries[di].items[ri].evidenceIDs.append(extra.id)
             let refreshed = overview(regenerated, now).brief
             try check(refreshed.setAside.contains { $0.id == recording.id }, "重新整理旧证据不应复活已完成的分支")
@@ -449,12 +449,13 @@ enum TodayGuidanceVerification {
         try check(fullBlocked == 2 && visibleBlocked == 2,
                   "首屏折叠隐藏了阻塞项，导致徽标数(\(fullBlocked))与展示数(\(visibleBlocked))不一致")
 
-        // 7. Check rationale explains why each item is in "这几件做完了吗？", and "还没完" (keepOpen) returns it to active reversibly.
+        // 7. Check rationale explains why each item is in "这几件做完了吗？" in plain language, and "还在做" (keepOpen) returns it to active reversibly.
         guard let staleCheck = parityOverview.brief.checks.first else {
             throw Failure(errorDescription: "缺少 8 天无更新的待确认测试项")
         }
         let reason = staleCheck.checkReason(now: now, calendar: calendar)
-        try check(reason.contains("8 天") && reason.contains("系统判断"), "待确认判断依据缺失或不准确：\(reason)")
+        try check(reason.contains("8 天") && !reason.contains("系统判断") && !reason.contains("建议结案"),
+                  "待确认判断依据应保持自然事实表达：\(reason)")
 
         let parityRoot = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: parityRoot) }
@@ -465,13 +466,13 @@ enum TodayGuidanceVerification {
         try await parityStore.updateToday(staleCheck, choice: .keepOpen, now: now, calendar: calendar)
         let afterKeepOpen = LocalBriefing.todayOverviewData(in: await parityStore.snapshot(), matters: [], now: now, calendar: calendar)
         try check(afterKeepOpen.brief.checks.isEmpty && afterKeepOpen.brief.actionItems.contains { $0.id == staleCheck.id },
-                  "点击「还没完」后事项未从待确认移回「接着干」")
+                  "点击「还在做」后事项未从待确认移回活跃列表")
         let parityReopened = try FileMemoryStore(storage: parityStorage, deferMaintenance: true, credentials: InMemoryCredentialStore())
         let afterKeepOpenReopen = LocalBriefing.todayOverviewData(in: await parityReopened.snapshot(), matters: [], now: now, calendar: calendar)
-        try check(afterKeepOpenReopen.brief.actionItems.contains { $0.id == staleCheck.id }, "「还没完」选择重启后丢失")
+        try check(afterKeepOpenReopen.brief.actionItems.contains { $0.id == staleCheck.id }, "「还在做」选择重启后丢失")
         try await parityReopened.updateToday(staleCheck, choice: .restore, now: now, calendar: calendar)
         let afterUndoKeepOpen = LocalBriefing.todayOverviewData(in: await parityReopened.snapshot(), matters: [], now: now, calendar: calendar)
-        try check(afterUndoKeepOpen.brief.checks.contains { $0.id == staleCheck.id }, "撤销「还没完」未恢复回待确认队列")
+        try check(afterUndoKeepOpen.brief.checks.contains { $0.id == staleCheck.id }, "撤销「还在做」未恢复回待确认队列")
 
         // 8. Inbox dismissal undo restores AttentionNotice cleanly.
         try await parityReopened.updateAttentionSettings(limit: 0)

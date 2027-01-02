@@ -567,7 +567,7 @@ private struct TodayOverview: View {
                     recentReview(latestSummary, changes: data.changes, now: now)
                 }
             case .checks:
-                checkSection(recentChecks: recentChecks, now: now)
+                checkSection(recentChecks: recentChecks, moment: data.moment, now: now)
             case .commitments:
                 commitmentsSection(iOweCommitments)
             case .cognitiveSignal:
@@ -674,8 +674,17 @@ private struct TodayOverview: View {
         }.recallSurface(padding: 16)
     }
 
-    private func checkSection(recentChecks: [LocalBriefing.ResumeItem], now: Date) -> some View {
-                VStack(alignment: .leading, spacing: 10) {
+    private func resumeSectionTitle(for moment: LocalBriefing.Moment) -> String {
+        switch moment {
+        case .morning: t("今天先做什么", "Start your day")
+        case .evening: t("收尾与明天的准备", "Wrap up and plan")
+        case .working: t("接着干", "Resume")
+        }
+    }
+
+    private func checkSection(recentChecks: [LocalBriefing.ResumeItem], moment: LocalBriefing.Moment, now: Date) -> some View {
+        let destinationTitle = resumeSectionTitle(for: moment)
+        return VStack(alignment: .leading, spacing: 10) {
                     HStack(spacing: 8) {
                         Text(t("待确认", "Review")).font(.headline)
 
@@ -695,7 +704,7 @@ private struct TodayOverview: View {
                     let visibleChecks = showsAllChecks ? recentChecks : Array(recentChecks.prefix(3))
                     ForEach(Array(visibleChecks.enumerated()), id: \.element.id) { index, item in
                         if index > 0 { Divider().opacity(0.45) }
-                        checkRow(item, now: now)
+                        checkRow(item, destinationTitle: destinationTitle, now: now)
                     }
                     if recentChecks.count > 3 {
                         RecallExpandToggle(
@@ -713,10 +722,11 @@ private struct TodayOverview: View {
         .recallSurface(padding: 16)
     }
 
-    private func checkRow(_ item: LocalBriefing.ResumeItem, now: Date) -> some View {
+    private func checkRow(_ item: LocalBriefing.ResumeItem, destinationTitle: String, now: Date) -> some View {
         TodayCheckRowView(
             item: item,
             reasonText: item.checkReason(now: now),
+            destinationTitle: destinationTitle,
             onOpenEvidence: { model.openSources(item.evidenceIDs) },
             onLogProgress: {
                 openQuickProgress(QuickProgressDraft(
@@ -726,7 +736,7 @@ private struct TodayOverview: View {
                 ))
             },
             onMarkDone: { Task { await model.finishTodayItem(item) } },
-            onKeepOpen: { Task { await model.keepTodayCheckOpen(item) } },
+            onKeepOpen: { Task { await model.keepTodayCheckOpen(item, destinationTitle: destinationTitle) } },
             onDrop: { setAsideItem(item, .dropped) }
         )
     }
@@ -756,8 +766,7 @@ private struct TodayOverview: View {
         return VStack(alignment: .leading, spacing: 16) {
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 8) {
-                    Text(moment == .morning ? t("今天先做什么", "Start your day") :
-                         moment == .evening ? t("收尾与明天的准备", "Wrap up and plan") : t("接着干", "Resume"))
+                    Text(resumeSectionTitle(for: moment))
                         .font(.headline)
                     if blockedCount > 0 {
                         RecallStatusBadge(
@@ -1236,8 +1245,8 @@ private struct TodayOverview: View {
     }
 
     /// Single-primary-button hierarchy:
-    /// - Blocked card: solid primary = 阻碍已解除 | secondary = 完成了 | text button = 暂不跟进
-    /// - Non-blocked card: no forced solid primary | secondary = 完成了, 记下进展 | text button = 暂不跟进
+    /// - Blocked card: solid primary = 阻碍已解除 | secondary = 做完了
+    /// - Non-blocked card: solid primary = 记下进展 | secondary = 做完了
     @ViewBuilder private func focusControls(_ item: LocalBriefing.ResumeItem) -> some View {
         if item.kind == .openMatter {
             if item.isBlocked {
@@ -1253,25 +1262,27 @@ private struct TodayOverview: View {
                     closeInlineIfMatching(item)
                     Task { await model.finishTodayItem(item) }
                 } label: {
-                    Label(t("标记完成", "Done"), systemImage: "checkmark")
+                    Label(t("做完了", "Done"), systemImage: "checkmark")
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
             } else {
                 Button(t("记下进展", "Log progress")) { toggleInlineProgress(for: item) }
                     .buttonStyle(.borderedProminent).controlSize(.small)
-                Button(t("标记完成", "Mark done")) {
+                Button(t("做完了", "Done")) {
                     closeInlineIfMatching(item)
                     Task { await model.finishTodayItem(item) }
-                }.buttonStyle(.bordered).controlSize(.small)
-                            }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
         } else if item.kind == .dueReminder,
                   let id = item.reminderID,
                   let reminder = model.state.reminders.first(where: { $0.id == id }) {
             Button {
                 Task { await model.completeResumeItem(item) }
             } label: {
-                Label(t("标记完成", "Done"), systemImage: "checkmark")
+                Label(t("做完了", "Done"), systemImage: "checkmark")
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
@@ -1506,7 +1517,7 @@ private struct TodayOverview: View {
 
     /// Full set for context menus. Ending a whole topic stays out of the quick drop-down.
     @ViewBuilder private func itemChoices(_ item: LocalBriefing.ResumeItem) -> some View {
-        Button(t("标记完成", "Done")) { Task { await model.finishTodayItem(item) } }
+        Button(t("做完了", "Done")) { Task { await model.finishTodayItem(item) } }
         if item.kind == .openMatter, item.status == .blocked || item.stage == .blocked {
             Button(t("阻碍已解除", "Unblocked")) {
                 Task { await model.unblockTodayItem(item, announceUndo: true) }
@@ -2181,7 +2192,7 @@ private struct TodayCompactQueueRow: View {
                             Task { await model.unblockTodayItem(item, announceUndo: true) }
                         }
                     }
-                    Button(t("标记完成", "Done")) {
+                    Button(t("做完了", "Done")) {
                         Task { await model.finishTodayItem(item) }
                     }
                     Button(t("记下进展", "Log progress")) {
@@ -2200,7 +2211,7 @@ private struct TodayCompactQueueRow: View {
                 } else if item.kind == .dueReminder,
                           let id = item.reminderID,
                           let reminder = model.state.reminders.first(where: { $0.id == id }) {
-                    Button(t("标记完成", "Done")) {
+                    Button(t("做完了", "Done")) {
                         model.completeReminder(reminder)
                     }
                     Divider()
@@ -2337,12 +2348,15 @@ private struct TodaySetAsideRowView: View {
 private struct TodayCheckRowView: View {
     let item: LocalBriefing.ResumeItem
     let reasonText: String
+    let destinationTitle: String
     let onOpenEvidence: () -> Void
     let onLogProgress: () -> Void
     let onMarkDone: () -> Void
     let onKeepOpen: () -> Void
     let onDrop: () -> Void
     @State private var isHovered = false
+
+    private var hasEvidence: Bool { !item.evidenceIDs.isEmpty }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -2353,38 +2367,60 @@ private struct TodayCheckRowView: View {
                         .foregroundStyle(RecallPalette.text)
                         .lineLimit(2)
                         .multilineTextAlignment(.leading)
-                    Text(reasonText)
-                        .font(.caption)
-                        .foregroundStyle(RecallPalette.secondary)
-                        .lineLimit(2)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .multilineTextAlignment(.leading)
+                    Group {
+                        if hasEvidence {
+                            Text(reasonText)
+                                .foregroundStyle(RecallPalette.secondary)
+                            + Text(" · ")
+                                .foregroundStyle(RecallPalette.secondary)
+                            + Text(t("查看记录", "View records"))
+                                .foregroundStyle(RecallPalette.accent)
+                        } else {
+                            Text(reasonText)
+                                .foregroundStyle(RecallPalette.secondary)
+                        }
+                    }
+                    .font(.caption)
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .multilineTextAlignment(.leading)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .focusEffectDisabled(false)
+            .disabled(!hasEvidence)
 
             HStack(spacing: 6) {
-                Button(action: onMarkDone) {
-                    Label(t("确认完成", "Confirm done"), systemImage: "checkmark")
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .help(t("确认这件事已经做完，可随时撤销", "Confirm this is done (undoable)"))
-
-                Button(t("继续跟进", "Not yet"), action: onKeepOpen)
+                Button(t("做完了", "Done"), action: onMarkDone)
                     .buttonStyle(.bordered)
                     .controlSize(.small)
-                    .help(t("放回「接着干」继续推进，可随时撤销", "Return to Resume list (undoable)"))
+                    .help(t("标记这件事已经做完，可随时撤销", "Mark this done (undoable)"))
+
+                Button(t("还在做", "Still open"), action: onKeepOpen)
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .help(t("放回「\(destinationTitle)」继续推进，可随时撤销", "Return to \(destinationTitle) (undoable)"))
+
+                Button(t("忽略", "Dismiss"), action: onDrop)
+                    .buttonStyle(.plain)
+                    .focusEffectDisabled(false)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(RecallPalette.secondary)
+                    .padding(.horizontal, 4)
+                    .padding(.vertical, 3)
+                    .contentShape(Rectangle())
+                    .help(t("不再在「今天」提醒，保留所有记录，可随时撤销", "Dismiss from Today without deleting records (undoable)"))
 
                 RecallOverflowMenu(
                     accessibilityLabel: t("更多待确认操作", "More check actions"),
                     helpText: t("更多操作", "More actions")
                 ) {
                     Button(t("记下进展…", "Log progress…"), action: onLogProgress)
-                    Button(t("查看相关记录", "View evidence"), action: onOpenEvidence)
+                    if hasEvidence {
+                        Button(t("查看相关记录", "View evidence"), action: onOpenEvidence)
+                    }
                     Divider()
                     Button(t("忽略这条事项", "Ignore this item"), role: .destructive, action: onDrop)
                 }
@@ -2402,12 +2438,14 @@ private struct TodayCheckRowView: View {
         .contentShape(Rectangle())
         .onHover { isHovered = $0 }
         .contextMenu {
-            Button(t("确认完成", "Confirm done"), action: onMarkDone)
-            Button(t("继续跟进", "Not yet (return to Resume)"), action: onKeepOpen)
+            Button(t("做完了", "Done"), action: onMarkDone)
+            Button(t("还在做（放回\(destinationTitle)）", "Still open (return to \(destinationTitle))"), action: onKeepOpen)
             Button(t("记下进展…", "Log progress…"), action: onLogProgress)
-            Button(t("查看相关记录", "View evidence"), action: onOpenEvidence)
+            if hasEvidence {
+                Button(t("查看相关记录", "View evidence"), action: onOpenEvidence)
+            }
             Divider()
-            Button(t("不再跟进", "Stop following"), role: .destructive, action: onDrop)
+            Button(t("忽略这条事项", "Ignore this item"), role: .destructive, action: onDrop)
         }
     }
 }

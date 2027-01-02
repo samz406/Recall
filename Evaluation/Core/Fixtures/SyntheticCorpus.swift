@@ -218,8 +218,11 @@ public enum SyntheticCorpus {
 
         var rules = EventRule.defaults()
         // Disable chat participation on meetingSession to test S5 participatesInChat == false isolation.
+        // EventRule.defaults() omits legacy templates removed from capture, so append a saved rule explicitly.
         if let idx = rules.firstIndex(where: { $0.template == .meetingSession }) {
             rules[idx].participatesInChat = false
+        } else {
+            rules.append(EventRule(template: .meetingSession, isEnabled: false, scope: .textOnly, participatesInChat: false))
         }
 
         var privacy = PrivacySettings()
