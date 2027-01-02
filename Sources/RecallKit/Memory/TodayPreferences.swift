@@ -113,7 +113,7 @@ extension LocalBriefing {
 extension FileMemoryStore {
     public func updateToday(_ item: LocalBriefing.ResumeItem, choice: TodayChoice,
                             now: Date = .now, calendar: Calendar = .current) throws {
-        let live = Set(EvidenceAccess.records(state).map(\.id))
+        let live = EvidenceAccess.liveIDs(Set(item.evidenceIDs), in: state)
         var decisions = state.todayDecisions
         guard Self.applyToday(item, choice: choice, to: &decisions, live: live, now: now, calendar: calendar) else {
             throw CocoaError(.fileNoSuchFile)
@@ -126,7 +126,7 @@ extension FileMemoryStore {
     @discardableResult
     public func updateToday(_ items: [LocalBriefing.ResumeItem], choice: TodayChoice,
                             now: Date = .now, calendar: Calendar = .current) throws -> Int {
-        let live = Set(EvidenceAccess.records(state).map(\.id))
+        let live = EvidenceAccess.liveIDs(Set(items.flatMap(\.evidenceIDs)), in: state)
         var decisions = state.todayDecisions
         let changed = items.filter { Self.applyToday($0, choice: choice, to: &decisions, live: live, now: now, calendar: calendar) }.count
         guard changed > 0 else { throw CocoaError(.fileNoSuchFile) }
@@ -148,7 +148,7 @@ extension FileMemoryStore {
 
     public func dismissTodayHint(_ hint: LocalBriefing.Hint, focus: LocalBriefing.ResumeItem?, now: Date = .now) throws {
         let ids = Set(hint.sources)
-        guard ids.isSubset(of: Set(EvidenceAccess.records(state).map(\.id))) else { throw CocoaError(.fileNoSuchFile) }
+        guard ids == EvidenceAccess.liveIDs(ids, in: state) else { throw CocoaError(.fileNoSuchFile) }
         state.dismissedTodayHints[LocalBriefing.hintDismissalKey(hint, focus: focus)] = TodayHintDismissal(sources: ids, updated: now)
         try persistReviewState(invalidateAnalysis: false)
     }
@@ -161,18 +161,22 @@ extension FileMemoryStore {
     /// Links an older Today card to a newly saved user progress note so multi-branch topics
     /// cleanly replace the updated card without duplicating it. Reverts automatically if that note is deleted.
     public func supersedeToday(_ item: LocalBriefing.ResumeItem, by captureID: UUID, now: Date = .now) throws {
-        let live = Set(EvidenceAccess.records(state).map(\.id))
+        guard linkTodayProgress(item, by: captureID, now: now) else { return }
+        try persistReviewState(invalidateAnalysis: false)
+    }
+
+    /// Mutate in the caller's transaction, including the inline progress save.
+    func linkTodayProgress(_ item: LocalBriefing.ResumeItem, by captureID: UUID, now: Date) -> Bool {
         let ids = Set(item.evidenceIDs)
+        let required = ids.union([captureID])
         guard item.kind == .openMatter || item.kind == .waitingOnOthers,
-              !ids.isEmpty, ids.isSubset(of: live), live.contains(captureID) else { return }
-        var decisions = state.todayDecisions
+              !ids.isEmpty, EvidenceAccess.liveIDs(required, in: state) == required else { return false }
         let key = item.decisionKey
-        var decision = decisions[key] ?? TodayDecision(sources: ids, topicHash: item.topicHash, updated: now)
+        var decision = state.todayDecisions[key] ?? TodayDecision(sources: ids, topicHash: item.topicHash, updated: now)
         decision.updated = now
         decision.supersededBy = captureID
-        decisions[key] = decision
-        state.todayDecisions = decisions
-        try persistReviewState(invalidateAnalysis: false)
+        state.todayDecisions[key] = decision
+        return true
     }
 
     private static func applyToday(_ item: LocalBriefing.ResumeItem, choice: TodayChoice, to decisions: inout [String: TodayDecision],

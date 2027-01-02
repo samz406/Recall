@@ -210,7 +210,10 @@ extension RecallAppModel {
             recordDiagnostic(.warning, source: "Reminders", message: "提醒时间不是未来时间")
             return
         }
+        // A new reminder draft has no persisted row yet.
+        guard completingReminderIDs.insert(reminder.id).inserted else { return }
         Task {
+            defer { completingReminderIDs.remove(reminder.id) }
             do {
                 var updated = ReminderTimeline.rescheduling(reminder, dueAt: dueAt, recurrence: recurrence)
                 let granted = try await reminderCreationScheduler.requestAuthorization()
@@ -218,7 +221,8 @@ extension RecallAppModel {
                 guard granted else {
                     updated.status = .proposed
                     try await store.updateReminder(updated)
-                    await refresh()
+                state = await store.snapshot()
+                reminderDeliveryStates.removeValue(forKey: updated.id)
                     noticeMessage = "事项已保存为待确认；系统通知未授权，尚未安排提醒。"
                     return
                 }
@@ -235,7 +239,8 @@ extension RecallAppModel {
                     reminderCreationScheduler.cancel(updated)
                     throw error
                 }
-                await refresh()
+            state = await store.snapshot()
+            reminderDeliveryStates[updated.id] = .pending
                 noticeMessage = "提醒已安排，将在 \(dueAt.formatted(date: .abbreviated, time: .shortened)) 推送。"
             } catch {
                 noticeMessage = (error as? ReminderNotificationError)?.errorDescription ?? "安排提醒失败，请重试。"
@@ -335,7 +340,9 @@ extension RecallAppModel {
     func dismissReminder(_ reminder: ReminderCandidate) {
         let previous = reminder
         let previousProfile = state.reminderLearningProfile
+        guard state.reminders.contains(reminder), completingReminderIDs.insert(reminder.id).inserted else { return }
         Task {
+            defer { completingReminderIDs.remove(reminder.id) }
             do {
                 var updated = reminder
                 if reminder.status == .proposed {
@@ -351,8 +358,9 @@ extension RecallAppModel {
                     learningProfile.record(.dismissed, semanticKey: reminderSemanticKey(updated))
                 }
                 try await store.updateReminder(updated, learningProfile: learningProfile)
-                notificationScheduler.cancel(updated)
-                await refresh()
+                reminderCreationScheduler.cancel(updated)
+                state = await store.snapshot()
+                reminderDeliveryStates.removeValue(forKey: updated.id)
                 if reminder.status == .proposed {
                     addedTodayUndo = nil
                     let shortTitle = LocalBriefing.conciseHeadline(reminder.title, limit: 24)
@@ -412,7 +420,9 @@ extension RecallAppModel {
 
     package func snoozeReminder(_ reminder: ReminderCandidate, until dueAt: Date) {
         guard dueAt > .now else { return }
+        guard state.reminders.contains(reminder), completingReminderIDs.insert(reminder.id).inserted else { return }
         Task {
+            defer { completingReminderIDs.remove(reminder.id) }
             do {
                 let updated = ReminderTimeline.snoozing(reminder, until: dueAt)
                 var learningProfile = state.reminderLearningProfile
@@ -427,7 +437,8 @@ extension RecallAppModel {
                     try? await reminderCreationScheduler.schedule(reminder)
                     throw error
                 }
-                await refresh()
+                state = await store.snapshot()
+                reminderDeliveryStates[updated.id] = .pending
                 let series = reminder.recurrence == .none ? "" : "，之后仍按\(reminder.recurrence.title)的原时间提醒"
                 noticeMessage = "已稍后到 \(dueAt.formatted(date: .abbreviated, time: .shortened))\(series)。"
             } catch {
@@ -438,11 +449,14 @@ extension RecallAppModel {
     }
 
     func removeReminder(_ reminder: ReminderCandidate) {
+        guard state.reminders.contains(reminder), completingReminderIDs.insert(reminder.id).inserted else { return }
         Task {
+            defer { completingReminderIDs.remove(reminder.id) }
             do {
-                notificationScheduler.cancel(reminder)
                 try await store.removeReminders(ids: Set([reminder.id]))
-                await refresh()
+                reminderCreationScheduler.cancel(reminder)
+                state = await store.snapshot()
+                reminderDeliveryStates.removeValue(forKey: reminder.id)
             } catch {
                 recordError(error, source: "Reminders", message: "移除提醒失败")
             }
@@ -456,7 +470,7 @@ extension RecallAppModel {
             defer { isUpdatingReminderHistory = false }
             do {
                 let count = try await store.restoreReminderHistory(ids: ids)
-                await refresh()
+                state = await store.snapshot()
                 noticeMessage = count > 0 ? "已恢复 \(count) 条到待确认；选择时间后才会通知。" : "记录状态已变化，请刷新后查看。"
             } catch {
                 noticeMessage = (error as? ReminderHistoryError)?.errorDescription ?? "恢复未完成，请重试。"
@@ -472,7 +486,7 @@ extension RecallAppModel {
             defer { isUpdatingReminderHistory = false }
             do {
                 let count = try await store.removeReminderHistory(ids: ids, onlyDismissed: onlyDismissed)
-                await refresh()
+                state = await store.snapshot()
                 noticeMessage = "已清理 \(count) 条历史记录，原始记忆已保留。"
             } catch {
                 noticeMessage = "清理历史记录未完成，请重试。原始记忆已保留。"
@@ -523,7 +537,7 @@ extension RecallAppModel {
         Task {
             do {
                 let count = try await store.addAllProposedToToday()
-                await refresh()
+                state = await store.snapshot()
                 noticeMessage = count > 0 ? "已确认 \(count) 项待办，进入「待处理」（未设提醒）。" : "待确认事项已变化，请刷新后重试。"
             } catch {
                 noticeMessage = "未能确认全部待办，请重试。"
@@ -545,7 +559,7 @@ extension RecallAppModel {
         Task {
             do {
                 let dismissedCount = try await store.dismissAllProposedReminders()
-                await refresh()
+                state = await store.snapshot()
                 noticeMessage = dismissedCount > 0
                     ? "已忽略 \(dismissedCount) 项待确认待办。"
                     : "当前没有待确认待办。"

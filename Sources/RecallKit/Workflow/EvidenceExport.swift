@@ -10,12 +10,28 @@ public enum EvidenceAccess {
         }
     }
 
+    private static func allowed(_ record: CaptureRecord, invalid: Set<UUID>, excluded: Set<String>) -> Bool {
+        !invalid.contains(record.id) && !excluded.contains(record.sourceBundleIdentifier ?? "")
+            && record.memoryDirective == nil && record.isMemoryEvidenceArchive != true && record.eventTemplate != .dailyReview
+    }
+
     public static func records(_ state: RecallState) -> [CaptureRecord] {
         let invalid = Set(state.matterCorrections.filter { $0.kind == .notMine || $0.kind == .inaccurate }.flatMap(\.evidenceIDs))
-        return state.captures.filter {
-            !invalid.contains($0.id) && !state.privacy.excludedBundleIdentifiers.contains($0.sourceBundleIdentifier ?? "")
-                && $0.memoryDirective == nil && $0.isMemoryEvidenceArchive != true && $0.eventTemplate != .dailyReview
+        return state.captures.filter { allowed($0, invalid: invalid, excluded: state.privacy.excludedBundleIdentifiers) }
+    }
+
+    /// For a row action, validate only its sources and stop as soon as all are accounted for.
+    static func liveIDs(_ requested: Set<UUID>, in state: RecallState) -> Set<UUID> {
+        guard !requested.isEmpty else { return [] }
+        let invalid = Set(state.matterCorrections.filter { $0.kind == .notMine || $0.kind == .inaccurate }.flatMap(\.evidenceIDs))
+        var result = Set<UUID>()
+        for record in state.captures where requested.contains(record.id) {
+            if allowed(record, invalid: invalid, excluded: state.privacy.excludedBundleIdentifiers) {
+                result.insert(record.id)
+                if result.count == requested.count { break }
+            }
         }
+        return result
     }
 }
 public enum EvidenceLinkRouter {

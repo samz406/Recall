@@ -186,10 +186,13 @@ public struct RecallState: Codable, Sendable {
         allowsModelTextProcessing && llmConfiguration.hasCredential
     }
 
-    /// True when user-visible memory, review, reminder, or preference inputs changed.
-    /// Purely internal background worker queue / lease / checkpoint updates return `false`
-    /// so foreground presentation caches and async view tasks are not invalidated every 30 seconds.
-    package func hasVisibleMemoryInputsChanged(from old: RecallState) -> Bool {
+    /// These choices change the Today queue without altering its underlying records.
+    package func todayChoicesChanged(from old: RecallState) -> Bool {
+        todayDecisions != old.todayDecisions || dismissedTodayHints != old.dismissedTodayHints
+    }
+
+    /// Internal worker leases and checkpoints must not invalidate presentation caches.
+    package func hasVisibleMemoryInputsChanged(from old: RecallState, includeTodayChoices: Bool = true) -> Bool {
         if captures != old.captures { return true }
         if dailySummaries != old.dailySummaries { return true }
         if weeklyReports != old.weeklyReports { return true }
@@ -207,8 +210,7 @@ public struct RecallState: Codable, Sendable {
         if llmConfiguration != old.llmConfiguration { return true }
         if rules != old.rules { return true }
         if dailySummarySettings != old.dailySummarySettings { return true }
-        if todayDecisions != old.todayDecisions { return true }
-        if dismissedTodayHints != old.dismissedTodayHints { return true }
+        if includeTodayChoices && todayChoicesChanged(from: old) { return true }
         if dismissedExperienceIDs != old.dismissedExperienceIDs { return true }
         if experienceHintsEnabled != old.experienceHintsEnabled { return true }
         if memoryKnowledge.claims != old.memoryKnowledge.claims { return true }
@@ -230,7 +232,7 @@ public struct RecallState: Codable, Sendable {
         if personaTraitObservations != old.personaTraitObservations { return true }
         if dismissedPersonaDimensions != old.dismissedPersonaDimensions { return true }
         if personaProfileSettings != old.personaProfileSettings { return true }
-        if cognition.signals != old.cognition.signals { return true }
+        if cognition.signals != old.cognition.signals || cognition.goalReviewAfter != old.cognition.goalReviewAfter { return true }
         if cognition.threads != old.cognition.threads { return true }
         if cognition.stances != old.cognition.stances { return true }
         if cognition.settings != old.cognition.settings { return true }
@@ -2587,10 +2589,15 @@ public actor FileMemoryStore {
 
     @discardableResult
     public func addManualMatter(_ note: ManualMatterNote, now: Date = .now) throws -> CaptureRecord {
+        try addManualMatter(note, superseding: nil, now: now)
+    }
+
+    package func addManualMatter(_ note: ManualMatterNote, superseding item: LocalBriefing.ResumeItem?, now: Date = .now) throws -> CaptureRecord {
         let record = try note.capture(recordedAt: now)
         let previous = state
         do {
             state.captures.insert(record, at: 0)
+            if let item { _ = linkTodayProgress(item, by: record.id, now: now) }
             if var topic = state.topicRegistry.topic(forName: note.title) {
                 if note.status.isOpenMatter, topic.manualLifecycle == .dormant {
                     topic.manualLifecycle = nil
@@ -3210,12 +3217,14 @@ public actor FileMemoryStore {
         }
         recordCognitionReminderConversionIfNeeded(for: reminder, wasExisting: wasExisting, now: reminder.updatedAt)
         state.reminderLearningProfile = learningProfile
-        for i in state.dailySummaries.indices {
-            for j in state.dailySummaries[i].todos.indices {
-                let action = state.dailySummaries[i].todos[j]
-                guard action.id == reminder.id || (action.title == reminder.title && !Set(action.sourceCaptureIDs).isDisjoint(with: reminder.sourceCaptureIDs)) else { continue }
-                if reminder.status == .completed { state.dailySummaries[i].todos[j].status = .completed }
-                if reminder.status == .cancelled || reminder.status == .dismissed { state.dailySummaries[i].todos[j].status = .ignored }
+        if reminder.status == .completed || reminder.status == .cancelled || reminder.status == .dismissed {
+            let sources = Set(reminder.sourceCaptureIDs)
+            for i in state.dailySummaries.indices {
+                for j in state.dailySummaries[i].todos.indices {
+                    let action = state.dailySummaries[i].todos[j]
+                    guard action.id == reminder.id || (action.title == reminder.title && !sources.isDisjoint(with: action.sourceCaptureIDs)) else { continue }
+                    state.dailySummaries[i].todos[j].status = reminder.status == .completed ? .completed : .ignored
+                }
             }
         }
         do {

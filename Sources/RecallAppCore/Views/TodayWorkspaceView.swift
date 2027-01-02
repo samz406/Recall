@@ -285,7 +285,9 @@ package struct TodayWorkspaceView: View {
         if selectedTab == .overview {
             HStack(spacing: 10) {
                 Button {
-                    let first = model.todayOverviewSnapshot(now: .now).overviewData.brief.actionItems.first
+                    let cached = model.cachedTodayOverview
+                    let first = cached?.key == model.todayOverviewKey(now: .now)
+                        ? cached?.snapshot.overviewData.brief.actionItems.first : nil
                     let topic = first.flatMap { $0.kind == .openMatter ? model.resolveMatterFile(for: $0)?.title : nil }
                     quickProgressDraft = QuickProgressDraft(topicTitle: topic ?? "", lockedTopic: false)
                 } label: {
@@ -428,7 +430,23 @@ private struct TodayOverview: View {
 
     var body: some View {
         TimelineView(.everyMinute) { context in
-            overview(model.todayOverviewSnapshot(now: context.date), now: context.date)
+            let key = model.todayOverviewKey(now: context.date)
+            VStack(alignment: .leading, spacing: 0) {
+                if let cached = model.cachedTodayOverview, cached.key.sourceRevision == key.sourceRevision {
+                    // Keep the scroll position while a choice is being applied, never after source edits.
+                    overview(cached.snapshot, now: context.date)
+                        .disabled(cached.key.inputsRevision != key.inputsRevision)
+                        .overlay(alignment: .topTrailing) {
+                            if cached.key.inputsRevision != key.inputsRevision {
+                                ProgressView().controlSize(.small)
+                            }
+                        }
+                } else {
+                    ProgressView(t("正在整理今天的记录…", "Loading today…"))
+                        .controlSize(.small).frame(maxWidth: .infinity, minHeight: 100)
+                }
+            }
+            .task(id: key) { [now = context.date] in await model.prepareTodayOverview(now: now, key: key) }
         }
         .confirmationDialog(t("放弃正在写的内容？", "Discard this draft?"), isPresented: $confirmDiscardInline, titleVisibility: .visible) {
             Button(t("放弃草稿", "Discard draft"), role: .destructive) {
@@ -496,7 +514,7 @@ private struct TodayOverview: View {
         let proposed = snapshot.proposedReminders
         let iOweCommitments = snapshot.overviewData.iOweCommitments
         let latestSummary = snapshot.latestSummary
-        let topCognitiveSignal = model.topTodayCognitiveSignal()
+        let topCognitiveSignal = snapshot.signal
         let offlineMode = !model.state.isModelReady
         let sparseBeginner = model.state.captures.count < 15 && model.matterFiles.isEmpty
         let day = LocalDay(now).sortKey
@@ -504,7 +522,7 @@ private struct TodayOverview: View {
         let wrapped = canWrap && wrappedDay == day
         let due = fullBrief.actionItems.filter { $0.kind == .dueReminder && (wrapped || $0.id != fullBrief.actionItems.first?.id) }
         let recentChecks = fullBrief.checks
-        let wrapUp = fridayWeeklyWrapUpPrompt(now: now)
+        let wrapUp = fridayWeeklyWrapUpPrompt(now: now, weekCount: snapshot.weeklyCount)
         let activeSlots: [ContextSlot] = {
             var slots: [ContextSlot] = []
             if !due.isEmpty { slots.append(.dueReminders) }
@@ -610,7 +628,7 @@ private struct TodayOverview: View {
             }
         }
 
-        let actions = resumeSection(brief, fullBrief: fullBrief, moment: data.moment, sameTopicExtra: data.sameTopicExtraCount, now: now)
+        let actions = resumeSection(brief, fullBrief: fullBrief, moment: data.moment, sameTopicExtra: data.sameTopicExtraCount, recent: snapshot.recent, now: now)
         return VStack(alignment: .leading, spacing: 16) {
             if canWrap {
                 eveningCard(data, day: day, wrapped: wrapped)
@@ -705,6 +723,8 @@ private struct TodayOverview: View {
                     ForEach(Array(visibleChecks.enumerated()), id: \.element.id) { index, item in
                         if index > 0 { Divider().opacity(0.45) }
                         checkRow(item, destinationTitle: destinationTitle, now: now)
+                    .disabled(isSaving(item))
+                    .overlay { if isSaving(item) { ProgressView().controlSize(.small) } }
                     }
                     if recentChecks.count > 3 {
                         RecallExpandToggle(
@@ -720,6 +740,10 @@ private struct TodayOverview: View {
                     }
                 }
         .recallSurface(padding: 16)
+    }
+
+    private func isSaving(_ item: LocalBriefing.ResumeItem) -> Bool {
+        model.pendingTodayIDs.contains(item.id) || (item.reminderID.map { model.completingReminderIDs.contains($0) } ?? false)
     }
 
     private func checkRow(_ item: LocalBriefing.ResumeItem, destinationTitle: String, now: Date) -> some View {
@@ -743,7 +767,7 @@ private struct TodayOverview: View {
 
     // MARK: - Resume ("接着干": Top Focus Card + Compact Queue + Waiting + Review Prompt)
 
-    private func resumeSection(_ brief: LocalBriefing.TodayBrief, fullBrief: LocalBriefing.TodayBrief, moment: LocalBriefing.Moment, sameTopicExtra: [String: Int], now: Date) -> some View {
+    private func resumeSection(_ brief: LocalBriefing.TodayBrief, fullBrief: LocalBriefing.TodayBrief, moment: LocalBriefing.Moment, sameTopicExtra: [String: Int], recent: [CaptureRecord], now: Date) -> some View {
         // While the user is viewing the inline unblocked follow-up bar, hold that item in the Focus slot
         // so removing the blocked badge does not abruptly jump the card out from under their cursor.
         let orderedActionItems: [LocalBriefing.ResumeItem] = {
@@ -798,6 +822,8 @@ private struct TodayOverview: View {
             }
             if let focus = orderedActionItems.first {
                 focusMatterCard(focus, now: now)
+                    .disabled(isSaving(focus))
+                    .overlay { if isSaving(focus) { ProgressView().controlSize(.small) } }
 
                 if !queueItems.isEmpty {
                     Text(t("接下来", "Up next")).font(.subheadline.weight(.medium))
@@ -805,6 +831,8 @@ private struct TodayOverview: View {
                         ForEach(Array(queueItems.enumerated()), id: \.element.id) { index, item in
                             if index > 0 { Divider().opacity(0.5) }
                             compactQueueRow(item, extraSameTopic: showsAllResume ? 0 : sameTopicExtra[item.id] ?? 0, now: now)
+                            .disabled(isSaving(item))
+                            .overlay { if isSaving(item) { ProgressView().controlSize(.small) } }
                             .disabled(inlineComposer?.itemID == item.id)
                             if inlineComposer?.itemID == item.id {
                                 inlineComposerPanel(for: item)
@@ -827,7 +855,7 @@ private struct TodayOverview: View {
                     }
                 }
             } else {
-                emptyActionState(hasWaiting: !brief.waitingItems.isEmpty)
+                emptyActionState(hasWaiting: !brief.waitingItems.isEmpty, recent: recent)
             }
 
 
@@ -875,24 +903,7 @@ private struct TodayOverview: View {
         return t("另有 \(rest) 件可接续", "Start with the top focus item; \(rest) more below ordered by urgency")
     }
 
-    private func recentRawCapturesForToday() -> [CaptureRecord] {
-        let cutoff = Calendar.current.date(byAdding: .hour, value: -48, to: .now) ?? .distantPast
-        let excluded = model.state.privacy.excludedBundleIdentifiers
-        var recent: [CaptureRecord] = []
-        recent.reserveCapacity(6)
-        for record in model.state.captures {
-            guard record.createdAt >= cutoff, record.eventTemplate != .dailyReview,
-                  record.memoryDirective == nil, record.isMemoryEvidenceArchive != true,
-                  !excluded.contains(record.sourceBundleIdentifier ?? "") else { continue }
-            if recent.count == 5, let oldest = recent.last, record.createdAt <= oldest.createdAt { continue }
-            let position = recent.firstIndex { $0.createdAt < record.createdAt } ?? recent.count
-            recent.insert(record, at: position)
-            if recent.count > 5 { recent.removeLast() }
-        }
-        return recent
-    }
-
-    private func fridayWeeklyWrapUpPrompt(now: Date = .now) -> (count: Int, weekKey: String)? {
+    private func fridayWeeklyWrapUpPrompt(now: Date, weekCount: Int) -> (count: Int, weekKey: String)? {
         let calendar = Calendar.current
         let weekday = calendar.component(.weekday, from: now) // 1 = Sun, 6 = Fri, 7 = Sat
         let hour = calendar.component(.hour, from: now)
@@ -907,9 +918,6 @@ private struct TodayOverview: View {
             report.isReadable && report.period.end >= weekInterval.start && report.createdAt >= weekInterval.start
         }
         guard !alreadyReviewedThisWeek else { return nil }
-        let weekCount = model.state.captures.lazy.filter {
-            $0.createdAt >= weekInterval.start && $0.createdAt <= now && $0.eventTemplate != .dailyReview && $0.memoryDirective == nil
-        }.count
         guard weekCount >= 3 else { return nil }
         return (weekCount, weekKey)
     }
@@ -959,8 +967,7 @@ private struct TodayOverview: View {
         .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(RecallPalette.accent.opacity(0.28), lineWidth: 1))
     }
 
-    private func emptyActionState(hasWaiting: Bool) -> some View {
-        let recent = recentRawCapturesForToday()
+    private func emptyActionState(hasWaiting: Bool, recent: [CaptureRecord]) -> some View {
         return VStack(alignment: .leading, spacing: 12) {
             if recent.isEmpty {
                 HStack(spacing: 8) {
@@ -1300,17 +1307,16 @@ private struct TodayOverview: View {
 
     private func startUnblockFlow(for item: LocalBriefing.ResumeItem) {
         guard canStartEntry() else { return }
-        withAnimation(.snappy(duration: 0.22, extraBounce: 0)) {
-            inlineComposer = InlineTodayComposer(itemID: item.id, item: item, mode: .unblockedFollowUp)
-            inlineText = ""
-            inlineIsBlocked = false
-            inlinePinToTop = false
-        }
-        DispatchQueue.main.async {
-            focusedInlineField = .cardComposer(item.id)
-        }
         Task {
-            await model.unblockTodayItem(item, announceUndo: false)
+            guard await model.unblockTodayItem(item, announceUndo: false) else { return }
+            guard inlineComposer == nil || !hasInlineText else { return }
+            withAnimation(.snappy(duration: 0.15, extraBounce: 0)) {
+                inlineComposer = InlineTodayComposer(itemID: item.id, item: item, mode: .unblockedFollowUp)
+                inlineText = ""
+                inlineIsBlocked = false
+                inlinePinToTop = false
+            }
+            focusedInlineField = .cardComposer(item.id)
         }
     }
 
@@ -1843,6 +1849,8 @@ private struct TodayOverview: View {
                         .help(t("忽略这条建议（可撤销）", "Dismiss suggestion (undoable)"))
                     }
                     .fixedSize()
+                    .disabled(model.completingReminderIDs.contains(reminder.id))
+                    .overlay { if model.completingReminderIDs.contains(reminder.id) { ProgressView().controlSize(.small) } }
                 }
                 .padding(.vertical, 4)
             }
@@ -2712,7 +2720,7 @@ struct QuickProgressSheet: View {
                     var item = reference
                     item.text = bodyText
                     let record = try await model.saveReference(item)
-                    await model.refresh()
+                    await model.publishSavedCapture()
                     model.showSavedFeedback(record, target: nil)
                 case .progress:
                     let next: String? = status != .completed && markAsNextStep ? (ManualMatterNote.extractedNextAction(from: bodyText) ?? LocalBriefing.firstClause(bodyText)) : nil

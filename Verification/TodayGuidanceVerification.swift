@@ -380,11 +380,13 @@ enum TodayGuidanceVerification {
 
         // 2. Inline progress update supersedes the old multi-branch card without duplicating or harming sibling branch,
         //    and deleting the manual note restores the original card.
+        let revisionBeforeProgress = await reopened.currentArchiveRevision()
         let progressRecord = try await reopened.addManualMatter(
             ManualMatterNote(title: "磁盘清理合成主题", detail: "已解决权限并删完大目录，下一步检查残留。", status: .progressed, eventAt: now),
-            now: now
+            superseding: blockedCleanup, now: now
         )
-        try await reopened.supersedeToday(blockedCleanup, by: progressRecord.id, now: now)
+        let revisionAfterProgress = await reopened.currentArchiveRevision()
+        try check(revisionAfterProgress == (revisionBeforeProgress &+ 1), "原地更新进展和替换旧卡片应共用一次存储提交")
         let afterInline = overview(await reopened.snapshot()).brief.actionItems.filter { $0.topicTitle == "磁盘清理合成主题" }
         try check(!afterInline.contains { $0.id == blockedCleanup.id }, "原地更新进展后旧受阻子项仍重复出现")
         try check(afterInline.contains { $0.fullDetail.contains("下一步检查残留") } && afterInline.contains { $0.title.contains("旧配置核对") },

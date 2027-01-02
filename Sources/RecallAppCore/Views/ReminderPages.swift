@@ -1011,7 +1011,11 @@ private struct ReminderCandidateCard: View {
                 }
             }
             Spacer(minLength: 12)
-            actionArea.disabled(model.completingReminderIDs.contains(reminder.id))
+            if model.completingReminderIDs.contains(reminder.id) {
+                        ProgressView(RecallLocalization.both("保存中…", "Saving…")).controlSize(.small)
+                    } else {
+                        actionArea
+                    }
         }
         .padding(16)
         .background(RecallPalette.surface, in: RoundedRectangle(cornerRadius: 14))
@@ -1077,8 +1081,7 @@ private struct ReminderCandidateCard: View {
     }
 
     private var completionButton: some View {
-        let saving = model.completingReminderIDs.contains(reminder.id)
-        return Button(saving ? RecallLocalization.both("保存中…", "Saving…") : RecallLocalization.text("标记完成"), action: complete)
+        Button(RecallLocalization.text("标记完成"), action: complete)
             .buttonStyle(.borderedProminent)
     }
 

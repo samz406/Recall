@@ -239,10 +239,9 @@ extension RecallAppModel {
     func submitCognitionThought(_ input: CognitionThoughtInput, occurredAt: Date? = nil) async -> Bool {
         do {
             let savedRecord = try await store.submitCognitionThought(input, occurredAt: occurredAt)
-            await refresh()
-            if input.mode == .thoughtOrStance || input.mode == .openQuestion,
-               let echo = CognitionDetectors.instantEcho(for: savedRecord, in: state) {
-                activeCognitionEcho = echo
+            await publishSavedCapture()
+            if input.mode == .thoughtOrStance || input.mode == .openQuestion {
+                progressSaved(savedRecord, message: RecallLocalization.both("已保存到思考记录。", "Saved to Thinking."))
             }
             runCognitionIfNeeded(forceDetectors: true)
             return true

@@ -186,8 +186,14 @@ extension RecallLayoutPreviews {
         }
         // Snoozing keeps the 9:00 series; completing afterwards returns to it.
         let snoozeUntil = Date.now.addingTimeInterval(3_600)
+        let schedulesBefore = probe.scheduled.count
+        model.snoozeReminder(rolled, until: snoozeUntil)
+        guard model.completingReminderIDs.contains(rolled.id) else { throw MemoryReminderFailure.failed("稍后未立即进入保存状态") }
         model.snoozeReminder(rolled, until: snoozeUntil)
         try await wait { model.state.reminders.first { $0.id == series.id }?.status == .snoozed }
+        guard probe.scheduled.count == schedulesBefore + 1, !model.completingReminderIDs.contains(rolled.id) else {
+            throw MemoryReminderFailure.failed("稍后重复排期或保存状态未解除")
+        }
         let snoozed = model.state.reminders.first { $0.id == series.id }!
         guard snoozed.dueAt == rolled.dueAt, snoozed.snoozedUntil == snoozeUntil else { throw MemoryReminderFailure.failed("稍后改变了重复提醒的原时间") }
         model.completeReminder(snoozed)

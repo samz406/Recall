@@ -20,13 +20,18 @@ package extension Notification.Name {
 
 @MainActor
 package final class RecallAppModel: ObservableObject {
-    struct TodayOverviewSnapshot {
+    struct TodayOverviewSnapshot: Sendable {
+        let signal: CognitiveSignal?
+        let weeklyCount: Int
+        let recent: [CaptureRecord]
         let overviewData: LocalBriefing.TodayOverviewData
         let proposedReminders: [ReminderCandidate]
         let latestSummary: DailySummary?
     }
 
-    private struct TodayOverviewCacheKey: Equatable {
+    struct TodayOverviewCacheKey: Equatable, Sendable {
+        let sourceRevision: UInt64
+        let timeZone: String
         let inputsRevision: UInt64
         let minuteBucket: Int
         let language: String
@@ -95,7 +100,14 @@ package final class RecallAppModel: ObservableObject {
             timelineWorkspace.update(captures: state.captures)
             chatSources.update(state)
             globalSearch.update(state, matters: matterFiles)
-            if state.hasVisibleMemoryInputsChanged(from: oldValue) {
+            let sourcesChanged = state.hasVisibleMemoryInputsChanged(from: oldValue, includeTodayChoices: false)
+            if sourcesChanged {
+                if cachedTodayOverview != nil { cachedTodayOverview = nil }
+                todaySourceRevision &+= 1
+                echoWorker?.cancel()
+                echoWorker = nil
+            }
+            if sourcesChanged || state.todayChoicesChanged(from: oldValue) {
                 todayInputsRevision &+= 1
                 cachedDossier = nil
             }
@@ -144,7 +156,9 @@ package final class RecallAppModel: ObservableObject {
 
     package private(set) var todayInputsRevision: UInt64 = 0
     private(set) var mattersRevision: UInt64 = 0
-    private var cachedTodayOverview: (key: TodayOverviewCacheKey, snapshot: TodayOverviewSnapshot)?
+    private var todaySourceRevision: UInt64 = 0
+    @Published private(set) var cachedTodayOverview: (key: TodayOverviewCacheKey, snapshot: TodayOverviewSnapshot)?
+    @Published var pendingTodayIDs: Set<String> = []
     let reviewPresentationCache = ReviewPresentationCache()
     private var cachedTopicCardSummaries: [String: TopicReading.TopicCardSummary] = [:]
     private var cachedTopicReviewsByID: [String: TopicModelReview]?
@@ -246,6 +260,25 @@ package final class RecallAppModel: ObservableObject {
     @Published var isRunningCognition = false
     @Published var reentryBriefByTopicID: [String: ReentryBrief] = [:]
     @Published var activeCognitionEcho: CognitionEcho?
+    private var echoWorker: Task<CognitionEcho?, Never>?
+
+    func progressSaved(_ record: CaptureRecord, message: String) {
+        echoWorker?.cancel()
+        noticeMessage = message
+        guard state.cognition.settings.isRunningAllowed else { return }
+        let input = state
+        let worker = Task.detached(priority: .utility) { () -> CognitionEcho? in
+            guard !Task.isCancelled else { return nil }
+            return CognitionDetectors.instantEcho(for: record, in: input)
+        }
+        echoWorker = worker
+        Task { [weak self] in
+            guard let echo = await worker.value, !worker.isCancelled, let self,
+                  self.state.cognition.settings.isRunningAllowed else { return }
+            if self.noticeMessage == message { self.noticeMessage = nil }
+            self.activeCognitionEcho = echo
+        }
+    }
     var cognitionTask: Task<Void, Never>?
     @Published var addedTodayUndo: ReminderCandidate?
     @Published package var topicActionUndo: TopicActionUndo?
@@ -285,6 +318,7 @@ package final class RecallAppModel: ObservableObject {
     @Published package private(set) var matterFiles: [MatterFile] = [] {
         didSet {
             todayInputsRevision &+= 1
+            todaySourceRevision &+= 1
             mattersRevision &+= 1
             cachedTopicCardSummaries.removeAll()
             cachedDossier = nil
@@ -738,6 +772,21 @@ package final class RecallAppModel: ObservableObject {
         }
     }
 
+    private var captureRefreshQueued = false
+
+    /// Publish the committed capture immediately. Do not keep editors open during maintenance.
+    func publishSavedCapture() async {
+        state = await store.snapshot()
+        guard !captureRefreshQueued else { return }
+        captureRefreshQueued = true
+        Task { [weak self] in
+            await Task.yield()
+            guard let self else { return }
+            self.captureRefreshQueued = false
+            await self.refresh()
+        }
+    }
+
     package func refresh() async {
         guard !isLoadingSavedState else { return }
         do { try await store.syncDailyReviewReminders() }
@@ -922,11 +971,7 @@ package final class RecallAppModel: ObservableObject {
             let savedRecord = try await store.addManualMatter(note)
             state = await store.snapshot()
             rebuildMatterFiles()
-            if let echo = CognitionDetectors.instantEcho(for: savedRecord, in: state) {
-                activeCognitionEcho = echo
-            } else {
-                noticeMessage = RecallLocalization.both("记录已保存，同名主题的相关内容会串联在一起。", "Progress saved and linked to matching topics.")
-            }
+            progressSaved(savedRecord, message: RecallLocalization.both("进展已保存。", "Progress saved."))
             return true
         } catch {
             recordError(error, source: "Memory", message: "手动记录事情失败")
@@ -985,25 +1030,70 @@ package final class RecallAppModel: ObservableObject {
         }
     }
 
-    func todayOverviewSnapshot(now: Date = .now) -> TodayOverviewSnapshot {
-        let key = TodayOverviewCacheKey(
+    func todayOverviewKey(now: Date) -> TodayOverviewCacheKey {
+        TodayOverviewCacheKey(
+            sourceRevision: todaySourceRevision,
+            timeZone: TimeZone.current.identifier,
             inputsRevision: todayInputsRevision,
             minuteBucket: Int(now.timeIntervalSince1970 / 60),
             language: UserDefaults.standard.string(forKey: RecallLocalization.languageKey) ?? "system"
         )
-        if let cached = cachedTodayOverview, cached.key == key {
-            return cached.snapshot
+    }
+
+    func prepareTodayOverview(now: Date, key: TodayOverviewCacheKey) async {
+        guard key == todayOverviewKey(now: now), cachedTodayOverview?.key != key, !Task.isCancelled else { return }
+        let input = state, files = matterFiles
+        // A Today-only decision does not invalidate the current minute's evidence or weekly totals.
+        let reusable: TodayOverviewSnapshot?
+        if let cached = cachedTodayOverview, cached.key.sourceRevision == key.sourceRevision,
+           cached.key.minuteBucket == key.minuteBucket, cached.key.language == key.language,
+           cached.key.timeZone == key.timeZone {
+            reusable = cached.snapshot
+        } else {
+            reusable = nil
         }
-        let overviewData = LocalBriefing.todayOverviewData(in: state, matters: matterFiles, now: now)
-        let proposed = ReminderListLocation.proposed(state.reminders)
-        let latestSummary = state.dailySummaries.first { $0.id == overviewData.reviewID }
-        let snapshot = TodayOverviewSnapshot(
-            overviewData: overviewData,
-            proposedReminders: proposed,
-            latestSummary: latestSummary
-        )
-        cachedTodayOverview = (key, snapshot)
-        return snapshot
+        let worker = Task.detached(priority: .userInitiated) { () throws -> TodayOverviewSnapshot in
+            try Task.checkCancellation()
+            let data = LocalBriefing.todayOverviewData(in: input, matters: files, now: now)
+            try Task.checkCancellation()
+            let settings = input.cognition.settings
+            let signal: CognitiveSignal?
+            if let reusable {
+                signal = reusable.signal
+            } else {
+                signal = settings.enabled && !settings.paused ? ThinkingDigest.selection(in: input, now: now).first : nil
+            }
+            try Task.checkCancellation()
+            let calendar = Calendar.current
+            let weekday = calendar.component(.weekday, from: now)
+            let wrapWindow = weekday == 7 || weekday == 1 || (weekday == 6 && calendar.component(.hour, from: now) >= 14)
+            let week = wrapWindow && reusable == nil ? calendar.dateInterval(of: .weekOfYear, for: now)?.start : nil
+            let cutoff = calendar.date(byAdding: .hour, value: -48, to: now) ?? .distantPast
+            var weeklyCount = reusable?.weeklyCount ?? 0
+            var recent: [CaptureRecord] = []
+            if week != nil || data.brief.actionItems.isEmpty {
+                for record in input.captures {
+                    try Task.checkCancellation()
+                    guard record.eventTemplate != .dailyReview, record.memoryDirective == nil,
+                          record.isMemoryEvidenceArchive != true,
+                          !input.privacy.excludedBundleIdentifiers.contains(record.sourceBundleIdentifier ?? "") else { continue }
+                    if let week, record.createdAt >= week, record.createdAt <= now { weeklyCount += 1 }
+                    guard data.brief.actionItems.isEmpty, record.createdAt >= cutoff else { continue }
+                    if recent.count == 5, let last = recent.last, record.createdAt <= last.createdAt { continue }
+                    let index = recent.firstIndex { $0.createdAt < record.createdAt } ?? recent.count
+                    recent.insert(record, at: index)
+                    if recent.count > 5 { recent.removeLast() }
+                }
+            }
+            return TodayOverviewSnapshot(
+                signal: signal, weeklyCount: weeklyCount, recent: recent, overviewData: data,
+                proposedReminders: reusable?.proposedReminders ?? ReminderListLocation.proposed(input.reminders),
+                latestSummary: input.dailySummaries.first { $0.id == data.reviewID }
+            )
+        }
+        let result = await withTaskCancellationHandler(operation: { try? await worker.value }, onCancel: { worker.cancel() })
+        guard let result, !Task.isCancelled, key == todayOverviewKey(now: now) else { return }
+        cachedTodayOverview = (key, result)
     }
 
     // Keep just the open dossier. Typing into the composer must not rescan the archive.

@@ -192,6 +192,8 @@ package extension RecallAppModel {
 
     @discardableResult
     func changeToday(_ item: LocalBriefing.ResumeItem, _ choice: TodayChoice) async -> Bool {
+        guard pendingTodayIDs.insert(item.id).inserted else { return false }
+        defer { pendingTodayIDs.remove(item.id) }
         do {
             try await store.updateToday(item, choice: choice)
             state = await store.snapshot()
@@ -301,15 +303,10 @@ package extension RecallAppModel {
             nextAction: nextAction
         )
         do {
-            let savedRecord = try await store.addManualMatter(note)
-            try await store.supersedeToday(item, by: savedRecord.id)
+            let savedRecord = try await store.addManualMatter(note, superseding: item)
             state = await store.snapshot()
             rebuildMatterFiles()
-            if let echo = CognitionDetectors.instantEcho(for: savedRecord, in: state) {
-                activeCognitionEcho = echo
-            } else {
-                noticeMessage = RecallLocalization.both("已更新进展并记入时间线。", "Progress saved and updated.")
-            }
+            progressSaved(savedRecord, message: RecallLocalization.both("已更新进展并记入时间线。", "Progress saved and updated."))
             return true
         } catch {
             recordError(error, source: "Today", message: "更新卡片进展失败")
@@ -325,7 +322,7 @@ package extension RecallAppModel {
         guard trimmed.count >= 2 else { return false }
         do {
             _ = try await store.saveText(String(trimmed.prefix(4000)), title: PrivacyEngine().redact(topicTitle), recordedAt: .now)
-            await refresh()
+            await publishSavedCapture()
             todayUndo = nil
             noticeMessage = RecallLocalization.both("已补记结果，可在时间线查看。", "Outcome saved to Timeline.")
             return true
@@ -342,6 +339,10 @@ package extension RecallAppModel {
 
     @discardableResult
     func dismissTodayChecks(_ items: [LocalBriefing.ResumeItem]) async -> Bool {
+        let ids = Set(items.map(\.id))
+        guard !ids.isEmpty, pendingTodayIDs.isDisjoint(with: ids) else { return false }
+        pendingTodayIDs.formUnion(ids)
+        defer { pendingTodayIDs.subtract(ids) }
         do {
             let count = try await store.dismissTodayChecks(items)
             state = await store.snapshot()

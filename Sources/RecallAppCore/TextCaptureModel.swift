@@ -118,7 +118,7 @@ extension RecallAppModel {
                     windowTitle: windowTitle,
                     target: target
                 )
-                await refresh()
+                await publishSavedCapture()
                 recordDiagnostic(.info, source: "TextCapture", message: "文字已保存", metadata: ["characters": "\(record.ocrText.count)"])
                 showSavedFeedback(record, target: target)
             } catch {

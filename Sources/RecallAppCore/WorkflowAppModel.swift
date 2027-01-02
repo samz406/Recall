@@ -71,7 +71,9 @@ extension RecallAppModel {
         shortcutConfigurationID = nil; configureShortcuts()
     }
     func addActionToToday(_ id: UUID) {
+        guard completingReminderIDs.insert(id).inserted else { return }
         Task {
+            defer { completingReminderIDs.remove(id) }
             do {
                 if try await store.addToToday(id: id) {
                     state = await store.snapshot(); todayUndo = nil; addedTodayUndo = state.reminders.first { $0.id == id }
@@ -83,7 +85,7 @@ extension RecallAppModel {
     func undoToday() {
         guard let row = addedTodayUndo, let accepted = row.acceptedAt else { return }
         Task {
-            do { try await store.undoAddToToday(id: row.id, acceptedAt: accepted); addedTodayUndo = nil; await refresh() }
+            do { try await store.undoAddToToday(id: row.id, acceptedAt: accepted); addedTodayUndo = nil; state = await store.snapshot() }
             catch { noticeMessage = error.localizedDescription }
         }
     }
@@ -110,8 +112,8 @@ extension RecallAppModel {
     func saveQuickNote(_ text: String, recordedAt: Date, topicID: String? = nil,
                        offerReminder: Bool = false, backdated: Bool = false) async throws {
         let record = try await store.saveText(text, title: nil, recordedAt: recordedAt)
-        await refresh()
         if let topicID { await linkReference(record.id, to: topicID) }
+        await publishSavedCapture()
         var suggestion: ReminderCandidate?
         if !backdated && record.ocrText.utf8.count <= 4096 {
             suggestion = ReminderExtractor().candidates(
